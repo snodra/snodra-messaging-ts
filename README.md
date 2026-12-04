@@ -12,6 +12,7 @@ to a hub yet.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec; there are no mocks.
+- `SPEC-GAPS.md`, which records the specification questions this slice leaves open.
 
 The package is private and exposes no entry point. The codec is deliberately not part of a public API.
 
@@ -28,7 +29,8 @@ the codec:
 - writes only values that are already safe integers, and refuses the rest.
 
 Fields not named as integers are left to the JSON encoder and decoder. The codec refuses malformed UTF-8, malformed
-JSON, a root that is not an object, and an encoding input that is not a plain object.
+JSON, a root that is not an object, and an encoding input that is not a plain object. A leading UTF-8 BOM is stripped,
+and duplicate keys keep the last value, as `JSON.parse` does; tests pin both.
 
 This slice checks top-level fields only. Nested integer fields need the message shape that the public API will carry,
 which is not part of this scaffold.
@@ -54,7 +56,8 @@ npm run build
 
 This repository has no hub connection, handlers, message definitions, schema generation, stores, add-ons or example
 service. It has no release workflow and publishes nothing. Integers wider than the JavaScript safe range remain
-refused rather than represented by a private extension.
+refused rather than represented by a private extension. The open specification questions are in
+[`SPEC-GAPS.md`](SPEC-GAPS.md).
 
 ## License
 
