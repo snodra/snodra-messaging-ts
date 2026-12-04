@@ -9,12 +9,12 @@ function heartbeatMessage(sentAtMs = 1_700_000_000_000n) {
   return ClientMessage.create({ message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs }) } });
 }
 
+function statusError(code, details) {
+  return Object.assign(new Error(details), { code, details, metadata: new Metadata() });
+}
+
 function refusal(details = 'permission denied: the token is not authorized') {
-  return Object.assign(new Error(details), {
-    code: status.PERMISSION_DENIED,
-    details,
-    metadata: new Metadata(),
-  });
+  return statusError(status.PERMISSION_DENIED, details);
 }
 
 function registerMessage() {
@@ -98,7 +98,7 @@ test('a Heartbeat envelope round-trips through the wrapper unchanged', () => {
   duplex.close();
 });
 
-test('a server message reaches the iterator', async () => {
+test('a server message reaches the iterator', { timeout: 5000 }, async () => {
   const pair = memoryDuplexPair();
   const duplex = openDuplex(() => pair.client);
   const ack = ackMessage();
@@ -145,8 +145,8 @@ test('a RegisterAck envelope keeps every field through the iterator', { timeout:
   assert.deepEqual(await duplex.ended, { kind: 'server-end' });
 });
 
-test('a server end and a transport drop give different reasons', async () => {
-  const failure = new Error('connection reset');
+test('a server end and a transport drop give different reasons', { timeout: 5000 }, async () => {
+  const failure = statusError(status.UNAVAILABLE, 'connection reset');
 
   const clean = await iterateToEnd((pair) => pair.end());
   const dropped = await iterateToEnd((pair) => pair.drop(failure));
@@ -155,6 +155,18 @@ test('a server end and a transport drop give different reasons', async () => {
   assert.deepEqual(dropped.seen, []);
   assert.equal(dropped.end.kind, 'transport-error');
   assert.equal(dropped.end.error, failure);
+  assert.equal(dropped.end.error.code, status.UNAVAILABLE);
+});
+
+test('a non-status transport failure is wrapped with UNKNOWN and keeps its cause', { timeout: 5000 }, async () => {
+  const failure = new Error('connection reset');
+
+  const dropped = await iterateToEnd((pair) => pair.drop(failure));
+
+  assert.equal(dropped.end.kind, 'transport-error');
+  assert.equal(dropped.end.error.code, status.UNKNOWN);
+  assert.equal(dropped.end.error.details, 'connection reset');
+  assert.equal(dropped.end.error.cause, failure);
 });
 
 test('a refused Register arrives as a gRPC status on the transport error', { timeout: 5000 }, async () => {
@@ -173,7 +185,7 @@ test('a refused Register arrives as a gRPC status on the transport error', { tim
   assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
 });
 
-test('half-close reaches the hub, keeps reads open and refuses further sends', async () => {
+test('half-close reaches the hub, keeps reads open and refuses further sends', { timeout: 5000 }, async () => {
   const pair = memoryDuplexPair();
   const duplex = openDuplex(() => pair.client);
   const register = registerMessage();
@@ -182,7 +194,7 @@ test('half-close reaches the hub, keeps reads open and refuses further sends', a
   duplex.halfClose();
   await pair.halfClosed;
 
-  assert.throws(() => duplex.send(register), /closed/i);
+  assert.throws(() => duplex.send(register), HubStreamClosedError);
   assert.deepEqual(pair.sent, [register]);
 
   const ack = ackMessage();
@@ -195,7 +207,7 @@ test('half-close reaches the hub, keeps reads open and refuses further sends', a
   assert.deepEqual(await duplex.ended, { kind: 'server-end' });
 });
 
-test('a local close ends with local-close', async () => {
+test('a local close ends with local-close', { timeout: 5000 }, async () => {
   const pair = memoryDuplexPair();
   const duplex = openDuplex(() => pair.client);
 
@@ -203,7 +215,7 @@ test('a local close ends with local-close', async () => {
 
   assert.deepEqual(await duplex.ended, { kind: 'local-close' });
   assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
-  assert.throws(() => duplex.send(registerMessage()), /closed/i);
+  assert.throws(() => duplex.send(registerMessage()), HubStreamClosedError);
 });
 
 test('a bare destroy without end or error settles transport-error', { timeout: 5000 }, async () => {
@@ -271,17 +283,22 @@ test('halfClose twice ends the writable side once', { timeout: 5000 }, async () 
 });
 
 test('the production dial calls connect with its call options', () => {
-  const stream = {};
+  const streams = [{}, {}, {}];
   const calls = [];
+  let next = 0;
   const client = {
     connect(...args) {
       calls.push(args);
-      return stream;
+      return streams[next++];
     },
   };
 
   const options = { deadline: 5000 };
-  assert.equal(hubDial(client, options)(), stream);
-  assert.equal(hubDial(client)(), stream);
-  assert.deepEqual(calls, [[options], []]);
+  const dial = hubDial(client, options);
+  assert.equal(dial(), streams[0]);
+  assert.equal(dial(), streams[1]);
+
+  const withoutOptions = hubDial(client);
+  assert.equal(withoutOptions(), streams[2]);
+  assert.deepEqual(calls, [[options], [options], []]);
 });

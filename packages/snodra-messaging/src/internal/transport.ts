@@ -1,4 +1,4 @@
-import type { CallOptions, ClientDuplexStream } from '@grpc/grpc-js';
+import { Metadata, status, type CallOptions, type ClientDuplexStream, type ServiceError } from '@grpc/grpc-js';
 import type { ClientMessage, HubClient, ServerMessage } from '../hubpb/hub.js';
 
 export type HubStream = ClientDuplexStream<ClientMessage, ServerMessage>;
@@ -13,12 +13,14 @@ export type HubDial = () => HubStream;
  * Why a stream ended. Exactly one kind settles the wrapper's `ended` promise.
  *
  * - `server-end`: the hub finished the stream cleanly (gRPC status OK).
- * - `transport-error`: the stream failed; `error` is what the transport reported.
+ * - `transport-error`: the stream failed; `error` is the gRPC status object (its `code`, `details`
+ *   and `metadata` are kept). A failure that is not a gRPC status is wrapped with
+ *   `code: status.UNKNOWN` and the original error as `cause`.
  * - `local-close`: the caller closed the wrapper locally with `close()`.
  */
 export type HubStreamEnd =
   | { readonly kind: 'server-end' }
-  | { readonly kind: 'transport-error'; readonly error: Error }
+  | { readonly kind: 'transport-error'; readonly error: ServiceError }
   | { readonly kind: 'local-close' };
 
 /** A send was refused locally because the stream is half-closed or ended. */
@@ -50,8 +52,32 @@ export interface HubDuplex extends AsyncIterable<ServerMessage> {
 // One consumer at a time: a second concurrent next() is not supported. Breaking out of a
 // `for await` loop calls the iterator's return(), which closes the duplex and settles `ended`.
 
-function asError(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value));
+function isServiceError(value: unknown): value is ServiceError {
+  if (!(value instanceof Error)) {
+    return false;
+  }
+  const candidate = value as { code?: unknown; details?: unknown; metadata?: unknown };
+  return (
+    typeof candidate.code === 'number' &&
+    typeof candidate.details === 'string' &&
+    candidate.metadata instanceof Metadata
+  );
+}
+
+function statusFailure(code: ServiceError['code'], details: string): ServiceError {
+  return Object.assign(new Error(details), { code, details, metadata: new Metadata() });
+}
+
+function asTransportError(value: unknown): ServiceError {
+  if (isServiceError(value)) {
+    return value;
+  }
+  const cause = value instanceof Error ? value : undefined;
+  const failure = statusFailure(status.UNKNOWN, cause?.message ?? String(value));
+  if (cause !== undefined) {
+    failure.cause = cause;
+  }
+  return failure;
 }
 
 class ClientDuplex implements HubDuplex {
@@ -149,7 +175,7 @@ class ClientDuplex implements HubDuplex {
   };
 
   private readonly onError = (error: unknown): void => {
-    this.settle({ kind: 'transport-error', error: asError(error) });
+    this.settle({ kind: 'transport-error', error: asTransportError(error) });
   };
 
   private readonly onClose = (): void => {
@@ -161,7 +187,10 @@ class ClientDuplex implements HubDuplex {
     } else if (this.stream.readableEnded) {
       this.settle({ kind: 'server-end' });
     } else {
-      this.settle({ kind: 'transport-error', error: new Error('the hub stream closed before it ended') });
+      this.settle({
+        kind: 'transport-error',
+        error: statusFailure(status.INTERNAL, 'the hub stream closed before it ended'),
+      });
     }
   };
 }
