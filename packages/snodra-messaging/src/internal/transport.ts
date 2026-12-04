@@ -92,13 +92,11 @@ class ClientDuplex implements HubDuplex {
   }
 
   close(): void {
-    if (this.settled) {
-      return;
-    }
     this.localClose = true;
-    this.settle({ kind: 'local-close' });
-    this.stream.cancel();
-    this.stream.destroy();
+    if (this.settle({ kind: 'local-close' })) {
+      this.stream.cancel();
+      this.stream.destroy();
+    }
   }
 
   [Symbol.asyncIterator](): AsyncIterator<ServerMessage> {
@@ -127,9 +125,9 @@ class ClientDuplex implements HubDuplex {
     }
   }
 
-  private settle(end: HubStreamEnd): void {
+  private settle(end: HubStreamEnd): boolean {
     if (this.settled) {
-      return;
+      return false;
     }
     this.settled = true;
     this.finished = true;
@@ -138,6 +136,7 @@ class ClientDuplex implements HubDuplex {
     const wake = this.wake;
     this.wake = undefined;
     wake?.();
+    return true;
   }
 
   private readonly onData = (message: ServerMessage): void => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ClientMessage, Register, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
-import { hubDial, openDuplex } from '../dist/internal/transport.js';
+import { HubStreamClosedError, hubDial, openDuplex } from '../dist/internal/transport.js';
 import { memoryDuplexPair } from './memory-duplex.mjs';
 
 function registerMessage() {
@@ -141,6 +141,70 @@ test('a local close ends with local-close', async () => {
   assert.deepEqual(await duplex.ended, { kind: 'local-close' });
   assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
   assert.throws(() => duplex.send(registerMessage()), /closed/i);
+});
+
+test('a bare destroy without end or error settles transport-error', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+
+  pair.abort();
+
+  const settled = await endWithin(duplex);
+  assert.equal(settled.settled, true);
+  assert.equal(settled.end.kind, 'transport-error');
+  assert.match(settled.end.error.message, /closed before it ended/);
+  assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
+});
+
+test('an end then an error keeps the first reason and a later close is inert', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+
+  pair.end();
+  assert.deepEqual(await duplex.ended, { kind: 'server-end' });
+
+  pair.drop(new Error('late failure'));
+  const cancels = pair.client.cancelCalls;
+  const destroys = pair.client.destroyCalls;
+  duplex.close();
+
+  assert.deepEqual(await duplex.ended, { kind: 'server-end' });
+  assert.equal(pair.client.cancelCalls, cancels);
+  assert.equal(pair.client.destroyCalls, destroys);
+});
+
+test('close twice is idempotent', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+
+  duplex.close();
+  assert.deepEqual(await duplex.ended, { kind: 'local-close' });
+  const cancels = pair.client.cancelCalls;
+  const destroys = pair.client.destroyCalls;
+
+  duplex.close();
+  duplex.close();
+
+  assert.equal(pair.client.cancelCalls, cancels);
+  assert.equal(pair.client.destroyCalls, destroys);
+  assert.deepEqual(await duplex.ended, { kind: 'local-close' });
+  assert.throws(() => duplex.send(registerMessage()), HubStreamClosedError);
+});
+
+test('halfClose twice ends the writable side once', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+
+  duplex.halfClose();
+  await pair.halfClosed;
+  assert.equal(pair.client.endCalls, 1);
+
+  duplex.halfClose();
+  assert.equal(pair.client.endCalls, 1);
+  assert.throws(() => duplex.send(registerMessage()), HubStreamClosedError);
+
+  duplex.close();
+  assert.deepEqual(await duplex.ended, { kind: 'local-close' });
 });
 
 test('the production dial calls connect with its call options', () => {
