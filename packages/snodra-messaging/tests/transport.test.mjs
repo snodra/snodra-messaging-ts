@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ClientMessage, Register, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
+import { Metadata, status } from '@grpc/grpc-js';
+import { ClientMessage, Heartbeat, Register, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
 import { HubStreamClosedError, hubDial, openDuplex } from '../dist/internal/transport.js';
 import { memoryDuplexPair } from './memory-duplex.mjs';
+
+function heartbeatMessage(sentAtMs = 1_700_000_000_000n) {
+  return ClientMessage.create({ message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs }) } });
+}
+
+function refusal(details = 'permission denied: the token is not authorized') {
+  return Object.assign(new Error(details), {
+    code: status.PERMISSION_DENIED,
+    details,
+    metadata: new Metadata(),
+  });
+}
 
 function registerMessage() {
   return ClientMessage.create({
@@ -23,7 +36,15 @@ function ackMessage() {
   return ServerMessage.create({
     message: {
       $case: 'registerAck',
-      registerAck: RegisterAck.create({ hubId: 'hub-1', heartbeatIntervalMs: 3000, heartbeatTimeoutMs: 10_000 }),
+      registerAck: RegisterAck.create({
+        hubId: 'hub-1',
+        heartbeatIntervalMs: 3000,
+        heartbeatTimeoutMs: 10_000,
+        defaultTimeoutMs: 5000,
+        maxTimeoutMs: 30_000,
+        context: 'default',
+        typeTimeoutsMs: { 'orders.PlaceOrder': 2000 },
+      }),
     },
   });
 }
@@ -65,6 +86,18 @@ test('a Register envelope round-trips through the wrapper unchanged', () => {
   duplex.close();
 });
 
+test('a Heartbeat envelope round-trips through the wrapper unchanged', () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+
+  const heartbeat = heartbeatMessage();
+  duplex.send(heartbeat);
+
+  assert.deepEqual(pair.sent, [heartbeat]);
+  assert.deepEqual(ClientMessage.decode(ClientMessage.encode(pair.sent[0]).finish()), heartbeat);
+  duplex.close();
+});
+
 test('a server message reaches the iterator', async () => {
   const pair = memoryDuplexPair();
   const duplex = openDuplex(() => pair.client);
@@ -98,6 +131,20 @@ test('breaking out of for await closes the stream and settles ended', { timeout:
   assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
 });
 
+test('a RegisterAck envelope keeps every field through the iterator', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+  const ack = ackMessage();
+
+  pair.send(ack);
+  const iterator = duplex[Symbol.asyncIterator]();
+  assert.deepEqual((await iterator.next()).value, ack);
+
+  pair.end();
+  assert.equal((await iterator.next()).done, true);
+  assert.deepEqual(await duplex.ended, { kind: 'server-end' });
+});
+
 test('a server end and a transport drop give different reasons', async () => {
   const failure = new Error('connection reset');
 
@@ -108,6 +155,22 @@ test('a server end and a transport drop give different reasons', async () => {
   assert.deepEqual(dropped.seen, []);
   assert.equal(dropped.end.kind, 'transport-error');
   assert.equal(dropped.end.error, failure);
+});
+
+test('a refused Register arrives as a gRPC status on the transport error', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+  const refused = refusal();
+
+  pair.drop(refused);
+  const settled = await endWithin(duplex);
+
+  assert.equal(settled.settled, true);
+  assert.equal(settled.end.kind, 'transport-error');
+  assert.equal(settled.end.error, refused);
+  assert.equal(settled.end.error.code, status.PERMISSION_DENIED);
+  assert.equal(settled.end.error.details, refused.details);
+  assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
 });
 
 test('half-close reaches the hub, keeps reads open and refuses further sends', async () => {
