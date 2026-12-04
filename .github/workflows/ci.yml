@@ -91,6 +91,7 @@ jobs:
           ref: ${{ vars.SNODRA_SERVER_REF || 'main' }}
           path: snodra-server
           persist-credentials: false
+      - run: bash scripts/check-proto-sync.test.sh
       - run: bash scripts/check-proto-sync.sh
         env:
           SNODRA_PROTO_SOURCE: ${{ github.workspace }}/snodra-server/proto/hub.proto
