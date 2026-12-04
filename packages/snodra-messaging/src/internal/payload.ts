@@ -51,8 +51,8 @@ function integerFromToken(token: string): number | undefined {
   const significant = digits.slice(firstSignificant, end);
   const decimalLength = significant.length + scale;
   if (decimalLength > MAX_SAFE_INTEGER_DECIMAL.length) return undefined;
-  if (decimalLength === MAX_SAFE_INTEGER_DECIMAL.length &&
-      significant + '0'.repeat(scale) > MAX_SAFE_INTEGER_DECIMAL) return undefined;
+  if (decimalLength === MAX_SAFE_INTEGER_DECIMAL.length && significant + '0'.repeat(scale) > MAX_SAFE_INTEGER_DECIMAL)
+    return undefined;
 
   const value = Number(`${sign}${significant}e${scale}`);
   return Object.is(value, -0) ? 0 : value;
@@ -126,7 +126,9 @@ export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerFie
     if (integer === undefined) {
       // TODO(spec-gap): SG-1: an unsafe integer is refused on read, never rounded.
       // TODO(spec-gap): SG-2: a fractional or non-number form is refused on read, never coerced.
-      throw new TypeError(`integer field ${JSON.stringify(field)} is not a safe integer: ${describe(token ?? payload[field])}`);
+      throw new TypeError(
+        `integer field ${JSON.stringify(field)} is not a safe integer: ${describe(token ?? payload[field])}`,
+      );
     }
     payload[field] = integer;
   }

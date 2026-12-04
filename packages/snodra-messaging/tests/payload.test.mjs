@@ -15,9 +15,17 @@ test('reads and writes UTF-8 JSON object bytes with wire property names', () => 
 const quantity = (token) => decodeObjectPayload(bytes(`{"quantity":${token}}`), ['quantity']).quantity;
 
 for (const [token, expected] of [
-  ['9007199254740991', Number.MAX_SAFE_INTEGER], ['-9007199254740991', Number.MIN_SAFE_INTEGER],
-  ['90071992547409910e-1', Number.MAX_SAFE_INTEGER], ['-12.00', -12], ['1.20e1', 12], ['0e-9999', 0],
-  ['-0', 0], ['0.000', 0], ['1e000000000', 1], ['1e+000000001', 10], ['-1e-000000000', -1],
+  ['9007199254740991', Number.MAX_SAFE_INTEGER],
+  ['-9007199254740991', Number.MIN_SAFE_INTEGER],
+  ['90071992547409910e-1', Number.MAX_SAFE_INTEGER],
+  ['-12.00', -12],
+  ['1.20e1', 12],
+  ['0e-9999', 0],
+  ['-0', 0],
+  ['0.000', 0],
+  ['1e000000000', 1],
+  ['1e+000000001', 10],
+  ['-1e-000000000', -1],
   ['9.007199254740991e15', Number.MAX_SAFE_INTEGER],
 ]) {
   test(`reads exact integer ${token} and writes its value`, () => {
@@ -26,9 +34,22 @@ for (const [token, expected] of [
   });
 }
 
-for (const token of ['9007199254740992', '-9007199254740992', '9007199254740993', '1e1000',
-  '1.5', '9007199254740991.1', '-9007199254740991.1', '1.00000000000000001', '1e-999',
-  '"3"', 'null', 'true', '[]', '{}']) {
+for (const token of [
+  '9007199254740992',
+  '-9007199254740992',
+  '9007199254740993',
+  '1e1000',
+  '1.5',
+  '9007199254740991.1',
+  '-9007199254740991.1',
+  '1.00000000000000001',
+  '1e-999',
+  '"3"',
+  'null',
+  'true',
+  '[]',
+  '{}',
+]) {
   test(`refuses ${token} in an integer field before rounding or coercion`, () => {
     assert.throws(() => quantity(token), /integer/i);
   });
@@ -101,10 +122,9 @@ test('strips a leading UTF-8 BOM', () => {
 
 test('keeps the last value of a duplicate key', () => {
   assert.deepEqual(decodeObjectPayload(bytes('{"quantity":1,"quantity":2}'), ['quantity']), { quantity: 2 });
-  assert.deepEqual(
-    decodeObjectPayload(bytes('{"quantity":9007199254740993,"quantity":2}'), ['quantity']),
-    { quantity: 2 },
-  );
+  assert.deepEqual(decodeObjectPayload(bytes('{"quantity":9007199254740993,"quantity":2}'), ['quantity']), {
+    quantity: 2,
+  });
 });
 
 test('refuses malformed UTF-8 rather than delivering a replacement character', () => {
