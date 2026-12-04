@@ -12,11 +12,18 @@
   },
   "scripts": {
     "build": "tsc -p packages/snodra-messaging",
+    "check": "biome check .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint .",
     "typecheck": "tsc -p packages/snodra-messaging --noEmit",
-    "test": "node --test packages/snodra-messaging/tests/*.test.mjs"
+    "test": "npm run build && node --test packages/snodra-messaging/tests/*.test.mjs"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^24.19.4",
+    "grpc-tools": "1.13.1",
+    "ts-proto": "2.23.13",
     "typescript": "^7.0.2"
   }
 }

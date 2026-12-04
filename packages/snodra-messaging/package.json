@@ -5,6 +5,12 @@
   "description": "Snodra Messaging for TypeScript",
   "license": "Apache-2.0",
   "type": "module",
-  "engines": { "node": ">=24" },
-  "exports": {}
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {},
+  "dependencies": {
+    "@bufbuild/protobuf": "2.14.1",
+    "@grpc/grpc-js": "1.14.7"
+  }
 }
