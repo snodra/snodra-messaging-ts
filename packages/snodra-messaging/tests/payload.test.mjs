@@ -89,6 +89,11 @@ test('refuses to write a value that is not a plain JSON object', () => {
   assert.deepEqual(encodeObjectPayload(bare, ['quantity']), bytes('{"quantity":3}'));
 });
 
+test('omits an undeclared undefined field, like an absent field', () => {
+  const value = { name: 'order', quantity: 3, note: undefined };
+  assert.deepEqual(encodeObjectPayload(value, ['quantity']), bytes('{"name":"order","quantity":3}'));
+});
+
 test('strips a leading UTF-8 BOM', () => {
   const withBom = Uint8Array.of(0xef, 0xbb, 0xbf, ...bytes('{"quantity":3}'));
   assert.deepEqual(decodeObjectPayload(withBom, ['quantity']), { quantity: 3 });
