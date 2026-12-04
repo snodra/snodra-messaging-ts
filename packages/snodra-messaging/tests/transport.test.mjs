@@ -28,6 +28,20 @@ function ackMessage() {
   });
 }
 
+async function endWithin(duplex, milliseconds = 50) {
+  let timer;
+  try {
+    return await Promise.race([
+      duplex.ended.then((end) => ({ settled: true, end })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ settled: false }), milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function iterateToEnd(run) {
   const pair = memoryDuplexPair();
   const duplex = openDuplex(() => pair.client);
@@ -66,6 +80,22 @@ test('a server message reaches the iterator', async () => {
   pair.end();
   assert.equal((await iterator.next()).done, true);
   assert.deepEqual(await duplex.ended, { kind: 'server-end' });
+});
+
+test('breaking out of for await closes the stream and settles ended', { timeout: 5000 }, async () => {
+  const pair = memoryDuplexPair();
+  const duplex = openDuplex(() => pair.client);
+  const ack = ackMessage();
+
+  pair.send(ack);
+  for await (const message of duplex) {
+    assert.deepEqual(message, ack);
+    break;
+  }
+
+  assert.deepEqual(await endWithin(duplex), { settled: true, end: { kind: 'local-close' } });
+  assert.equal(pair.client.destroyed, true);
+  assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
 });
 
 test('a server end and a transport drop give different reasons', async () => {

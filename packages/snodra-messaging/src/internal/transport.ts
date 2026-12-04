@@ -30,15 +30,25 @@ export class HubStreamClosedError extends Error {
 }
 
 export interface HubDuplex extends AsyncIterable<ServerMessage> {
-  /** Settles once, with how the stream ended, even when nobody iterates. */
+  /**
+   * Settles once, with how the stream ended, even when nobody iterates. A transport error ends the
+   * iterator too; it is reported here rather than thrown, so read it after iteration is done.
+   * Messages received before the end are still yielded first.
+   */
   readonly ended: Promise<HubStreamEnd>;
   /** Writes one message. Throws `HubStreamClosedError` after a half-close or an end. */
   send(message: ClientMessage): void;
-  /** Ends the writable side and leaves the readable side open for the hub's last messages. */
+  /** Ends the writable side once and leaves the readable side open for the hub's last messages. */
   halfClose(): void;
-  /** Ends both sides locally; the wrapper reports `local-close`. */
+  /**
+   * Ends both sides locally and reports `local-close`; messages already received stay queued and
+   * are yielded before iteration reports done. A close after the stream ended is a no-op.
+   */
   close(): void;
 }
+
+// One consumer at a time: a second concurrent next() is not supported. Breaking out of a
+// `for await` loop calls the iterator's return(), which closes the duplex and settles `ended`.
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
@@ -92,7 +102,13 @@ class ClientDuplex implements HubDuplex {
   }
 
   [Symbol.asyncIterator](): AsyncIterator<ServerMessage> {
-    return { next: () => this.next() };
+    return {
+      next: () => this.next(),
+      return: () => {
+        this.close();
+        return Promise.resolve({ done: true, value: undefined });
+      },
+    };
   }
 
   // One consumer: the iterator waits on a single wake-up at a time.
