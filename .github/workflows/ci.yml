@@ -109,5 +109,9 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-      - run: bash scripts/gen-proto.sh
-      - run: git diff --exit-code -- packages/snodra-messaging/src/hubpb
+      - name: Reproduce the entire committed bindings directory
+        run: |
+          rm -rf packages/snodra-messaging/src/hubpb
+          bash scripts/gen-proto.sh
+          git diff --exit-code -- packages/snodra-messaging/src/hubpb
+          test -z "$(git ls-files --others --exclude-standard -- packages/snodra-messaging/src/hubpb)"

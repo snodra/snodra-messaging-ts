@@ -61,7 +61,7 @@ generated-bindings tests import the built ESM output. `npm run build` emits Java
 `packages/snodra-messaging/dist`, which is ignored by Git.
 
 `scripts/check-proto-sync.sh` compares `proto/hub.proto` with the server's copy. `scripts/gen-proto.sh` regenerates the
-bindings with the pinned `ts-proto` generator and the bundled `grpc-tools` protoc. The generated file is committed;
+bindings with the pinned `ts-proto` generator and the `protoc` npm package's bundled compiler. The generated file is committed;
 CI regenerates it and fails on a difference. Generated code is excluded from the formatter and linter, as is common
 for generator output; it is still typechecked and tested.
 
