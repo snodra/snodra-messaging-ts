@@ -1,6 +1,8 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+// TODO(spec-gap): SG-1: a JSON integer a JavaScript number cannot hold is refused, never rounded.
 const MAX_SAFE_INTEGER_DECIMAL = '9007199254740991';
+// TODO(spec-gap): SG-2: integer-valued number forms are accepted; fractional and string forms are refused.
 const JSON_NUMBER = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?)(\d+))?$/;
 const MAX_PRINTED_TOKEN = 32;
 
@@ -19,6 +21,8 @@ function decimalGreaterThan(digits: string, bound: number): boolean {
   return digits.length > text.length || (digits.length === text.length && digits > text);
 }
 
+// TODO(spec-gap): SG-1: every undefined result below is a safe-range refusal, never a rounded value.
+// TODO(spec-gap): SG-2: a fractional, string or otherwise non-integer token is refused here.
 function integerFromToken(token: string): number | undefined {
   const match = JSON_NUMBER.exec(token);
   if (match === null) return undefined;
@@ -72,14 +76,25 @@ export function encodeObjectPayload(payload: Record<string, unknown>, integerFie
   assertPlainObject(payload);
   for (const field of integerFields) {
     if (!Object.hasOwn(payload, field) || !Object.propertyIsEnumerable.call(payload, field)) {
+      // TODO(spec-gap): SG-3: an undefined field is omitted; a declared integer may not disappear this way.
       throw new TypeError(`integer field ${JSON.stringify(field)} is missing or not enumerable`);
     }
     const value = payload[field];
     if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+      // TODO(spec-gap): SG-1: an unsafe integer cannot be written without changing its value.
       throw new TypeError(`integer field ${JSON.stringify(field)} is not a safe integer: ${describe(value)}`);
     }
   }
-  return encoder.encode(JSON.stringify(payload));
+
+  // TODO(spec-gap): SG-3: JSON.stringify omits an undefined field, so a declared integer may disappear here.
+  const text = JSON.stringify(payload);
+  if (typeof text !== 'string') {
+    throw new TypeError('cannot encode a payload whose JSON form is not an object');
+  }
+  const bytes = encoder.encode(text);
+  // JSON.stringify can consult toJSON or re-read an accessor. Validate the bytes it actually produced.
+  decodeObjectPayload(bytes, integerFields);
+  return bytes;
 }
 
 // JSON.parse rounds a number before a reviver sees it. The reviver context exposes the source token,
@@ -109,6 +124,8 @@ export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerFie
     const token = fields?.get(field);
     const integer = token === undefined ? undefined : integerFromToken(token);
     if (integer === undefined) {
+      // TODO(spec-gap): SG-1: an unsafe integer is refused on read, never rounded.
+      // TODO(spec-gap): SG-2: a fractional or non-number form is refused on read, never coerced.
       throw new TypeError(`integer field ${JSON.stringify(field)} is not a safe integer: ${describe(token ?? payload[field])}`);
     }
     payload[field] = integer;
