@@ -25,6 +25,8 @@ function statusFailure(code, details) {
  * requests, validate permits or contracts, enforce one session per instance, or model retries,
  * heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper wrote; `registers`
  * and `acks` hold accepted ones; `heartbeats` records every Heartbeat, including while silent.
+ * `echoHeartbeats: false` keeps the hub online (acks still work) while it stops echoing; the real
+ * hub drops an echo when its outbound buffer is full, which is not modelled.
  */
 export function scriptedHub({
   hubId = 'hub-1',
@@ -34,6 +36,7 @@ export function scriptedHub({
   maxTimeoutMs = 60_000,
   typeTimeoutsMs = {},
   silent = false,
+  echoHeartbeats = true,
 } = {}) {
   const pair = memoryDuplexPair();
   const takenTypes = new Map();
@@ -113,7 +116,7 @@ export function scriptedHub({
     if (message.message?.$case === 'heartbeat') {
       const heartbeat = message.message.heartbeat;
       heartbeats.push(heartbeat);
-      if (!isSilent) {
+      if (!isSilent && echoHeartbeats) {
         pair.send(
           ServerMessage.create({
             message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: heartbeat.sentAtMs }) },
