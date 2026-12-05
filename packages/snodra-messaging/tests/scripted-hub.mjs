@@ -13,10 +13,17 @@ function statusFailure(code, details) {
  * A script can mark a type taken (`takeType`), refuse the next Register (`refuseNextRegister`),
  * go silent (`silence`), or end/drop/abort the stream on demand.
  *
+ * Scope: this is a handshake oracle, not a registry. `takeType` models an exclusive type owned by
+ * another service only; it refuses every Register naming that type, whatever service sent it.
+ * Same-service multi-instance ownership and shared query types are not modelled. Empty service and
+ * instance names are checked on every Register here, while the reference checks them only on a
+ * stream's first Register. The `INVALID_ARGUMENT` detail copies the reference server's wording, but
+ * tests should assert status codes and their own scripted details, not hub detail strings.
+ *
  * Messages are handled in order in microtasks; the hub itself uses no timers. It does not route
- * requests, validate permits or contracts, enforce one session per instance, or model the real
- * hub's retries, heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper
- * wrote; `registers`, `acks` and `heartbeats` hold what the fixture accepted.
+ * requests, validate permits or contracts, enforce one session per instance, or model retries,
+ * heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper wrote; `registers`
+ * and `acks` hold accepted ones; `heartbeats` records every Heartbeat, including while silent.
  */
 export function scriptedHub({
   hubId = 'hub-1',
@@ -68,6 +75,10 @@ export function scriptedHub({
       return;
     }
     closed = true;
+    if (reason === undefined) {
+      pair.drop(statusFailure(status.UNKNOWN, details));
+      return;
+    }
     pair.drop(reason instanceof Error ? reason : statusFailure(reason, details));
   };
 
@@ -79,7 +90,7 @@ export function scriptedHub({
       return;
     }
     if (register.serviceName === '' || register.instanceId === '') {
-      failStream(status.INVALID_ARGUMENT, 'service_name and instance_id must not be empty');
+      failStream(status.INVALID_ARGUMENT, 'Register.instance_id and Register.service_name must not be empty');
       return;
     }
     for (const type of [...register.commandTypes, ...register.queryTypes, ...register.sharedQueryTypes]) {
@@ -96,25 +107,26 @@ export function scriptedHub({
   };
 
   const handle = (message) => {
-    if (closed || isSilent) {
+    if (closed) {
       return;
     }
-    switch (message.message?.$case) {
-      case 'register':
-        answerRegister(message.message.register);
-        break;
-      case 'heartbeat': {
-        const heartbeat = message.message.heartbeat;
-        heartbeats.push(heartbeat);
+    if (message.message?.$case === 'heartbeat') {
+      const heartbeat = message.message.heartbeat;
+      heartbeats.push(heartbeat);
+      if (!isSilent) {
         pair.send(
           ServerMessage.create({
             message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: heartbeat.sentAtMs }) },
           }),
         );
-        break;
       }
-      default:
-        break;
+      return;
+    }
+    if (isSilent) {
+      return;
+    }
+    if (message.message?.$case === 'register') {
+      answerRegister(message.message.register);
     }
   };
 
@@ -130,6 +142,7 @@ export function scriptedHub({
     acks,
     heartbeats,
     takeType(type, owner = 'other-service') {
+      // Exclusive ownership by another service only; the registering service and shared types are ignored.
       takenTypes.set(type, owner);
       return hub;
     },

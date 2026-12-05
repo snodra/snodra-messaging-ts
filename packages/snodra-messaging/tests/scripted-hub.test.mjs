@@ -117,6 +117,24 @@ test('a Heartbeat is echoed with the same sent_at_ms', { timeout: 5000 }, async 
   await duplex.ended;
 });
 
+test('a Register ack is written before the echo of a Heartbeat sent in the same tick', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+  const iterator = duplex[Symbol.asyncIterator]();
+
+  duplex.send(registerMessage());
+  duplex.send(heartbeatMessage(9n));
+
+  const first = await iterator.next();
+  const second = await iterator.next();
+  assert.equal(first.value.message.$case, 'registerAck');
+  assert.equal(second.value.message.$case, 'heartbeat');
+  assert.equal(second.value.message.heartbeat.sentAtMs, 9n);
+
+  duplex.close();
+  await duplex.ended;
+});
+
 test('a second Register on the same stream is acknowledged again', { timeout: 5000 }, async () => {
   const hub = scriptedHub();
   const duplex = openDuplex(() => hub.client);
@@ -164,6 +182,7 @@ test('a Register naming a taken type is refused with ALREADY_EXISTS', { timeout:
   assert.equal(end.error.code, status.ALREADY_EXISTS);
   assert.equal(end.error.details, 'type orders.PlaceOrder is owned by service inventory-service');
   assert.deepEqual(hub.acks, []);
+  assert.deepEqual(hub.registers, []);
 });
 
 for (const [field, overrides] of [
@@ -179,8 +198,9 @@ for (const [field, overrides] of [
 
     assert.equal(end.kind, 'transport-error');
     assert.equal(end.error.code, status.INVALID_ARGUMENT);
-    assert.equal(end.error.details, 'service_name and instance_id must not be empty');
+    assert.equal(end.error.details, 'Register.instance_id and Register.service_name must not be empty');
     assert.deepEqual(hub.acks, []);
+    assert.deepEqual(hub.registers, []);
   });
 }
 
@@ -195,12 +215,13 @@ test('silence and answer switch the automatic answers after an ack', { timeout: 
   duplex.send(heartbeatMessage(1n));
   const pending = iterator.next();
   assert.deepEqual(await within(pending), { timedOut: true });
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 1n })]);
 
   hub.answer();
   duplex.send(heartbeatMessage(2n));
   const echo = await pending;
   assert.equal(echo.value.message.heartbeat.sentAtMs, 2n);
-  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 2n })]);
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 1n }), Heartbeat.create({ sentAtMs: 2n })]);
 
   duplex.close();
   await duplex.ended;
@@ -232,6 +253,18 @@ test('abort destroys the stream so the end is a transport error', { timeout: 500
   assert.equal(end.kind, 'transport-error');
   assert.equal(end.error.code, status.INTERNAL);
   assert.equal(end.error.details, 'the hub stream closed before it ended');
+});
+
+test('drop without an argument closes with a real UNKNOWN status', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+
+  hub.drop();
+  const end = await duplex.ended;
+
+  assert.equal(end.kind, 'transport-error');
+  assert.equal(end.error.code, status.UNKNOWN);
+  assert.equal(end.error.details, 'refused');
 });
 
 test('a clean end and a dropped status are different end reasons', { timeout: 5000 }, async () => {
