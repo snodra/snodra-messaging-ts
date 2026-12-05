@@ -14,6 +14,8 @@ import {
 } from '../dist/hubpb/hub.js';
 import {
   connectRegister,
+  HANDSHAKE_TIMEOUT_MS,
+  HandshakeTimeoutError,
   isRegisterRefusal,
   RegisterHandshakeError,
   RegisterRejectedError,
@@ -282,6 +284,78 @@ test('DEADLINE_EXCEEDED before the ack is an ordinary closure, not a rejection',
   assert.equal(clock.pendingTimers(), 0);
 });
 
+test('bounds the wait for the ack at the protocol 10 s (L1-HANDSHAKE-ACK)', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ silent: true }); // never answers the Register
+  const outcome = connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() }).then(
+    (value) => ({ ok: true, value }),
+    (error) => ({ ok: false, error }),
+  );
+  let settled = false;
+  outcome.then(() => {
+    settled = true;
+  });
+
+  clock.advance(HANDSHAKE_TIMEOUT_MS - 1);
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(clock.pendingTimers(), 1); // the handshake deadline is still running
+
+  clock.advance(1);
+  await flush();
+  const result = await outcome;
+  assert.equal(result.ok, false);
+  const error = result.error;
+  assert.ok(error instanceof HandshakeTimeoutError);
+  assert.equal(error.name, 'HandshakeTimeoutError');
+  assert.equal(error.timeoutMs, HANDSHAKE_TIMEOUT_MS);
+  assert.match(error.message, /10000 ms/);
+  assert.match(error.message, /L1-HANDSHAKE-ACK/);
+  assert.equal(hub.client.destroyed, true); // the timed-out stream is closed
+  assert.equal(clock.pendingTimers(), 0); // no deadline and no heartbeat loop
+  assert.equal(hub.acks.length, 0);
+});
+
+test('discards the pre-ack messages when the handshake times out', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ silent: true });
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'request',
+        request: Request.create({
+          id: 'r-early',
+          kind: RequestKind.COMMAND,
+          type: 'orders.PlaceOrder',
+          payload: new TextEncoder().encode('{"id":"o-1"}'),
+        }),
+      },
+    }),
+  );
+  const pending = connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() }).then(
+    () => assert.fail('the handshake resolved without a RegisterAck'),
+    (reason) => reason,
+  );
+
+  clock.advance(HANDSHAKE_TIMEOUT_MS);
+  await flush();
+  const error = await pending;
+  assert.ok(error instanceof HandshakeTimeoutError);
+  assert.equal(error.preAck, undefined); // the early request is discarded, not handed to the caller
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('clears the handshake deadline when the ack arrives', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  assert.equal(clock.pendingTimers(), 1); // the heartbeat loop only; the deadline is cleared
+
+  connection.stop();
+  assert.equal(clock.pendingTimers(), 0);
+});
+
 test('leaves the duplex open for the messages after the ack', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
@@ -300,15 +374,20 @@ test('leaves the duplex open for the messages after the ack', { timeout: 5000 },
 
 test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, async () => {
   const hub = scriptedHub();
-  const brokenClock = {
+  let timers = 0;
+  const flakyClock = {
     now: () => 0,
     setTimeout: () => {
-      throw new Error('the clock is broken');
+      timers += 1;
+      if (timers > 1) {
+        throw new Error('the clock is broken'); // the handshake deadline works; the loop's timer does not
+      }
+      return timers;
     },
     clearTimeout: () => {},
   };
 
-  const error = await connectRegister({ dial: () => hub.client, clock: brokenClock, input: suppliedRegister() }).then(
+  const error = await connectRegister({ dial: () => hub.client, clock: flakyClock, input: suppliedRegister() }).then(
     () => assert.fail('the handshake resolved with a broken clock'),
     (reason) => reason,
   );

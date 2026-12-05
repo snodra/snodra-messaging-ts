@@ -9,7 +9,7 @@ import {
   type RegisterAck,
   type ServerMessage,
 } from '../hubpb/hub.js';
-import type { Clock } from './clock.js';
+import type { Clock, ClockTimer } from './clock.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
 import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './transport.js';
 
@@ -141,6 +141,24 @@ function handshakeFailure(end: HubStreamEnd): RegisterHandshakeError {
     : new RegisterHandshakeError(end);
 }
 
+/**
+ * `L1-HANDSHAKE-ACK`: the protocol's 10 s from opening the stream to the `RegisterAck`
+ * (library-authors/protocol, "The ack"; the official libraries use 10 s). A stream with no ack in
+ * that window is closed and the attempt fails with `HandshakeTimeoutError`.
+ */
+export const HANDSHAKE_TIMEOUT_MS = 10_000;
+
+/** The hub did not confirm the `Register` within `HANDSHAKE_TIMEOUT_MS` (L1-HANDSHAKE-ACK). */
+export class HandshakeTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`the hub did not send a RegisterAck within ${timeoutMs} ms (L1-HANDSHAKE-ACK)`);
+    this.name = 'HandshakeTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 function registerFrom(input: RegisterInput): Register {
   return Register.create({
     serviceName: input.serviceName,
@@ -173,8 +191,10 @@ function heartbeatMessage(now: number): ClientMessage {
  * routing slice). Every `ServerMessage` after the ack reaches the caller through the returned
  * duplex, and the caller must feed each one to `heartbeat.noteServerMessage` so echoes count as
  * liveness. Only after the ack is the heartbeat loop started, on the cadence and eviction
- * threshold the ack announced. A refusal, a handshake timeout, the post-ack reader, reconnect and
- * ordered shutdown belong to the connection slices after this one.
+ * threshold the ack announced. The wait for the ack is bounded at `HANDSHAKE_TIMEOUT_MS` (10 s,
+ * L1-HANDSHAKE-ACK): a stream that brings none is closed and the early messages are discarded. A
+ * refusal, the post-ack reader, reconnect and ordered shutdown belong to the connection slices
+ * after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
@@ -190,7 +210,16 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     throw handshakeFailure(await duplex.ended);
   }
 
-  const { ack, preAck } = await firstAck(duplex);
+  let handshake: AckWait;
+  try {
+    handshake = await firstAck(duplex, options.clock);
+  } catch (error) {
+    // A timeout or a broken Clock seam leaves a stream open that nothing will use; an ended stream
+    // ignores close(). The typed error is not rewritten.
+    duplex.close();
+    throw error;
+  }
+  const { ack, preAck } = handshake;
   // The ack is the first sign of life and starts the silence watch at zero, as the reference
   // libraries do: the Heartbeat above was written before the ack and is not counted. A later
   // Register's Heartbeat is written after the ack and is reported through noteHeartbeatSent().
@@ -225,20 +254,30 @@ interface AckWait {
   readonly preAck: ServerMessage[];
 }
 
-async function firstAck(duplex: HubDuplex): Promise<AckWait> {
+async function firstAck(duplex: HubDuplex, clock: Clock): Promise<AckWait> {
   const preAck: ServerMessage[] = [];
   const iterator = duplex[Symbol.asyncIterator]();
-  for (;;) {
-    const next = await iterator.next();
-    if (next.done) {
-      throw handshakeFailure(await duplex.ended);
+  let timer: ClockTimer | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = clock.setTimeout(() => reject(new HandshakeTimeoutError(HANDSHAKE_TIMEOUT_MS)), HANDSHAKE_TIMEOUT_MS);
+  });
+  try {
+    for (;;) {
+      const next = await Promise.race([iterator.next(), deadline]);
+      if (next.done) {
+        throw handshakeFailure(await duplex.ended);
+      }
+      const message = next.value;
+      if (message.message?.$case === 'registerAck') {
+        return { ack: message.message.registerAck, preAck };
+      }
+      // A request (or any other message) before the ack: keep it, in order, for the routing slice;
+      // the handshake only completes on an actual RegisterAck, never on the first message.
+      preAck.push(message);
     }
-    const message = next.value;
-    if (message.message?.$case === 'registerAck') {
-      return { ack: message.message.registerAck, preAck };
+  } finally {
+    if (timer !== undefined) {
+      clock.clearTimeout(timer);
     }
-    // A request (or any other message) before the ack: keep it, in order, for the routing slice;
-    // the handshake only completes on an actual RegisterAck, never on the first message.
-    preAck.push(message);
   }
 }
