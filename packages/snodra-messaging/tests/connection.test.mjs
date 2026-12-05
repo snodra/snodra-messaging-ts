@@ -199,6 +199,22 @@ test('a transport failure before the ack keeps its status on the handshake error
   assert.equal(clock.pendingTimers(), 0);
 });
 
+test('leaves the duplex open for the messages after the ack', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  // The hub echoed the Register's Heartbeat after the ack; the next read from the returned duplex sees it.
+  const next = await connection.duplex[Symbol.asyncIterator]().next();
+  assert.equal(next.done, false);
+  assert.deepEqual(next.value.message, {
+    $case: 'heartbeat',
+    heartbeat: Heartbeat.create({ sentAtMs: 0n }),
+  });
+
+  connection.stop();
+});
+
 test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, async () => {
   const hub = scriptedHub();
   const brokenClock = {
