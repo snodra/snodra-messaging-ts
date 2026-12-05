@@ -5,6 +5,7 @@ import {
   type MessageContract,
   Register,
   type RegisterAck,
+  type ServerMessage,
 } from '../hubpb/hub.js';
 import type { Clock } from './clock.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
@@ -46,6 +47,12 @@ export interface RegisteredConnection {
   readonly ack: RegisterAck;
   /** The open stream whose first message (the ack) is already consumed; iterate it for the rest. */
   readonly duplex: HubDuplex;
+  /**
+   * Every `ServerMessage` received before the ack, in arrival order. The hub may route a request
+   * to a new instance before the ack (L1-EARLY-REQUESTS); this slice keeps those messages here for
+   * the routing slice to serve before it reads the duplex. Empty when the ack arrived first.
+   */
+  readonly preAck: readonly ServerMessage[];
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
   /** Stops the connection: stops the heartbeat loop, closes the stream and leaves nothing running. Idempotent. */
@@ -54,8 +61,10 @@ export interface RegisteredConnection {
 
 /**
  * The handshake failed because the stream settled before the first `RegisterAck`. `end` keeps
- * the wrapper's reason, so a refusal (a non-OK gRPC status) can be told apart from a clean end;
- * the refusal and reconnect slices decide what to do with it next.
+ * the wrapper's reason, so a clean end, a transport failure and a local close stay distinct. A
+ * refusal is a `transport-error` whose code is one of `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
+ * `ALREADY_EXISTS`, `UNAUTHENTICATED` or `PERMISSION_DENIED`; another non-OK code (`UNAVAILABLE`,
+ * `DEADLINE_EXCEEDED`) is an ordinary closure, not a refusal. The refusal slice classifies them.
  */
 export class RegisterHandshakeError extends Error {
   readonly end: HubStreamEnd;
@@ -91,11 +100,13 @@ function registerFrom(input: RegisterInput): Register {
 
 /**
  * Opens one stream through the dial seam, sends one `Register`, and waits for the first
- * `RegisterAck`. The ack is the only message consumed: every later `ServerMessage` reaches the
- * caller through the returned duplex, and the caller must feed each one to
- * `heartbeat.noteServerMessage` so echoes count as liveness. Only after the ack is the heartbeat
- * loop started, on the cadence and eviction threshold the ack announced. A refusal, a handshake
- * timeout, reconnect and ordered shutdown belong to the connection slices after this one.
+ * `RegisterAck`, which may not be the first message: the hub may route a request before it. Such
+ * messages are retained in `preAck`, in arrival order, rather than dropped (serving them belongs
+ * to the routing slice). Every `ServerMessage` after the ack reaches the caller through the
+ * returned duplex, and the caller must feed each one to `heartbeat.noteServerMessage` so echoes
+ * count as liveness. Only after the ack is the heartbeat loop started, on the cadence and
+ * eviction threshold the ack announced. A refusal, a handshake timeout, the post-ack reader,
+ * reconnect and ordered shutdown belong to the connection slices after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
@@ -108,7 +119,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     throw new RegisterHandshakeError(await duplex.ended);
   }
 
-  const ack = await firstAck(duplex);
+  const { ack, preAck } = await firstAck(duplex);
   // The ack is the first sign of life: only now does the loop start, on the cadence the hub
   // announced. The heartbeat that follows a Register is registration's, not this loop's.
   const heartbeat = startHeartbeat({
@@ -120,6 +131,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   return {
     ack,
     duplex,
+    preAck,
     heartbeat,
     stop() {
       heartbeat.stop();
@@ -128,7 +140,14 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   };
 }
 
-async function firstAck(duplex: HubDuplex): Promise<RegisterAck> {
+interface AckWait {
+  readonly ack: RegisterAck;
+  /** Messages received before the ack, oldest first; the router serves them first. */
+  readonly preAck: ServerMessage[];
+}
+
+async function firstAck(duplex: HubDuplex): Promise<AckWait> {
+  const preAck: ServerMessage[] = [];
   const iterator = duplex[Symbol.asyncIterator]();
   for (;;) {
     const next = await iterator.next();
@@ -137,7 +156,10 @@ async function firstAck(duplex: HubDuplex): Promise<RegisterAck> {
     }
     const message = next.value;
     if (message.message?.$case === 'registerAck') {
-      return message.message.registerAck;
+      return { ack: message.message.registerAck, preAck };
     }
+    // A request (or any other message) before the ack: keep it, in order, for the routing slice;
+    // the handshake only completes on an actual RegisterAck, never on the first message.
+    preAck.push(message);
   }
 }

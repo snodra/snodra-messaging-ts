@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
-import { ContractKind, EventContract, Heartbeat, MessageContract, Register, RegisterAck } from '../dist/hubpb/hub.js';
+import {
+  ContractKind,
+  EventContract,
+  Heartbeat,
+  MessageContract,
+  Register,
+  RegisterAck,
+  Request,
+  RequestKind,
+  ServerMessage,
+} from '../dist/hubpb/hub.js';
 import { connectRegister, RegisterHandshakeError } from '../dist/internal/connection.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -102,6 +112,34 @@ test('starts the heartbeat from the ack one interval later, and stop clears it',
   assert.equal(clock.pendingTimers(), 0);
   assert.equal(hub.client.destroyed, true);
   assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
+});
+
+test('retains a request that arrives before the ack and still finds the ack', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const request = ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: Request.create({
+        id: 'r-1',
+        kind: RequestKind.COMMAND,
+        type: 'orders.PlaceOrder',
+        payload: new TextEncoder().encode('{"id":"o-1"}'),
+      }),
+    },
+  });
+  hub.send(request); // delivered before the Register is answered
+
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  // The protocol lets the hub route a request before the ack (L1-EARLY-REQUESTS); this slice keeps
+  // it for the routing slice instead of dropping it, and never mistakes it for the ack.
+  assert.deepEqual(connection.preAck, [request]);
+  assert.deepEqual(connection.ack, hub.acks[0]);
+  assert.equal(hub.acks.length, 1);
+  assert.equal(hub.registers.length, 1);
+
+  connection.stop();
 });
 
 test('a stream end before the ack fails with a typed handshake error', { timeout: 5000 }, async () => {
