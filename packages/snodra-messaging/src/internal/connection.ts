@@ -132,14 +132,15 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
 
   const { ack, preAck } = await firstAck(duplex);
   // The ack is the first sign of life: only now does the loop start, on the cadence the hub
-  // announced. The loop counts only its own writes; the Registration Heartbeat above is not in
-  // its tally (the registration and shutdown slice owns later Registers and their Heartbeats).
+  // announced. The Registration Heartbeat above was written before the loop existed, so it is
+  // reported here; a later Register's Heartbeat goes through the same seam.
   const heartbeat = startHeartbeat({
     duplex,
     clock: options.clock,
     intervalMs: ack.heartbeatIntervalMs,
     timeoutMs: ack.heartbeatTimeoutMs,
   });
+  heartbeat.noteHeartbeatSent();
   return {
     ack,
     duplex,

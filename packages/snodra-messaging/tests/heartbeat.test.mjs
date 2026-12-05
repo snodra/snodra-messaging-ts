@@ -62,6 +62,26 @@ test('writes the first heartbeat one interval after the ack, then at the cadence
   assert.equal(clock.pendingTimers(), 0);
 });
 
+test('counts a heartbeat written outside the loop toward unanswered', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
+  const duplex = openDuplex(() => hub.client);
+  duplex.send(ClientMessage.create({ message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: 0n }) } }));
+  const loop = startHeartbeat({ duplex, clock, intervalMs: 1000, timeoutMs: 10_000 });
+  const reading = liveHub(duplex, loop);
+  loop.noteHeartbeatSent();
+
+  clock.advance(4000);
+  await reading;
+
+  assert.deepEqual(await loop.stopped, {
+    kind: 'silent',
+    silence: { sinceLastEchoMs: 4000, unanswered: 4, intervalMs: 1000 },
+  });
+  assert.equal(hub.heartbeats.length, 4); // the external one plus three loop writes
+  assert.equal(clock.pendingTimers(), 0);
+});
+
 test('the echo carries sent_at_ms unchanged and revives the silence watch', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });

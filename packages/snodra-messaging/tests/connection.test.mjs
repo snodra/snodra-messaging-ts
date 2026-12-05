@@ -148,6 +148,22 @@ test('retains a request that arrives before the ack and still finds the ack', { 
   connection.stop();
 });
 
+test('the Register heartbeat counts toward the loop unanswered tally', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  clock.advance(4000);
+  await flush();
+
+  // The immediate Heartbeat plus three loop writes are four unanswered beats at four intervals.
+  const stopped = await connection.heartbeat.stopped;
+  assert.deepEqual(stopped, { kind: 'silent', silence: { sinceLastEchoMs: 4000, unanswered: 4, intervalMs: 1000 } });
+  assert.equal(hub.heartbeats.length, 4);
+  assert.equal(clock.pendingTimers(), 0);
+  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' }); // the loop closed it
+});
+
 test('a stream end before the ack fails with a typed handshake error', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub();

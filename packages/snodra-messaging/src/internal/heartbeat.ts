@@ -50,6 +50,12 @@ export interface HeartbeatMonitor {
    * a later `RegisterAck` included, does not. Call it for every message while the loop runs.
    */
   noteServerMessage(message: ServerMessage): void;
+  /**
+   * Counts a Heartbeat this layer wrote outside the loop: the one that follows a `Register`,
+   * written before the ack so the loop did not exist yet (a later `Register`'s too). Call it
+   * once per write, before that Heartbeat's echo is fed to `noteServerMessage`.
+   */
+  noteHeartbeatSent(): void;
   /** Stops the loop and clears its timer; reports `stopped`. Idempotent. */
   stop(): void;
 }
@@ -76,9 +82,9 @@ export interface HeartbeatMonitor {
  * interval uses the same wall-clock `Clock.now()` as `sent_at_ms`, while the references measure it
  * on a monotonic clock, so a wall-clock step can advance or delay a silent decision; and a very
  * large interval is passed to `Clock.setTimeout` unchanged, where the platform clamps a delay above
- * its maximum (in Node, above 2^31-1 ms to 1 ms). This loop counts only the heartbeats it writes
- * itself; a heartbeat written after a later `Register` does not increment `unanswered` until the
- * registration layer sends it through this loop or a counting seam is added.
+ * its maximum (in Node, above 2^31-1 ms to 1 ms). This loop counts its own writes plus every
+ * Heartbeat the caller reports with `noteHeartbeatSent` (the one that follows a `Register`, and a
+ * later `Register`'s): a caller that writes a Heartbeat without reporting it is not counted.
  */
 class HeartbeatLoop implements HeartbeatMonitor {
   readonly stopped: Promise<HeartbeatStop>;
@@ -120,6 +126,13 @@ class HeartbeatLoop implements HeartbeatMonitor {
       this.lastEchoAt = this.clock.now();
       this.unanswered = 0;
     }
+  }
+
+  noteHeartbeatSent(): void {
+    if (this.finished) {
+      return;
+    }
+    this.unanswered += 1;
   }
 
   stop(): void {
