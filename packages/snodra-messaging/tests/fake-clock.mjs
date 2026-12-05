@@ -1,7 +1,8 @@
 /**
  * A deterministic clock for tests: `advance(ms)` runs every callback due by then, in due order,
- * and stops at that time. It has no real timers. `pendingTimers()` is how a test proves the
- * heartbeat loop left none behind.
+ * and stops at that time. `jump(ms)` moves time forward without running anything, so a later
+ * `advance(0)` is one blocked/late tick at the new time. It has no real timers. `pendingTimers()`
+ * is how a test proves the heartbeat loop left none behind.
  */
 export function fakeClock(start = 0) {
   let now = start;
@@ -41,10 +42,17 @@ export function fakeClock(start = 0) {
         break;
       }
       timers.delete(due.id);
-      now = due.at;
+      now = Math.max(now, due.at);
       due.callback();
     }
     now = target;
+  }
+
+  function jump(milliseconds) {
+    if (!Number.isFinite(milliseconds) || milliseconds < 0) {
+      throw new RangeError(`invalid jump: ${milliseconds}`);
+    }
+    now += milliseconds;
   }
 
   return {
@@ -52,6 +60,7 @@ export function fakeClock(start = 0) {
     setTimeout,
     clearTimeout,
     advance,
+    jump,
     pendingTimers: () => timers.size,
   };
 }

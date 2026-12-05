@@ -31,7 +31,7 @@ async function liveHub(duplex, loop, seen = []) {
   })();
 }
 
-test('writes the first heartbeat one interval after the ack, then at the cadence', async () => {
+test('writes the first heartbeat one interval after the ack, then at the cadence', { timeout: 5000 }, async () => {
   const clock = fakeClock(1000);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -62,7 +62,7 @@ test('writes the first heartbeat one interval after the ack, then at the cadence
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('the echo carries sent_at_ms unchanged and revives the silence watch', async () => {
+test('the echo carries sent_at_ms unchanged and revives the silence watch', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -104,7 +104,7 @@ test('the echo carries sent_at_ms unchanged and revives the silence watch', asyn
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('an unechoing hub is silent at four intervals, never at three', async () => {
+test('an unechoing hub is silent at four intervals, never at three', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
   const duplex = openDuplex(() => hub.client);
@@ -141,7 +141,33 @@ test('an unechoing hub is silent at four intervals, never at three', async () =>
   assert.equal(hub.client.destroyed, true); // the loop closed the duplex itself
 });
 
-test('heartbeat_timeout_ms is not the client-side silence threshold', async () => {
+test('a late tick with a long gap and fewer than three unanswered beats stays open', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const duplex = openDuplex(() => hub.client);
+  const loop = startHeartbeat({ duplex, clock, intervalMs: 1000, timeoutMs: 10_000 });
+  const reading = liveHub(duplex, loop);
+
+  clock.advance(1000);
+  await flush();
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 1000n })]); // echo reset, unanswered 0
+
+  clock.jump(5000); // now 6000; the timer due at 2000 has not run, so this is one blocked/late tick
+  assert.equal(clock.pendingTimers(), 1);
+  clock.advance(0);
+  await flush();
+
+  // More than three intervals have passed, but only the 1000 ms beat is unanswered, not three.
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 1000n }), Heartbeat.create({ sentAtMs: 6000n })]);
+  assert.equal(clock.pendingTimers(), 1);
+
+  loop.stop();
+  duplex.close();
+  await reading;
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('heartbeat_timeout_ms is not the client-side silence threshold', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 2000, echoHeartbeats: false });
   const duplex = openDuplex(() => hub.client);
@@ -159,7 +185,7 @@ test('heartbeat_timeout_ms is not the client-side silence threshold', async () =
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('a late echo does not revive a silent hub', async () => {
+test('a late echo does not revive a silent hub', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
   const duplex = openDuplex(() => hub.client);
@@ -180,7 +206,7 @@ test('a late echo does not revive a silent hub', async () => {
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('a non-heartbeat server message does not prove the hub alive', async () => {
+test('a non-heartbeat server message does not prove the hub alive', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
   const duplex = openDuplex(() => hub.client);
@@ -194,7 +220,8 @@ test('a non-heartbeat server message does not prove the hub alive', async () => 
       message: { $case: 'registerAck', registerAck: { hubId: 'hub-1', heartbeatIntervalMs: 1000 } },
     }),
   );
-  clock.advance(2000);
+  clock.advance(4000); // a bad reset would silence this at 6000 with five beats, not three
+  await flush();
   await reading;
 
   assert.equal((await loop.stopped).kind, 'silent');
@@ -202,7 +229,7 @@ test('a non-heartbeat server message does not prove the hub alive', async () => 
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('the loop stops on a clean server end', async () => {
+test('the loop stops on a clean server end', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -218,7 +245,7 @@ test('the loop stops on a clean server end', async () => {
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('the loop stops on a transport drop and reports the status', async () => {
+test('the loop stops on a transport drop and reports the status', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -235,7 +262,7 @@ test('the loop stops on a transport drop and reports the status', async () => {
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('the loop stops on a local close', async () => {
+test('the loop stops on a local close', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -251,7 +278,7 @@ test('the loop stops on a local close', async () => {
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('stop() clears the timer and is idempotent', async () => {
+test('stop() clears the timer and is idempotent', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -270,7 +297,7 @@ test('stop() clears the timer and is idempotent', async () => {
   await reading;
 });
 
-test('a half-closed stream refuses the heartbeat and stops the loop', async () => {
+test('a half-closed stream refuses the heartbeat and stops the loop', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
@@ -286,7 +313,7 @@ test('a half-closed stream refuses the heartbeat and stops the loop', async () =
   duplex.close();
 });
 
-test('a missing heartbeat interval uses the protocol default of 3000 ms', async () => {
+test('a missing heartbeat interval uses the protocol default of 3000 ms', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 3000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
