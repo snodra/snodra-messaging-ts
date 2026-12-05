@@ -131,9 +131,9 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   }
 
   const { ack, preAck } = await firstAck(duplex);
-  // The ack is the first sign of life: only now does the loop start, on the cadence the hub
-  // announced. The Registration Heartbeat above was written before the loop existed, so it is
-  // reported here; a later Register's Heartbeat goes through the same seam.
+  // The ack is the first sign of life and starts the silence watch at zero, as the reference
+  // libraries do: the Heartbeat above was written before the ack and is not counted. A later
+  // Register's Heartbeat is written after the ack and is reported through noteHeartbeatSent().
   let heartbeat: HeartbeatMonitor;
   try {
     heartbeat = startHeartbeat({
@@ -147,7 +147,6 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     duplex.close();
     throw error;
   }
-  heartbeat.noteHeartbeatSent();
   return {
     ack,
     duplex,

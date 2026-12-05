@@ -51,9 +51,10 @@ export interface HeartbeatMonitor {
    */
   noteServerMessage(message: ServerMessage): void;
   /**
-   * Counts a Heartbeat this layer wrote outside the loop: the one that follows a `Register`,
-   * written before the ack so the loop did not exist yet (a later `Register`'s too). Call it
-   * once per write, before that Heartbeat's echo is fed to `noteServerMessage`.
+   * Counts a Heartbeat this layer wrote outside the loop **after** the ack: a later `Register`'s
+   * re-registration beat. The first `Register`'s pre-ack Heartbeat is not counted; the ack starts
+   * the watch at zero, as the reference libraries do. Call it once per write, before that
+   * Heartbeat's echo is fed to `noteServerMessage`.
    */
   noteHeartbeatSent(): void;
   /** Stops the loop and clears its timer; reports `stopped`. Idempotent. */
@@ -68,10 +69,10 @@ export interface HeartbeatMonitor {
  * On a tick, before that tick's Heartbeat is written, the hub is silent when more than
  * `SILENT_HEARTBEATS` intervals have passed since the last echo **and** at least
  * `SILENT_HEARTBEATS` Heartbeats written since that echo are unanswered. The second condition
- * keeps a late tick from dropping a healthy stream early: with an exact clock the drop comes at
- * four intervals, between three and four as the protocol requires, never before three. A decision
- * that would be silent closes the duplex locally and reports `silent`; the stream-end reason is
- * not used for it.
+ * keeps a late tick from dropping a healthy stream early: the ack starts the count at zero, so
+ * with an exact clock the drop comes at four intervals, between three and four as the protocol
+ * requires, never before three. A decision that would be silent closes the duplex locally and
+ * reports `silent`; the stream-end reason is not used for it.
  *
  * The loop stops with `stream-end` when the wrapper ends for any reason (server end, transport
  * error, local close) and with `stopped` on an explicit `stop()`. It leaves no timer behind. It
@@ -83,8 +84,9 @@ export interface HeartbeatMonitor {
  * on a monotonic clock, so a wall-clock step can advance or delay a silent decision; and a very
  * large interval is passed to `Clock.setTimeout` unchanged, where the platform clamps a delay above
  * its maximum (in Node, above 2^31-1 ms to 1 ms). This loop counts its own writes plus every
- * Heartbeat the caller reports with `noteHeartbeatSent` (the one that follows a `Register`, and a
- * later `Register`'s): a caller that writes a Heartbeat without reporting it is not counted.
+ * Heartbeat the caller reports with `noteHeartbeatSent` (a later `Register`'s, written after the
+ * ack): a caller that writes a Heartbeat without reporting it is not counted. The pre-ack
+ * Heartbeat that follows the first `Register` is not counted; the ack starts the watch.
  */
 class HeartbeatLoop implements HeartbeatMonitor {
   readonly stopped: Promise<HeartbeatStop>;

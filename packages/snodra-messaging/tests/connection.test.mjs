@@ -148,7 +148,7 @@ test('retains a request that arrives before the ack and still finds the ack', { 
   connection.stop();
 });
 
-test('the Register heartbeat counts toward the loop unanswered tally', { timeout: 5000 }, async () => {
+test('starts the unanswered tally at zero at the ack', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
   const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
@@ -156,12 +156,37 @@ test('the Register heartbeat counts toward the loop unanswered tally', { timeout
   clock.advance(4000);
   await flush();
 
-  // The immediate Heartbeat plus three loop writes are four unanswered beats at four intervals.
+  // The pre-ack Heartbeat is not counted: the ack starts the watch, so three loop writes are three unanswered beats.
   const stopped = await connection.heartbeat.stopped;
-  assert.deepEqual(stopped, { kind: 'silent', silence: { sinceLastEchoMs: 4000, unanswered: 4, intervalMs: 1000 } });
-  assert.equal(hub.heartbeats.length, 4);
+  assert.deepEqual(stopped, { kind: 'silent', silence: { sinceLastEchoMs: 4000, unanswered: 3, intervalMs: 1000 } });
+  assert.equal(hub.heartbeats.length, 4); // the pre-ack beat plus three loop writes
   assert.equal(clock.pendingTimers(), 0);
   assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' }); // the loop closed it
+});
+
+test('a third tick 200 ms late keeps the stream open', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000, echoHeartbeats: false });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  clock.advance(1000);
+  await flush();
+  clock.advance(1000);
+  await flush();
+  clock.jump(1200); // now 3200: the tick due at 3000 has not run, so the next advance runs one late tick
+  clock.advance(0);
+  await flush();
+
+  // More than three intervals have passed, but only two loop heartbeats are unanswered since the ack.
+  assert.equal(clock.pendingTimers(), 1);
+  assert.equal(hub.heartbeats.length, 4); // the pre-ack beat plus three loop writes
+  assert.equal(hub.client.destroyed, false);
+
+  clock.advance(1000); // the next tick, at 4200, has three unanswered beats
+  await flush();
+  const stopped = await connection.heartbeat.stopped;
+  assert.deepEqual(stopped, { kind: 'silent', silence: { sinceLastEchoMs: 4200, unanswered: 3, intervalMs: 1000 } });
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 test('a stream end before the ack fails with a typed handshake error', { timeout: 5000 }, async () => {
