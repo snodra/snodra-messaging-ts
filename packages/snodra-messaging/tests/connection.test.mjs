@@ -19,6 +19,7 @@ import {
   isRegisterRefusal,
   RegisterHandshakeError,
   RegisterRejectedError,
+  SHUTDOWN_CLOSE_TIMEOUT_MS,
 } from '../dist/internal/connection.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -97,11 +98,11 @@ test('sends the caller-supplied Register fields unchanged and surfaces the ack',
   );
   assert.equal(connection.ack.hubId, 'hub-7');
 
-  connection.stop();
+  connection.abort();
   await flush();
 });
 
-test('starts the heartbeat from the ack one interval later, and stop clears it', { timeout: 5000 }, async () => {
+test('starts the heartbeat from the ack one interval later, and abort clears it', { timeout: 5000 }, async () => {
   const clock = fakeClock(500);
   const hub = scriptedHub({ heartbeatIntervalMs: 1500, heartbeatTimeoutMs: 9000 });
   const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
@@ -120,7 +121,7 @@ test('starts the heartbeat from the ack one interval later, and stop clears it',
   assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 500n }), Heartbeat.create({ sentAtMs: 2000n })]);
   assert.equal(clock.pendingTimers(), 1); // still running
 
-  connection.stop();
+  connection.abort();
   assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
   assert.equal(clock.pendingTimers(), 0);
   assert.equal(hub.client.destroyed, true);
@@ -152,7 +153,7 @@ test('retains a request that arrives before the ack and still finds the ack', { 
   assert.equal(hub.acks.length, 1);
   assert.equal(hub.registers.length, 1);
 
-  connection.stop();
+  connection.abort();
 });
 
 test('starts the unanswered tally at zero at the ack', { timeout: 5000 }, async () => {
@@ -352,7 +353,7 @@ test('clears the handshake deadline when the ack arrives', { timeout: 5000 }, as
 
   assert.equal(clock.pendingTimers(), 1); // the heartbeat loop only; the deadline is cleared
 
-  connection.stop();
+  connection.abort();
   assert.equal(clock.pendingTimers(), 0);
 });
 
@@ -369,7 +370,7 @@ test('leaves the duplex open for the messages after the ack', { timeout: 5000 },
     heartbeat: Heartbeat.create({ sentAtMs: 0n }),
   });
 
-  connection.stop();
+  connection.abort();
 });
 
 test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, async () => {
@@ -396,13 +397,128 @@ test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, 
   assert.equal(hub.client.destroyed, true); // the failed stream is not left open
 });
 
-test('stop closes the stream and is idempotent', { timeout: 5000 }, async () => {
+test('shutdown announces an empty Register, stops the loop, half-closes, then waits for the end', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  assert.deepEqual(
+    hub.received.map((message) => message.message?.$case),
+    ['register', 'heartbeat'],
+  );
+
+  const shutting = connection.shutdown();
+  await flush();
+
+  // The deregistration Register and the Heartbeat that must follow it go out before the half-close.
+  assert.deepEqual(
+    hub.received.map((message) => message.message?.$case),
+    ['register', 'heartbeat', 'register', 'heartbeat'],
+  );
+  assert.deepEqual(
+    hub.registers[1],
+    Register.create({
+      ...suppliedRegister(),
+      commandTypes: [],
+      queryTypes: [],
+      sharedQueryTypes: [],
+      subscriptionQueryTypes: [],
+      contracts: [],
+      eventContracts: [],
+    }),
+  );
+  assert.deepEqual(hub.heartbeats.at(-1), Heartbeat.create({ sentAtMs: 0n }));
+  await hub.halfClosed; // our side is half-closed; the hub has not finished its side yet
+  assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
+  assert.equal(clock.pendingTimers(), 1); // the bounded wait for the hub's end
+
+  hub.end();
+  await shutting;
+  assert.equal(clock.pendingTimers(), 0);
+  assert.deepEqual(await connection.duplex.ended, { kind: 'server-end' });
+});
+
+test('shutdown is idempotent and sends the empty Register once', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
 
-  connection.stop();
-  connection.stop();
+  const first = connection.shutdown();
+  const second = connection.shutdown();
+  assert.equal(first, second); // one promise, resolved once
+  await flush();
+  assert.equal(hub.registers.length, 2);
+  assert.equal(hub.received.length, 4);
+
+  hub.end();
+  await Promise.all([first, second]);
+  assert.equal(hub.registers.length, 2);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('shutdown closes the stream when the hub does not finish it within the bound', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  const shutting = connection.shutdown();
+  await hub.halfClosed;
+  let settled = false;
+  shutting.then(() => {
+    settled = true;
+  });
+
+  clock.advance(SHUTDOWN_CLOSE_TIMEOUT_MS - 1);
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(clock.pendingTimers(), 1);
+
+  clock.advance(1);
+  await flush();
+  await shutting;
+  assert.equal(hub.client.destroyed, true); // the hub never ended; the client cancelled the RPC
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('shutdown after the stream already ended resolves without writing', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  const written = hub.received.length;
+
+  hub.end();
+  await connection.duplex.ended;
+  assert.equal((await connection.heartbeat.stopped).kind, 'stream-end');
+
+  await connection.shutdown();
+  await connection.shutdown();
+  assert.equal(hub.received.length, written); // nothing was written after the end
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('shutdown after the stream was dropped resolves without writing', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  const written = hub.received.length;
+
+  hub.drop(status.UNAVAILABLE, 'the hub went away');
+  await connection.duplex.ended;
+
+  await connection.shutdown();
+  assert.equal(hub.received.length, written);
+  assert.equal(hub.client.destroyed, true);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('abort closes the stream abruptly and is idempotent', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  connection.abort();
+  connection.abort();
 
   assert.equal(hub.client.destroyed, true);
   assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });

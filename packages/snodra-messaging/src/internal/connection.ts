@@ -1,4 +1,4 @@
-import { Metadata, type ServiceError, status } from '@grpc/grpc-js';
+import { type Metadata, type ServiceError, status } from '@grpc/grpc-js';
 import {
   ClientMessage,
   type Credentials,
@@ -57,8 +57,16 @@ export interface RegisteredConnection {
   readonly preAck: readonly ServerMessage[];
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
-  /** Stops the connection abruptly: stops the heartbeat loop, cancels the stream, leaves nothing running. Idempotent. */
-  stop(): void;
+  /**
+   * Ordered shutdown: sends the empty `Register` (the hub stops routing new work here), writes the
+   * `Heartbeat` that must follow it, stops the heartbeat loop, half-closes, and resolves once the
+   * stream ends or `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream locally).
+   * Idempotent and safe after an end or a drop. The empty Register's ack is not awaited here: the
+   * caller owns the stream's single reader.
+   */
+  shutdown(): Promise<void>;
+  /** Abrupt local close: stops the loop and cancels the stream, with no empty Register or half-close. Idempotent. */
+  abort(): void;
 }
 
 /**
@@ -159,6 +167,13 @@ export class HandshakeTimeoutError extends Error {
   }
 }
 
+/**
+ * How long `shutdown()` waits for the hub to finish a stream it half-closed, from
+ * library-authors/protocol, "Shutting down": the official libraries wait at most 2 s. On expiry
+ * the stream is closed locally and the shutdown still resolves.
+ */
+export const SHUTDOWN_CLOSE_TIMEOUT_MS = 2000;
+
 function registerFrom(input: RegisterInput): Register {
   return Register.create({
     serviceName: input.serviceName,
@@ -236,16 +251,69 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     duplex.close();
     throw error;
   }
+  // The empty Register that takes this instance out of the hub's routing: the caller's Register
+  // with every type list and contract cleared, as the reference libraries send at shutdown.
+  const emptyRegister = registerFrom({
+    ...options.input,
+    commandTypes: [],
+    queryTypes: [],
+    sharedQueryTypes: [],
+    subscriptionQueryTypes: [],
+    contracts: [],
+    eventContracts: [],
+  });
+  let shutdown: Promise<void> | undefined;
   return {
     ack,
     duplex,
     preAck,
     heartbeat,
-    stop() {
+    shutdown() {
+      shutdown ??= finishShutdown(duplex, options.clock, heartbeat, emptyRegister);
+      return shutdown;
+    },
+    abort() {
       heartbeat.stop();
       duplex.close();
     },
   };
+}
+
+async function finishShutdown(
+  duplex: HubDuplex,
+  clock: Clock,
+  heartbeat: HeartbeatMonitor,
+  emptyRegister: Register,
+): Promise<void> {
+  try {
+    // L1-REGISTER-FIRST applies to every Register, the shutdown one included.
+    duplex.send(ClientMessage.create({ message: { $case: 'register', register: emptyRegister } }));
+    duplex.send(heartbeatMessage(clock.now()));
+    heartbeat.noteHeartbeatSent();
+  } catch {
+    // The stream already ended or was half-closed: there is nothing to announce, and the wait
+    // below settles at once.
+  }
+  heartbeat.stop();
+  duplex.halfClose();
+  await waitForStreamEnd(duplex, clock);
+}
+
+async function waitForStreamEnd(duplex: HubDuplex, clock: Clock): Promise<void> {
+  let timer: ClockTimer | undefined;
+  const deadline = new Promise<'timeout'>((resolve) => {
+    timer = clock.setTimeout(() => resolve('timeout'), SHUTDOWN_CLOSE_TIMEOUT_MS);
+  });
+  try {
+    const outcome = await Promise.race([duplex.ended.then(() => 'ended' as const), deadline]);
+    if (outcome === 'timeout') {
+      duplex.close();
+    }
+  } finally {
+    if (timer !== undefined) {
+      clock.clearTimeout(timer);
+    }
+  }
 }
 
 interface AckWait {
