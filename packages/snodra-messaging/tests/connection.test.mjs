@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { status } from '@grpc/grpc-js';
 import { ContractKind, EventContract, Heartbeat, MessageContract, Register, RegisterAck } from '../dist/hubpb/hub.js';
-import { connectRegister } from '../dist/internal/connection.js';
+import { connectRegister, RegisterHandshakeError } from '../dist/internal/connection.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -101,6 +102,41 @@ test('starts the heartbeat from the ack one interval later, and stop clears it',
   assert.equal(clock.pendingTimers(), 0);
   assert.equal(hub.client.destroyed, true);
   assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
+});
+
+test('a stream end before the ack fails with a typed handshake error', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const pending = connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  hub.end();
+
+  const error = await pending.then(
+    () => assert.fail('the handshake resolved without a RegisterAck'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof RegisterHandshakeError);
+  assert.equal(error.name, 'RegisterHandshakeError');
+  assert.deepEqual(error.end, { kind: 'server-end' });
+  assert.equal(clock.pendingTimers(), 0); // no heartbeat loop was started
+  assert.deepEqual(hub.heartbeats, []);
+});
+
+test('a transport failure before the ack keeps its status on the handshake error', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const pending = connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  hub.drop(status.UNAVAILABLE, 'the hub went away');
+
+  const error = await pending.then(
+    () => assert.fail('the handshake resolved without a RegisterAck'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof RegisterHandshakeError);
+  assert.equal(error.end.kind, 'transport-error');
+  assert.equal(error.end.error.code, status.UNAVAILABLE);
+  assert.equal(error.end.error.details, 'the hub went away');
+  assert.match(error.message, /the hub went away/);
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 test('stop closes the stream and is idempotent', { timeout: 5000 }, async () => {

@@ -8,7 +8,7 @@ import {
 } from '../hubpb/hub.js';
 import type { Clock } from './clock.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
-import { type HubDial, type HubDuplex, openDuplex } from './transport.js';
+import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './transport.js';
 
 /**
  * The `Register` the handshake sends, field by field as the caller supplies it. Nothing is
@@ -52,6 +52,25 @@ export interface RegisteredConnection {
   stop(): void;
 }
 
+/**
+ * The handshake failed because the stream settled before the first `RegisterAck`. `end` keeps
+ * the wrapper's reason, so a refusal (a non-OK gRPC status) can be told apart from a clean end;
+ * the refusal and reconnect slices decide what to do with it next.
+ */
+export class RegisterHandshakeError extends Error {
+  readonly end: HubStreamEnd;
+
+  constructor(end: HubStreamEnd) {
+    super(
+      end.kind === 'transport-error'
+        ? `the hub stream failed before the RegisterAck: ${end.error.details}`
+        : 'the hub stream ended before the RegisterAck',
+    );
+    this.name = 'RegisterHandshakeError';
+    this.end = end;
+  }
+}
+
 function registerFrom(input: RegisterInput): Register {
   return Register.create({
     serviceName: input.serviceName,
@@ -80,7 +99,14 @@ function registerFrom(input: RegisterInput): Register {
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
-  duplex.send(ClientMessage.create({ message: { $case: 'register', register: registerFrom(options.input) } }));
+  try {
+    duplex.send(ClientMessage.create({ message: { $case: 'register', register: registerFrom(options.input) } }));
+  } catch {
+    // A stream that settled between the dial and the write (the wrapper only throws after an
+    // end or a half-close); report the same typed failure and leave nothing open.
+    duplex.close();
+    throw new RegisterHandshakeError(await duplex.ended);
+  }
 
   const ack = await firstAck(duplex);
   // The ack is the first sign of life: only now does the loop start, on the cadence the hub
@@ -107,7 +133,7 @@ async function firstAck(duplex: HubDuplex): Promise<RegisterAck> {
   for (;;) {
     const next = await iterator.next();
     if (next.done) {
-      throw new Error('the hub stream ended before the RegisterAck');
+      throw new RegisterHandshakeError(await duplex.ended);
     }
     const message = next.value;
     if (message.message?.$case === 'registerAck') {
