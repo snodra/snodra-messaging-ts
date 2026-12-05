@@ -37,16 +37,16 @@ export interface RegisterInput {
 export interface ConnectRegisterOptions {
   /** Opens one `Hub.Connect` stream; a test supplies the in-memory pair's client. */
   readonly dial: HubDial;
-  /** The seam the heartbeat loop reads and schedules on; the handshake itself does not read time. */
+  /** The seam the handshake and the heartbeat loop read and schedule on (`sent_at_ms`, cadence). */
   readonly clock: Clock;
   readonly input: RegisterInput;
 }
 
-/** The acknowledged stream the caller keeps: the ack values, the open duplex and a clean stop. */
+/** The acknowledged stream the caller keeps: the ack values, the open duplex and an abrupt stop. */
 export interface RegisteredConnection {
   /** The first `RegisterAck`: hub id, heartbeat cadence and the request timeout rules. */
   readonly ack: RegisterAck;
-  /** The open stream whose first message (the ack) is already consumed; iterate it for the rest. */
+  /** The open stream; the pre-ack messages and the ack are consumed, so iterate it for the rest. */
   readonly duplex: HubDuplex;
   /**
    * Every `ServerMessage` received before the ack, in arrival order. The hub may route a request
@@ -162,7 +162,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
 
 interface AckWait {
   readonly ack: RegisterAck;
-  /** Messages received before the ack, oldest first; the router serves them first. */
+  /** Messages received before the ack, oldest first; the routing slice serves them first. */
   readonly preAck: ServerMessage[];
 }
 
