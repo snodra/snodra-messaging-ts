@@ -14,6 +14,7 @@ class MemorySide extends Duplex {
     this.cancelCalls = 0;
     this.destroyCalls = 0;
     this.endCalls = 0;
+    this.onReceive = undefined;
   }
 
   _read() {}
@@ -30,6 +31,7 @@ class MemorySide extends Duplex {
 
   _write(message, _encoding, callback) {
     this.peer.received.push(message);
+    this.peer.onReceive?.(message);
     callback();
   }
 
@@ -55,8 +57,8 @@ class MemorySide extends Duplex {
  * dial seam, and the returned functions are the scripted hub side. `sent` holds every
  * ClientMessage the wrapper wrote; `send` pushes one ServerMessage to the wrapper; `end` ends the
  * hub's side; `drop` fails the stream as a transport error; `abort` destroys it without an error.
- * Each side counts its `end`, `cancel` and `destroy` calls for idempotency tests. No timers and no
- * hub behaviour.
+ * `onReceive(listener)` hears every ClientMessage the wrapper writes, in order. Each side counts
+ * its `end`, `cancel` and `destroy` calls for idempotency tests. No timers and no hub behaviour.
  */
 export function memoryDuplexPair() {
   const client = new MemorySide();
@@ -67,11 +69,18 @@ export function memoryDuplexPair() {
     client,
     sent: hub.received,
     halfClosed: hub.halfClosed,
+    onReceive(listener) {
+      hub.onReceive = listener;
+    },
     send(message) {
-      client.push(message);
+      if (!client.destroyed) {
+        client.push(message);
+      }
     },
     end() {
-      client.push(null);
+      if (!client.destroyed) {
+        client.push(null);
+      }
     },
     drop(error) {
       client.destroy(error);
