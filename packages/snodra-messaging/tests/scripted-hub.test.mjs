@@ -72,6 +72,29 @@ test('an accepted Register is answered with the ack fields the proto has', { tim
   await duplex.ended;
 });
 
+test('the default ack carries the reference fields', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+
+  duplex.send(registerMessage());
+  const first = await duplex[Symbol.asyncIterator]().next();
+
+  const expectedAck = RegisterAck.create({
+    hubId: 'hub-1',
+    heartbeatIntervalMs: 3000,
+    heartbeatTimeoutMs: 10_000,
+    defaultTimeoutMs: 5000,
+    maxTimeoutMs: 60_000,
+    context: 'default',
+    typeTimeoutsMs: {},
+  });
+  assert.deepEqual(first.value, ServerMessage.create({ message: { $case: 'registerAck', registerAck: expectedAck } }));
+  assert.deepEqual(hub.acks, [expectedAck]);
+
+  duplex.close();
+  await duplex.ended;
+});
+
 test('a Heartbeat is echoed with the same sent_at_ms', { timeout: 5000 }, async () => {
   const hub = scriptedHub();
   const duplex = openDuplex(() => hub.client);
@@ -196,6 +219,19 @@ test('a silent hub sends no answer until it ends the stream', { timeout: 5000 },
   assert.deepEqual(await pending, { done: true, value: undefined });
   assert.deepEqual(await duplex.ended, { kind: 'server-end' });
   assert.equal(hub.received.length, 1);
+});
+
+test('abort destroys the stream so the end is a transport error', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+
+  hub.abort();
+  assert.equal((await duplex[Symbol.asyncIterator]().next()).done, true);
+  const end = await duplex.ended;
+
+  assert.equal(end.kind, 'transport-error');
+  assert.equal(end.error.code, status.INTERNAL);
+  assert.equal(end.error.details, 'the hub stream closed before it ended');
 });
 
 test('a clean end and a dropped status are different end reasons', { timeout: 5000 }, async () => {
