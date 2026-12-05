@@ -66,10 +66,15 @@ test('sends the caller-supplied Register fields unchanged and surfaces the ack',
   const connection = await connectRegister({ dial: () => hub.client, clock, input });
 
   const expected = Register.create({ ...input, tags: { ...input.tags } });
-  assert.equal(hub.received.length, 1); // only the Register: no heartbeat before the ack
-  assert.equal(hub.received[0].message?.$case, 'register');
+  // L1-REGISTER-FIRST: the Register is followed immediately by one Heartbeat, and nothing else.
+  assert.deepEqual(
+    hub.received.map((message) => message.message?.$case),
+    ['register', 'heartbeat'],
+  );
   assert.deepEqual(hub.received[0].message.register, expected);
+  assert.deepEqual(hub.received[1].message.heartbeat, Heartbeat.create({ sentAtMs: 1000n }));
   assert.deepEqual(hub.registers, [expected]);
+  assert.deepEqual(connection.preAck, []);
 
   assert.deepEqual(
     connection.ack,
@@ -91,20 +96,21 @@ test('sends the caller-supplied Register fields unchanged and surfaces the ack',
 
 test('starts the heartbeat from the ack one interval later, and stop clears it', { timeout: 5000 }, async () => {
   const clock = fakeClock(500);
-  const hub = scriptedHub({ heartbeatIntervalMs: 1500, heartbeatTimeoutMs: 10_000 });
+  const hub = scriptedHub({ heartbeatIntervalMs: 1500, heartbeatTimeoutMs: 9000 });
   const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
 
   assert.equal(connection.heartbeat.intervalMs, 1500);
-  assert.equal(connection.heartbeat.timeoutMs, 10_000);
-  assert.deepEqual(hub.heartbeats, []); // the ack itself writes no heartbeat
+  assert.equal(connection.heartbeat.timeoutMs, 9000);
+  // The Register's own Heartbeat is already written; the loop adds nothing until its interval.
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 500n })]);
 
   clock.advance(1499);
   await flush();
-  assert.deepEqual(hub.heartbeats, []);
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 500n })]);
 
   clock.advance(1);
   await flush();
-  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 2000n })]);
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 500n }), Heartbeat.create({ sentAtMs: 2000n })]);
   assert.equal(clock.pendingTimers(), 1); // still running
 
   connection.stop();

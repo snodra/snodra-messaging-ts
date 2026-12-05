@@ -2,6 +2,7 @@ import {
   ClientMessage,
   type Credentials,
   type EventContract,
+  Heartbeat,
   type MessageContract,
   Register,
   type RegisterAck,
@@ -55,7 +56,7 @@ export interface RegisteredConnection {
   readonly preAck: readonly ServerMessage[];
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
-  /** Stops the connection: stops the heartbeat loop, closes the stream and leaves nothing running. Idempotent. */
+  /** Stops the connection abruptly: stops the heartbeat loop, cancels the stream, leaves nothing running. Idempotent. */
   stop(): void;
 }
 
@@ -98,30 +99,41 @@ function registerFrom(input: RegisterInput): Register {
   });
 }
 
+function heartbeatMessage(now: number): ClientMessage {
+  return ClientMessage.create({
+    message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: BigInt(now) }) },
+  });
+}
+
 /**
- * Opens one stream through the dial seam, sends one `Register`, and waits for the first
- * `RegisterAck`, which may not be the first message: the hub may route a request before it. Such
- * messages are retained in `preAck`, in arrival order, rather than dropped (serving them belongs
- * to the routing slice). Every `ServerMessage` after the ack reaches the caller through the
- * returned duplex, and the caller must feed each one to `heartbeat.noteServerMessage` so echoes
- * count as liveness. Only after the ack is the heartbeat loop started, on the cadence and
- * eviction threshold the ack announced. A refusal, a handshake timeout, the post-ack reader,
- * reconnect and ordered shutdown belong to the connection slices after this one.
+ * Opens one stream through the dial seam, sends one `Register` followed immediately by the
+ * `Heartbeat` the protocol requires (L1-REGISTER-FIRST), and waits for the first `RegisterAck`,
+ * which may not be the first message: the hub may route a request before it. Such messages are
+ * retained in `preAck`, in arrival order, rather than dropped (serving them belongs to the
+ * routing slice). Every `ServerMessage` after the ack reaches the caller through the returned
+ * duplex, and the caller must feed each one to `heartbeat.noteServerMessage` so echoes count as
+ * liveness. Only after the ack is the heartbeat loop started, on the cadence and eviction
+ * threshold the ack announced. A refusal, a handshake timeout, the post-ack reader, reconnect and
+ * ordered shutdown belong to the connection slices after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
   try {
     duplex.send(ClientMessage.create({ message: { $case: 'register', register: registerFrom(options.input) } }));
+    // The hub writes the ack before echoing this Heartbeat. It is written before the loop exists,
+    // so this slice owns it; the loop starts only at the ack.
+    duplex.send(heartbeatMessage(options.clock.now()));
   } catch {
-    // A stream that settled between the dial and the write (the wrapper only throws after an
-    // end or a half-close); report the same typed failure and leave nothing open.
+    // A stream that settled between the dial and a write (the wrapper only throws after an end or
+    // a half-close); report the same typed failure and leave nothing open.
     duplex.close();
     throw new RegisterHandshakeError(await duplex.ended);
   }
 
   const { ack, preAck } = await firstAck(duplex);
   // The ack is the first sign of life: only now does the loop start, on the cadence the hub
-  // announced. The heartbeat that follows a Register is registration's, not this loop's.
+  // announced. The loop counts only its own writes; the Registration Heartbeat above is not in
+  // its tally (the registration and shutdown slice owns later Registers and their Heartbeats).
   const heartbeat = startHeartbeat({
     duplex,
     clock: options.clock,
