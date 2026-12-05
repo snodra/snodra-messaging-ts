@@ -71,6 +71,14 @@ export interface HeartbeatMonitor {
  * error, local close) and with `stopped` on an explicit `stop()`. It leaves no timer behind. It
  * does not reconnect, register, read the stream or recover from event-loop delay; the stream's
  * reader must call `noteServerMessage` for every message.
+ *
+ * Known deviations from the reference libraries, left for the connection slice: the silence
+ * interval uses the same wall-clock `Clock.now()` as `sent_at_ms`, while the references measure it
+ * on a monotonic clock, so a wall-clock step can advance or delay a silent decision; and a very
+ * large interval is passed to `Clock.setTimeout` unchanged, where the platform clamps a delay above
+ * its maximum (in Node, above 2^31-1 ms to 1 ms). This loop counts only the heartbeats it writes
+ * itself; a heartbeat written after a later `Register` does not increment `unanswered` until the
+ * registration layer sends it through this loop or a counting seam is added.
  */
 class HeartbeatLoop implements HeartbeatMonitor {
   readonly stopped: Promise<HeartbeatStop>;
