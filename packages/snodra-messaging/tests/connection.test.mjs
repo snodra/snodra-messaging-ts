@@ -12,7 +12,12 @@ import {
   RequestKind,
   ServerMessage,
 } from '../dist/hubpb/hub.js';
-import { connectRegister, RegisterHandshakeError } from '../dist/internal/connection.js';
+import {
+  connectRegister,
+  isRegisterRefusal,
+  RegisterHandshakeError,
+  RegisterRejectedError,
+} from '../dist/internal/connection.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -217,10 +222,63 @@ test('a transport failure before the ack keeps its status on the handshake error
     (reason) => reason,
   );
   assert.ok(error instanceof RegisterHandshakeError);
+  assert.equal(error.rejection, undefined); // UNAVAILABLE is an ordinary closure, not a refusal
+  assert.equal(isRegisterRefusal(status.UNAVAILABLE), false);
   assert.equal(error.end.kind, 'transport-error');
   assert.equal(error.end.error.code, status.UNAVAILABLE);
   assert.equal(error.end.error.details, 'the hub went away');
   assert.match(error.message, /the hub went away/);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+for (const code of [
+  status.INVALID_ARGUMENT,
+  status.FAILED_PRECONDITION,
+  status.ALREADY_EXISTS,
+  status.UNAUTHENTICATED,
+  status.PERMISSION_DENIED,
+]) {
+  test(`classifies ${status[code]} as a terminal Register rejection`, { timeout: 5000 }, async () => {
+    const clock = fakeClock(0);
+    const details = `the hub refused it with ${status[code]}`;
+    const hub = scriptedHub().refuseNextRegister(code, details);
+
+    const error = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() }).then(
+      () => assert.fail('the handshake resolved with a refused Register'),
+      (reason) => reason,
+    );
+
+    assert.ok(error instanceof RegisterRejectedError);
+    assert.ok(error instanceof RegisterHandshakeError); // the handshake still failed; this is how
+    assert.equal(error.name, 'RegisterRejectedError');
+    assert.equal(error.rejection.code, code);
+    assert.equal(error.rejection.details, details);
+    assert.match(error.rejection.message, new RegExp(details));
+    assert.equal(error.end.kind, 'transport-error'); // the transport reason is still kept whole
+    assert.equal(error.end.error.code, code);
+    assert.equal(error.end.error.details, details);
+    assert.equal(isRegisterRefusal(code), true);
+    assert.match(error.message, new RegExp(`\\(${status[code]}\\)`));
+    assert.equal(clock.pendingTimers(), 0); // no loop, no handshake timer left
+    assert.deepEqual(hub.heartbeats, []);
+  });
+}
+
+test('DEADLINE_EXCEEDED before the ack is an ordinary closure, not a rejection', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const pending = connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  hub.drop(status.DEADLINE_EXCEEDED, 'registration not confirmed in time');
+
+  const error = await pending.then(
+    () => assert.fail('the handshake resolved without a RegisterAck'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof RegisterHandshakeError);
+  assert.equal(error instanceof RegisterRejectedError, false);
+  assert.equal(error.rejection, undefined);
+  assert.equal(isRegisterRefusal(status.DEADLINE_EXCEEDED), false);
+  assert.equal(error.end.error.code, status.DEADLINE_EXCEEDED);
   assert.equal(clock.pendingTimers(), 0);
 });
 

@@ -1,3 +1,4 @@
+import { Metadata, type ServiceError, status } from '@grpc/grpc-js';
 import {
   ClientMessage,
   type Credentials,
@@ -62,13 +63,14 @@ export interface RegisteredConnection {
 
 /**
  * The handshake failed because the stream settled before the first `RegisterAck`. `end` keeps
- * the wrapper's reason, so a clean end, a transport failure and a local close stay distinct. A
- * refusal is a `transport-error` whose code is one of `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
- * `ALREADY_EXISTS`, `UNAUTHENTICATED` or `PERMISSION_DENIED`; another non-OK code (`UNAVAILABLE`,
- * `DEADLINE_EXCEEDED`) is an ordinary closure, not a refusal. The refusal slice classifies them.
+ * the wrapper's reason, so a clean end, a transport failure and a local close stay distinct.
+ * `rejection` is set only for a hub refusal (see `RegisterRejectedError`); another non-OK code is
+ * an ordinary closure for the reconnect slice.
  */
 export class RegisterHandshakeError extends Error {
   readonly end: HubStreamEnd;
+  /** The hub's refusal, structured, or undefined for an ordinary closure. */
+  readonly rejection: RegisterRejection | undefined;
 
   constructor(end: HubStreamEnd) {
     super(
@@ -78,7 +80,65 @@ export class RegisterHandshakeError extends Error {
     );
     this.name = 'RegisterHandshakeError';
     this.end = end;
+    this.rejection =
+      end.kind === 'transport-error' && isRegisterRefusal(end.error.code) ? toRejection(end.error) : undefined;
   }
+}
+
+/**
+ * The hub refused this `Register` with one of the five refusal codes: a terminal rejection of the
+ * attempt, not a transport failure to retry blindly. The gRPC code, the hub's details/message and
+ * the metadata are kept whole; 6c decides when to try again (a refusal waits 80-100 % of the
+ * backoff cap) and keeps the rejection as the connection's last one. No retry happens here.
+ */
+export class RegisterRejectedError extends RegisterHandshakeError {
+  declare readonly rejection: RegisterRejection;
+
+  constructor(error: ServiceError) {
+    super({ kind: 'transport-error', error });
+    this.name = 'RegisterRejectedError';
+    this.message = `the hub refused the Register (${status[error.code] ?? error.code}): ${error.details}`;
+  }
+}
+
+/** The five gRPC statuses with which a hub refuses a `Register` (protocol.md, Refusals). */
+const REFUSAL_CODES: ReadonlySet<ServiceError['code']> = new Set([
+  status.INVALID_ARGUMENT,
+  status.FAILED_PRECONDITION,
+  status.ALREADY_EXISTS,
+  status.UNAUTHENTICATED,
+  status.PERMISSION_DENIED,
+]);
+
+/**
+ * True when a stream that failed before the ack carries the hub's refusal of the `Register`.
+ * `UNAVAILABLE` and `DEADLINE_EXCEEDED` are ordinary closures, not refusals (protocol.md,
+ * Refusals): 6c reconnects them at the ordinary backoff.
+ */
+export function isRegisterRefusal(code: ServiceError['code']): boolean {
+  return REFUSAL_CODES.has(code);
+}
+
+/** The hub's refusal of the `Register`, as the gRPC status carried it. */
+export interface RegisterRejection {
+  /** One of the five refusal codes; see `isRegisterRefusal`. */
+  readonly code: ServiceError['code'];
+  /** The status details: the hub's reason, for example "type orders.PlaceOrder is owned by ...". */
+  readonly details: string;
+  /** The status error's message, preserved verbatim (normally the same text as `details`). */
+  readonly message: string;
+  /** The metadata the hub attached to the refusal. */
+  readonly metadata: Metadata;
+}
+
+function toRejection(error: ServiceError): RegisterRejection {
+  return { code: error.code, details: error.details, message: error.message, metadata: error.metadata };
+}
+
+function handshakeFailure(end: HubStreamEnd): RegisterHandshakeError {
+  return end.kind === 'transport-error' && isRegisterRefusal(end.error.code)
+    ? new RegisterRejectedError(end.error)
+    : new RegisterHandshakeError(end);
 }
 
 function registerFrom(input: RegisterInput): Register {
@@ -127,7 +187,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     // A stream that settled between the dial and a write (the wrapper only throws after an end or
     // a half-close); report the same typed failure and leave nothing open.
     duplex.close();
-    throw new RegisterHandshakeError(await duplex.ended);
+    throw handshakeFailure(await duplex.ended);
   }
 
   const { ack, preAck } = await firstAck(duplex);
@@ -171,7 +231,7 @@ async function firstAck(duplex: HubDuplex): Promise<AckWait> {
   for (;;) {
     const next = await iterator.next();
     if (next.done) {
-      throw new RegisterHandshakeError(await duplex.ended);
+      throw handshakeFailure(await duplex.ended);
     }
     const message = next.value;
     if (message.message?.$case === 'registerAck') {
