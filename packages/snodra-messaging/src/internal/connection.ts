@@ -208,8 +208,8 @@ function heartbeatMessage(now: number): ClientMessage {
  * liveness. Only after the ack is the heartbeat loop started, on the cadence and eviction
  * threshold the ack announced. The wait for the ack is bounded at `HANDSHAKE_TIMEOUT_MS` (10 s,
  * L1-HANDSHAKE-ACK): a stream that brings none is closed and the early messages are discarded. A
- * refusal, the post-ack reader, reconnect and ordered shutdown belong to the connection slices
- * after this one.
+ * hub refusal is classified here; the refusal retry policy, the post-ack reader and reconnect
+ * belong to the connection slices after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
