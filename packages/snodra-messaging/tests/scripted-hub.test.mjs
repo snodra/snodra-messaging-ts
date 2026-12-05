@@ -161,6 +161,28 @@ for (const [field, overrides] of [
   });
 }
 
+test('silence and answer switch the automatic answers after an ack', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+  const iterator = duplex[Symbol.asyncIterator]();
+
+  duplex.send(registerMessage());
+  await iterator.next();
+  hub.silence();
+  duplex.send(heartbeatMessage(1n));
+  const pending = iterator.next();
+  assert.deepEqual(await within(pending), { timedOut: true });
+
+  hub.answer();
+  duplex.send(heartbeatMessage(2n));
+  const echo = await pending;
+  assert.equal(echo.value.message.heartbeat.sentAtMs, 2n);
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 2n })]);
+
+  duplex.close();
+  await duplex.ended;
+});
+
 test('a silent hub sends no answer until it ends the stream', { timeout: 5000 }, async () => {
   const hub = scriptedHub({ silent: true });
   const duplex = openDuplex(() => hub.client);
