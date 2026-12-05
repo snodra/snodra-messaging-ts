@@ -19,7 +19,7 @@ around the hub's duplex stream. It exposes no public API and no entry point yet.
 - A deterministic in-memory duplex pair (`packages/snodra-messaging/tests/memory-duplex.mjs`) and a scripted in-process
   hub on top of it (`packages/snodra-messaging/tests/scripted-hub.mjs`): tests script a `RegisterAck`, heartbeat
   echoes, registration refusals and silence, and observe the `ClientMessage` values the wrapper wrote, with no timers
-  and no network.
+  in the fixture (the tests use short bounded probes) and no network.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec, the generated bindings and the
   stream wrapper; the stream and hub tests use the in-memory pair and the scripted hub rather than a real hub.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
