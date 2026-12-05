@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ContractKind, EventContract, MessageContract, Register, RegisterAck } from '../dist/hubpb/hub.js';
+import { connectRegister } from '../dist/internal/connection.js';
+import { fakeClock } from './fake-clock.mjs';
+import { scriptedHub } from './scripted-hub.mjs';
+
+// The scripted hub answers in microtasks; one macrotask turn lets every answer land.
+async function flush() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+const payloadSchema = new TextEncoder().encode('{"type":"object"}');
+const responseSchema = new TextEncoder().encode('{"type":"object"}');
+
+function suppliedRegister() {
+  return {
+    serviceName: 'orders-service',
+    instanceId: 'i-1',
+    commandTypes: ['orders.PlaceOrder'],
+    queryTypes: ['orders.GetOrder'],
+    sharedQueryTypes: ['search.FindAnything'],
+    subscriptionQueryTypes: ['prices.WatchPrices'],
+    credentials: { kind: { $case: 'token', token: 'token-1' } },
+    initialPermits: 12,
+    loadFactor: 150,
+    tags: { zone: 'eu-1' },
+    clientVersion: 'snodra-messaging/0.0.0',
+    contracts: [
+      MessageContract.create({
+        type: 'orders.PlaceOrder',
+        kind: ContractKind.CONTRACT_KIND_COMMAND,
+        payloadVersion: 1,
+        responseVersion: 1,
+        payloadSchema,
+        responseSchema,
+      }),
+    ],
+    eventContracts: [EventContract.create({ type: 'orders.OrderPlaced', payloadVersion: 1, payloadSchema })],
+  };
+}
+
+test('sends the caller-supplied Register fields unchanged and surfaces the ack', { timeout: 5000 }, async () => {
+  const clock = fakeClock(1000);
+  const hub = scriptedHub({
+    hubId: 'hub-7',
+    heartbeatIntervalMs: 1500,
+    heartbeatTimeoutMs: 9000,
+    defaultTimeoutMs: 1234,
+    maxTimeoutMs: 4321,
+    typeTimeoutsMs: { 'orders.GetOrder': 2500 },
+  });
+  const input = suppliedRegister();
+
+  const connection = await connectRegister({ dial: () => hub.client, clock, input });
+
+  const expected = Register.create({ ...input, tags: { ...input.tags } });
+  assert.equal(hub.received.length, 1); // only the Register: no heartbeat before the ack
+  assert.equal(hub.received[0].message?.$case, 'register');
+  assert.deepEqual(hub.received[0].message.register, expected);
+  assert.deepEqual(hub.registers, [expected]);
+
+  assert.deepEqual(
+    connection.ack,
+    RegisterAck.create({
+      hubId: 'hub-7',
+      heartbeatIntervalMs: 1500,
+      heartbeatTimeoutMs: 9000,
+      defaultTimeoutMs: 1234,
+      maxTimeoutMs: 4321,
+      context: 'default',
+      typeTimeoutsMs: { 'orders.GetOrder': 2500 },
+    }),
+  );
+  assert.equal(connection.ack.hubId, 'hub-7');
+
+  connection.stop();
+  await flush();
+});
+
+test('stop closes the stream and is idempotent', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  connection.stop();
+  connection.stop();
+
+  assert.equal(hub.client.destroyed, true);
+  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
+});
