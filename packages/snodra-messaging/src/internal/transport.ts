@@ -1,4 +1,4 @@
-import { Metadata, status, type CallOptions, type ClientDuplexStream, type ServiceError } from '@grpc/grpc-js';
+import { type CallOptions, type ClientDuplexStream, Metadata, type ServiceError, status } from '@grpc/grpc-js';
 import type { ClientMessage, HubClient, ServerMessage } from '../hubpb/hub.js';
 
 export type HubStream = ClientDuplexStream<ClientMessage, ServerMessage>;
