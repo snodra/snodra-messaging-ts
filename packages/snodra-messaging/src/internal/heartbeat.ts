@@ -5,6 +5,9 @@ import type { HubDuplex, HubStreamEnd } from './transport.js';
 /** Heartbeat intervals without an echo, and unanswered heartbeats, that make an acknowledged hub silent. */
 export const SILENT_HEARTBEATS = 3;
 
+/** The cadence when the `RegisterAck` announces none, as the reference libraries use. */
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 3000;
+
 /** The state a silent-hub decision saw, for logs and the next connection attempt. */
 export interface HeartbeatSilence {
   readonly sinceLastEchoMs: number;
@@ -20,12 +23,15 @@ export type HeartbeatStop =
 export interface HeartbeatOptions {
   readonly duplex: HubDuplex;
   readonly clock: Clock;
-  /** `RegisterAck.heartbeat_interval_ms`: how often a Heartbeat is written. */
+  /**
+   * `RegisterAck.heartbeat_interval_ms`: how often a Heartbeat is written. 0 (unset) or a
+   * non-positive/non-finite value reads as the protocol default of 3000 ms.
+   */
   readonly intervalMs: number;
   /**
    * `RegisterAck.heartbeat_timeout_ms`: how long the hub waits for a Heartbeat before evicting
-   * this session. It is exposed for the caller; the client-side silent-hub rule below is the
-   * protocol's three intervals, not this value.
+   * this session. It is exposed for the caller as given; the client-side silent-hub rule below is
+   * the protocol's three intervals, not this value.
    */
   readonly timeoutMs: number;
   /** Called once when a tick decides the hub is silent, before the duplex is closed. */
@@ -80,15 +86,12 @@ class HeartbeatLoop implements HeartbeatMonitor {
   private resolveStopped!: (stop: HeartbeatStop) => void;
 
   constructor(options: HeartbeatOptions) {
-    if (!Number.isFinite(options.intervalMs) || options.intervalMs <= 0) {
-      throw new RangeError(`heartbeat interval must be positive: ${options.intervalMs}`);
-    }
-    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
-      throw new RangeError(`heartbeat timeout must be positive: ${options.timeoutMs}`);
-    }
     this.duplex = options.duplex;
     this.clock = options.clock;
-    this.intervalMs = options.intervalMs;
+    this.intervalMs =
+      Number.isFinite(options.intervalMs) && options.intervalMs > 0
+        ? options.intervalMs
+        : DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.timeoutMs = options.timeoutMs;
     this.onSilent = options.onSilent;
     this.lastEchoAt = this.clock.now();

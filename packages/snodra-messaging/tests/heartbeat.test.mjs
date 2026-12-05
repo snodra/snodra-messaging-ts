@@ -286,17 +286,24 @@ test('a half-closed stream refuses the heartbeat and stops the loop', async () =
   duplex.close();
 });
 
-test('refuses a non-positive interval or timeout', () => {
+test('a missing heartbeat interval uses the protocol default of 3000 ms', async () => {
   const clock = fakeClock(0);
-  const hub = scriptedHub();
+  const hub = scriptedHub({ heartbeatIntervalMs: 3000, heartbeatTimeoutMs: 10_000 });
   const duplex = openDuplex(() => hub.client);
-  for (const options of [
-    { intervalMs: 0, timeoutMs: 10_000 },
-    { intervalMs: 1000, timeoutMs: 0 },
-    { intervalMs: Number.NaN, timeoutMs: 10_000 },
-    { intervalMs: 1000, timeoutMs: Number.POSITIVE_INFINITY },
-  ]) {
-    assert.throws(() => startHeartbeat({ duplex, clock, ...options }), RangeError);
-  }
+  const loop = startHeartbeat({ duplex, clock, intervalMs: 0, timeoutMs: 0 });
+  const reading = liveHub(duplex, loop);
+
+  clock.advance(2999);
+  await flush();
+  assert.deepEqual(hub.heartbeats, []);
+  assert.equal(loop.intervalMs, 3000);
+
+  clock.advance(1);
+  await flush();
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 3000n })]);
+
+  loop.stop();
   duplex.close();
+  await reading;
+  assert.equal(clock.pendingTimers(), 0);
 });
