@@ -430,8 +430,8 @@ test('shutdown announces an empty Register, stops the loop, half-closes, then wa
   );
   assert.deepEqual(hub.heartbeats.at(-1), Heartbeat.create({ sentAtMs: 0n }));
   await hub.halfClosed; // our side is half-closed; the hub has not finished its side yet
+  assert.equal(clock.pendingTimers(), 1); // the bounded wait; the heartbeat loop's timer is gone
   assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
-  assert.equal(clock.pendingTimers(), 1); // the bounded wait for the hub's end
 
   hub.end();
   await shutting;
