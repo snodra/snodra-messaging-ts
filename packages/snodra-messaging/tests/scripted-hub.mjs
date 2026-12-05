@@ -18,7 +18,8 @@ function statusFailure(code, details) {
  * Same-service multi-instance ownership and shared query types are not modelled. Empty service and
  * instance names are checked on every Register here, while the reference checks them only on a
  * stream's first Register. The `INVALID_ARGUMENT` detail copies the reference server's wording, but
- * tests should assert status codes and their own scripted details, not hub detail strings.
+ * tests should assert status codes and their own scripted details, not hub detail strings. `drop`
+ * needs a `ServiceError` or a status code; a bare `drop()` is a scripting error.
  *
  * Messages are handled in order in microtasks; the hub itself uses no timers. It does not route
  * requests, validate permits or contracts, enforce one session per instance, or model retries,
@@ -71,14 +72,13 @@ export function scriptedHub({
   };
 
   const failStream = (reason, details = 'refused') => {
+    if (reason === undefined) {
+      throw new TypeError('drop needs a status code or an Error');
+    }
     if (closed) {
       return;
     }
     closed = true;
-    if (reason === undefined) {
-      pair.drop(statusFailure(status.UNKNOWN, details));
-      return;
-    }
     pair.drop(reason instanceof Error ? reason : statusFailure(reason, details));
   };
 

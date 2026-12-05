@@ -255,16 +255,12 @@ test('abort destroys the stream so the end is a transport error', { timeout: 500
   assert.equal(end.error.details, 'the hub stream closed before it ended');
 });
 
-test('drop without an argument closes with a real UNKNOWN status', { timeout: 5000 }, async () => {
+test('drop without a status or an Error is a scripting error', () => {
   const hub = scriptedHub();
-  const duplex = openDuplex(() => hub.client);
 
-  hub.drop();
-  const end = await duplex.ended;
-
-  assert.equal(end.kind, 'transport-error');
-  assert.equal(end.error.code, status.UNKNOWN);
-  assert.equal(end.error.details, 'refused');
+  assert.throws(() => hub.drop(), TypeError);
+  assert.equal(hub.client.destroyed, false);
+  hub.end();
 });
 
 test('a clean end and a dropped status are different end reasons', { timeout: 5000 }, async () => {
