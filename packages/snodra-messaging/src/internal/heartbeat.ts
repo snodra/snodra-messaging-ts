@@ -1,0 +1,174 @@
+import { ClientMessage, Heartbeat, type ServerMessage } from '../hubpb/hub.js';
+import type { Clock, ClockTimer } from './clock.js';
+import type { HubDuplex, HubStreamEnd } from './transport.js';
+
+/** Heartbeat intervals without an echo, and unanswered heartbeats, that make an acknowledged hub silent. */
+export const SILENT_HEARTBEATS = 3;
+
+/** The state a silent-hub decision saw, for logs and the next connection attempt. */
+export interface HeartbeatSilence {
+  readonly sinceLastEchoMs: number;
+  readonly unanswered: number;
+  readonly intervalMs: number;
+}
+
+export type HeartbeatStop =
+  | { readonly kind: 'silent'; readonly silence: HeartbeatSilence }
+  | { readonly kind: 'stream-end'; readonly end: HubStreamEnd }
+  | { readonly kind: 'stopped' };
+
+export interface HeartbeatOptions {
+  readonly duplex: HubDuplex;
+  readonly clock: Clock;
+  /** `RegisterAck.heartbeat_interval_ms`: how often a Heartbeat is written. */
+  readonly intervalMs: number;
+  /**
+   * `RegisterAck.heartbeat_timeout_ms`: how long the hub waits for a Heartbeat before evicting
+   * this session. It is exposed for the caller; the client-side silent-hub rule below is the
+   * protocol's three intervals, not this value.
+   */
+  readonly timeoutMs: number;
+  /** Called once when a tick decides the hub is silent, before the duplex is closed. */
+  readonly onSilent?: (silence: HeartbeatSilence) => void;
+}
+
+export interface HeartbeatMonitor {
+  /** Resolves once, when the loop stops, with why. */
+  readonly stopped: Promise<HeartbeatStop>;
+  readonly intervalMs: number;
+  /** `RegisterAck.heartbeat_timeout_ms`, kept for the caller; not the silence threshold. */
+  readonly timeoutMs: number;
+  /**
+   * Feeds one ServerMessage from the stream's single reader. A `ServerMessage.heartbeat` (a
+   * solicited echo or an unsolicited keep-alive) resets the silence watch; every other message,
+   * a later `RegisterAck` included, does not. Call it for every message while the loop runs.
+   */
+  noteServerMessage(message: ServerMessage): void;
+  /** Stops the loop and clears its timer; reports `stopped`. Idempotent. */
+  stop(): void;
+}
+
+/**
+ * The heartbeat loop of one acknowledged stream. It starts at the `RegisterAck`: the ack is the
+ * first sign of life, and the first Heartbeat is written one interval later. (The Heartbeat that
+ * follows a `Register` belongs to registration; this loop adds no registration logic.)
+ *
+ * On a tick, before that tick's Heartbeat is written, the hub is silent when more than
+ * `SILENT_HEARTBEATS` intervals have passed since the last echo **and** at least
+ * `SILENT_HEARTBEATS` Heartbeats written since that echo are unanswered. The second condition
+ * keeps a late tick from dropping a healthy stream early: with an exact clock the drop comes at
+ * four intervals, between three and four as the protocol requires, never before three. A decision
+ * that would be silent closes the duplex locally and reports `silent`; the stream-end reason is
+ * not used for it.
+ *
+ * The loop stops with `stream-end` when the wrapper ends for any reason (server end, transport
+ * error, local close) and with `stopped` on an explicit `stop()`. It leaves no timer behind. It
+ * does not reconnect, register, read the stream or recover from event-loop delay; the stream's
+ * reader must call `noteServerMessage` for every message.
+ */
+class HeartbeatLoop implements HeartbeatMonitor {
+  readonly stopped: Promise<HeartbeatStop>;
+  readonly intervalMs: number;
+  readonly timeoutMs: number;
+  private readonly duplex: HubDuplex;
+  private readonly clock: Clock;
+  private readonly onSilent: HeartbeatOptions['onSilent'];
+  private timer: ClockTimer | undefined;
+  private lastEchoAt: number;
+  private unanswered = 0;
+  private finished = false;
+  private resolveStopped!: (stop: HeartbeatStop) => void;
+
+  constructor(options: HeartbeatOptions) {
+    if (!Number.isFinite(options.intervalMs) || options.intervalMs <= 0) {
+      throw new RangeError(`heartbeat interval must be positive: ${options.intervalMs}`);
+    }
+    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      throw new RangeError(`heartbeat timeout must be positive: ${options.timeoutMs}`);
+    }
+    this.duplex = options.duplex;
+    this.clock = options.clock;
+    this.intervalMs = options.intervalMs;
+    this.timeoutMs = options.timeoutMs;
+    this.onSilent = options.onSilent;
+    this.lastEchoAt = this.clock.now();
+    this.stopped = new Promise((resolve) => {
+      this.resolveStopped = resolve;
+    });
+    void this.duplex.ended.then((end) => {
+      this.finish({ kind: 'stream-end', end });
+    });
+    this.schedule();
+  }
+
+  noteServerMessage(message: ServerMessage): void {
+    if (this.finished) {
+      return;
+    }
+    if (message.message?.$case === 'heartbeat') {
+      this.lastEchoAt = this.clock.now();
+      this.unanswered = 0;
+    }
+  }
+
+  stop(): void {
+    this.finish({ kind: 'stopped' });
+  }
+
+  private schedule(): void {
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = undefined;
+      this.tick();
+    }, this.intervalMs);
+  }
+
+  private tick(): void {
+    if (this.finished) {
+      return;
+    }
+    const sinceLastEchoMs = this.clock.now() - this.lastEchoAt;
+    if (this.unanswered >= SILENT_HEARTBEATS && sinceLastEchoMs > SILENT_HEARTBEATS * this.intervalMs) {
+      const silence: HeartbeatSilence = {
+        sinceLastEchoMs,
+        unanswered: this.unanswered,
+        intervalMs: this.intervalMs,
+      };
+      this.finish({ kind: 'silent', silence });
+      this.duplex.close();
+      this.onSilent?.(silence);
+      return;
+    }
+
+    try {
+      this.duplex.send(
+        ClientMessage.create({
+          message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: BigInt(this.clock.now()) }) },
+        }),
+      );
+    } catch {
+      // The stream ended or was half-closed between the tick and the write; its ended promise
+      // reports the reason. No next tick is scheduled.
+      this.finish({ kind: 'stopped' });
+      return;
+    }
+    this.unanswered += 1;
+    this.schedule();
+  }
+
+  private finish(stop: HeartbeatStop): void {
+    if (this.finished) {
+      return;
+    }
+    this.finished = true;
+    if (this.timer !== undefined) {
+      this.clock.clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.resolveStopped(stop);
+  }
+}
+
+/** Starts the heartbeat loop of one acknowledged stream. */
+export function startHeartbeat(options: HeartbeatOptions): HeartbeatMonitor {
+  return new HeartbeatLoop(options);
+}
