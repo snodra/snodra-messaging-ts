@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ContractKind, EventContract, MessageContract, Register, RegisterAck } from '../dist/hubpb/hub.js';
+import { ContractKind, EventContract, Heartbeat, MessageContract, Register, RegisterAck } from '../dist/hubpb/hub.js';
 import { connectRegister } from '../dist/internal/connection.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -76,6 +76,31 @@ test('sends the caller-supplied Register fields unchanged and surfaces the ack',
 
   connection.stop();
   await flush();
+});
+
+test('starts the heartbeat from the ack one interval later, and stop clears it', { timeout: 5000 }, async () => {
+  const clock = fakeClock(500);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1500, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  assert.equal(connection.heartbeat.intervalMs, 1500);
+  assert.equal(connection.heartbeat.timeoutMs, 10_000);
+  assert.deepEqual(hub.heartbeats, []); // the ack itself writes no heartbeat
+
+  clock.advance(1499);
+  await flush();
+  assert.deepEqual(hub.heartbeats, []);
+
+  clock.advance(1);
+  await flush();
+  assert.deepEqual(hub.heartbeats, [Heartbeat.create({ sentAtMs: 2000n })]);
+  assert.equal(clock.pendingTimers(), 1); // still running
+
+  connection.stop();
+  assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
+  assert.equal(clock.pendingTimers(), 0);
+  assert.equal(hub.client.destroyed, true);
+  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
 });
 
 test('stop closes the stream and is idempotent', { timeout: 5000 }, async () => {

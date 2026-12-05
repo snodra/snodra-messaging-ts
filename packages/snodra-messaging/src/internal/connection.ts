@@ -7,6 +7,7 @@ import {
   type RegisterAck,
 } from '../hubpb/hub.js';
 import type { Clock } from './clock.js';
+import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
 import { type HubDial, type HubDuplex, openDuplex } from './transport.js';
 
 /**
@@ -45,7 +46,9 @@ export interface RegisteredConnection {
   readonly ack: RegisterAck;
   /** The open stream whose first message (the ack) is already consumed; iterate it for the rest. */
   readonly duplex: HubDuplex;
-  /** Stops the connection: closes the stream and leaves nothing running. Idempotent. */
+  /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
+  readonly heartbeat: HeartbeatMonitor;
+  /** Stops the connection: stops the heartbeat loop, closes the stream and leaves nothing running. Idempotent. */
   stop(): void;
 }
 
@@ -70,18 +73,30 @@ function registerFrom(input: RegisterInput): Register {
 /**
  * Opens one stream through the dial seam, sends one `Register`, and waits for the first
  * `RegisterAck`. The ack is the only message consumed: every later `ServerMessage` reaches the
- * caller through the returned duplex. Nothing else is started or decided here; a refusal, a
- * handshake timeout and a reconnect belong to the connection slices after this one.
+ * caller through the returned duplex, and the caller must feed each one to
+ * `heartbeat.noteServerMessage` so echoes count as liveness. Only after the ack is the heartbeat
+ * loop started, on the cadence and eviction threshold the ack announced. A refusal, a handshake
+ * timeout, reconnect and ordered shutdown belong to the connection slices after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
   duplex.send(ClientMessage.create({ message: { $case: 'register', register: registerFrom(options.input) } }));
 
   const ack = await firstAck(duplex);
+  // The ack is the first sign of life: only now does the loop start, on the cadence the hub
+  // announced. The heartbeat that follows a Register is registration's, not this loop's.
+  const heartbeat = startHeartbeat({
+    duplex,
+    clock: options.clock,
+    intervalMs: ack.heartbeatIntervalMs,
+    timeoutMs: ack.heartbeatTimeoutMs,
+  });
   return {
     ack,
     duplex,
+    heartbeat,
     stop() {
+      heartbeat.stop();
       duplex.close();
     },
   };
