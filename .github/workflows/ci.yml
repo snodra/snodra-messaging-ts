@@ -32,6 +32,8 @@ jobs:
       - run: npm ci
       - run: npm run format:check
       - run: npm run lint
+      # check covers Biome's organise-imports assist, which format and lint alone do not.
+      - run: npm run check
 
   typecheck:
     runs-on: ubuntu-latest
