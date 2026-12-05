@@ -199,6 +199,25 @@ test('a transport failure before the ack keeps its status on the handshake error
   assert.equal(clock.pendingTimers(), 0);
 });
 
+test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const brokenClock = {
+    now: () => 0,
+    setTimeout: () => {
+      throw new Error('the clock is broken');
+    },
+    clearTimeout: () => {},
+  };
+
+  const error = await connectRegister({ dial: () => hub.client, clock: brokenClock, input: suppliedRegister() }).then(
+    () => assert.fail('the handshake resolved with a broken clock'),
+    (reason) => reason,
+  );
+  assert.equal(error.message, 'the clock is broken'); // the programming error is not rewritten
+  assert.equal(hub.acks.length, 1); // the ack had arrived; only the loop failed
+  assert.equal(hub.client.destroyed, true); // the failed stream is not left open
+});
+
 test('stop closes the stream and is idempotent', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });

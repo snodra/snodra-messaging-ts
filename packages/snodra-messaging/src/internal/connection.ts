@@ -134,12 +134,19 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   // The ack is the first sign of life: only now does the loop start, on the cadence the hub
   // announced. The Registration Heartbeat above was written before the loop existed, so it is
   // reported here; a later Register's Heartbeat goes through the same seam.
-  const heartbeat = startHeartbeat({
-    duplex,
-    clock: options.clock,
-    intervalMs: ack.heartbeatIntervalMs,
-    timeoutMs: ack.heartbeatTimeoutMs,
-  });
+  let heartbeat: HeartbeatMonitor;
+  try {
+    heartbeat = startHeartbeat({
+      duplex,
+      clock: options.clock,
+      intervalMs: ack.heartbeatIntervalMs,
+      timeoutMs: ack.heartbeatTimeoutMs,
+    });
+  } catch (error) {
+    // A Clock seam that throws is a programming error; leave no stream open while it surfaces.
+    duplex.close();
+    throw error;
+  }
   heartbeat.noteHeartbeatSent();
   return {
     ack,
