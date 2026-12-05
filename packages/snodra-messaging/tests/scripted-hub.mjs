@@ -1,0 +1,153 @@
+import { Metadata, status } from '@grpc/grpc-js';
+import { Heartbeat, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
+import { memoryDuplexPair } from './memory-duplex.mjs';
+
+function statusFailure(code, details) {
+  return Object.assign(new Error(details), { code, details, metadata: new Metadata() });
+}
+
+/**
+ * A deterministic, scripted stand-in for the hub, on the in-memory duplex pair. It answers every
+ * accepted `Register` with a `RegisterAck` (all fields the proto has, with the reference defaults
+ * and per-test overrides), echoes `Heartbeat.sent_at_ms` unchanged, and records what it received.
+ * A script can mark a type taken (`takeType`), refuse the next Register (`refuseNextRegister`),
+ * go silent (`silence`), or end/drop/abort the stream on demand.
+ *
+ * Messages are handled in order in microtasks; the hub itself uses no timers. It does not route
+ * requests, validate permits or contracts, enforce one session per instance, or model the real
+ * hub's retries, heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper
+ * wrote; `registers`, `acks` and `heartbeats` hold what the fixture accepted.
+ */
+export function scriptedHub({
+  hubId = 'hub-1',
+  heartbeatIntervalMs = 3000,
+  heartbeatTimeoutMs = 10_000,
+  defaultTimeoutMs = 5000,
+  maxTimeoutMs = 60_000,
+  typeTimeoutsMs = {},
+  silent = false,
+} = {}) {
+  const pair = memoryDuplexPair();
+  const takenTypes = new Map();
+  const registers = [];
+  const acks = [];
+  const heartbeats = [];
+  let refusal;
+  let isSilent = silent;
+  let closed = false;
+
+  const registerAck = () =>
+    RegisterAck.create({
+      hubId,
+      heartbeatIntervalMs,
+      heartbeatTimeoutMs,
+      defaultTimeoutMs,
+      maxTimeoutMs,
+      context: 'default',
+      typeTimeoutsMs: { ...typeTimeoutsMs },
+    });
+
+  const endStream = () => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    pair.end();
+  };
+
+  const abortStream = () => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    pair.abort();
+  };
+
+  const failStream = (reason, details = 'refused') => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    pair.drop(reason instanceof Error ? reason : statusFailure(reason, details));
+  };
+
+  const answerRegister = (register) => {
+    if (refusal !== undefined) {
+      const { code, details } = refusal;
+      refusal = undefined;
+      failStream(code, details);
+      return;
+    }
+    if (register.serviceName === '' || register.instanceId === '') {
+      failStream(status.INVALID_ARGUMENT, 'service_name and instance_id must not be empty');
+      return;
+    }
+    for (const type of [...register.commandTypes, ...register.queryTypes, ...register.sharedQueryTypes]) {
+      const owner = takenTypes.get(type);
+      if (owner !== undefined) {
+        failStream(status.ALREADY_EXISTS, `type ${type} is owned by service ${owner}`);
+        return;
+      }
+    }
+    registers.push(register);
+    const ack = registerAck();
+    acks.push(ack);
+    pair.send(ServerMessage.create({ message: { $case: 'registerAck', registerAck: ack } }));
+  };
+
+  const handle = (message) => {
+    if (closed || isSilent) {
+      return;
+    }
+    switch (message.message?.$case) {
+      case 'register':
+        answerRegister(message.message.register);
+        break;
+      case 'heartbeat': {
+        const heartbeat = message.message.heartbeat;
+        heartbeats.push(heartbeat);
+        pair.send(
+          ServerMessage.create({
+            message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: heartbeat.sentAtMs }) },
+          }),
+        );
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  pair.onReceive((message) => {
+    queueMicrotask(() => handle(message));
+  });
+
+  const hub = {
+    client: pair.client,
+    received: pair.sent,
+    halfClosed: pair.halfClosed,
+    registers,
+    acks,
+    heartbeats,
+    takeType(type, owner = 'other-service') {
+      takenTypes.set(type, owner);
+      return hub;
+    },
+    refuseNextRegister(code, details = 'refused') {
+      refusal = { code, details };
+      return hub;
+    },
+    silence() {
+      isSilent = true;
+      return hub;
+    },
+    answer() {
+      isSilent = false;
+      return hub;
+    },
+    end: endStream,
+    drop: failStream,
+    abort: abortStream,
+  };
+  return hub;
+}
