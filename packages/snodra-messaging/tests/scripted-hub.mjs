@@ -25,6 +25,7 @@ function statusFailure(code, details) {
  * requests, validate permits or contracts, enforce one session per instance, or model retries,
  * heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper wrote; `registers`
  * and `acks` hold accepted ones; `heartbeats` records every Heartbeat, including while silent.
+ * `send(message)` pushes an arbitrary ServerMessage to the wrapper (a pre-ack request, for example).
  * `echoHeartbeats: false` keeps the hub online (acks still work) while it stops echoing; the real
  * hub drops an echo when its outbound buffer is full, which is not modelled.
  */
@@ -144,6 +145,13 @@ export function scriptedHub({
     registers,
     acks,
     heartbeats,
+    /** Pushes one ServerMessage to the wrapper, for example a request before the ack. */
+    send(message) {
+      if (!closed) {
+        pair.send(message);
+      }
+      return hub;
+    },
     takeType(type, owner = 'other-service') {
       // Exclusive ownership by another service only; the registering service and shared types are ignored.
       takenTypes.set(type, owner);
