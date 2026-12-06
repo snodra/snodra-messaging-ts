@@ -101,7 +101,12 @@ export function encodeObjectPayload(payload: Record<string, unknown>, integerFie
 // which is the only exact representation of a declared integer field.
 const parseJson = JSON.parse as (text: string, reviver: JsonReviver) => unknown;
 
-export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerField): Record<string, unknown> {
+interface ParsedObject {
+  readonly payload: Record<string, unknown>;
+  readonly sources: Map<string, string> | undefined;
+}
+
+function parseObjectPayload(bytes: Uint8Array): ParsedObject {
   const sources = new WeakMap<object, Map<string, string>>();
   const payload = parseJson(decoder.decode(bytes), function (key, value, context) {
     if (context?.source !== undefined) {
@@ -115,13 +120,23 @@ export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerFie
     return value;
   });
   assertObject(payload, 'decode');
+  return { payload, sources: sources.get(payload) };
+}
 
-  const fields = sources.get(payload);
+function readIntegers(
+  payload: Record<string, unknown>,
+  sources: Map<string, string> | undefined,
+  integerFields: IntegerField,
+  allowMissing: boolean,
+): void {
   for (const field of integerFields) {
     if (!Object.hasOwn(payload, field)) {
+      if (allowMissing) {
+        continue;
+      }
       throw new TypeError(`integer field ${JSON.stringify(field)} is missing`);
     }
-    const token = fields?.get(field);
+    const token = sources?.get(field);
     const integer = token === undefined ? undefined : integerFromToken(token);
     if (integer === undefined) {
       // TODO(spec-gap): SG-1: an unsafe integer is refused on read, never rounded.
@@ -132,5 +147,21 @@ export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerFie
     }
     payload[field] = integer;
   }
+}
+
+export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerField): Record<string, unknown> {
+  const { payload, sources } = parseObjectPayload(bytes);
+  readIntegers(payload, sources, integerFields, false);
+  return payload;
+}
+
+/**
+ * Reads a payload object, checking every named integer field that is present. A field that is
+ * absent is left for the shape validator, which knows whether it is optional; this is the read a
+ * handler's payload takes before the shape is checked.
+ */
+export function decodeObjectPayloadOptional(bytes: Uint8Array, integerFields: IntegerField): Record<string, unknown> {
+  const { payload, sources } = parseObjectPayload(bytes);
+  readIntegers(payload, sources, integerFields, true);
   return payload;
 }

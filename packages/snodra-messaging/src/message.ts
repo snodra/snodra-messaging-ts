@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { InvalidRequestError } from './internal/errors.js';
-import { encodeObjectPayload } from './internal/payload.js';
+import { decodeObjectPayloadOptional, encodeObjectPayload } from './internal/payload.js';
 import { setOwn } from './internal/record.js';
 import { canonicalJson, checkSchemaDocument, generateSchema, type Json } from './schema.js';
 import type { t } from './shape.js';
@@ -9,6 +9,7 @@ import type { t } from './shape.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 type WireValue = Json;
 
@@ -22,13 +23,25 @@ export interface MessageOptions<Shape extends t.Shape> {
   readonly schema?: string | Uint8Array | URL;
 }
 
+declare const MESSAGE_VALUE: unique symbol;
+
+/**
+ * A value built by a message definition. It is the message's inferred type at run time and
+ * carries the definition in the type, so `app.send(PlaceOrder({...}), OrderReceipt)` knows the
+ * request's wire type without a second argument. The marker is a phantom: nothing is added to
+ * the value itself.
+ */
+export type MessageValue<Shape extends t.Shape> = t.InferShape<Shape> & {
+  readonly [MESSAGE_VALUE]: MessageDefinition<Shape>;
+};
+
 /**
  * A message type: callable to build and validate a value, and carrying the wire name, the
  * version, the shape and the JSON Schema.
  */
 export interface MessageDefinition<Shape extends t.Shape = t.Shape> {
   /** Builds the value, refusing one that does not match the shape with `INVALID_REQUEST`. */
-  (value: t.InferShape<Shape>): t.InferShape<Shape>;
+  (value: t.InferShape<Shape>): MessageValue<Shape>;
   /** The wire name, as `Register.contracts` carries it. */
   readonly type: string;
   /** The positive integer version, 1 by default. */
@@ -42,6 +55,10 @@ export interface MessageDefinition<Shape extends t.Shape = t.Shape> {
   /** True when `schema` is a checked-in override. */
   readonly schemaOverride: boolean;
 }
+
+// The values built by a definition, so a send can find the request's wire type and shape. A
+// WeakMap keeps the value itself unchanged; a value the caller built by hand has no entry.
+const definitionsByValue = new WeakMap<object, object>();
 
 /**
  * Declares one message type: its wire name, its version, its shape and, optionally, a checked-in
@@ -86,7 +103,14 @@ export function message<Shape extends t.Shape>(name: string, options: MessageOpt
     schemaBytes = encoder.encode(schema);
   }
 
-  const definition = ((value: unknown) => build(shape, value).value) as MessageDefinition<Shape>;
+  let definition: MessageDefinition<Shape>;
+  definition = ((value: unknown) => {
+    const built = build(shape, value).value;
+    if (built !== null && (typeof built === 'object' || typeof built === 'function')) {
+      definitionsByValue.set(built, definition);
+    }
+    return built as MessageValue<Shape>;
+  }) as MessageDefinition<Shape>;
   Object.defineProperties(definition, {
     type: { value: name, enumerable: true },
     version: { value: version, enumerable: true },
@@ -105,6 +129,131 @@ export function message<Shape extends t.Shape>(name: string, options: MessageOpt
  */
 export function encodeMessageValue(definition: MessageDefinition, value: unknown): Uint8Array {
   return build(definition.shape, value).bytes;
+}
+
+/** The definition that built `value`, when it is an object a definition returned. */
+export function definitionOfValue(value: unknown): MessageDefinition | undefined {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return undefined;
+  }
+  return definitionsByValue.get(value as object) as MessageDefinition | undefined;
+}
+
+/**
+ * Reads the UTF-8 payload bytes a request or a reply carries and returns the value in its native
+ * form, validating it against the definition's shape. A payload that is not valid UTF-8, is not
+ * JSON, or does not match the shape is refused with `INVALID_REQUEST`.
+ */
+export function decodeMessageValue(definition: MessageDefinition, bytes: Uint8Array): unknown {
+  const base = unwrap(definition.shape);
+  let wire: unknown;
+  try {
+    wire =
+      base.kind === 'object'
+        ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(definition.shape))
+        : decodeJsonValue(bytes);
+  } catch (error) {
+    if (error instanceof InvalidRequestError) {
+      throw error;
+    }
+    throw new InvalidRequestError(error instanceof Error ? error.message : String(error));
+  }
+  const native = fromWire(definition.shape, wire, '');
+  const normalized = validateShape(definition.shape, native, '');
+  if (normalized === undefined) {
+    throw new InvalidRequestError('the payload is undefined');
+  }
+  return normalized;
+}
+
+function topLevelIntegerNames(shape: t.Shape): string[] {
+  const base = unwrap(shape);
+  if (base.kind !== 'object') {
+    return [];
+  }
+  const names: string[] = [];
+  for (const [name, field] of Object.entries(base.fields)) {
+    if (unwrap(field).kind === 'integer') {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+function decodeJsonValue(bytes: Uint8Array): unknown {
+  let text: string;
+  try {
+    text = decoder.decode(bytes);
+  } catch {
+    throw new InvalidRequestError('the payload is not valid UTF-8');
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new InvalidRequestError(`the payload is not valid JSON: ${(error as Error).message}`);
+  }
+}
+
+function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
+  switch (shape.kind) {
+    case 'optional':
+      return value === undefined ? undefined : fromWire(shape.inner, value, path);
+    case 'nullable':
+      return value === null ? null : fromWire(shape.inner, value, path);
+    case 'string':
+    case 'uuid':
+    case 'enum':
+    case 'integer':
+    case 'number':
+    case 'boolean':
+    case 'anyJson':
+      return value;
+    case 'timestamp': {
+      if (typeof value !== 'string') refuse(path, 'must be an ISO 8601 timestamp string', value);
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) refuse(path, 'must be a valid timestamp', value);
+      return date;
+    }
+    case 'bytes': {
+      if (typeof value !== 'string' || !BASE64.test(value)) refuse(path, 'must be base64 text', value);
+      return new Uint8Array(Buffer.from(value, 'base64'));
+    }
+    case 'array':
+      return fromWireArray(shape.item, value, path);
+    case 'set':
+      return new Set(fromWireArray(shape.item, value, path));
+    case 'map': {
+      if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
+      const entries: Record<string, unknown> = {};
+      for (const [key, element] of Object.entries(value)) {
+        setOwn(entries, key, fromWire(shape.value, element, child(path, key)));
+      }
+      return entries;
+    }
+    case 'object': {
+      if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
+      const fields: Record<string, unknown> = {};
+      for (const [name, field] of Object.entries(shape.fields)) {
+        if (!Object.hasOwn(value, name) || value[name] === undefined) {
+          continue;
+        }
+        setOwn(fields, name, fromWire(field, value[name], child(path, name)));
+      }
+      // Unknown fields are ignored on read, as the payload specification says.
+      return fields;
+    }
+    default:
+      throw new TypeError(`unknown shape kind ${JSON.stringify((shape as { kind: string }).kind)}`);
+  }
+}
+
+function fromWireArray(item: t.Shape, value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) refuse(path, 'must be an array', value);
+  const items: unknown[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    items.push(fromWire(item, value[index], `${path}[${index}]`));
+  }
+  return items;
 }
 
 function build<Shape extends t.Shape>(
