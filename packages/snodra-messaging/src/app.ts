@@ -206,6 +206,8 @@ export class App {
   private state: AppState = 'new';
   private startPromise: Promise<void> | undefined;
   private stopPromise: Promise<void> | undefined;
+  private refreshesSent = 0;
+  private unsubscribeCredentials: (() => void) | undefined;
 
   constructor(settings: AppSettingsInput);
   /** @internal */
@@ -301,6 +303,7 @@ export class App {
         return this.stopPromise as Promise<void>;
       case 'new':
         this.state = 'stopped';
+        this.credentials.close();
         this.client?.close();
         this.client = undefined;
         this.notifyStopped();
@@ -447,6 +450,7 @@ export class App {
       dial: this.dial,
       clock: this.clock,
       credentials: this.credentials,
+      onTick: () => this.refreshCredentials(),
       input: {
         serviceName: this.settings.service,
         instanceId: this.settings.instance,
@@ -466,6 +470,9 @@ export class App {
       ...(this.random === undefined ? {} : { random: this.random }),
     });
     this.state = 'started';
+    // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
+    // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
+    this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
   }
 
   private connected(connection: RegisteredConnection): void {
@@ -474,6 +481,20 @@ export class App {
     this.resolveReady = undefined;
     for (const message of this.preConnect.splice(0)) {
       this.route(message, connection);
+    }
+    // A credential renewed between this stream's Register and its ack (the reference libraries
+    // refresh at the ack for exactly that window).
+    this.refreshCredentials();
+  }
+
+  /** Gives the live stream the newest credential when it differs from what the hub was told. */
+  private refreshCredentials(): void {
+    const connection = this.connection;
+    if (connection === undefined) {
+      return;
+    }
+    if (connection.refreshCredentials(this.credentials.latest())) {
+      this.refreshesSent += 1;
     }
   }
 
@@ -863,6 +884,9 @@ export class App {
       failure ??= error;
     } finally {
       this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
+      this.unsubscribeCredentials?.();
+      this.unsubscribeCredentials = undefined;
+      this.credentials.close();
       this.client?.close();
       this.client = undefined;
       this.connection = undefined;

@@ -56,6 +56,12 @@ export interface ConnectRegisterOptions {
    * for the next slices, which add logging.
    */
   readonly onDeregisterTimeout?: (timeoutMs: number) => void;
+  /**
+   * Called after every heartbeat this stream writes, once it is acknowledged: the app re-reads a
+   * token file there, so a rotated static token reaches the hub without a reconnect (Kotlin's
+   * `refreshCredentials` on the heartbeat tick).
+   */
+  readonly onTick?: () => void;
 }
 
 /**
@@ -78,6 +84,15 @@ export interface RegisteredConnection {
    * stopped with the stream.
    */
   readonly permits: StreamPermits;
+  /** The credential the hub was last told: the first `Register`'s, or the latest refresh. */
+  readonly credentials: Credentials | undefined;
+  /**
+   * Writes `ClientMessage.credentials` when `next` differs from what the hub was told, and reports
+   * whether it wrote. A renewal of an access token and a changed token file go out this way
+   * (protocol.md, "Credentials"; Kotlin `refreshCredentials`); a failed write (the stream ended)
+   * reports false and leaves the last credential.
+   */
+  refreshCredentials(next: Credentials | undefined): boolean;
   /**
    * Writes one message on the live stream. Throws `HubStreamClosedError` after a half-close or an
    * end, so a caller can tell a reply that was never written from one that may have been.
@@ -163,6 +178,20 @@ export function isRegisterRefusal(code: ServiceError['code']): boolean {
   return REFUSAL_CODES.has(code);
 }
 
+/**
+ * True for the two refusals of the hub's access control (`UNAUTHENTICATED`, `PERMISSION_DENIED`).
+ * The references retry both at 80-100 % of the backoff cap (Kotlin `HubConnection.kt:1044-1069`
+ * `isRegistrationRejection` -> `ReconnectBackoff.jittered(backoffMax, backoffMax)`, Rust
+ * `connection.rs` `is_rejection` -> `jittered(max, max)`, Go `connection.go:267,1015`); an
+ * `UNAUTHENTICATED` additionally retires the access token the stream presented so the next attempt
+ * fetches a new one, while `PERMISSION_DENIED` keeps it (a new token would not help). The catalogue
+ * refusals (`FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`) are terminal here, the
+ * deviation the contracts slice pinned.
+ */
+export function isAccessRefusal(code: ServiceError['code']): boolean {
+  return code === status.UNAUTHENTICATED || code === status.PERMISSION_DENIED;
+}
+
 /** The hub's refusal of the `Register`, as the gRPC status carried it. */
 export interface RegisterRejection {
   /** One of the five refusal codes; see `isRegisterRefusal`. */
@@ -237,6 +266,24 @@ function registerFrom(input: RegisterInput): Register {
   });
 }
 
+/** Two credentials name the same kind and value (the proto has one scalar per kind). */
+function sameCredentials(left: Credentials | undefined, right: Credentials | undefined): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === undefined || right === undefined) {
+    return false;
+  }
+  switch (left.kind?.$case) {
+    case 'token':
+      return right.kind?.$case === 'token' && right.kind.token === left.kind.token;
+    case 'jwt':
+      return right.kind?.$case === 'jwt' && right.kind.jwt === left.kind.jwt;
+    default:
+      return right.kind === undefined;
+  }
+}
+
 function heartbeatMessage(now: number): ClientMessage {
   return ClientMessage.create({
     message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: BigInt(now) }) },
@@ -290,6 +337,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
       clock: options.clock,
       intervalMs: ack.heartbeatIntervalMs,
       timeoutMs: ack.heartbeatTimeoutMs,
+      ...(options.onTick === undefined ? {} : { onTick: options.onTick }),
     });
   } catch (error) {
     // A Clock seam that throws is a programming error; leave no stream open while it surfaces.
@@ -313,16 +361,21 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     throw error;
   }
   // The empty Register that takes this instance out of the hub's routing: the caller's Register
-  // with every type list and contract cleared, as the reference libraries send at shutdown.
-  const emptyRegister = registerFrom({
-    ...options.input,
-    commandTypes: [],
-    queryTypes: [],
-    sharedQueryTypes: [],
-    subscriptionQueryTypes: [],
-    contracts: [],
-    eventContracts: [],
-  });
+  // with every type list and contract cleared, as the reference libraries send at shutdown. It is
+  // built at the deregistration, so it carries the credential the hub was told last (a refreshed
+  // access token included), as every reference's empty Register does.
+  let credentials = options.input.credentials;
+  const emptyRegister = (): Register =>
+    registerFrom({
+      ...options.input,
+      credentials,
+      commandTypes: [],
+      queryTypes: [],
+      sharedQueryTypes: [],
+      subscriptionQueryTypes: [],
+      contracts: [],
+      eventContracts: [],
+    });
   const permits = new StreamPermits(options.input.initialPermits ?? 0, options.clock, (message) =>
     duplex.send(message),
   );
@@ -344,6 +397,22 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     reader,
     heartbeat,
     permits,
+    get credentials() {
+      return credentials;
+    },
+    refreshCredentials(next) {
+      if (next === undefined || sameCredentials(credentials, next)) {
+        return false;
+      }
+      try {
+        duplex.send(ClientMessage.create({ message: { $case: 'credentials', credentials: next } }));
+      } catch {
+        // The stream ended: the hub forgets the session with it, and the next one registers anew.
+        return false;
+      }
+      credentials = next;
+      return true;
+    },
     send(message) {
       duplex.send(message);
     },
@@ -379,7 +448,7 @@ async function announceDeregistration(
   clock: Clock,
   heartbeat: HeartbeatMonitor,
   reader: StreamReader,
-  emptyRegister: Register,
+  emptyRegister: () => Register,
   onDeregisterTimeout: ((timeoutMs: number) => void) | undefined,
 ): Promise<void> {
   // Armed before the write, as the reference libraries arm their ack future before sending, so a
@@ -389,7 +458,7 @@ async function announceDeregistration(
   const acknowledged = reader.waitForAck();
   try {
     // L1-REGISTER-FIRST applies to every Register, the shutdown one included.
-    duplex.send(ClientMessage.create({ message: { $case: 'register', register: emptyRegister } }));
+    duplex.send(ClientMessage.create({ message: { $case: 'register', register: emptyRegister() } }));
     duplex.send(heartbeatMessage(clock.now()));
     heartbeat.noteHeartbeatSent();
   } catch {

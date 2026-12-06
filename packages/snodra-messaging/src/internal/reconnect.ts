@@ -1,9 +1,11 @@
+import { status } from '@grpc/grpc-js';
 import type { Credentials, ServerMessage } from '../hubpb/hub.js';
 import { jitterMs, nextBackoff, RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 import {
   connectRegister,
   HandshakeTimeoutError,
+  isAccessRefusal,
   isRegisterRefusal,
   type RegisteredConnection,
   RegisterHandshakeError,
@@ -55,6 +57,8 @@ export interface ReconnectOptions {
   readonly onEnd?: (end: HubStreamEnd) => void;
   /** Called when an attempt's empty `Register` was not acknowledged within the shutdown bound. */
   readonly onDeregisterTimeout?: (timeoutMs: number) => void;
+  /** Called after every heartbeat of an acknowledged attempt (the app re-reads a token file there). */
+  readonly onTick?: () => void;
   /**
    * Diagnostic seam: the jittered wait before the next attempt, in milliseconds, and one plus the
    * number of consecutive attempts that have failed since the last ack. A test uses it to read the
@@ -109,7 +113,10 @@ export interface ReconnectingConnection {
   readonly attempts: number;
   /** The attempt whose stream is registered now, or undefined between attempts. */
   readonly current: RegisteredConnection | undefined;
-  /** The hub's refusal that ended reconnection, if it did. Terminal; never cleared. */
+  /**
+   * The latest refusal of this connection's registration, if any: an access refusal is retried at
+   * the cap and does not end reconnection, a catalogue refusal is terminal. Never cleared.
+   */
   readonly lastRejection: RegisterRejection | undefined;
   /** `RegisterAck.hub_id` of the latest acknowledged attempt, or undefined before the first ack. */
   readonly hubId: string | undefined;
@@ -276,6 +283,7 @@ class ReconnectLoop implements ReconnectingConnection {
           onMessage: this.options.onMessage,
           onEnd: this.options.onEnd,
           onDeregisterTimeout: this.options.onDeregisterTimeout,
+          ...(this.options.onTick === undefined ? {} : { onTick: this.options.onTick }),
         });
       } catch (error) {
         this.dialled = undefined;
@@ -283,8 +291,19 @@ class ReconnectLoop implements ReconnectingConnection {
           break;
         }
         if (error instanceof RegisterRejectedError) {
-          this.refuse(error.rejection);
-          return;
+          if (!isAccessRefusal(error.rejection.code)) {
+            this.refuse(error.rejection);
+            return;
+          }
+          // The hub's access control: retried at 80-100 % of the cap. An UNAUTHENTICATED stream
+          // presented a token the hub does not take; the next attempt must fetch a new one.
+          this.noteRejection(error.rejection);
+          if (error.rejection.code === status.UNAUTHENTICATED) {
+            this.credentials?.invalidate(presented);
+          }
+          failures += 1;
+          backoff = await this.waitBeforeRetry(this.backoffMaxMs, failures);
+          continue;
         }
         if (!isOrdinaryClosure(error)) {
           this.finish({ kind: 'failed', error: asError(error) });
@@ -314,8 +333,17 @@ class ReconnectLoop implements ReconnectingConnection {
       }
       const refusal = refusalOf(end);
       if (refusal !== undefined) {
-        this.refuse(refusal);
-        return;
+        if (!isAccessRefusal(refusal.code)) {
+          this.refuse(refusal);
+          return;
+        }
+        this.noteRejection(refusal);
+        if (refusal.code === status.UNAUTHENTICATED) {
+          this.credentials?.invalidate(presented);
+        }
+        failures += 1;
+        backoff = await this.waitBeforeRetry(this.backoffMaxMs, failures);
+        continue;
       }
       // An ordinary closure: a clean end, a non-refusal transport error, the heartbeat loop's
       // silent-hub close (a local close), or a shutdown of this attempt by the hub.
@@ -409,6 +437,11 @@ class ReconnectLoop implements ReconnectingConnection {
       // closed its stream, so `done` settles and must not be left unobserved.
       await this.done;
     }
+  }
+
+  /** Keeps the latest refusal for `lastRejection` without ending the loop (an access refusal). */
+  private noteRejection(rejection: RegisterRejection): void {
+    this.rejection = rejection;
   }
 
   private refuse(rejection: RegisterRejection): void {

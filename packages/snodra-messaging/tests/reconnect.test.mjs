@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
-import { Register } from '../dist/hubpb/hub.js';
+import { Credentials, Register } from '../dist/hubpb/hub.js';
 import { RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from '../dist/internal/backoff.js';
 import { HANDSHAKE_TIMEOUT_MS, SHUTDOWN_CLOSE_TIMEOUT_MS } from '../dist/internal/connection.js';
 import { reconnectHub } from '../dist/internal/reconnect.js';
@@ -274,7 +274,7 @@ test('a refused Register is terminal: lastRejection is kept and nothing is retri
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('a refusal that ends an acknowledged stream is terminal too', { timeout: 5000 }, async () => {
+test('a catalogue refusal that ends an acknowledged stream is terminal too', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
   const reconnecting = reconnectHub({
@@ -282,22 +282,117 @@ test('a refusal that ends an acknowledged stream is terminal too', { timeout: 50
     clock,
     input: input(),
     random: () => 0.5,
-    onBackoff: () => assert.fail('a refusal must not schedule a backoff'),
+    onBackoff: () => assert.fail('a catalogue refusal must not schedule a backoff'),
   });
   assert.ok((await reconnecting.ready) !== undefined);
 
-  hubs[0].drop(status.PERMISSION_DENIED, 'the token lost its ACL entry');
+  hubs[0].drop(status.FAILED_PRECONDITION, 'a contract is live with another schema');
   const stop = await reconnecting.done;
 
   assert.equal(stop.kind, 'refused');
-  assert.equal(reconnecting.lastRejection.code, status.PERMISSION_DENIED);
-  assert.equal(reconnecting.lastRejection.details, 'the token lost its ACL entry');
+  assert.equal(reconnecting.lastRejection.code, status.FAILED_PRECONDITION);
+  assert.equal(reconnecting.lastRejection.details, 'a contract is live with another schema');
   assert.equal(hubs.length, 1);
   assert.equal(clock.pendingTimers(), 0);
 
   clock.advance(RECONNECT_BACKOFF_MAX_MS * 10);
   await flush();
   assert.equal(hubs.length, 1);
+});
+
+test('an access refusal is retried at 80-100 % of the cap, not treated as terminal', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const delays = [];
+  const reconnecting = reconnectHub({
+    dial,
+    clock,
+    input: input(),
+    random: () => 0.5,
+    onBackoff: (delayMs) => delays.push(delayMs),
+  });
+  assert.ok((await reconnecting.ready) !== undefined);
+
+  hubs[0].drop(status.PERMISSION_DENIED, 'the token lost its ACL entry');
+  await flush();
+
+  // The refusal is kept for `lastRejection`, and the wait is the cap jittered by 0.5: 90 %.
+  assert.equal(reconnecting.lastRejection.code, status.PERMISSION_DENIED);
+  assert.deepEqual(delays, [4500]);
+  assert.equal(hubs.length, 1);
+  assert.equal(clock.pendingTimers(), 1);
+
+  clock.advance(4499);
+  await flush();
+  assert.equal(hubs.length, 1);
+  clock.advance(1);
+  await flush();
+  assert.equal(hubs.length, 2);
+  assert.equal(reconnecting.attempts, 2);
+  assert.equal(reconnecting.lastRejection.code, status.PERMISSION_DENIED); // never cleared
+
+  reconnecting.abort();
+  await reconnecting.done;
+});
+
+test('an UNAUTHENTICATED refusal retires the token it presented; PERMISSION_DENIED keeps it', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const invalidated = [];
+  const credentials = {
+    kind: 'jwt',
+    forRegister: async () => Credentials.create({ kind: { $case: 'jwt', jwt: 'token-1' } }),
+    latest: () => undefined,
+    invalidate: (presented) => invalidated.push(presented?.kind?.jwt),
+    follow: () => () => {},
+    status: () => ({ tokenExpiresAt: undefined, lastTokenError: undefined, tokenFetches: 1 }),
+    close: () => {},
+  };
+  const reconnecting = reconnectHub({
+    dial,
+    clock,
+    input: input(),
+    credentials,
+    random: () => 0.5,
+  });
+  assert.ok((await reconnecting.ready) !== undefined);
+
+  hubs[0].drop(status.UNAUTHENTICATED, 'the token expired');
+  await flush();
+  assert.deepEqual(invalidated, ['token-1']);
+  clock.advance(RECONNECT_BACKOFF_MAX_MS);
+  await flush();
+  assert.equal(hubs.length, 2);
+
+  hubs[1].drop(status.PERMISSION_DENIED, 'no ACL entry');
+  await flush();
+  assert.deepEqual(invalidated, ['token-1']); // a new token would not help
+
+  reconnecting.abort();
+  await reconnecting.done;
+});
+
+test('the catalogue refusals are terminal whatever their code', { timeout: 5000 }, async () => {
+  for (const code of [status.ALREADY_EXISTS, status.INVALID_ARGUMENT, status.FAILED_PRECONDITION]) {
+    const clock = fakeClock(0);
+    const { hubs, dial } = hubFarm({}, (hub) => hub.refuseNextRegister(code, 'refused'));
+    const reconnecting = reconnectHub({
+      dial,
+      clock,
+      input: input(),
+      random: () => 0.5,
+      onBackoff: () => assert.fail(`${status[code]} must not schedule a backoff`),
+    });
+    const stop = await reconnecting.done;
+    assert.equal(stop.kind, 'refused', status[code]);
+    assert.equal(reconnecting.lastRejection.code, code);
+    assert.equal(hubs.length, 1, status[code]);
+    assert.equal(clock.pendingTimers(), 0, status[code]);
+  }
 });
 
 test('exports the first ack values of every attempt, including a new hub id', { timeout: 5000 }, async () => {

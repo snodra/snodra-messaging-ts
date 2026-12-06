@@ -36,6 +36,11 @@ export interface HeartbeatOptions {
   readonly timeoutMs: number;
   /** Called once when a tick decides the hub is silent, before the duplex is closed. */
   readonly onSilent?: (silence: HeartbeatSilence) => void;
+  /**
+   * Called after every heartbeat written (and after the silent check): the connection re-reads a
+   * token file there. A hook that throws does not stop the loop.
+   */
+  readonly onTick?: () => void;
 }
 
 export interface HeartbeatMonitor {
@@ -95,6 +100,7 @@ class HeartbeatLoop implements HeartbeatMonitor {
   private readonly duplex: HubDuplex;
   private readonly clock: Clock;
   private readonly onSilent: HeartbeatOptions['onSilent'];
+  private readonly onTick: HeartbeatOptions['onTick'];
   private timer: ClockTimer | undefined;
   private lastEchoAt: number;
   private unanswered = 0;
@@ -110,6 +116,7 @@ class HeartbeatLoop implements HeartbeatMonitor {
         : DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.timeoutMs = options.timeoutMs;
     this.onSilent = options.onSilent;
+    this.onTick = options.onTick;
     this.lastEchoAt = this.clock.now();
     this.stopped = new Promise((resolve) => {
       this.resolveStopped = resolve;
@@ -178,6 +185,11 @@ class HeartbeatLoop implements HeartbeatMonitor {
       return;
     }
     this.unanswered += 1;
+    try {
+      this.onTick?.();
+    } catch {
+      // A diagnostic hook must not break the loop.
+    }
     this.schedule();
   }
 
