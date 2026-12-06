@@ -122,8 +122,8 @@ appTest('the Register carries one contract per handled type, sorted, with the ki
   const hub = scriptedHub();
   const app = newApp(hub);
   // Registered out of order: the contracts come out sorted by type, as the references send them.
-  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }), { shared: true });
   app.commandHandler(PlaceOrder, OrderPlaced, () => ({ orderId: 'o-1' }));
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }), { shared: true });
 
   await app.start();
   await flush();
