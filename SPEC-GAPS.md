@@ -54,3 +54,21 @@ is settled; where an entry is settled its behaviour is the specification. The co
   undefined field is omitted. The encoder validates the bytes it actually emits, not the input object.
 - **Question:** open: should the specification state that an undefined field and an absent field are the same?
 - **Wire change:** no.
+
+### SG-4: a request whose version headers name a version the instance does not serve
+
+- **Specification:** [feature-levels.md](https://snodra.damoreira.com/docs/library-authors/feature-levels/) says a
+  library "sends the version headers and refuses a version it does not serve, as Message contracts specifies";
+  [protocol.md, Message contracts](https://snodra.damoreira.com/docs/library-authors/protocol/#message-contracts) says
+  a hub with the catalogue on routes only to instances serving the exact `(type, payload version, response version)` and
+  passes the headers to the handler unchanged, and that with the catalogue off it serves every type as 1/1. Neither
+  page says what a handler does when a request that reaches it (a fake hub, a catalogue-off hub, an in-process path)
+  names another version.
+- **This library:** `packages/snodra-messaging/src/app.ts` decodes the payload with the request definition and encodes
+  the reply with the reply definition, and hands the request headers to the handler as `HandlerContext.headers`; it
+  does not refuse on a mismatch. The Kotlin, Rust, Go and Python libraries do the same (Go `dispatch.go` clones
+  `req.GetHeaders()` into the handler's context and reads no version from it).
+- **Question:** open: should a handler answer `NO_HANDLER` when the headers name a version it does not serve, which
+  would change behaviour with a catalogue-off hub or a fake hub? The answer is a refusal instead of a reply, so the
+  owner decides.
+- **Wire change:** yes, if a mismatch is refused instead of answered.

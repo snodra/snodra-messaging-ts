@@ -50,7 +50,10 @@ import type { t } from './shape.js';
 const nodeRequire = createRequire(import.meta.url);
 const { version: PACKAGE_VERSION } = nodeRequire('../package.json') as { version: string };
 
-/** The identity the library announces in `Register.client_version`, from the package version. */
+/**
+ * The identity the library announces in `Register.client_version`: the package's name and version,
+ * which a test may replace with its own to pin the derivation.
+ */
 function clientVersionOf(packageVersion: string): string {
   return `snodra-messaging/${packageVersion}`;
 }
@@ -73,7 +76,7 @@ const PAYLOAD_VERSION_HEADER = 'snodra-schema-version';
 /** The request header that names the response version the sender expects. */
 const RESPONSE_VERSION_HEADER = 'snodra-response-schema-version';
 
-/** Options a handler registration accepts. Guards, contracts and processors land in later slices. */
+/** Options a handler registration accepts. Guards and processors land in later slices. */
 export interface HandlerOptions {
   /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
   readonly shared?: boolean;
