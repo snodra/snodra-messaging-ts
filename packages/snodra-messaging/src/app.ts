@@ -48,7 +48,9 @@ const nodeRequire = createRequire(import.meta.url);
 const { version: PACKAGE_VERSION } = nodeRequire('../package.json') as { version: string };
 
 /** The identity the library announces in `Register.client_version`, from the package version. */
-const CLIENT_VERSION = `snodra-messaging/${PACKAGE_VERSION}`;
+function clientVersionOf(packageVersion: string): string {
+  return `snodra-messaging/${packageVersion}`;
+}
 
 /** How long a call waits for a hub to acknowledge the registration before it gives up. */
 const READY_TIMEOUT_MS = 5000;
@@ -89,6 +91,8 @@ interface InternalAppOptions {
   readonly dial?: HubDial;
   readonly clock?: Clock;
   readonly random?: () => number;
+  /** The package version `client_version` is derived from; the manifest's unless a test says otherwise. */
+  readonly packageVersion?: string;
 }
 
 interface HandlerEntry {
@@ -164,6 +168,7 @@ export class App {
   private readonly clock: Clock;
   private readonly random: (() => number) | undefined;
   private readonly dial: HubDial;
+  private readonly clientVersion: string;
   private client: HubClient | undefined;
   private readonly slots: Slots;
 
@@ -192,6 +197,7 @@ export class App {
     this.settings = resolveSettings(settings);
     this.clock = options.clock ?? systemClock;
     this.random = options.random;
+    this.clientVersion = clientVersionOf(options.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
     if (options.dial !== undefined) {
       this.dial = options.dial;
@@ -391,7 +397,7 @@ export class App {
         queryTypes: [...this.queryTypes].sort(),
         sharedQueryTypes: [...this.sharedQueryTypes].sort(),
         initialPermits: this.settings.maxConcurrentHandlers,
-        clientVersion: CLIENT_VERSION,
+        clientVersion: this.clientVersion,
       },
       onMessage: (message) => this.receive(message),
       onConnect: (connection) => this.connected(connection),

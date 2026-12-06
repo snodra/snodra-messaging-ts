@@ -899,6 +899,17 @@ appTest('the Register announces the package version as client_version', async ()
   await stopApp(app, hub);
 });
 
+appTest('client_version is derived from the package version, not a literal', async () => {
+  // The manifest is 0.0.0 until CI cuts the first version, so the assertion above cannot tell a
+  // derived value from the old hardcoded one. This seam supplies another version and pins the
+  // derivation itself.
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { packageVersion: '9.8.7' });
+  await startApp(app, hub);
+  assert.equal(hub.registers[0].clientVersion, 'snodra-messaging/9.8.7');
+  await stopApp(app, hub);
+});
+
 appTest('an unknown request mode is served as unary', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
@@ -1003,6 +1014,107 @@ appTest('a subscription request takes no permit', async () => {
   // A subscription target is passive at the hub: it spent no permit, so none is given back.
   assert.deepEqual(permits(hub), []);
   await stopApp(app, hub);
+});
+
+appTest('a subscription is not counted by the route before its handler runs', async () => {
+  // Four permits (low water two), one subscription for a served query type and one command: the
+  // command leaves three held, above the low water, so the grant waits for the 50 ms timer. A route
+  // that counted the subscription would leave two and flush at once.
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 4 });
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }));
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.COMMAND,
+      'c-1',
+    ),
+  );
+  await flush();
+
+  assert.deepEqual(permits(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a refused subscription gives no permit back when its handling ends', async () => {
+  // One permit (low water zero): a serve that counted the subscription would write one permit
+  // back, now or when the 50 ms timer fires. The correct code writes none, ever.
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 }, { clock });
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
+  await flush();
+  clock.advance(60);
+  await flush();
+
+  assert.deepEqual(permits(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a stream that ends during the drain is not re-dialled', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  let dials = 0;
+  const app = newApp(
+    hub,
+    {},
+    {
+      clock,
+      dial: () => {
+        dials += 1;
+        return hub.client;
+      },
+    },
+  );
+  const gate = deferred();
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    await gate.promise;
+    return { orderId: 'o-1', total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+  assert.equal(dials, 1);
+
+  const stopping = app.stop();
+  await flush(); // the empty Register and its ack
+  hub.end(); // the hub closes the stream while the handler still drains
+  await flush();
+  // Past the 500 ms backoff floor, well inside the 5 s drain: a loop that still reconnects dials.
+  clock.advance(1000);
+  await flush();
+  assert.equal(dials, 1);
+
+  gate.resolve();
+  await flush();
+  await stopping;
+});
+
+appTest('a stream that ends stops the permits flush timer', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock }); // 256 permits: the completion only arms the 50 ms timer
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+
+  const stopping = app.stop();
+  await hub.halfClosed;
+  hub.end();
+  await stopping;
+  // No stray flush timer outlives the stream. Advancing the clock would run it and hide the leak.
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 appTest('permits are batched: the 16th completion flushes one Permits', async () => {
