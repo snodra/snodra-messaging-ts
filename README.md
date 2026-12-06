@@ -6,7 +6,8 @@ The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messagin
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
 blocks for the hub's duplex stream. Its public surface today is the message shape builder and definition (`message()`,
 `t` and their types), the `App` with command and query handlers over one hub (including the message contracts it
-declares and their version headers), `settingsFromEnv()`, and the stable error classes. Everything else is internal.
+declares, their version headers, its credentials towards the hub and the caller it forwards), `settingsFromEnv()`, and
+the stable error classes. Everything else is internal.
 
 ## What is in this repository
 
@@ -22,11 +23,13 @@ declares and their version headers), `settingsFromEnv()`, and the stable error c
 - A public `App` (`packages/snodra-messaging/src/app.ts`) over one hub: `commandHandler` and `queryHandler` register a
   request definition, a reply definition and a handler; `send` and `query` carry a call through the hub with both
   schema-version headers; `contracts()` returns what the app declares and `rejection()` the latest hub refusal;
-  `start`, `stop` and `run` drive the lifecycle. Handlers receive the decoded payload and a `HandlerContext` with
-  `signal`, the correlation id, the caller and the request headers. A request sent inside a handler carries the handled
-  request's correlation id through `AsyncLocalStorage` (`packages/snodra-messaging/src/internal/scope.ts`). Unknown
-  types answer `NO_HANDLER`; a handler throw answers its stable code. It offers `SNODRA_MAX_CONCURRENT_HANDLERS` as
-  `Register.initial_permits` and returns one flow-control permit to the hub for every request it finishes.
+  `start`, `stop`, `run` and `ready` drive the lifecycle, and `authStatus()` reports the credential. Handlers receive
+  the decoded payload and a `HandlerContext` with `signal`, the correlation id, the caller and the request headers. A
+  request sent inside a handler carries the handled request's correlation id and its `authorization` through
+  `AsyncLocalStorage` (`packages/snodra-messaging/src/internal/scope.ts`); a caller-set reserved header is refused
+  before anything is sent. Unknown types answer `NO_HANDLER`; a handler throw answers its stable code. It offers
+  `SNODRA_MAX_CONCURRENT_HANDLERS` as `Register.initial_permits` and returns one flow-control permit to the hub for
+  every request it finishes.
 - A public settings reader (`packages/snodra-messaging/src/settings.ts`): `settingsFromEnv()` reads the released
   libraries' `SNODRA_*` names for one hub, materialises every default and validates every value; a field passed to
   `new App` wins over what the environment gave.
@@ -39,9 +42,24 @@ declares and their version headers), `settingsFromEnv()`, and the stable error c
   returns and the `Register.contracts` entries the app sends, one per handled command or query type, sorted by type,
   with the kind, the shared flag, both versions and the schema bytes as the definitions hold them (generated canonical
   text, or an override byte for byte). `Register.event_contracts` stays empty until events land.
+- A public auth status (`packages/snodra-messaging/src/auth.ts`): the `AuthStatus` `app.authStatus()` returns — the
+  credential kind, an access token's expiry, the last fetch failure, the fetch and refresh counts, and the client
+  certificate with its fingerprint, end and rotations. It never holds a token, a secret or a key.
+- An internal credential (`packages/snodra-messaging/src/internal/credentials.ts`): the static token or token file of
+  `Register.credentials.token`, and the OAuth2 client-credentials access token of `Register.credentials.jwt` with its
+  renewal before expiry. The token file is re-read at every connection and every heartbeat; a renewed token or a
+  changed file goes to the live stream as `ClientMessage.credentials`. No credential is ever logged.
+- An internal TLS transport (`packages/snodra-messaging/src/internal/tls.ts`): plain text by default, or TLS with an
+  operator-chosen CA and server name and a client certificate (mutual TLS). The client pair is read at every
+  connection, its `snodra://service/<name>` URI SAN is checked, and its fingerprint and end are what `authStatus()`
+  reports.
+- An internal identity resolver (`packages/snodra-messaging/src/internal/identity.ts`): the forwarded `authorization`
+  header checked for its JWS shape (a malformed or unsigned token is `UNAUTHENTICATED` before the handler is looked
+  up) and the caller it resolves; without a JWKS (the guards slice) a token is no identity and the caller is
+  anonymous, while the token still travels on with the requests the handler sends.
 - A public entry point (`packages/snodra-messaging/src/index.ts`) that exports `message`, `t`, `App`,
-  `settingsFromEnv`, the contracts types, the stable errors and the types their signatures need; `package.json` maps
-  the package's `exports` to the built ESM with its declarations.
+  `settingsFromEnv`, the contracts and auth-status types, the stable errors and the types their signatures need;
+  `package.json` maps the package's `exports` to the built ESM with its declarations.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - An internal stream wrapper (`packages/snodra-messaging/src/internal/transport.ts`) that opens one `Hub.Connect`
@@ -82,13 +100,15 @@ declares and their version headers), `settingsFromEnv()`, and the stable error c
 - A deterministic in-memory duplex pair (`packages/snodra-messaging/tests/memory-duplex.mjs`), a fake clock
   (`packages/snodra-messaging/tests/fake-clock.mjs`) and a scripted in-process hub on top of the pair
   (`packages/snodra-messaging/tests/scripted-hub.mjs`): tests script a `RegisterAck`, heartbeat echoes, registration
-  refusals, silence and a message before the ack, advance time without real timers, and observe the `ClientMessage`
-  values the library wrote.
+  refusals (any gRPC status, `UNAUTHENTICATED` and `PERMISSION_DENIED` included), silence and a message before the
+  ack, record the `Register.credentials` and `ClientMessage.credentials` the library sends, advance time without real
+  timers, and observe the `ClientMessage` values the library wrote.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec, the generated bindings, the
   stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the shape builder,
   the message definitions, the golden schema documents, the payload refusals, the settings reader, the stable errors,
-  the message contracts and the `App`; the stream, hub and app tests use the in-memory pair and the scripted hub rather
-  than a real hub.
+  the message contracts, the credentials and their refreshes, the TLS material, the identity resolution and the `App`;
+  the stream, hub and app tests use the in-memory pair and the scripted hub rather than a real hub or a token
+  endpoint.
   `packages/snodra-messaging/tests/types.test.ts` checks `t.Infer` and the handler/send types at the type level.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
 
@@ -130,9 +150,10 @@ file `URL`) replaces generation and is kept byte for byte; the hub's local limit
 64 KiB, a JSON object, at most 100 levels, no repeated key in an object) are checked without reformatting it. A
 recursive shape without an override is refused.
 
-The package exposes `message`, `t`, `App`, `settingsFromEnv`, the contracts types, the stable errors and the types
-their signatures need. The codec, the stream wrapper, the heartbeat loop, the stream reader, the connect handshake,
-the reconnect loop, the handler context storage and the test fixtures are internal.
+The package exposes `message`, `t`, `App`, `settingsFromEnv`, the contracts and auth-status types, the stable errors
+and the types their signatures need. The codec, the stream wrapper, the heartbeat loop, the stream reader, the connect
+handshake, the reconnect loop, the credential, the TLS transport, the identity resolver, the handler context storage
+and the test fixtures are internal.
 
 ### Message contracts
 
@@ -149,6 +170,35 @@ reply type's version), always explicit also for version 1; the handler sees both
 a `Register` because a contract is live with another schema answers `FAILED_PRECONDITION`: reconnection stops,
 `app.rejection()` keeps the refusal, and the next call fails with `ContractRejected` (`CONTRACT_REJECTED`), distinct
 from the other `Rejected` refusals.
+
+### Credentials, TLS and identity
+
+A static token (`token`, or a file that wins over it and is read again at every connection and every heartbeat) goes
+in `Register.credentials.token` of every stream, the empty Register of the shutdown included. An OAuth2
+client-credentials grant (`oauth2TokenUrl` and its settings) fetches an access token before the first stream opens and
+renews it when a fifth of its lifetime is left (at least 5 s, at most half of it, on the injected clock); a renewed
+token, like a changed token file, reaches the live stream as `ClientMessage.credentials`. No credential is ever
+logged, and an error names the file or the endpoint, never the token or the secret.
+
+A stream the hub closes with `UNAUTHENTICATED` retires the token it presented, so the next attempt registers with a
+new one; `PERMISSION_DENIED` keeps it (a new token would not help). Both are retried at 80–100 % of the reconnect cap,
+as the released libraries retry their access-control refusals; `FAILED_PRECONDITION`, `ALREADY_EXISTS` and
+`INVALID_ARGUMENT` stay terminal, as the contracts slice pinned. `app.rejection()` keeps the latest refusal either way.
+
+TLS is off by default. `tls` with `tlsCa` and `tlsServerName` verifies the hub's certificate; `clientCert` and
+`clientKey` present a client certificate (mutual TLS), whose `snodra://service/<name>` URI SAN must name the service.
+The pair is read at every connection, so a renewed one is presented at the next connection.
+
+The hub forwards the caller's `authorization` header (`Bearer <JWT>`) untouched. A request sent while a request is
+handled carries the same header on; the handler sees the token in `ctx.headers.authorization`. Without a JWKS no token
+is an identity: `ctx.caller` stays `undefined`, while a header that is not `Bearer <token>` or a token that is not a
+signed JWS is answered `UNAUTHENTICATED` before the handler is looked up (for an unserved type too). The guards slice
+adds the JWKS verifier and the handlers' guards.
+
+`app.authStatus()` reports the kind (`none`, `token`, `jwt`, `certificate`), an access token's expiry, the last fetch
+failure, the fetch and refresh counts, and the client certificate's fingerprint, end and rotations. `app.ready(timeoutMs?)`
+resolves once the hub acknowledged the registration, rejects at once on a terminal refusal, and fails `NEVER_SENT`
+after the timeout; call it after `start()`.
 
 ### An app, a command handler and a query handler
 
@@ -179,7 +229,8 @@ the decoded payload and a `HandlerContext`:
 
 - `signal` aborts when the hub cancels the request or the app stops;
 - `correlationId` is the request's `correlationId` header, or its id when the header is absent;
-- `caller` is the verified caller, or `undefined` while identity is not configured (a later slice);
+- `caller` is the verified caller, or `undefined` for an anonymous one; without a JWKS (the guards slice) no token
+  is an identity, so a forwarded token leaves it `undefined`;
 - `headers` holds every header of the request, the two schema-version headers included.
 
 A handler throw becomes the protocol's failure: `HandlerError(msg, { code })` answers that code (`HANDLER_ERROR` by
@@ -197,7 +248,10 @@ value. A hand-built return that does not match answers `HANDLER_ERROR` at run ti
 
 `app.send(PlaceOrder({...}), OrderReceipt, options?)` sends a command and resolves with the decoded reply;
 `app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
-value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs` and `signal`.
+value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs`, `signal` and
+`headers`: extra headers the handler sees, never the names the library sets itself (`authorization`, `traceparent`,
+`tracestate`, `correlationId`, `correlation-id` and both schema-version names, in any letter case — those are refused
+with `InvalidRequestError` before anything is sent).
 A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
 5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry. Every
 call is also guarded locally: the hub's own bound for the request plus 1 s, whether or not the call chose a timeout.
@@ -221,15 +275,29 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `reconnectBackoffMaxMs` | `SNODRA_RECONNECT_BACKOFF_MAX_MS` | `5000` |
 | `requestTimeoutMs` | `SNODRA_SERVER_REQUEST_TIMEOUT_MS` | none (`0`) |
 | `statusIntervalMs` | `SNODRA_SERVER_STATUS_INTERVAL_MS` | `5000` (read now; status reporting is a later slice) |
-| `token` | `SNODRA_SERVER_TOKEN` | none (kept for the credentials slice; not sent yet) |
-| `tokenFile` | `SNODRA_SERVER_TOKEN_FILE` | none (wins over `token` in the credentials slice; not read yet) |
+| `token` | `SNODRA_SERVER_TOKEN` | none (`Register.credentials.token`) |
+| `tokenFile` | `SNODRA_SERVER_TOKEN_FILE` | none (wins over `token`; re-read at every connection and heartbeat) |
+| `oauth2TokenUrl` | `SNODRA_SERVER_OAUTH2_TOKEN_URI` | none (`Register.credentials.jwt`; the other credential kind) |
+| `oauth2ClientId` | `SNODRA_SERVER_OAUTH2_CLIENT_ID` | the service name |
+| `oauth2ClientSecret` | `SNODRA_SERVER_OAUTH2_CLIENT_SECRET` | none |
+| `oauth2ClientSecretFile` | `SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE` | none (read at every fetch; wins over the secret) |
+| `oauth2Scope` | `SNODRA_SERVER_OAUTH2_SCOPE` | none |
+| `oauth2Ca` | `SNODRA_SERVER_OAUTH2_CA` | the system's roots |
+| `tls` | `SNODRA_SERVER_TLS` | `false` (plain text) |
+| `tlsCa` | `SNODRA_SERVER_TLS_CA` | the system's roots |
+| `tlsServerName` | `SNODRA_SERVER_TLS_SERVER_NAME` | the dialled host |
+| `clientCert` | `SNODRA_SERVER_TLS_CLIENT_CERT` | none (implies TLS; it is the credential) |
+| `clientKey` | `SNODRA_SERVER_TLS_CLIENT_KEY` | none |
 
-The other `SNODRA_*` names of the released libraries are deferred to the slices that use them: `SNODRA_SERVER_LOAD_FACTOR`,
-`SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, `SNODRA_SERVER_MAX_SUBSCRIPTIONS`,
-`SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, the `SNODRA_SERVER_RETRY_*` policy, `SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`,
-the identity settings (`SNODRA_JWKS_URL`, `SNODRA_ISSUER`, `SNODRA_SECURITY_ROLES_CLAIM`, `SNODRA_FORWARD_JWT`), TLS
-and OAuth2, and the events, sagas, stores and processors settings. No `SNODRA_*` variable configures the shutdown: the
-reference libraries use the protocol's own bounds, and so does `stop()`.
+One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
+implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
+other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
+`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`,
+`SNODRA_SERVER_MAX_SUBSCRIPTIONS`, `SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, the `SNODRA_SERVER_RETRY_*` policy,
+`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`, the identity settings (`SNODRA_JWKS_URL`, `SNODRA_ISSUER`,
+`SNODRA_SECURITY_ROLES_CLAIM`, `SNODRA_FORWARD_JWT`), and the events, sagas, stores and processors settings. No
+`SNODRA_*` variable configures the shutdown: the reference libraries use the protocol's own bounds, and so does
+`stop()`.
 
 ### Errors
 
@@ -296,12 +364,13 @@ for generator output; it is still typechecked and tested.
 This slice serves **one hub per app**: a comma-separated `SNODRA_SERVER_ADDRESS` is refused, and the pool, failover,
 round-robin, rendezvous hashing, permit top-ups (`Permits.grant`) and `InstanceStatus` reporting of the released
 libraries are later slices. It has command and query handlers, unary sending, flow-control permits, the message
-contracts of the handled types and their version headers, start/stop/run and the reconnect stack; it has no event
-contracts, credentials or identity (a token is read but not sent, `caller` is always `undefined`, TLS is not
-configured), local in-process dispatch, request retry or move, `ready(timeoutMs)`, `authStatus()`, events, processors,
-sagas, stores, add-ons, gather, streaming, subscriptions or example service. A hub refusal ends reconnection with the
-rejection kept and surfaces as `Rejected` (or `ContractRejected` for a schema conflict) on the next call rather than
-being retried.
+contracts of the handled types and their version headers, the static token/token file and OAuth2 credentials with
+their refreshes, TLS and mutual TLS, the forwarded caller's token and the reserved-header refusal, `authStatus()` and
+`ready()`, start/stop/run and the reconnect stack. It has no JWKS verification or handler guards (so `ctx.caller` is
+always `undefined`), no local in-process dispatch, request retry or move, event contracts, events, processors, sagas,
+stores, add-ons, gather, streaming, subscriptions or example service. A catalogue refusal
+(`FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`) ends reconnection with the rejection kept and surfaces as
+`Rejected` (or `ContractRejected` for a schema conflict) on the next call; an access refusal is retried at the cap.
 
 The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the
 connect handshake, the reconnect loop, the handler context storage and the test fixtures are internal. The production

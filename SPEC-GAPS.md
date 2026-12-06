@@ -72,3 +72,42 @@ is settled; where an entry is settled its behaviour is the specification. The co
   would change behaviour with a catalogue-off hub or a fake hub? The answer is a refusal instead of a reply, so the
   owner decides.
 - **Wire change:** yes, if a mismatch is refused instead of answered.
+
+### SG-5: a registration refusal — retried or terminal
+
+- **Specification:** [protocol.md, Refusals](https://snodra.damoreira.com/docs/library-authors/protocol/) lists the
+  five statuses a hub refuses a `Register` with (`ALREADY_EXISTS`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
+  `UNAUTHENTICATED`, `PERMISSION_DENIED`) but not what a library does with them. [feature-levels.md](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
+  only says a refused contract is "handled as a refusal".
+- **This library:** `packages/snodra-messaging/src/internal/reconnect.ts` retries the two access-control refusals
+  (`UNAUTHENTICATED`, `PERMISSION_DENIED`) at 80-100 % of the backoff cap, as the Kotlin, Rust, Go and Python libraries
+  do, and retires the presented access token on `UNAUTHENTICATED` so the next attempt fetches a new one. The three
+  catalogue refusals stay terminal, kept in `app.rejection()` and surfaced as `Rejected`/`ContractRejected` on the next
+  call, which the contracts slice pinned.
+- **Question:** open: should a library retry all five at the cap (the references' behaviour) or expose the catalogue
+  refusals as terminal, so a schema conflict is not retried forever? The owner decides.
+- **Wire change:** no; the bytes on the wire are the same, only the retry schedule differs.
+
+### SG-6: `ready()` before `start()`, after `stop()` and without a hub
+
+- **Specification:** [protocol.md, Starting and stopping](https://snodra.damoreira.com/docs/library-authors/protocol/)
+  says a service registers before it serves but not what a readiness wait does when there is nothing to wait for. The
+  released libraries differ: Python raises `RuntimeError` without a hub and waits to its timeout before `start()`;
+  Kotlin and Go wait until their timeout or context ends.
+- **This library:** `packages/snodra-messaging/src/app.ts` refuses `ready()` before `start()`, after `stop()` and when
+  `hubEnabled` is false with `RegistrationClosedError`, because nothing can ever acknowledge the registration there.
+  With a hub it waits through an access refusal (it is retried) and rejects at once on a terminal catalogue refusal.
+- **Question:** open: should the specification fix one behaviour for all libraries?
+- **Wire change:** no.
+
+### SG-7: a renewed client certificate without a live rollover
+
+- **Specification:** [protocol.md, Credentials](https://snodra.damoreira.com/docs/library-authors/protocol/) says a
+  client certificate is presented in the TLS handshake and the hub closes the session at its `notAfter`; it does not
+  say how a library rolls a live session over to a renewed pair.
+- **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection, so a renewed
+  pair is presented at the next reconnect, and `authStatus()` counts the rotations. The references additionally roll a
+  live stream over before `notAfter` (a random delay, one hub at a time); this slice serves one hub and leaves the
+  rollover to the multi-hub slice.
+- **Question:** open: should a library roll a live stream over, or is the next reconnect enough?
+- **Wire change:** no.
