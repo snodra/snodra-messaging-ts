@@ -13,8 +13,9 @@ import { UnauthenticatedError } from '../errors.js';
  */
 
 /**
- * Verifies one forwarded token and returns its caller. The guards/JWKS slice supplies the real
- * verifier; until then the app has none and every caller is anonymous.
+ * Verifies one forwarded token and returns its caller. The app installs the JWKS verifier when
+ * `jwksUrl` and `issuer` are configured; without one the caller is anonymous, and a test may
+ * supply its own verifier through the internal seam.
  */
 export type CallerVerifier = (token: string) => Promise<Caller>;
 

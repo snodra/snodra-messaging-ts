@@ -23,8 +23,8 @@ export interface HandlerContext {
   readonly correlationId: string;
   /**
    * The verified caller, or undefined for an anonymous caller. A forwarded token is a caller's
-   * identity only once it is verified against the issuer's JWKS; without one (the guards slice
-   * supplies it) no token is an identity, so this stays undefined even when a token is forwarded.
+   * identity only once it is verified against the issuer's JWKS; without one no token is an
+   * identity, so this stays undefined even when a token is forwarded.
    */
   readonly caller: Caller | undefined;
   /**

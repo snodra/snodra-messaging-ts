@@ -143,8 +143,8 @@ interface InternalAppOptions {
   /** The token endpoint seam; the production one POSTs, a test answers without the network. */
   readonly tokenHttp?: TokenHttp;
   /**
-   * Verifies a forwarded token. The guards/JWKS slice supplies the real verifier; without one the
-   * caller is anonymous and the token is only checked for its JWS shape.
+   * Verifies a forwarded token. The app installs the JWKS verifier from `jwksUrl`/`issuer`;
+   * without one the caller is anonymous and the token is only checked for its JWS shape.
    */
   readonly identity?: CallerVerifier;
   /** The JWKS fetch seam; a test answers from a local fixture instead of the network. */
