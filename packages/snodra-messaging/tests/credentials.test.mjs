@@ -528,7 +528,7 @@ appTest('ready times out while no ack arrives', async () => {
   await holding.stop();
 });
 
-appTest('ready fails at once on a catalogue refusal and waits through an access refusal', async () => {
+appTest('ready rejects at once on a refusal while the loop keeps retrying it', async () => {
   const clock = fakeClock(0);
   const refused = hubFarm({}, (hub) => hub.refuseNextRegister(status.ALREADY_EXISTS, 'type is owned'));
   const refusedApp = newApp({}, refused, clock);
@@ -540,6 +540,7 @@ appTest('ready fails at once on a catalogue refusal and waits through an access 
   );
   await refusedApp.stop();
 
+  // The access refusal is reported the same way; the retry goes on and a later ready() resolves.
   const retried = hubFarm({}, (hub, index) => {
     if (index === 0) {
       hub.refuseNextRegister(status.UNAUTHENTICATED, 'the token expired');
@@ -551,10 +552,13 @@ appTest('ready fails at once on a catalogue refusal and waits through an access 
   });
   await app.start();
   await flush();
-  const waiting = app.ready(10_000);
+  await assert.rejects(
+    app.ready(10_000),
+    (error) => error instanceof Rejected && error.rejectionCode === 'UNAUTHENTICATED',
+  );
   clock.advance(4500);
   await flush();
-  await waiting; // the access refusal was retried and the second attempt registered
+  await app.ready(10_000); // the retried attempt registered
   assert.equal(retried.hubs.length, 2);
   await stopApp(app, retried.hubs[1]);
 });

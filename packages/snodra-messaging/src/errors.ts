@@ -103,7 +103,11 @@ export interface Rejection {
   readonly message: string;
 }
 
-/** The hub refused this instance's registration; reconnecting is terminal until the app restarts. */
+/**
+ * The hub refused this instance's registration. Every refusal is retried at the backoff cap and the
+ * registration attempt stays alive; `App.rejection()` keeps the latest view, and `App.ready()`
+ * reports the refusal as this error (or `ContractRejected`) while it waits.
+ */
 export class Rejected extends SnodraError {
   /** `CONTRACT_REJECTED` on the `ContractRejected` subclass; `REJECTED` for every other refusal. */
   override readonly code: 'REJECTED' | 'CONTRACT_REJECTED' = 'REJECTED';
@@ -122,8 +126,8 @@ export class Rejected extends SnodraError {
 /**
  * The hub refused the registration because a message contract is live with another schema
  * (`FAILED_PRECONDITION`): the version number is taken, and a changed schema needs a new version.
- * Terminal like `Rejected`, and distinct so a caller can tell a schema conflict from the other
- * registration refusals.
+ * Reported like `Rejected` (the connection keeps retrying), and distinct so a caller can tell a
+ * schema conflict from the other registration refusals.
  */
 export class ContractRejected extends Rejected {
   override readonly code = 'CONTRACT_REJECTED' as const;

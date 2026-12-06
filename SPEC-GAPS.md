@@ -73,20 +73,21 @@ is settled; where an entry is settled its behaviour is the specification. The co
   owner decides.
 - **Wire change:** yes, if a mismatch is refused instead of answered.
 
-### SG-5: a registration refusal — retried or terminal
+### SG-5: a registration refusal is retried at the cap
 
-- **Specification:** [protocol.md, Refusals](https://snodra.damoreira.com/docs/library-authors/protocol/) lists the
-  five statuses a hub refuses a `Register` with (`ALREADY_EXISTS`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
-  `UNAUTHENTICATED`, `PERMISSION_DENIED`) but not what a library does with them. [feature-levels.md](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
-  only says a refused contract is "handled as a refusal".
-- **This library:** `packages/snodra-messaging/src/internal/reconnect.ts` retries the two access-control refusals
-  (`UNAUTHENTICATED`, `PERMISSION_DENIED`) at 80-100 % of the backoff cap, as the Kotlin, Rust, Go and Python libraries
-  do, and retires the presented access token on `UNAUTHENTICATED` so the next attempt fetches a new one. The three
-  catalogue refusals stay terminal, kept in `app.rejection()` and surfaced as `Rejected`/`ContractRejected` on the next
-  call, which the contracts slice pinned.
-- **Question:** open: should a library retry all five at the cap (the references' behaviour) or expose the catalogue
-  refusals as terminal, so a schema conflict is not retried forever? The owner decides.
-- **Wire change:** no; the bytes on the wire are the same, only the retry schedule differs.
+- **Specification:** [protocol.md, Refusals](https://snodra.damoreira.com/docs/library-authors/protocol/) says a
+  library "must keep the service running, keep retrying at its backoff cap (no tight loop: after a refused `Register`
+  it waits at least 1 s, and at most its backoff cap of at most 5 s, before the next attempt to that hub) and expose
+  the reason" for `ALREADY_EXISTS`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNAUTHENTICATED` and
+  `PERMISSION_DENIED`, and that a close after the ack is a refusal too. [feature-levels.md](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
+  (`L1-REJECTION`) and the conformance contract (`L1-REJECTION`, `L1-CONTRACT-REFUSED`) say the same.
+- **This library:** `packages/snodra-messaging/src/internal/reconnect.ts` retries every refusal of the five at 80-100 %
+  of the cap, keeps the latest in `lastRejection` (readable through `app.rejection()` and reported by `app.ready()` as
+  `Rejected`/`ContractRejected`), and retires the access token only on `UNAUTHENTICATED`. This settles the earlier
+  terminal-catalogue deviation: it was wrong, and the specification is not silent.
+- **Question:** settled; the specification and the four references agree. (A token-endpoint failure is kept as an
+  `UNAUTHENTICATED` rejection and retried at the ordinary backoff, per `protocol.md`, Credentials.)
+- **Wire change:** no; the bytes on the wire are unchanged, only the retry schedule.
 
 ### SG-6: `ready()` before `start()`, after `stop()` and without a hub
 

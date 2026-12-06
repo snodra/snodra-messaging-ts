@@ -5,7 +5,6 @@ import type { Clock, ClockTimer } from './clock.js';
 import {
   connectRegister,
   HandshakeTimeoutError,
-  isAccessRefusal,
   isRegisterRefusal,
   type RegisteredConnection,
   RegisterHandshakeError,
@@ -20,15 +19,15 @@ import type { HubDial, HubStream, HubStreamEnd } from './transport.js';
 /**
  * Why the owner of a [`ReconnectingConnection`] stopped trying:
  *
- * - `refused`: the hub refused the `Register`; `lastRejection` holds its code, details and
- *   metadata. Terminal: nothing is retried and no timer is left behind.
  * - `shutdown`: `shutdown()` stopped the loop.
  * - `aborted`: `abort()` stopped the loop.
  * - `failed`: a programming error (a throwing `Clock`, a dial that hands back a stream that
  *   already has a reader) ended the loop rather than being retried forever.
+ *
+ * A refused `Register` does not stop the loop: every refusal is retried at the cap and kept in
+ * `lastRejection` (`protocol.md`, Refusals, L1-REJECTION).
  */
 export type ReconnectStop =
-  | { readonly kind: 'refused'; readonly rejection: RegisterRejection }
   | { readonly kind: 'shutdown' }
   | { readonly kind: 'aborted' }
   | { readonly kind: 'failed'; readonly error: Error };
@@ -88,11 +87,13 @@ export interface ReconnectOptions {
  * - A stream that reached the ack resets the wait to 500 ms and the failure count to zero
  *   (`HubConnection.kt:1021-1027`, `connection.go:298-301`, `connection.rs:1288-1294`,
  *   `_connection.py:720-721`): the hub proved it is back.
- * - An access-control refusal (`UNAUTHENTICATED`, `PERMISSION_DENIED`) is retried at 80–100 % of
- *   the cap, as the reference libraries retry a refusal; an `UNAUTHENTICATED` one also retires the
- *   access token the attempt presented, so the next attempt fetches a new one. A catalogue refusal
- *   (`FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`) is terminal: `lastRejection`
- *   keeps it and no attempt follows. `lastRejection` is never cleared.
+ * - Every refusal of the `Register` — `ALREADY_EXISTS`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
+ *   `UNAUTHENTICATED`, `PERMISSION_DENIED` — is retried at 80–100 % of the cap, as the specification
+ *   requires and the four references do (`protocol.md`, Refusals, L1-REJECTION; Kotlin
+ *   `HubConnection.kt:1054-1073`, Rust `connection.rs:1347`, Go `connection.go:345-375`, Python
+ *   `_connection.py:757-769`). `lastRejection` keeps the latest one (never cleared); an
+ *   `UNAUTHENTICATED` one also retires the access token the attempt presented, so the next attempt
+ *   fetches a new one, while `PERMISSION_DENIED` keeps it.
  * - Every attempt is a **fresh stream to the same configured hub**: `dial` is called again, a new
  *   `Register` is built from `input` and sent with its own `Heartbeat`, a new reader starts at
  *   the ack, and a new heartbeat loop starts from the new ack. The previous duplex is left ended
@@ -102,8 +103,9 @@ export interface ReconnectOptions {
  *   channel); a `RegisterAck.hubId` may therefore differ between attempts and is read per
  *   attempt, never cached across one.
  * - The dial count (`attempts`) is monotonic for the connection's whole life and is **not** reset
- *   by an ack; the backoff base and the failure count are (see above). `lastRejection` is
- *   terminal, so it is never cleared by a later ack.
+ *   by an ack; the backoff base and the failure count are (see above). `lastRejection` is never
+ *   cleared by a later ack; `currentRejection` is (it describes a hub that has not answered
+ *   since), and `ready()` reads it.
  *
  * What this module does not do: it does not serve requests, route messages, subscribe, end
  * served subscriptions, drain handlers or expose a public API. `onMessage` and `onEnd` are the
@@ -115,10 +117,17 @@ export interface ReconnectingConnection {
   /** The attempt whose stream is registered now, or undefined between attempts. */
   readonly current: RegisteredConnection | undefined;
   /**
-   * The latest refusal of this connection's registration, if any: an access refusal is retried at
-   * the cap and does not end reconnection, a catalogue refusal is terminal. Never cleared.
+   * The latest refusal of this connection's registration, if any: every refusal is retried at the
+   * cap. Never cleared (the public `rejection()` surface keeps the newest).
    */
   readonly lastRejection: RegisterRejection | undefined;
+  /** The refusal of the attempts since the last ack; cleared by an ack. What `ready()` reads. */
+  readonly currentRejection: RegisterRejection | undefined;
+  /**
+   * Resolves with the next refusal recorded, or never; `cancel()` removes the waiter. `ready()`
+   * races it against the ack.
+   */
+  waitForRejection(): { readonly promise: Promise<RegisterRejection>; cancel(): void };
   /** `RegisterAck.hub_id` of the latest acknowledged attempt, or undefined before the first ack. */
   readonly hubId: string | undefined;
   /**
@@ -160,6 +169,8 @@ class ReconnectLoop implements ReconnectingConnection {
   private live: RegisteredConnection | undefined;
   private ackedHubId: string | undefined;
   private rejection: RegisterRejection | undefined;
+  private refusal: RegisterRejection | undefined;
+  private refusalWaiters: ((rejection: RegisterRejection) => void)[] = [];
   private stopping: Stopping | undefined;
   private finished = false;
   private dialled: HubStream | undefined;
@@ -206,6 +217,24 @@ class ReconnectLoop implements ReconnectingConnection {
 
   get lastRejection(): RegisterRejection | undefined {
     return this.rejection;
+  }
+
+  get currentRejection(): RegisterRejection | undefined {
+    return this.refusal;
+  }
+
+  waitForRejection(): { readonly promise: Promise<RegisterRejection>; cancel(): void } {
+    let resolve!: (rejection: RegisterRejection) => void;
+    const promise = new Promise<RegisterRejection>((done) => {
+      resolve = done;
+    });
+    this.refusalWaiters.push(resolve);
+    return {
+      promise,
+      cancel: () => {
+        this.refusalWaiters = this.refusalWaiters.filter((waiter) => waiter !== resolve);
+      },
+    };
   }
 
   get hubId(): string | undefined {
@@ -292,12 +321,9 @@ class ReconnectLoop implements ReconnectingConnection {
           break;
         }
         if (error instanceof RegisterRejectedError) {
-          if (!isAccessRefusal(error.rejection.code)) {
-            this.refuse(error.rejection);
-            return;
-          }
-          // The hub's access control: retried at 80-100 % of the cap. An UNAUTHENTICATED stream
-          // presented a token the hub does not take; the next attempt must fetch a new one.
+          // Every refusal is retried at 80-100 % of the cap, as the specification requires and the
+          // references do; an UNAUTHENTICATED one presented a token the hub does not take, so the
+          // next attempt must fetch a new one.
           this.noteRejection(error.rejection);
           if (error.rejection.code === status.UNAUTHENTICATED) {
             this.credentials?.invalidate(presented);
@@ -321,6 +347,7 @@ class ReconnectLoop implements ReconnectingConnection {
       failures = 0;
       this.live = connection;
       this.ackedHubId = connection.ack.hubId;
+      this.refusal = undefined; // a refusal no longer describes a hub that has answered since
       this.settleReady(connection);
       try {
         this.options.onConnect?.(connection, this.attemptsStarted);
@@ -334,10 +361,7 @@ class ReconnectLoop implements ReconnectingConnection {
       }
       const refusal = refusalOf(end);
       if (refusal !== undefined) {
-        if (!isAccessRefusal(refusal.code)) {
-          this.refuse(refusal);
-          return;
-        }
+        // A stream the hub refused after its ack is a refusal too, retried at the cap.
         this.noteRejection(refusal);
         if (refusal.code === status.UNAUTHENTICATED) {
           this.credentials?.invalidate(presented);
@@ -440,14 +464,15 @@ class ReconnectLoop implements ReconnectingConnection {
     }
   }
 
-  /** Keeps the latest refusal for `lastRejection` without ending the loop (an access refusal). */
+  /** Keeps the refusal for `lastRejection`/`currentRejection`; the loop goes on retrying. */
   private noteRejection(rejection: RegisterRejection): void {
     this.rejection = rejection;
-  }
-
-  private refuse(rejection: RegisterRejection): void {
-    this.rejection = rejection;
-    this.finish({ kind: 'refused', rejection });
+    this.refusal = rejection;
+    const waiters = this.refusalWaiters;
+    this.refusalWaiters = [];
+    for (const waiter of waiters) {
+      waiter(rejection);
+    }
   }
 
   private settleReady(connection: RegisteredConnection | undefined): void {

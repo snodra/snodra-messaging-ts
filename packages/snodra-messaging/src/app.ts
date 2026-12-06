@@ -467,9 +467,10 @@ export class App {
    * Resolves once the hub acknowledged this instance's registration. It rejects at once when the
    * registration is refused for good (a catalogue refusal, as `Rejected`/`ContractRejected`), when
    * the app is not running (start it first; after `stop()` nothing can acknowledge it), and with
-   * `NeverSentError` after `timeoutMs` without an ack. An access refusal (`UNAUTHENTICATED`,
-   * `PERMISSION_DENIED`) is retried, so the wait goes on through it, as the released libraries'
-   * `ready()`/`Ready` waits for a hub that answers.
+   * `NeverSentError` after `timeoutMs` without an ack. A refusal of the registration is readable
+   * here at once as `Rejected`/`ContractRejected` while the connection keeps retrying it at the
+   * cap (the released libraries' `Ready` ends the wait on a refusal too, without stopping the
+   * loop).
    */
   async ready(timeoutMs?: number): Promise<void> {
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {
@@ -489,15 +490,22 @@ export class App {
     if (loop === undefined) {
       throw new RegistrationClosedError('the app is not running: call start() before ready()');
     }
+    // A refusal kept from an attempt the hub has since answered no longer describes it.
+    const current = loop.currentRejection;
+    if (current !== undefined) {
+      throw refusalError(this.settings.address, current, loop.hubId);
+    }
     let timer: ClockTimer | undefined;
     const timedOut = new Promise<'timeout'>((resolve) => {
       if (timeoutMs !== undefined) {
         timer = this.clock.setTimeout(() => resolve('timeout'), timeoutMs);
       }
     });
+    const refusal = loop.waitForRejection();
     try {
       const outcome = await Promise.race([
         loop.ready.then((connection): 'ready' | 'stopped' => (connection === undefined ? 'stopped' : 'ready')),
+        refusal.promise,
         loop.done,
         timedOut,
       ]);
@@ -508,13 +516,21 @@ export class App {
         return;
       }
       if (outcome === 'stopped') {
-        throw stopError(this.settings.address, await loop.done, loop.hubId);
+        throw stopError(await loop.done);
       }
-      if (outcome.kind === 'shutdown' || outcome.kind === 'aborted') {
-        throw new RegistrationClosedError('the app stopped before the hub acknowledged the registration');
+      if ('kind' in outcome) {
+        if (outcome.kind === 'shutdown' || outcome.kind === 'aborted') {
+          throw new RegistrationClosedError('the app stopped before the hub acknowledged the registration');
+        }
+        throw stopError(outcome);
       }
-      throw stopError(this.settings.address, outcome, loop.hubId);
+      // A refusal arrived. If an ack came with it, the hub has answered since: ready.
+      if (loop.currentRejection === undefined) {
+        return;
+      }
+      throw refusalError(this.settings.address, outcome, loop.hubId);
     } finally {
+      refusal.cancel();
       if (timer !== undefined) {
         this.clock.clearTimeout(timer);
       }
@@ -523,9 +539,9 @@ export class App {
 
   /**
    * The latest refusal of this instance's registration by the hub, or undefined while none ever
-   * refused it; a later acceptance does not clear it, as the released libraries keep it. A
-   * `FAILED_PRECONDITION` is the hub's catalogue refusing a contract that is live with another
-   * schema: `ContractRejected` is what a call then fails with.
+   * refused it; a later acceptance does not clear it, as the released libraries keep it. Every
+   * refusal is retried at the backoff cap and the registration attempt stays alive; this surface
+   * (and `ready()`'s `Rejected`/`ContractRejected`) is how the reason stays readable.
    */
   rejection(): Rejection | undefined {
     const rejection = this.loop?.lastRejection;
@@ -995,7 +1011,7 @@ export class App {
         throw new NeverSentError('the app stopped before a hub acknowledged the registration');
       }
       if ('kind' in result) {
-        throw stopError(this.settings.address, result, this.loop?.hubId);
+        throw stopError(result);
       }
       return result;
     } finally {
@@ -1077,16 +1093,18 @@ export class App {
   }
 }
 
-function stopError(address: string, stop: ReconnectStop, hubId: string | undefined): SnodraError {
+/**
+ * The error a refusal is reported as: `ContractRejected` for `FAILED_PRECONDITION` (the hub's
+ * catalogue refusing a contract that is live with another schema), `Rejected` for the other four.
+ * The connection keeps retrying either way.
+ */
+function refusalError(address: string, rejection: RegisterRejection, hubId: string | undefined): SnodraError {
+  const view = rejectionOf(address, rejection, hubId);
+  return rejection.code === status.FAILED_PRECONDITION ? new ContractRejected(view) : new Rejected(view);
+}
+
+function stopError(stop: ReconnectStop): SnodraError {
   switch (stop.kind) {
-    case 'refused': {
-      const rejection = rejectionOf(address, stop.rejection, hubId);
-      // FAILED_PRECONDITION is the hub's catalogue: a contract is live with another schema. It is
-      // as terminal as any refusal and gets its own class, so a caller can tell the two apart.
-      return stop.rejection.code === status.FAILED_PRECONDITION
-        ? new ContractRejected(rejection)
-        : new Rejected(rejection);
-    }
     case 'failed':
       return new SnodraError(`the hub connection failed: ${stop.error.message}`, {
         code: 'CONNECTION_FAILED',

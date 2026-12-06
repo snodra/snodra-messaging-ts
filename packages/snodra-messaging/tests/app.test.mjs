@@ -954,29 +954,49 @@ appTest('a service without a hub opens no stream and answers no call', async () 
   await app.stop();
 });
 
-appTest('a refused registration surfaces as Rejected on the next call', async () => {
-  const hub = scriptedHub().refuseNextRegister(
-    status.ALREADY_EXISTS,
-    'type orders.PlaceOrder is owned by billing-service',
+appTest('a refused registration is retried at the cap and stays readable', async () => {
+  const clock = fakeClock(0);
+  const hubs = [];
+  const details = 'type orders.PlaceOrder is owned by billing-service';
+  const dial = () => {
+    const hub = scriptedHub();
+    if (hubs.length === 0) {
+      hub.refuseNextRegister(status.ALREADY_EXISTS, details);
+    }
+    hubs.push(hub);
+    return hub.client;
+  };
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { dial, clock, random: () => 0.5 },
   );
-  const app = newApp(hub);
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
   await app.start();
   await flush();
+  assert.equal(hubs.length, 1);
 
+  // L1-REJECTION: the refusal is exposed and the attempt is kept alive, retried at 90 % of the cap.
+  assert.deepEqual(app.rejection(), { hub: 'static://hub:7000', code: 'ALREADY_EXISTS', message: details });
   await assert.rejects(
-    app.query(CheckStock({ quantity: 1 }), Stock),
+    app.ready(1000),
     (error) =>
       error instanceof Rejected &&
       !(error instanceof ContractRejected) &&
       error.code === 'REJECTED' &&
       error.rejectionCode === 'ALREADY_EXISTS',
   );
-  assert.deepEqual(app.rejection(), {
-    hub: 'static://hub:7000',
-    code: 'ALREADY_EXISTS',
-    message: 'type orders.PlaceOrder is owned by billing-service',
-  });
-  await app.stop();
+  assert.equal(hubs[0].received.filter((message) => message.message?.$case === 'register').length, 1);
+
+  clock.advance(4499);
+  await flush();
+  assert.equal(hubs.length, 1);
+  clock.advance(1);
+  await flush();
+  assert.equal(hubs.length, 2);
+  assert.equal(hubs[1].registers.length, 1); // the second attempt registered
+  assert.equal(app.rejection()?.code, 'ALREADY_EXISTS'); // the public refusal is never cleared
+  await app.ready(1000); // the ack cleared the current refusal
+  await stopApp(app, hubs[1]);
 });
 
 appTest('a refusal after an acknowledged attempt names the hub by its id', async () => {
@@ -1014,32 +1034,34 @@ appTest('a refusal after an acknowledged attempt names the hub by its id', async
   await app.stop();
 });
 
-appTest('a contract conflict is a terminal, readable ContractRejected', async () => {
+appTest('a contract conflict is retried at the cap and ready() reports ContractRejected', async () => {
   const clock = fakeClock(0);
   const details =
     'fixtures.PlaceOrder (payload 1, response 1) already has a live definition with a different schema; ' +
     'a changed schema needs a new version';
-  const hub = scriptedHub().refuseNextRegister(status.FAILED_PRECONDITION, details);
-  const app = newApp(hub, {}, { clock });
+  const hubs = [];
+  const dial = () => {
+    const hub = scriptedHub();
+    if (hubs.length === 0) {
+      hub.refuseNextRegister(status.FAILED_PRECONDITION, details);
+    }
+    hubs.push(hub);
+    return hub.client;
+  };
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { dial, clock, random: () => 0.5 },
+  );
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
 
   await app.start();
   await flush();
-  // The hub's catalogue state is readable without a failed call, and a later acceptance would not
-  // clear it (the reference libraries keep the latest refusal).
-  assert.deepEqual(app.rejection(), {
-    hub: 'static://hub:7000',
-    code: 'FAILED_PRECONDITION',
-    message: details,
-  });
+  assert.deepEqual(app.rejection(), { hub: 'static://hub:7000', code: 'FAILED_PRECONDITION', message: details });
 
-  // Terminal: no timer and no second attempt, even long past the backoff floor.
-  clock.advance(10_000);
-  await flush();
-  assert.equal(hub.received.filter((message) => message.message?.$case === 'register').length, 1);
-
+  // L1-CONTRACT-REFUSED: the process keeps running, the reason is readable as its own error, and
+  // no second Register comes within a second.
   await assert.rejects(
-    app.query(CheckStock({ quantity: 1 }), Stock),
+    app.ready(1000),
     (error) =>
       error instanceof ContractRejected &&
       error instanceof Rejected &&
@@ -1048,7 +1070,16 @@ appTest('a contract conflict is a terminal, readable ContractRejected', async ()
       error.message.includes(details) &&
       error.message.includes('a changed schema needs a new version'),
   );
-  await app.stop();
+  clock.advance(4499);
+  await flush();
+  assert.equal(hubs.length, 1);
+  clock.advance(1);
+  await flush();
+  assert.equal(hubs.length, 2);
+  assert.equal(hubs[1].registers.length, 1);
+  assert.equal(app.rejection()?.code, 'FAILED_PRECONDITION');
+  await app.ready(1000);
+  await stopApp(app, hubs[1]);
 });
 
 appTest('a call before start is refused, and registration closes at start', async () => {

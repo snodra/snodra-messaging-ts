@@ -241,68 +241,64 @@ test('reconnects when the heartbeat loop finds the hub silent', { timeout: 5000 
   await reconnecting.done;
 });
 
-test('a refused Register is terminal: lastRejection is kept and nothing is retried', {
+test('every refused Register is retried at 80-100 % of the cap and its rejection is kept', {
   timeout: 5000,
 }, async () => {
-  const clock = fakeClock(0);
-  const { hubs, dial } = hubFarm({}, (hub) =>
-    hub.refuseNextRegister(status.ALREADY_EXISTS, 'type orders.PlaceOrder is owned by other-service'),
-  );
-  const reconnecting = reconnectHub({
-    dial,
-    clock,
-    input: input(),
-    random: () => 0.5,
-    onBackoff: () => assert.fail('a refusal must not schedule a backoff'),
-  });
+  for (const code of [
+    status.ALREADY_EXISTS,
+    status.INVALID_ARGUMENT,
+    status.FAILED_PRECONDITION,
+    status.UNAUTHENTICATED,
+    status.PERMISSION_DENIED,
+  ]) {
+    const clock = fakeClock(0);
+    const { hubs, dial } = hubFarm({}, (hub, index) => {
+      if (index === 0) {
+        hub.refuseNextRegister(code, `refused with ${status[code]}`);
+      }
+    });
+    const delays = [];
+    const reconnecting = reconnectHub({
+      dial,
+      clock,
+      input: input(),
+      random: () => 0.5,
+      onBackoff: (delayMs) => delays.push(delayMs),
+    });
+    let stopped = false;
+    void reconnecting.done.then(() => {
+      stopped = true;
+    });
+    await flush();
 
-  assert.equal(await reconnecting.ready, undefined); // stopped before any ack
-  assert.deepEqual(await reconnecting.done, {
-    kind: 'refused',
-    rejection: reconnecting.lastRejection,
-  });
-  assert.equal(reconnecting.lastRejection.code, status.ALREADY_EXISTS);
-  assert.equal(reconnecting.lastRejection.details, 'type orders.PlaceOrder is owned by other-service');
-  assert.equal(reconnecting.current, undefined);
-  assert.equal(hubs.length, 1);
-  assert.equal(clock.pendingTimers(), 0); // no backoff, no handshake deadline left
+    // The refusal is kept for `lastRejection`, the wait is the cap jittered by 0.5 (90 %), and
+    // the loop is still alive: L1-REJECTION retries all five codes.
+    assert.equal(reconnecting.lastRejection?.code, code, status[code]);
+    assert.equal(reconnecting.lastRejection?.details, `refused with ${status[code]}`);
+    assert.equal(reconnecting.currentRejection?.code, code, status[code]);
+    assert.deepEqual(delays, [4500], status[code]);
+    assert.equal(hubs.length, 1, status[code]);
+    assert.equal(stopped, false, status[code]);
+    assert.equal(clock.pendingTimers(), 1, status[code]); // the cap wait
 
-  clock.advance(RECONNECT_BACKOFF_MAX_MS * 10);
-  await flush();
-  assert.equal(hubs.length, 1); // never retried
-  await reconnecting.shutdown(); // idempotent after a terminal stop
-  assert.equal(clock.pendingTimers(), 0);
+    clock.advance(4499);
+    await flush();
+    assert.equal(hubs.length, 1, status[code]);
+    clock.advance(1);
+    await flush();
+    assert.equal(hubs.length, 2, status[code]);
+    assert.equal(reconnecting.attempts, 2, status[code]);
+    assert.ok(reconnecting.current !== undefined, status[code]);
+    assert.equal(reconnecting.currentRejection, undefined, status[code]); // the ack cleared it
+    assert.equal(reconnecting.lastRejection?.code, code, status[code]); // the public one stays
+    assert.equal(stopped, false, status[code]);
+
+    reconnecting.abort();
+    await reconnecting.done;
+  }
 });
 
-test('a catalogue refusal that ends an acknowledged stream is terminal too', { timeout: 5000 }, async () => {
-  const clock = fakeClock(0);
-  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
-  const reconnecting = reconnectHub({
-    dial,
-    clock,
-    input: input(),
-    random: () => 0.5,
-    onBackoff: () => assert.fail('a catalogue refusal must not schedule a backoff'),
-  });
-  assert.ok((await reconnecting.ready) !== undefined);
-
-  hubs[0].drop(status.FAILED_PRECONDITION, 'a contract is live with another schema');
-  const stop = await reconnecting.done;
-
-  assert.equal(stop.kind, 'refused');
-  assert.equal(reconnecting.lastRejection.code, status.FAILED_PRECONDITION);
-  assert.equal(reconnecting.lastRejection.details, 'a contract is live with another schema');
-  assert.equal(hubs.length, 1);
-  assert.equal(clock.pendingTimers(), 0);
-
-  clock.advance(RECONNECT_BACKOFF_MAX_MS * 10);
-  await flush();
-  assert.equal(hubs.length, 1);
-});
-
-test('an access refusal is retried at 80-100 % of the cap, not treated as terminal', {
-  timeout: 5000,
-}, async () => {
+test('a refusal that ends an acknowledged stream is retried at the cap too', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
   const delays = [];
@@ -315,23 +311,21 @@ test('an access refusal is retried at 80-100 % of the cap, not treated as termin
   });
   assert.ok((await reconnecting.ready) !== undefined);
 
-  hubs[0].drop(status.PERMISSION_DENIED, 'the token lost its ACL entry');
+  hubs[0].drop(status.FAILED_PRECONDITION, 'a contract is live with another schema');
   await flush();
 
-  // The refusal is kept for `lastRejection`, and the wait is the cap jittered by 0.5: 90 %.
-  assert.equal(reconnecting.lastRejection.code, status.PERMISSION_DENIED);
+  assert.equal(reconnecting.lastRejection.code, status.FAILED_PRECONDITION);
+  assert.equal(reconnecting.lastRejection.details, 'a contract is live with another schema');
   assert.deepEqual(delays, [4500]);
   assert.equal(hubs.length, 1);
   assert.equal(clock.pendingTimers(), 1);
 
-  clock.advance(4499);
-  await flush();
-  assert.equal(hubs.length, 1);
-  clock.advance(1);
+  clock.advance(4500);
   await flush();
   assert.equal(hubs.length, 2);
   assert.equal(reconnecting.attempts, 2);
-  assert.equal(reconnecting.lastRejection.code, status.PERMISSION_DENIED); // never cleared
+  assert.ok(reconnecting.current !== undefined);
+  assert.equal(reconnecting.lastRejection.code, status.FAILED_PRECONDITION); // never cleared
 
   reconnecting.abort();
   await reconnecting.done;
@@ -374,25 +368,6 @@ test('an UNAUTHENTICATED refusal retires the token it presented; PERMISSION_DENI
 
   reconnecting.abort();
   await reconnecting.done;
-});
-
-test('the catalogue refusals are terminal whatever their code', { timeout: 5000 }, async () => {
-  for (const code of [status.ALREADY_EXISTS, status.INVALID_ARGUMENT, status.FAILED_PRECONDITION]) {
-    const clock = fakeClock(0);
-    const { hubs, dial } = hubFarm({}, (hub) => hub.refuseNextRegister(code, 'refused'));
-    const reconnecting = reconnectHub({
-      dial,
-      clock,
-      input: input(),
-      random: () => 0.5,
-      onBackoff: () => assert.fail(`${status[code]} must not schedule a backoff`),
-    });
-    const stop = await reconnecting.done;
-    assert.equal(stop.kind, 'refused', status[code]);
-    assert.equal(reconnecting.lastRejection.code, code);
-    assert.equal(hubs.length, 1, status[code]);
-    assert.equal(clock.pendingTimers(), 0, status[code]);
-  }
 });
 
 test('exports the first ack values of every attempt, including a new hub id', { timeout: 5000 }, async () => {
