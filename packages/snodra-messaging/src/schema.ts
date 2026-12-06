@@ -1,0 +1,222 @@
+import { setOwn } from './internal/record.js';
+import type { t } from './shape.js';
+
+/** The JSON Schema dialect every generated document declares. */
+export const SCHEMA_DIALECT = 'https://json-schema.org/draft/2020-12/schema';
+
+/** The hub's limit on a schema document, measured on its raw UTF-8 bytes. */
+export const MAX_SCHEMA_BYTES = 64 * 1024;
+
+/** The hub's nesting limit: each `{` and `[` outside strings counts, the root object being 1. */
+export const MAX_SCHEMA_DEPTH = 100;
+
+const encoder = new TextEncoder();
+
+export type Json = null | boolean | number | string | Json[] | { readonly [key: string]: Json };
+
+interface Unwrapped {
+  readonly base: t.Shape;
+  readonly nullable: boolean;
+  readonly optional: boolean;
+}
+
+/**
+ * The canonical JSON Schema of `shape`, titled `title` (the message type name).
+ *
+ * The document is `{"$schema":…,"title":…}` merged with the body of the shape. A top-level
+ * nullable or optional wrapper drops, a top-level non-object keeps its own body, and a
+ * top-level any-JSON value is only the envelope. `required` is sorted by code point and omitted
+ * when empty; a nullable or optional field is not required.
+ */
+export function generateSchema(shape: t.Shape, title: string): string {
+  const body = bodyOf(unwrap(shape).base, title, '', new Set());
+  const document: Record<string, Json> = { $schema: SCHEMA_DIALECT, title };
+  Object.assign(document, body);
+  const text = canonicalJson(document);
+  checkSchemaDocument(title, encoder.encode(text), text);
+  return text;
+}
+
+/** The comparison form of a JSON value: object keys sorted by code point, no whitespace. */
+export function canonicalJson(value: Json): string {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'string':
+      return JSON.stringify(value);
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'number':
+      return JSON.stringify(value);
+    case 'object': {
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const keys = Object.keys(value).sort(compareCodePoints);
+      return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key] as Json)}`).join(',')}}`;
+    }
+    default:
+      throw new TypeError(`cannot canonicalise a ${typeof value} as JSON`);
+  }
+}
+
+/**
+ * The hub's local limit checks for one document, in the specification's order: no byte order
+ * mark, valid UTF-8 (the caller decodes strictly first), at most 64 KiB, a JSON object, at most
+ * 100 levels, and exactly one JSON value. The document is not reformatted.
+ */
+export function checkSchemaDocument(title: string, bytes: Uint8Array, text: string): void {
+  const subject = `The JSON Schema of ${JSON.stringify(title)}`;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new TypeError(`${subject} starts with a byte order mark; save it as UTF-8 without one`);
+  }
+  if (bytes.length > MAX_SCHEMA_BYTES) {
+    throw new TypeError(`${subject} is ${bytes.length} bytes, over the limit of ${MAX_SCHEMA_BYTES} bytes (64 KiB)`);
+  }
+  if (!text.trimStart().startsWith('{')) {
+    throw new TypeError(`${subject} must be a JSON object`);
+  }
+  const depth = nestingDepth(text);
+  if (depth > MAX_SCHEMA_DEPTH) {
+    throw new TypeError(`${subject} is nested ${depth} levels deep, over the limit of ${MAX_SCHEMA_DEPTH} levels`);
+  }
+  try {
+    JSON.parse(text);
+  } catch (error) {
+    throw new TypeError(`${subject} is not valid JSON: ${(error as Error).message}`);
+  }
+}
+
+function unwrap(shape: t.Shape): Unwrapped {
+  let base = shape;
+  let nullable = false;
+  let optional = false;
+  const seen = new Set<t.Shape>();
+  while (base.kind === 'nullable' || base.kind === 'optional') {
+    if (seen.has(base)) throw new TypeError('the message shape is recursive');
+    seen.add(base);
+    if (base.kind === 'nullable') nullable = true;
+    else optional = true;
+    base = base.inner;
+  }
+  return { base, nullable, optional };
+}
+
+function bodyOf(shape: t.Shape, title: string, path: string, seen: Set<t.Shape>): Record<string, Json> {
+  switch (shape.kind) {
+    case 'string':
+      return { type: 'string' };
+    case 'integer':
+      return { type: 'integer' };
+    case 'number':
+      return { type: 'number' };
+    case 'boolean':
+      return { type: 'boolean' };
+    case 'timestamp':
+      return { type: 'string', format: 'date-time' };
+    case 'uuid':
+      return { type: 'string', format: 'uuid' };
+    case 'bytes':
+      return { type: 'string', contentEncoding: 'base64' };
+    case 'anyJson':
+      return {};
+    case 'enum':
+      return { type: 'string', enum: [...shape.values] };
+    case 'array':
+      return container(shape, title, path, seen, () => ({
+        type: 'array',
+        items: fieldOf(shape.item, title, path, seen),
+      }));
+    case 'set':
+      return container(shape, title, path, seen, () => ({
+        type: 'array',
+        items: fieldOf(shape.item, title, path, seen),
+        uniqueItems: true,
+      }));
+    case 'map':
+      return container(shape, title, path, seen, () => ({
+        type: 'object',
+        additionalProperties: fieldOf(shape.value, title, path, seen),
+      }));
+    case 'object':
+      return container(shape, title, path, seen, () => objectOf(shape, title, path, seen));
+    case 'nullable':
+    case 'optional':
+      // `fieldOf` and the top-level call unwrap these before they reach here.
+      throw new TypeError(`the message shape has a nested ${shape.kind} wrapper that was not unwrapped`);
+    default:
+      throw new TypeError(`unknown shape kind ${JSON.stringify((shape as { kind: string }).kind)}`);
+  }
+}
+
+function fieldOf(shape: t.Shape, title: string, path: string, seen: Set<t.Shape>): Json {
+  const { base, nullable } = unwrap(shape);
+  const body = bodyOf(base, title, path, seen);
+  return nullable ? { anyOf: [body, { type: 'null' }] } : body;
+}
+
+function objectOf(shape: t.ObjectShape, title: string, path: string, seen: Set<t.Shape>): Record<string, Json> {
+  const properties: Record<string, Json> = {};
+  const required: string[] = [];
+  for (const [name, field] of Object.entries(shape.fields)) {
+    const at = path === '' ? name : `${path}.${name}`;
+    setOwn(properties, name, fieldOf(field, title, at, seen));
+    const { nullable, optional } = unwrap(field);
+    if (!nullable && !optional) required.push(name);
+  }
+  const body: Record<string, Json> = { type: 'object' };
+  if (Object.keys(properties).length > 0) body.properties = properties;
+  if (required.length > 0) body.required = required.sort(compareCodePoints);
+  return body;
+}
+
+function container<Shape extends t.Shape, Result>(
+  shape: Shape,
+  title: string,
+  path: string,
+  seen: Set<t.Shape>,
+  build: () => Result,
+): Result {
+  if (seen.has(shape)) {
+    const where = path === '' ? 'the message type' : `field ${JSON.stringify(path)}`;
+    throw new TypeError(
+      `Cannot generate a JSON Schema for message type ${JSON.stringify(title)}: ${where} is recursive, and a recursive type has no finite schema`,
+    );
+  }
+  seen.add(shape);
+  try {
+    return build();
+  } finally {
+    seen.delete(shape);
+  }
+}
+
+function compareCodePoints(left: string, right: string): number {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+    const difference = ((a[index] as string).codePointAt(0) ?? 0) - ((b[index] as string).codePointAt(0) ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return a.length - b.length;
+}
+
+function nestingDepth(text: string): number {
+  let depth = 0;
+  let deepest = 0;
+  let inString = false;
+  let escaped = false;
+  for (const character of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') inString = true;
+    else if (character === '{' || character === '[') {
+      depth += 1;
+      if (depth > deepest) deepest = depth;
+    } else if (character === '}' || character === ']') {
+      if (depth > 0) depth -= 1;
+    }
+  }
+  return deepest;
+}

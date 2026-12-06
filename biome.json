@@ -4,9 +4,10 @@
     "includes": [
       "package.json",
       "packages/*/package.json",
-      "packages/*/tsconfig.json",
+      "packages/*/tsconfig*.json",
       "packages/*/src/**/*.ts",
       "packages/*/tests/**/*.mjs",
+      "packages/*/tests/**/*.ts",
       "!packages/*/src/hubpb"
     ]
   },

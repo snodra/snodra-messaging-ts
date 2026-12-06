@@ -16,7 +16,7 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "lint": "biome lint .",
-    "typecheck": "tsc -p packages/snodra-messaging --noEmit",
+    "typecheck": "tsc -p packages/snodra-messaging --noEmit && tsc -p packages/snodra-messaging/tsconfig.test.json",
     "test": "npm run build && node --test packages/snodra-messaging/tests/*.test.mjs"
   },
   "devDependencies": {
