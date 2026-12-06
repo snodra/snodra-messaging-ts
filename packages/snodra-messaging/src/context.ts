@@ -23,4 +23,10 @@ export interface HandlerContext {
   readonly correlationId: string;
   /** The verified caller, or undefined for an anonymous caller. Identity lands in a later slice. */
   readonly caller: Caller | undefined;
+  /**
+   * Every header of the request, the library's own included: `snodra-schema-version` and
+   * `snodra-response-schema-version` name the payload and response versions this handler serves
+   * (`library-authors/contracts.md`, Request headers).
+   */
+  readonly headers: Readonly<Record<string, string>>;
 }

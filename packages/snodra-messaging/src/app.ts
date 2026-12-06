@@ -65,6 +65,12 @@ const FALLBACK_MAX_TIMEOUT_MS = 60_000;
 /** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
 
+/** The request header that names the payload version the sender speaks. */
+const PAYLOAD_VERSION_HEADER = 'snodra-schema-version';
+
+/** The request header that names the response version the sender expects. */
+const RESPONSE_VERSION_HEADER = 'snodra-response-schema-version';
+
 /** Options a handler registration accepts. Guards, contracts and processors land in later slices. */
 export interface HandlerOptions {
   /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
@@ -523,6 +529,9 @@ export class App {
         if (controller.signal.aborted) {
           return;
         }
+        // The request's `snodra-schema-version` names this definition's version (the hub routed by
+        // it), so the payload is decoded against it; the reply is encoded against `entry.reply`,
+        // the definition whose version the caller named in `snodra-response-schema-version`.
         let payload: unknown;
         try {
           payload = decodeMessageValue(entry.request, request.payload);
@@ -534,6 +543,7 @@ export class App {
           signal: controller.signal,
           correlationId: correlationOf(request),
           caller: undefined,
+          headers: { ...request.headers },
         };
         let result: unknown;
         try {
@@ -713,7 +723,7 @@ export class App {
       type: definition.type,
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(),
+      headers: outgoingHeaders(definition, reply),
       timeoutMs,
       priority: 0,
     });
@@ -982,12 +992,21 @@ function kindName(kind: number): string {
   }
 }
 
-function outgoingHeaders(): Record<string, string> {
+/**
+ * The headers of a request: both schema versions, always explicit also for version 1
+ * (`library-authors/contracts.md`, Request headers), plus the handled request's correlation id
+ * when this call is made inside a handler.
+ */
+function outgoingHeaders(request: MessageDefinition, reply: MessageDefinition): Record<string, string> {
+  const headers: Record<string, string> = {
+    [PAYLOAD_VERSION_HEADER]: String(request.version),
+    [RESPONSE_VERSION_HEADER]: String(reply.version),
+  };
   const context = currentHandlerContext();
-  if (context === undefined || context.correlationId === '') {
-    return {};
+  if (context !== undefined && context.correlationId !== '') {
+    headers.correlationId = context.correlationId;
   }
-  return { correlationId: context.correlationId };
+  return headers;
 }
 
 function correlationOf(request: Request): string {

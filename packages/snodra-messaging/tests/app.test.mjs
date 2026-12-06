@@ -553,6 +553,9 @@ appTest('a send inside a handler carries the handled request correlation id', as
   assert.equal(nested[0].type, 'stock.CheckStock');
   assert.equal(nested[0].kind, RequestKind.QUERY);
   assert.equal(nested[0].headers.correlationId, 'corr-1');
+  // A nested request carries the version headers of its own definitions too.
+  assert.equal(nested[0].headers['snodra-schema-version'], '1');
+  assert.equal(nested[0].headers['snodra-response-schema-version'], '1');
 
   hub.send(
     ServerMessage.create({
@@ -588,7 +591,11 @@ appTest('app.send writes a command and returns the decoded reply', async () => {
   const [request] = requests(hub);
   assert.equal(request.type, 'orders.PlaceOrder');
   assert.equal(request.kind, RequestKind.COMMAND);
-  assert.deepEqual(request.headers, {});
+  // Both versions are explicit, also for version 1, and no correlation id is added outside a handler.
+  assert.deepEqual(request.headers, {
+    'snodra-schema-version': '1',
+    'snodra-response-schema-version': '1',
+  });
 
   hub.send(
     ServerMessage.create({
@@ -603,6 +610,76 @@ appTest('app.send writes a command and returns the decoded reply', async () => {
   );
   assert.deepEqual(await sent, { orderId: 'o-1', total: 42 });
 
+  await stopApp(app, hub);
+});
+
+appTest('a request carries the versions of its request and reply definitions', async () => {
+  const VersionedRequest = message('orders.VersionedRequest', {
+    version: 2,
+    shape: t.object({ orderId: t.string() }),
+  });
+  const VersionedReply = message('orders.VersionedReply', {
+    version: 3,
+    shape: t.object({ total: t.integer() }),
+  });
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(VersionedRequest, VersionedReply, () => ({ total: 7 }));
+
+  await startApp(app, hub);
+  const sent = app.send(VersionedRequest({ orderId: 'o-1' }), VersionedReply);
+  await flush();
+
+  const [request] = requests(hub);
+  assert.equal(request.headers['snodra-schema-version'], '2');
+  assert.equal(request.headers['snodra-response-schema-version'], '3');
+
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'reply',
+        reply: Reply.create({
+          requestId: request.id,
+          result: { $case: 'payload', payload: encoder.encode('{"total":7}') },
+        }),
+      },
+    }),
+  );
+  assert.deepEqual(await sent, { total: 7 });
+  await stopApp(app, hub);
+});
+
+appTest('a served request hands its version headers to the handler and answers its reply version', async () => {
+  const HandledRequest = message('orders.HandledRequest', {
+    version: 2,
+    shape: t.object({ value: t.integer() }),
+  });
+  const HandledReply = message('orders.HandledReply', {
+    version: 3,
+    shape: t.object({ doubled: t.integer() }),
+  });
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let seen;
+  app.commandHandler(HandledRequest, HandledReply, (payload, ctx) => {
+    seen = ctx.headers;
+    return { doubled: payload.value * 2 };
+  });
+
+  await startApp(app, hub);
+  hub.send(
+    incoming('orders.HandledRequest', { value: 21 }, RequestKind.COMMAND, 'r-1', {
+      'snodra-schema-version': '2',
+      'snodra-response-schema-version': '3',
+    }),
+  );
+  await flush();
+
+  // The serving side reads the versions the hub routed by and hands them to the handler.
+  assert.equal(seen['snodra-schema-version'], '2');
+  assert.equal(seen['snodra-response-schema-version'], '3');
+  // The reply is encoded with the reply definition the response header names (version 3).
+  assert.deepEqual(JSON.parse(decoder.decode(replies(hub)[0].result.payload)), { doubled: 42 });
   await stopApp(app, hub);
 });
 
