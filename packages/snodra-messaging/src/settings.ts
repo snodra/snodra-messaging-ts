@@ -90,6 +90,24 @@ export interface AppSettings {
   readonly clientCert?: string;
   /** The client certificate's private key (`SNODRA_SERVER_TLS_CLIENT_KEY`). */
   readonly clientKey?: string;
+  /**
+   * The issuer's signing keys (`SNODRA_JWKS_URL`): every forwarded token is verified against them
+   * (RS256, the issuer and the expiry) before a handler runs. Without it no token is an identity.
+   */
+  readonly jwksUrl?: string;
+  /** The `iss` a forwarded token must carry (`SNODRA_ISSUER`); required with `jwksUrl`. */
+  readonly issuer?: string;
+  /**
+   * Where a forwarded token's roles are (`SNODRA_SECURITY_ROLES_CLAIM`): a dotted path to a list of
+   * strings (`realm_access.roles`, `groups`) or `scope` for the space-separated scopes. `roles` by
+   * default.
+   */
+  readonly rolesClaim?: string;
+  /**
+   * Whether a request sent while another is handled carries that request's `authorization` header
+   * on (`SNODRA_FORWARD_JWT`, true by default), so a downstream handler acts for the same user.
+   */
+  readonly forwardJwt?: boolean;
 }
 
 /** The OAuth2 client-credentials grant after defaults and validation. */
@@ -125,6 +143,10 @@ export interface ResolvedSettings {
   readonly tlsServerName: string | undefined;
   readonly clientCert: string | undefined;
   readonly clientKey: string | undefined;
+  readonly jwksUrl: string | undefined;
+  readonly issuer: string | undefined;
+  readonly rolesClaim: string;
+  readonly forwardJwt: boolean;
 }
 
 function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -310,6 +332,41 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     );
   }
 
+  const jwksUrl = input.jwksUrl?.trim() || undefined;
+  const issuer = input.issuer?.trim() || undefined;
+  if (jwksUrl !== undefined) {
+    let url: URL;
+    try {
+      url = new URL(jwksUrl);
+    } catch {
+      throw new ConfigurationError(
+        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(jwksUrl)}`,
+      );
+    }
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.hostname === '') {
+      throw new ConfigurationError(
+        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(jwksUrl)}`,
+      );
+    }
+    if (url.username !== '' || url.password !== '') {
+      throw new ConfigurationError(
+        'jwksUrl (SNODRA_JWKS_URL) must carry no userinfo: the credentials of the issuer endpoint are not its URL',
+      );
+    }
+    if (issuer === undefined) {
+      throw new ConfigurationError(
+        'the issuer (issuer, SNODRA_ISSUER) is required with jwksUrl (SNODRA_JWKS_URL): a token of another issuer is refused',
+      );
+    }
+  }
+  const rolesClaim = input.rolesClaim?.trim() || 'roles';
+  const forwardJwt = input.forwardJwt ?? true;
+  if (typeof forwardJwt !== 'boolean') {
+    throw new ConfigurationError(
+      `forwardJwt (SNODRA_FORWARD_JWT) must be true or false, got ${String(input.forwardJwt)}`,
+    );
+  }
+
   return {
     service,
     instance: instance === undefined ? randomUUID() : instance,
@@ -329,6 +386,10 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     tlsServerName,
     clientCert,
     clientKey,
+    jwksUrl,
+    issuer,
+    rolesClaim,
+    forwardJwt,
   };
 }
 
@@ -403,6 +464,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const requestTimeout = read(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS');
   const statusInterval = read(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS');
   const tls = read(env, 'SNODRA_SERVER_TLS');
+  const forwardJwt = read(env, 'SNODRA_FORWARD_JWT');
 
   const input: AppSettingsInput = {
     service,
@@ -442,6 +504,10 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     tlsServerName: read(env, 'SNODRA_SERVER_TLS_SERVER_NAME'),
     clientCert: read(env, 'SNODRA_SERVER_TLS_CLIENT_CERT'),
     clientKey: read(env, 'SNODRA_SERVER_TLS_CLIENT_KEY'),
+    jwksUrl: read(env, 'SNODRA_JWKS_URL'),
+    issuer: read(env, 'SNODRA_ISSUER'),
+    rolesClaim: read(env, 'SNODRA_SECURITY_ROLES_CLAIM'),
+    forwardJwt: forwardJwt === undefined ? true : envFlag('SNODRA_FORWARD_JWT', forwardJwt),
   };
 
   const resolved = resolveSettings(input);
@@ -468,5 +534,9 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     tlsServerName: resolved.tlsServerName,
     clientCert: resolved.clientCert,
     clientKey: resolved.clientKey,
+    jwksUrl: resolved.jwksUrl,
+    issuer: resolved.issuer,
+    rolesClaim: resolved.rolesClaim,
+    forwardJwt: resolved.forwardJwt,
   };
 }

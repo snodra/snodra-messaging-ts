@@ -15,6 +15,10 @@ test('reads the released libraries SNODRA_* names with their defaults', () => {
   assert.equal(settings.statusIntervalMs, 5000);
   assert.equal(settings.token, undefined);
   assert.equal(settings.tokenFile, undefined);
+  assert.equal(settings.jwksUrl, undefined);
+  assert.equal(settings.issuer, undefined);
+  assert.equal(settings.rolesClaim, 'roles');
+  assert.equal(settings.forwardJwt, true);
 });
 
 test('reads every variable this slice knows', () => {
@@ -30,6 +34,10 @@ test('reads every variable this slice knows', () => {
     SNODRA_SERVER_STATUS_INTERVAL_MS: '2500',
     SNODRA_SERVER_TOKEN: 'static-token',
     SNODRA_SERVER_TOKEN_FILE: '/run/secrets/snodra-token',
+    SNODRA_JWKS_URL: 'https://issuer.example/keys',
+    SNODRA_ISSUER: 'https://issuer.example/',
+    SNODRA_SECURITY_ROLES_CLAIM: 'realm_access.roles',
+    SNODRA_FORWARD_JWT: 'false',
   });
   assert.deepEqual(
     { ...settings },
@@ -56,6 +64,10 @@ test('reads every variable this slice knows', () => {
       tlsServerName: undefined,
       clientCert: undefined,
       clientKey: undefined,
+      jwksUrl: 'https://issuer.example/keys',
+      issuer: 'https://issuer.example/',
+      rolesClaim: 'realm_access.roles',
+      forwardJwt: false,
     },
   );
 });
@@ -189,4 +201,30 @@ test('refuses the credential and TLS combinations the references refuse', () => 
   refused({ SNODRA_SERVER_TLS_CA: '/run/ca.pem' }, /SNODRA_SERVER_TLS=true/);
   refused({ SNODRA_SERVER_TLS_SERVER_NAME: 'hub' }, /SNODRA_SERVER_TLS=true/);
   refused({ SNODRA_SERVER_TLS: 'yes please' }, /SNODRA_SERVER_TLS/);
+});
+
+test('reads the identity settings and refuses a JWKS without an issuer or with a bad URL', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  const refused = (environment, pattern) =>
+    assert.throws(
+      () => settingsFromEnv({ ...base, ...environment }),
+      (error) => error instanceof ConfigurationError && pattern.test(error.message),
+    );
+
+  refused({ SNODRA_JWKS_URL: 'https://issuer.test/keys' }, /SNODRA_ISSUER/);
+  refused({ SNODRA_JWKS_URL: 'issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /SNODRA_JWKS_URL/);
+  refused({ SNODRA_JWKS_URL: 'ftp://issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /SNODRA_JWKS_URL/);
+  refused({ SNODRA_JWKS_URL: 'https://user:secret@issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /userinfo/);
+  refused({ SNODRA_FORWARD_JWT: 'sometimes' }, /SNODRA_FORWARD_JWT/);
+
+  // A blank roles claim is the default, and an issuer alone is harmless.
+  const settings = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'svc',
+    SNODRA_ISSUER: 'https://issuer.test/',
+    SNODRA_SECURITY_ROLES_CLAIM: '   ',
+  });
+  assert.equal(settings.jwksUrl, undefined);
+  assert.equal(settings.issuer, 'https://issuer.test/');
+  assert.equal(settings.rolesClaim, 'roles');
+  assert.equal(settings.forwardJwt, true);
 });
