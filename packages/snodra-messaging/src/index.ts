@@ -1,3 +1,22 @@
+export type { ErrorCode, HandlerErrorCode, HandlerErrorOptions, Rejection, StableCode } from './errors.js';
+export {
+  CancelledError,
+  ConfigurationError,
+  HandlerBusyError,
+  HandlerDisconnectedError,
+  HandlerError,
+  InvalidRequestError,
+  MessageTimeoutError,
+  NeverSentError,
+  NoHandlerError,
+  OutcomeUnknownError,
+  PermissionDeniedError,
+  RegistrationClosedError,
+  Rejected,
+  RemoteHandlerError,
+  SnodraError,
+  UnauthenticatedError,
+} from './errors.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
 export { t } from './shape.js';

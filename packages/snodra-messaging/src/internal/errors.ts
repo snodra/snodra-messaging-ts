@@ -1,17 +1,5 @@
 /**
- * The refusal a message definition raises when a value does not match its shape.
- *
- * The code is the protocol's `INVALID_REQUEST`: the hub uses it when a payload cannot be
- * deserialised into the handler's parameter type, and a caller can match this class by code
- * rather than by text. It is internal until the public error surface ships.
+ * The shape codec's refusal, kept here for the internal modules that imported it before the
+ * public error surface existed. The class itself lives in `../errors.js`.
  */
-export class InvalidRequestError extends Error {
-  readonly code = 'INVALID_REQUEST';
-  readonly path: string;
-
-  constructor(message: string, path = '') {
-    super(message);
-    this.name = 'InvalidRequestError';
-    this.path = path;
-  }
-}
+export { InvalidRequestError } from '../errors.js';
