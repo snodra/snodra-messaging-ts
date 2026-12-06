@@ -49,6 +49,7 @@ export class SnodraError extends Error {
 
 /** A setting the library refuses: a missing service name, a bad address, an unreadable variable. */
 export class ConfigurationError extends SnodraError {
+  override readonly code = 'CONFIGURATION' as const;
   constructor(message: string, options: { cause?: unknown } = {}) {
     super(message, { code: 'CONFIGURATION', cause: options.cause });
   }
@@ -56,6 +57,7 @@ export class ConfigurationError extends SnodraError {
 
 /** A handler was registered after `start()`, when the registration is fixed. */
 export class RegistrationClosedError extends SnodraError {
+  override readonly code = 'REGISTRATION_CLOSED' as const;
   constructor(message = 'handlers can no longer be registered: the app has started') {
     super(message, { code: 'REGISTRATION_CLOSED' });
   }
@@ -63,6 +65,7 @@ export class RegistrationClosedError extends SnodraError {
 
 /** The request was not written to a hub, so sending it again is safe. */
 export class NeverSentError extends SnodraError {
+  override readonly code = 'NEVER_SENT' as const;
   constructor(message = 'the request was never sent') {
     super(message, { code: 'NEVER_SENT' });
   }
@@ -70,6 +73,7 @@ export class NeverSentError extends SnodraError {
 
 /** The request was written but no answer arrived: the handler may or may not have run. */
 export class OutcomeUnknownError extends SnodraError {
+  override readonly code = 'OUTCOME_UNKNOWN' as const;
   constructor(message = 'the outcome of the request is unknown') {
     super(message, { code: 'OUTCOME_UNKNOWN' });
   }
@@ -87,6 +91,7 @@ export interface Rejection {
 
 /** The hub refused this instance's registration; reconnecting is terminal until the app restarts. */
 export class Rejected extends SnodraError {
+  override readonly code = 'REJECTED' as const;
   readonly hub: string;
   readonly rejectionCode: string;
 
@@ -101,6 +106,7 @@ export class Rejected extends SnodraError {
 
 /** No connected instance serves the type. */
 export class NoHandlerError extends SnodraError {
+  override readonly code = 'NO_HANDLER' as const;
   readonly type: string;
   /** The hub's own text when it names the versions that are live. */
   readonly detail: string | undefined;
@@ -117,6 +123,7 @@ export class NoHandlerError extends SnodraError {
 
 /** No reply arrived within the request's timeout. */
 export class MessageTimeoutError extends SnodraError {
+  override readonly code = 'TIMEOUT' as const;
   readonly type: string;
 
   constructor(type: string) {
@@ -127,6 +134,7 @@ export class MessageTimeoutError extends SnodraError {
 
 /** The instance the request was forwarded to closed its stream before replying. */
 export class HandlerDisconnectedError extends SnodraError {
+  override readonly code = 'HANDLER_DISCONNECTED' as const;
   readonly type: string;
 
   constructor(type: string) {
@@ -137,6 +145,7 @@ export class HandlerDisconnectedError extends SnodraError {
 
 /** A handler failed; `details` is its machine-readable JSON when it supplied any. */
 export class RemoteHandlerError extends SnodraError {
+  override readonly code = 'HANDLER_ERROR' as const;
   constructor(message: string, details?: unknown) {
     super(message, { code: 'HANDLER_ERROR', details });
   }
@@ -144,6 +153,7 @@ export class RemoteHandlerError extends SnodraError {
 
 /** The handling service required a verified caller and the request carried none. */
 export class UnauthenticatedError extends SnodraError {
+  override readonly code = 'UNAUTHENTICATED' as const;
   constructor(message = 'unauthenticated') {
     super(message, { code: 'UNAUTHENTICATED' });
   }
@@ -151,6 +161,7 @@ export class UnauthenticatedError extends SnodraError {
 
 /** The payload does not match the declared shape, or a reply does not match its declared shape. */
 export class InvalidRequestError extends SnodraError {
+  override readonly code = 'INVALID_REQUEST' as const;
   /** The field path the refusal is about, empty for the payload itself. */
   readonly path: string;
 
@@ -162,6 +173,7 @@ export class InvalidRequestError extends SnodraError {
 
 /** The caller is not allowed to run the handler. */
 export class PermissionDeniedError extends SnodraError {
+  override readonly code = 'PERMISSION_DENIED' as const;
   constructor(message = 'access denied') {
     super(message, { code: 'PERMISSION_DENIED' });
   }
@@ -169,6 +181,7 @@ export class PermissionDeniedError extends SnodraError {
 
 /** The target instance cannot take the request now. */
 export class HandlerBusyError extends SnodraError {
+  override readonly code = 'RESOURCE_EXHAUSTED' as const;
   readonly type: string;
   /** The hub's reason, when it gave one. */
   readonly detail: string | undefined;
@@ -187,6 +200,7 @@ export class HandlerBusyError extends SnodraError {
 
 /** The hub ended the stream or subscription (it outlived the hub's maximum duration). */
 export class CancelledError extends SnodraError {
+  override readonly code = 'CANCELLED' as const;
   constructor(message = 'cancelled by the hub') {
     super(message, { code: 'CANCELLED' });
   }
@@ -209,7 +223,10 @@ export interface HandlerErrorOptions {
  * given, and sends `details` as JSON when the code is `HANDLER_ERROR`.
  */
 export class HandlerError extends SnodraError {
+  override readonly code: HandlerErrorCode;
+
   constructor(message: string, options: HandlerErrorOptions = {}) {
     super(message, { code: options.code ?? 'HANDLER_ERROR', details: options.details, cause: options.cause });
+    this.code = options.code ?? 'HANDLER_ERROR';
   }
 }

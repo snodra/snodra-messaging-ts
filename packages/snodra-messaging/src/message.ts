@@ -23,37 +23,35 @@ export interface MessageOptions<Shape extends t.Shape> {
   readonly schema?: string | Uint8Array | URL;
 }
 
-declare const MESSAGE_VALUE: unique symbol;
-
 /**
- * A value built by a message definition. It is the message's inferred type at run time and
- * carries the definition in the type, so `app.send(PlaceOrder({...}), OrderReceipt)` knows the
- * request's wire type without a second argument. The marker is a phantom: nothing is added to
- * the value itself.
+ * What a message definition carries, without its call signature. A generic parameter constrained
+ * to this interface is inferred without walking the callable's shape, which keeps a handler's
+ * payload type from exploding the compiler's instantiation depth.
  */
-export type MessageValue<Shape extends t.Shape> = t.InferShape<Shape> & {
-  readonly [MESSAGE_VALUE]: MessageDefinition<Shape>;
-};
-
-/**
- * A message type: callable to build and validate a value, and carrying the wire name, the
- * version, the shape and the JSON Schema.
- */
-export interface MessageDefinition<Shape extends t.Shape = t.Shape> {
-  /** Builds the value, refusing one that does not match the shape with `INVALID_REQUEST`. */
-  (value: t.InferShape<Shape>): MessageValue<Shape>;
+export interface MessageDefinitionLike {
   /** The wire name, as `Register.contracts` carries it. */
   readonly type: string;
   /** The positive integer version, 1 by default. */
   readonly version: number;
   /** The field table. */
-  readonly shape: Shape;
+  readonly shape: t.Shape;
   /** The schema document: generated canonical text, or the override exactly as written. */
   readonly schema: string;
   /** The schema document as the UTF-8 bytes that are sent: generated, or the override unchanged. */
   readonly schemaBytes: Uint8Array;
   /** True when `schema` is a checked-in override. */
   readonly schemaOverride: boolean;
+}
+
+/**
+ * A message type: callable to build and validate a value, and carrying the wire name, the
+ * version, the shape and the JSON Schema.
+ */
+export interface MessageDefinition<Shape extends t.Shape = t.Shape> extends MessageDefinitionLike {
+  /** Builds the value, refusing one that does not match the shape with `INVALID_REQUEST`. */
+  (value: t.InferShape<Shape>): t.InferShape<Shape>;
+  /** The field table. */
+  readonly shape: Shape;
 }
 
 // The values built by a definition, so a send can find the request's wire type and shape. A
@@ -109,7 +107,7 @@ export function message<Shape extends t.Shape>(name: string, options: MessageOpt
     if (built !== null && (typeof built === 'object' || typeof built === 'function')) {
       definitionsByValue.set(built, definition);
     }
-    return built as MessageValue<Shape>;
+    return built as t.InferShape<Shape>;
   }) as MessageDefinition<Shape>;
   Object.defineProperties(definition, {
     type: { value: name, enumerable: true },

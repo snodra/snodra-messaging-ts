@@ -1,4 +1,4 @@
-import { message, t } from '../src/index.js';
+import { App, HandlerError, message, NoHandlerError, settingsFromEnv, t } from '../src/index.js';
 
 const PlaceOrder = message('orders.PlaceOrder', {
   version: 2,
@@ -106,6 +106,32 @@ const all: t.Infer<typeof All> = {
   nullable: null,
 };
 
+const OrderReceipt = message('orders.OrderReceipt', {
+  shape: t.object({ orderId: t.string(), total: t.integer() }),
+});
+
+const app = new App({ service: 'orders-service' });
+app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
+  const orderId: string = cmd.orderId;
+  const signal: AbortSignal = ctx.signal;
+  const correlationId: string = ctx.correlationId;
+  const caller: unknown = ctx.caller;
+  void orderId;
+  void signal;
+  void correlationId;
+  void caller;
+  return { orderId: cmd.orderId, total: cmd.quantity };
+});
+
+const sent: Promise<{ orderId: string; total: number }> = app.send(PlaceOrder(minimal), OrderReceipt);
+const queried: Promise<{ orderId: string; total: number }> = app.query(PlaceOrder(minimal), OrderReceipt);
+const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
+const instance: string | undefined = settings.instance;
+const failure = new HandlerError('out of stock', { details: { orderId: 'o-1' } });
+const noHandler = new NoHandlerError('orders.PlaceOrder');
+const code: 'NO_HANDLER' = noHandler.code;
+const failureCode: 'HANDLER_ERROR' | 'UNAUTHENTICATED' | 'PERMISSION_DENIED' | 'INVALID_REQUEST' = failure.code;
+
 void order;
 void built;
 void backToOrder;
@@ -115,3 +141,9 @@ void badInteger;
 void badAny;
 void missingRequired;
 void all;
+void app;
+void sent;
+void queried;
+void instance;
+void code;
+void failureCode;

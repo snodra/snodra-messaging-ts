@@ -1,0 +1,795 @@
+import { randomUUID } from 'node:crypto';
+import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
+import type { HandlerContext } from './context.js';
+import {
+  CancelledError,
+  ConfigurationError,
+  HandlerError,
+  InvalidRequestError,
+  MessageTimeoutError,
+  NeverSentError,
+  NoHandlerError,
+  OutcomeUnknownError,
+  RegistrationClosedError,
+  Rejected,
+  SnodraError,
+} from './errors.js';
+import {
+  Cancel,
+  ClientMessage,
+  HubClient,
+  Request,
+  RequestKind,
+  type ServerMessage,
+  Error as WireError,
+  ErrorCode as WireErrorCode,
+  Reply as WireReply,
+} from './hubpb/hub.js';
+import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
+import type { RegisteredConnection } from './internal/connection.js';
+import { errorFromWire, errorToWire } from './internal/error-wire.js';
+import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
+import { currentHandlerContext, runInHandlerContext } from './internal/scope.js';
+import { type HubDial, hubDial } from './internal/transport.js';
+import {
+  decodeMessageValue,
+  definitionOfValue,
+  encodeMessageValue,
+  type MessageDefinition,
+  type MessageDefinitionLike,
+} from './message.js';
+import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
+import type { t } from './shape.js';
+
+/** The identity the library announces in `Register.client_version`. */
+const CLIENT_VERSION = 'snodra-messaging/0.0.0';
+
+/** How long a call waits for a hub to acknowledge the registration before it gives up. */
+const READY_TIMEOUT_MS = 5000;
+
+/** Room after a request's own timeout before the local guard gives up on the hub. */
+const GUARD_MS = 5000;
+
+/** How long the shutdown waits for handlers that were aborted. */
+const HANDLER_DRAIN_MS = 5000;
+
+/** Options a handler registration accepts. Guards, contracts and processors land in later slices. */
+export interface HandlerOptions {
+  /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
+  readonly shared?: boolean;
+}
+
+/** What a send or a query may choose. */
+export interface SendOptions {
+  /** `Request.routing_key`: requests with the same key for the type reach the same instance. */
+  readonly routingKey?: string;
+  /** The request's timeout in milliseconds; absent uses the app's setting. */
+  readonly timeoutMs?: number;
+  /** Aborts the call; the hub is sent a `Cancel` for the request. */
+  readonly signal?: AbortSignal;
+}
+
+/** @internal The seams a test supplies instead of a real hub and the real clock. */
+interface InternalAppOptions {
+  readonly dial?: HubDial;
+  readonly clock?: Clock;
+  readonly random?: () => number;
+}
+
+interface HandlerEntry {
+  readonly kind: 'command' | 'query';
+  readonly request: MessageDefinition;
+  readonly reply: MessageDefinition;
+  readonly handler: (payload: unknown, context: HandlerContext) => unknown;
+}
+
+interface PendingCall {
+  readonly id: string;
+  readonly type: string;
+  readonly reply: MessageDefinition;
+  readonly connection: RegisteredConnection;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: unknown) => void;
+  timer: ClockTimer | undefined;
+  readonly signal: AbortSignal | undefined;
+  onAbort: (() => void) | undefined;
+}
+
+interface ActiveHandler {
+  readonly requestId: string;
+  readonly controller: AbortController;
+}
+
+type AppState = 'new' | 'starting' | 'started' | 'stopping' | 'stopped';
+
+type HandlerPayload<Definition extends MessageDefinitionLike> = t.InferShape<Definition['shape']>;
+
+class Slots {
+  private available: number;
+  private readonly waiters: (() => void)[] = [];
+
+  constructor(count: number) {
+    this.available = count;
+  }
+
+  async acquire(): Promise<void> {
+    if (this.available > 0) {
+      this.available -= 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  release(): void {
+    const next = this.waiters.shift();
+    if (next === undefined) {
+      this.available += 1;
+    } else {
+      next();
+    }
+  }
+}
+
+/**
+ * One service instance on one hub: it registers the command and query types it handles, serves
+ * the requests the hub forwards, and sends commands and queries through the same stream.
+ *
+ * Handlers receive the decoded payload and a `HandlerContext`; a send made inside a handler
+ * carries the handled request's correlation id through `AsyncLocalStorage`. The app reconnects
+ * with the protocol's jittered backoff and stops in order: the empty `Register`, its ack wait, the
+ * half-close and the bounded wait for the hub's side.
+ */
+export class App {
+  private readonly settings: ResolvedSettings;
+  private readonly clock: Clock;
+  private readonly random: (() => number) | undefined;
+  private readonly dial: HubDial;
+  private client: HubClient | undefined;
+  private readonly slots: Slots;
+
+  private readonly handlers = new Map<string, HandlerEntry>();
+  private readonly commandTypes: string[] = [];
+  private readonly queryTypes: string[] = [];
+  private readonly sharedQueryTypes: string[] = [];
+  private readonly pending = new Map<string, PendingCall>();
+  private readonly active = new Map<string, ActiveHandler>();
+  private readonly inflight = new Set<Promise<void>>();
+  private readonly stopWaiters = new Set<() => void>();
+  private readonly preConnect: ServerMessage[] = [];
+
+  private loop: ReconnectingConnection | undefined;
+  private connection: RegisteredConnection | undefined;
+  private readyPromise: Promise<RegisteredConnection | undefined> | undefined;
+  private resolveReady: ((connection: RegisteredConnection | undefined) => void) | undefined;
+  private state: AppState = 'new';
+  private startPromise: Promise<void> | undefined;
+  private stopPromise: Promise<void> | undefined;
+
+  constructor(settings: AppSettingsInput);
+  /** @internal */
+  constructor(settings: AppSettingsInput, options: InternalAppOptions);
+  constructor(settings: AppSettingsInput, options: InternalAppOptions = {}) {
+    this.settings = resolveSettings(settings);
+    this.clock = options.clock ?? systemClock;
+    this.random = options.random;
+    this.slots = new Slots(this.settings.maxConcurrentHandlers);
+    if (options.dial !== undefined) {
+      this.dial = options.dial;
+    } else {
+      this.client = new HubClient(this.settings.target, grpcCredentials.createInsecure());
+      this.dial = hubDial(this.client);
+    }
+  }
+
+  /**
+   * Registers the handler of a command type. The handler receives the decoded payload and its
+   * context and returns the reply value. Registration is closed once `start()` is called.
+   */
+  commandHandler<RequestDefinition extends MessageDefinitionLike, ReplyDefinition extends MessageDefinitionLike>(
+    request: RequestDefinition,
+    reply: ReplyDefinition,
+    handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
+    options: HandlerOptions = {},
+  ): void {
+    if (options.shared === true) {
+      throw new TypeError('commands are never shared: shared applies to a query');
+    }
+    this.register(
+      'command',
+      request as unknown as MessageDefinition,
+      reply as unknown as MessageDefinition,
+      handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
+      false,
+    );
+  }
+
+  /** Registers the handler of a point query type, as `commandHandler` does for a command. */
+  queryHandler<RequestDefinition extends MessageDefinitionLike, ReplyDefinition extends MessageDefinitionLike>(
+    request: RequestDefinition,
+    reply: ReplyDefinition,
+    handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
+    options: HandlerOptions = {},
+  ): void {
+    this.register(
+      'query',
+      request as unknown as MessageDefinition,
+      reply as unknown as MessageDefinition,
+      handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
+      options.shared === true,
+    );
+  }
+
+  /**
+   * Opens the connection and starts serving. It returns at once; the stream registers and
+   * reconnects on its own. A second call returns the same promise; a call after `stop()` fails.
+   */
+  start(): Promise<void> {
+    switch (this.state) {
+      case 'new':
+        this.state = 'starting';
+        this.startPromise = this.doStart();
+        return this.startPromise;
+      case 'starting':
+      case 'started':
+        return this.startPromise as Promise<void>;
+      case 'stopping':
+        return Promise.reject(new RegistrationClosedError('the app is stopping'));
+      case 'stopped':
+        return Promise.reject(new RegistrationClosedError('the app was shut down'));
+    }
+  }
+
+  /**
+   * Stops serving and shuts the stream down in order. A second call returns the same promise.
+   * Handlers in flight are aborted through their `signal` and awaited for at most 5 s; calls
+   * still waiting for an answer fail with `OutcomeUnknownError`.
+   */
+  stop(): Promise<void> {
+    switch (this.state) {
+      case 'stopped':
+        return Promise.resolve();
+      case 'stopping':
+        return this.stopPromise as Promise<void>;
+      case 'new':
+        this.state = 'stopped';
+        this.notifyStopped();
+        return Promise.resolve();
+      case 'starting':
+      case 'started':
+        this.state = 'stopping';
+        this.stopPromise = this.doStop();
+        return this.stopPromise;
+    }
+  }
+
+  /** Starts, serves until SIGTERM or SIGINT (or another `stop()`), then stops. */
+  async run(): Promise<void> {
+    await this.start();
+    if (this.state === 'stopped') {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        process.off('SIGTERM', onSignal);
+        process.off('SIGINT', onSignal);
+        this.stopWaiters.delete(finish);
+        resolve();
+      };
+      function onSignal() {
+        finish();
+      }
+      process.once('SIGTERM', onSignal);
+      process.once('SIGINT', onSignal);
+      this.stopWaiters.add(finish);
+    });
+    await this.stop();
+  }
+
+  /**
+   * Sends a command built by its message definition and returns the decoded reply. The request
+   * type is the definition that built `request`.
+   */
+  send<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<t.InferShape<ReplyShape>> {
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    return this.call(
+      RequestKind.COMMAND,
+      definition,
+      request,
+      reply as unknown as MessageDefinition,
+      options,
+    ) as Promise<t.InferShape<ReplyShape>>;
+  }
+
+  /** Sends a point query, as `send` sends a command. */
+  query<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<t.InferShape<ReplyShape>> {
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    return this.call(RequestKind.QUERY, definition, request, reply as unknown as MessageDefinition, options) as Promise<
+      t.InferShape<ReplyShape>
+    >;
+  }
+
+  private register(
+    kind: 'command' | 'query',
+    request: MessageDefinition,
+    reply: MessageDefinition,
+    handler: (payload: unknown, context: HandlerContext) => unknown,
+    shared: boolean,
+  ): void {
+    if (this.state !== 'new') {
+      throw new RegistrationClosedError();
+    }
+    if (!isDefinition(request) || !isDefinition(reply)) {
+      throw new TypeError('a handler needs two message definitions: the request and the reply');
+    }
+    if (this.handlers.has(request.type)) {
+      throw new TypeError(`a handler for ${request.type} is already registered`);
+    }
+    this.handlers.set(request.type, { kind, request, reply, handler });
+    if (kind === 'command') {
+      this.commandTypes.push(request.type);
+    } else if (shared) {
+      this.sharedQueryTypes.push(request.type);
+    } else {
+      this.queryTypes.push(request.type);
+    }
+  }
+
+  private async doStart(): Promise<void> {
+    if (!this.settings.hubEnabled) {
+      this.state = 'started';
+      return;
+    }
+    this.readyPromise = new Promise((resolve) => {
+      this.resolveReady = resolve;
+    });
+    this.loop = reconnectHub({
+      dial: this.dial,
+      clock: this.clock,
+      input: {
+        serviceName: this.settings.service,
+        instanceId: this.settings.instance,
+        commandTypes: [...this.commandTypes].sort(),
+        queryTypes: [...this.queryTypes].sort(),
+        sharedQueryTypes: [...this.sharedQueryTypes].sort(),
+        initialPermits: this.settings.maxConcurrentHandlers,
+        clientVersion: CLIENT_VERSION,
+      },
+      onMessage: (message) => this.receive(message),
+      onConnect: (connection) => this.connected(connection),
+      onEnd: () => this.streamEnded(),
+      backoffMinMs: this.settings.reconnectBackoffMinMs,
+      backoffMaxMs: this.settings.reconnectBackoffMaxMs,
+      ...(this.random === undefined ? {} : { random: this.random }),
+    });
+    this.state = 'started';
+  }
+
+  private connected(connection: RegisteredConnection): void {
+    this.connection = connection;
+    this.resolveReady?.(connection);
+    this.resolveReady = undefined;
+    for (const message of this.preConnect.splice(0)) {
+      this.route(message, connection);
+    }
+  }
+
+  private streamEnded(): void {
+    const connection = this.connection;
+    this.connection = undefined;
+    this.preConnect.length = 0;
+    if (connection !== undefined) {
+      this.failPending(connection);
+    }
+  }
+
+  private receive(message: ServerMessage): void {
+    const connection = this.connection;
+    if (connection === undefined) {
+      this.preConnect.push(message);
+      return;
+    }
+    this.route(message, connection);
+  }
+
+  private route(message: ServerMessage, connection: RegisteredConnection): void {
+    switch (message.message?.$case) {
+      case 'request': {
+        const task = this.serve(message.message.request, connection);
+        this.inflight.add(task);
+        void task.then(
+          () => this.inflight.delete(task),
+          () => this.inflight.delete(task),
+        );
+        break;
+      }
+      case 'reply':
+        this.settle(message.message.reply, connection);
+        break;
+      case 'error':
+        this.fail(message.message.error, connection);
+        break;
+      case 'cancel':
+        this.cancel(message.message.cancel.requestId);
+        break;
+      default:
+        // Heartbeats, acks, parts, ends, flows and controls belong to later slices.
+        break;
+    }
+  }
+
+  private async serve(request: Request, connection: RegisteredConnection): Promise<void> {
+    const entry = this.handlers.get(request.type);
+    if (entry === undefined) {
+      this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, `no handler for type ${request.type}`);
+      return;
+    }
+    const controller = new AbortController();
+    this.active.set(request.id, { requestId: request.id, controller });
+    await this.slots.acquire();
+    try {
+      if (controller.signal.aborted) {
+        return;
+      }
+      let payload: unknown;
+      try {
+        payload = decodeMessageValue(entry.request, request.payload);
+      } catch (error) {
+        this.replyError(connection, request.id, WireErrorCode.INVALID_REQUEST, messageOf(error));
+        return;
+      }
+      const context: HandlerContext = {
+        signal: controller.signal,
+        correlationId: correlationOf(request),
+        caller: undefined,
+      };
+      let result: unknown;
+      try {
+        result = await runInHandlerContext(context, () => entry.handler(payload, context));
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          this.replyFailure(connection, request.id, error);
+        }
+        return;
+      }
+      if (controller.signal.aborted) {
+        return;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = encodeMessageValue(entry.reply, result);
+      } catch (error) {
+        this.replyFailure(connection, request.id, new HandlerError(messageOf(error), { cause: error }));
+        return;
+      }
+      this.sendReply(connection, request.id, { $case: 'payload', payload: bytes });
+    } finally {
+      this.active.delete(request.id);
+      this.slots.release();
+    }
+  }
+
+  private replyError(connection: RegisteredConnection, requestId: string, code: WireErrorCode, message: string): void {
+    this.sendReply(connection, requestId, {
+      $case: 'error',
+      error: WireError.create({ requestId, code, message }),
+    });
+  }
+
+  private replyFailure(connection: RegisteredConnection, requestId: string, error: unknown): void {
+    this.sendReply(connection, requestId, { $case: 'error', error: errorToWire(requestId, error) });
+  }
+
+  private sendReply(connection: RegisteredConnection, requestId: string, result: WireReply['result']): void {
+    const reply = WireReply.create({ requestId, result });
+    try {
+      connection.send(ClientMessage.create({ message: { $case: 'reply', reply } }));
+    } catch {
+      // The stream the request arrived on is gone; the hub has already forgotten the request.
+    }
+  }
+
+  private cancel(requestId: string): void {
+    const active = this.active.get(requestId);
+    if (active !== undefined) {
+      active.controller.abort();
+    }
+  }
+
+  private settle(reply: WireReply, connection: RegisteredConnection): void {
+    const pending = this.pending.get(reply.requestId);
+    if (pending === undefined || pending.connection !== connection) {
+      return;
+    }
+    this.pending.delete(reply.requestId);
+    this.clearPending(pending);
+    if (reply.result?.$case === 'payload') {
+      try {
+        pending.resolve(decodeMessageValue(pending.reply, reply.result.payload));
+      } catch (error) {
+        pending.reject(error);
+      }
+    } else if (reply.result?.$case === 'error') {
+      pending.reject(errorFromWire(pending.type, reply.result.error));
+    } else {
+      pending.reject(new InvalidRequestError('the reply carries no result'));
+    }
+  }
+
+  private fail(error: WireError, connection: RegisteredConnection): void {
+    const pending = this.pending.get(error.requestId);
+    if (pending === undefined || pending.connection !== connection) {
+      return;
+    }
+    this.pending.delete(error.requestId);
+    this.clearPending(pending);
+    pending.reject(errorFromWire(pending.type, error));
+  }
+
+  private failPending(connection: RegisteredConnection): void {
+    for (const [id, pending] of this.pending) {
+      if (pending.connection !== connection) {
+        continue;
+      }
+      this.pending.delete(id);
+      this.clearPending(pending);
+      pending.reject(new OutcomeUnknownError(`the hub stream ended before '${pending.type}' answered`));
+    }
+  }
+
+  private rejectAllPending(error: OutcomeUnknownError): void {
+    for (const [id, pending] of this.pending) {
+      this.pending.delete(id);
+      this.clearPending(pending);
+      pending.reject(error);
+    }
+  }
+
+  private clearPending(pending: PendingCall): void {
+    if (pending.timer !== undefined) {
+      this.clock.clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    if (pending.signal !== undefined && pending.onAbort !== undefined) {
+      pending.signal.removeEventListener('abort', pending.onAbort);
+      pending.onAbort = undefined;
+    }
+  }
+
+  private cancelPending(id: string, error: SnodraError): void {
+    const pending = this.pending.get(id);
+    if (pending === undefined) {
+      return;
+    }
+    this.pending.delete(id);
+    this.clearPending(pending);
+    try {
+      pending.connection.send(
+        ClientMessage.create({
+          message: { $case: 'cancel', cancel: Cancel.create({ requestId: id, reason: error.message }) },
+        }),
+      );
+    } catch {
+      // The stream is gone; the hub has already forgotten the request.
+    }
+    pending.reject(error);
+  }
+
+  private async call(
+    kind: RequestKind,
+    definition: MessageDefinition,
+    value: unknown,
+    reply: MessageDefinition,
+    options: SendOptions,
+  ): Promise<unknown> {
+    if (this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (!this.settings.hubEnabled) {
+      throw new NoHandlerError(definition.type);
+    }
+    if (options.signal?.aborted) {
+      throw new CancelledError('the request was cancelled');
+    }
+    const connection = await this.connectionFor(definition.type, options.signal);
+    if (options.signal?.aborted) {
+      throw new CancelledError('the request was cancelled');
+    }
+    const timeoutMs = options.timeoutMs ?? this.settings.requestTimeoutMs ?? 0;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw new ConfigurationError(
+        `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
+      );
+    }
+    const id = randomUUID();
+    const request = Request.create({
+      id,
+      kind,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: encodeMessageValue(definition, value),
+      headers: outgoingHeaders(),
+      timeoutMs,
+      priority: 0,
+    });
+    return new Promise((resolve, reject) => {
+      const pending: PendingCall = {
+        id,
+        type: definition.type,
+        reply,
+        connection,
+        resolve,
+        reject,
+        timer: undefined,
+        signal: options.signal,
+        onAbort: undefined,
+      };
+      this.pending.set(id, pending);
+      try {
+        connection.send(ClientMessage.create({ message: { $case: 'request', request } }));
+      } catch (error) {
+        this.pending.delete(id);
+        reject(new NeverSentError(messageOf(error)));
+        return;
+      }
+      if (timeoutMs > 0) {
+        const guard = Math.min(timeoutMs + GUARD_MS, 0x7fffffff);
+        pending.timer = this.clock.setTimeout(
+          () => this.cancelPending(id, new MessageTimeoutError(definition.type)),
+          guard,
+        );
+      }
+      if (options.signal !== undefined) {
+        const onAbort = () => this.cancelPending(id, new CancelledError('the request was cancelled'));
+        pending.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+
+  private async connectionFor(type: string, signal: AbortSignal | undefined): Promise<RegisteredConnection> {
+    if (this.connection !== undefined) {
+      return this.connection;
+    }
+    const ready = this.readyPromise;
+    if (ready === undefined) {
+      throw new NoHandlerError(type);
+    }
+    let timer: ClockTimer | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      const timedOut = new Promise<'timeout'>((resolve) => {
+        timer = this.clock.setTimeout(() => resolve('timeout'), READY_TIMEOUT_MS);
+      });
+      const aborted = new Promise<'aborted'>((resolve) => {
+        if (signal === undefined) {
+          return;
+        }
+        onAbort = () => resolve('aborted');
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      const stop = this.loop?.done ?? new Promise<ReconnectStop>(() => {});
+      const result = await Promise.race([ready, stop, timedOut, aborted]);
+      if (result === 'timeout') {
+        throw new MessageTimeoutError(type);
+      }
+      if (result === 'aborted') {
+        throw new CancelledError('the request was cancelled');
+      }
+      if (result === undefined) {
+        throw new NeverSentError('the app stopped before a hub acknowledged the registration');
+      }
+      if ('kind' in result) {
+        throw stopError(this.settings.address, result);
+      }
+      return result;
+    } finally {
+      if (timer !== undefined) {
+        this.clock.clearTimeout(timer);
+      }
+      if (signal !== undefined && onAbort !== undefined) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private async doStop(): Promise<void> {
+    for (const active of this.active.values()) {
+      active.controller.abort();
+    }
+    this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
+    try {
+      await this.loop?.shutdown();
+    } finally {
+      await this.waitForHandlers();
+      this.client?.close();
+      this.client = undefined;
+      this.connection = undefined;
+      this.state = 'stopped';
+      this.notifyStopped();
+    }
+  }
+
+  private waitForHandlers(): Promise<void> {
+    if (this.inflight.size === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let timer: ClockTimer | undefined;
+      const finish = () => {
+        if (timer !== undefined) {
+          this.clock.clearTimeout(timer);
+        }
+        resolve();
+      };
+      timer = this.clock.setTimeout(finish, HANDLER_DRAIN_MS);
+      void Promise.allSettled([...this.inflight]).then(finish, finish);
+    });
+  }
+
+  private notifyStopped(): void {
+    for (const waiter of this.stopWaiters) {
+      waiter();
+    }
+    this.stopWaiters.clear();
+  }
+}
+
+function stopError(address: string, stop: ReconnectStop): SnodraError {
+  switch (stop.kind) {
+    case 'refused':
+      return new Rejected({
+        hub: address,
+        code: status[stop.rejection.code] ?? String(stop.rejection.code),
+        message: stop.rejection.details || stop.rejection.message,
+      });
+    case 'failed':
+      return new SnodraError(`the hub connection failed: ${stop.error.message}`, {
+        code: 'CONNECTION_FAILED',
+        cause: stop.error,
+      });
+    case 'shutdown':
+    case 'aborted':
+      return new NeverSentError('the app stopped before a hub acknowledged the registration');
+  }
+}
+
+function outgoingHeaders(): Record<string, string> {
+  const context = currentHandlerContext();
+  if (context === undefined || context.correlationId === '') {
+    return {};
+  }
+  return { correlationId: context.correlationId };
+}
+
+function correlationOf(request: Request): string {
+  const value = request.headers.correlationId;
+  return typeof value === 'string' ? value : request.id;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isDefinition(value: unknown): value is MessageDefinition {
+  return (
+    typeof value === 'function' &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    typeof (value as { schema?: unknown }).schema === 'string'
+  );
+}

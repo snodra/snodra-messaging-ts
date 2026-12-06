@@ -72,6 +72,11 @@ export interface RegisteredConnection {
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
   /**
+   * Writes one message on the live stream. Throws `HubStreamClosedError` after a half-close or an
+   * end, so a caller can tell a reply that was never written from one that may have been.
+   */
+  send(message: ClientMessage): void;
+  /**
    * Ordered shutdown: sends the empty `Register` (the hub stops routing new work here), writes the
    * `Heartbeat` that must follow it, waits at most `DEREGISTER_ACK_TIMEOUT_MS` for its
    * `RegisterAck`, stops the heartbeat loop, half-closes, and resolves once the stream ends or
@@ -308,6 +313,9 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     ack,
     reader,
     heartbeat,
+    send(message) {
+      duplex.send(message);
+    },
     shutdown() {
       shutdown ??= finishShutdown(duplex, options.clock, heartbeat, reader, emptyRegister, options.onDeregisterTimeout);
       return shutdown;
