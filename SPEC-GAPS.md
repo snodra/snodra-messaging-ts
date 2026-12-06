@@ -129,3 +129,29 @@ is settled; where an entry is settled its behaviour is the specification. The co
   as 60 s, caps a lifetime at 10 years, and refuses a `token_type` that is present and not `Bearer` in any case.
 - **Question:** settled for this library; the extra lenience changes nothing the references accept.
 - **Wire change:** no.
+
+### SG-9: the JWKS fetch's bound, redirects and refresh throttle
+
+- **Specification:** [messages.md, Forwarded identity](https://snodra.damoreira.com/docs/library-authors/messages/)
+  says a token is verified against the issuer's JWKS (signature, expiry, issuer) and that a token fails when the JWKS
+  endpoint is down. It does not say how the keys are fetched or cached, how long a fetch may take, whether a redirect
+  is followed, or how often an unknown `kid` may force a refetch.
+- **This library:** `packages/snodra-messaging/src/internal/jwks.ts` bounds a fetch at 5 s with `AbortSignal.timeout`,
+  reads at most 1 MiB, refuses a redirect, caches the keys after the first successful load, and refetches for an
+  unknown `kid` at most once a minute measured from the last forced refetch (the references differ: one measures from
+  the last fetch, another from the last forced one). A fetch failure is `UNAUTHENTICATED` for the caller and the next
+  token tries again.
+- **Question:** open: should the specification fix the bound, the redirect policy and the refresh interval?
+- **Wire change:** no; the bytes on the hub are unchanged.
+
+### SG-10: a guard rule's result and a rule that throws
+
+- **Specification:** [messages.md, Forwarded identity](https://snodra.damoreira.com/docs/library-authors/messages/)
+  says a caller a guard refuses is `PERMISSION_DENIED`, but not what a rule returning a truthy non-boolean, or one
+  that throws, does.
+- **This library:** `packages/snodra-messaging/src/guards.ts` allows a caller only when the rule returns the literal
+  `true` (an async rule's promise refuses every caller rather than allowing them all), and
+  `packages/snodra-messaging/src/app.ts` refuses a caller when a rule throws. The released libraries differ: one
+  requires `is True`, another treats any truthy value as an allow, and all refuse a throwing rule.
+- **Question:** open: should the specification require a boolean result and name the refusal of a throwing rule?
+- **Wire change:** no; a refusal is an `Error` either way.

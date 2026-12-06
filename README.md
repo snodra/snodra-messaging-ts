@@ -6,8 +6,8 @@ The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messagin
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
 blocks for the hub's duplex stream. Its public surface today is the message shape builder and definition (`message()`,
 `t` and their types), the `App` with command and query handlers over one hub (including the message contracts it
-declares, their version headers, its credentials towards the hub and the caller it forwards), `settingsFromEnv()`, and
-the stable error classes. Everything else is internal.
+declares, their version headers, its credentials towards the hub, the caller it forwards and verifies, and the guards
+a handler puts on its callers), `settingsFromEnv()`, and the stable error classes. Everything else is internal.
 
 ## What is in this repository
 
@@ -21,13 +21,14 @@ the stable error classes. Everything else is internal.
   JSON Schema (or a checked-in override kept byte for byte). A value a definition built is linked to it internally, so
   `app.send(PlaceOrder({...}), OrderReceipt)` finds the request's wire type without a second argument.
 - A public `App` (`packages/snodra-messaging/src/app.ts`) over one hub: `commandHandler` and `queryHandler` register a
-  request definition, a reply definition and a handler; `send` and `query` carry a call through the hub with both
-  schema-version headers; `contracts()` returns what the app declares and `rejection()` the latest hub refusal;
-  `start`, `stop`, `run` and `ready` drive the lifecycle, and `authStatus()` reports the credential. Handlers receive
-  the decoded payload and a `HandlerContext` with `signal`, the correlation id, the caller and the request headers. A
-  request sent inside a handler carries the handled request's correlation id and its `authorization` through
-  `AsyncLocalStorage` (`packages/snodra-messaging/src/internal/scope.ts`); a caller-set reserved header is refused
-  before anything is sent. Unknown types answer `NO_HANDLER`; a handler throw answers its stable code. It offers
+  request definition, a reply definition, a handler and optional guards; `send` and `query` carry a call through the
+  hub with both schema-version headers; `contracts()` returns what the app declares and `rejection()` the latest hub
+  refusal; `start`, `stop`, `run` and `ready` drive the lifecycle, and `authStatus()` reports the credential. Handlers
+  receive the decoded payload and a `HandlerContext` with `signal`, the correlation id, the verified caller and the
+  request headers. A request sent inside a handler carries the handled request's correlation id, its valid
+  `traceparent`/`tracestate` and, when `SNODRA_FORWARD_JWT` is on, its `authorization` through `AsyncLocalStorage`
+  (`packages/snodra-messaging/src/internal/scope.ts`); a caller-set reserved header is refused before anything is
+  sent. Unknown types answer `NO_HANDLER`; a handler throw answers its stable code. It offers
   `SNODRA_MAX_CONCURRENT_HANDLERS` as `Register.initial_permits` and returns one flow-control permit to the hub for
   every request it finishes.
 - A public settings reader (`packages/snodra-messaging/src/settings.ts`): `settingsFromEnv()` reads the released
@@ -55,11 +56,25 @@ the stable error classes. Everything else is internal.
   reports.
 - An internal identity resolver (`packages/snodra-messaging/src/internal/identity.ts`): the forwarded `authorization`
   header checked for its JWS shape (a malformed or unsigned token is `UNAUTHENTICATED` before the handler is looked
-  up) and the caller it resolves; without a JWKS (the guards slice) a token is no identity and the caller is
-  anonymous, while the token still travels on with the requests the handler sends.
+  up) and the caller it resolves; without a JWKS a token is no identity and the caller is anonymous, while the token
+  still travels on with the requests the handler sends.
+- An internal JWKS verifier (`packages/snodra-messaging/src/internal/jwks.ts`): RS256 against the issuer's signing
+  keys, the `iss` claim and the expiry (with the references' 60 s clock skew), key selection by `kid`, a cached JWKS
+  fetched with a bounded request and refetched when a `kid` is unknown (at most once a minute), and the claims read
+  into the caller only after the signature held. Any failure is `UNAUTHENTICATED`, also when the endpoint is down;
+  `node:crypto` does the verification, with no new dependency.
+- A public guard builder (`packages/snodra-messaging/src/guards.ts`): `authenticated()`, `role(name)`,
+  `callerMatches(rule)` and `messageMatches(rule)`, registered as a handler's `guard` (one, or several that must all
+  allow). An anonymous caller is refused `UNAUTHENTICATED` before the payload is decoded; a caller a rule refuses is
+  `PERMISSION_DENIED` once the payload decoded (a `messageMatches` rule reads it); a guard in a service without a JWKS
+  fails `start()` with a `ConfigurationError` naming the handler.
+- An internal trace floor (`packages/snodra-messaging/src/internal/trace.ts`): only a valid W3C `traceparent`
+  (version `00`, lower-case hex, no all-zero trace or parent id) is forwarded on a nested request, with its
+  `tracestate` when one came in; an invalid one is dropped, never passed on.
 - A public entry point (`packages/snodra-messaging/src/index.ts`) that exports `message`, `t`, `App`,
-  `settingsFromEnv`, the contracts and auth-status types, the stable errors and the types their signatures need;
-  `package.json` maps the package's `exports` to the built ESM with its declarations.
+  `settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`, the contracts and auth-status types,
+  the stable errors and the types their signatures need; `package.json` maps the package's `exports` to the built ESM
+  with its declarations.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - An internal stream wrapper (`packages/snodra-messaging/src/internal/transport.ts`) that opens one `Hub.Connect`
@@ -104,11 +119,15 @@ the stable error classes. Everything else is internal.
   refusals (any gRPC status, `UNAUTHENTICATED` and `PERMISSION_DENIED` included), silence and a message before the
   ack, record the `Register.credentials` and `ClientMessage.credentials` the library sends, advance time without real
   timers, and observe the `ClientMessage` values the library wrote.
+- A local JWKS fixture (`packages/snodra-messaging/tests/jwks-fixture.mjs`): a real 2048-bit RSA pair generated once
+  per test process, its public half as a JWKS document, RS256-signed tokens and a counting HTTP seam. No test opens a
+  socket for it.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec, the generated bindings, the
   stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the shape builder,
   the message definitions, the golden schema documents, the payload refusals, the settings reader, the stable errors,
-  the message contracts, the credentials and their refreshes, the TLS material, the identity resolution and the `App`;
-  the stream, hub and app tests use the in-memory pair and the scripted hub rather than a real hub or a token
+  the message contracts, the credentials and their refreshes, the TLS material, the identity resolution and the JWKS
+  verifier, the guards and their refusal order, the trace propagation and the `App`; the stream, hub and app tests use
+  the in-memory pair, the scripted hub and the local JWKS fixture rather than a real hub, token endpoint or keys
   endpoint.
   `packages/snodra-messaging/tests/types.test.ts` checks `t.Infer` and the handler/send types at the type level.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
@@ -151,9 +170,10 @@ file `URL`) replaces generation and is kept byte for byte; the hub's local limit
 64 KiB, a JSON object, at most 100 levels, no repeated key in an object) are checked without reformatting it. A
 recursive shape without an override is refused.
 
-The package exposes `message`, `t`, `App`, `settingsFromEnv`, the contracts and auth-status types, the stable errors
-and the types their signatures need. The codec, the stream wrapper, the heartbeat loop, the stream reader, the connect
-handshake, the reconnect loop, the credential, the TLS transport, the identity resolver, the handler context storage
+The package exposes `message`, `t`, `App`, `settingsFromEnv`, `authenticated`, `role`, `callerMatches`,
+`messageMatches`, the contracts and auth-status types, the stable errors and the types their signatures need. The
+codec, the stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the
+credential, the TLS transport, the identity resolver, the JWKS verifier, the trace floor, the handler context storage
 and the test fixtures are internal.
 
 ### Message contracts
@@ -199,10 +219,25 @@ half way keeps the last good one. The hub's close of a certificate session at it
 "certificate expired") is an ordinary reconnect at the backoff floor, not a refusal.
 
 The hub forwards the caller's `authorization` header (`Bearer <JWT>`) untouched. A request sent while a request is
-handled carries the same header on; the handler sees the token in `ctx.headers.authorization`. Without a JWKS no token
-is an identity: `ctx.caller` stays `undefined`, while a header that is not `Bearer <token>` or a token that is not a
-signed JWS is answered `UNAUTHENTICATED` before the handler is looked up (for an unserved type too). The guards slice
-adds the JWKS verifier and the handlers' guards.
+handled carries the same header on when `forwardJwt` (`SNODRA_FORWARD_JWT`, true by default) is on; the handler sees
+the token in `ctx.headers.authorization`. With `jwksUrl` and `issuer` (`SNODRA_JWKS_URL`, `SNODRA_ISSUER`) every
+forwarded token is verified against the issuer's signing keys — RS256, the `iss` claim and the expiry, key selection by
+`kid` — and `ctx.caller` carries the token's `sub`, its roles (from `SNODRA_SECURITY_ROLES_CLAIM`, `roles` by default,
+a dotted path or `scope`) and its claims only after the signature held. A token that fails is `UNAUTHENTICATED` before
+the handler is looked up (for an unserved type too), also when the keys cannot be fetched. Without a JWKS no token is
+an identity: `ctx.caller` stays `undefined`, while a header that is not `Bearer <token>` or a token that is not a
+signed JWS is still answered `UNAUTHENTICATED`.
+
+A handler's `guard` decides who may call it: `authenticated()`, `role(name)`, `callerMatches(rule)` or
+`messageMatches(rule)`, or several guards that must all allow. An anonymous caller is answered `UNAUTHENTICATED`
+before the payload is decoded, so it cannot probe the payload's shape; a caller the rule refuses is
+`PERMISSION_DENIED` once the payload decoded (a `messageMatches` rule reads that decoded message), and a payload that
+does not decode is `INVALID_REQUEST` for any authenticated caller. A guard in a service without a JWKS fails `start()`
+with a `ConfigurationError` naming the handler, so no handler acts on claims nobody verified. A guard rule that throws
+refuses the caller, and only a literal `true` allows one.
+
+A nested request carries the handled request's valid `traceparent` and, when one came in, its `tracestate`; an invalid
+`traceparent` is dropped, never passed on. A request sent outside any handling carries neither.
 
 `app.authStatus()` reports the kind (`none`, `token`, `jwt`, `certificate`), an access token's expiry, the last fetch
 failure, the fetch and refresh counts, and the client certificate's fingerprint, end and rotations. `app.ready(timeoutMs?)`
@@ -212,18 +247,19 @@ while the connection keeps retrying it), and fails `NEVER_SENT` after the timeou
 ### An app, a command handler and a query handler
 
 ```ts
-import { App, HandlerError, settingsFromEnv } from 'snodra-messaging';
+import { App, HandlerError, authenticated, role, settingsFromEnv } from 'snodra-messaging';
 
 const app = new App(settingsFromEnv());        // the SNODRA_* variables; fields passed here win
 
 app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
-  // A request sent while a request is handled carries its correlation id.
+  // A request sent while a request is handled carries its correlation id, its trace context and
+  // its caller's token.
   const stock = await app.query(CheckStock({ quantity: cmd.quantity }), Stock);
   if (!stock.available) throw new HandlerError('out of stock', { details: { orderId: cmd.orderId } });
   return OrderReceipt({ orderId: cmd.orderId, total: 42 });
-});
+}, { guard: authenticated() });
 
-app.queryHandler(GetOrder, Order, async (q) => orders.get(q.orderId));
+app.queryHandler(GetOrder, Order, async (q) => orders.get(q.orderId), { guard: role('orders:read') });
 
 await app.start();   // opens the stream, registers and serves; returns at once
 // ...
@@ -233,13 +269,14 @@ await app.stop();    // the empty Register and its ack, the handler drain, the h
 await app.run();     // start, serve until SIGTERM/SIGINT, stop
 ```
 
-`commandHandler(request, reply, handler, options?)` and `queryHandler(...)` register one type each; the handler receives
-the decoded payload and a `HandlerContext`:
+`commandHandler(request, reply, handler, options?)` and `queryHandler(...)` register one type each; `options.guard`
+takes `authenticated()`, `role(name)`, `callerMatches(rule)`, `messageMatches(rule)` or several guards that must all
+allow. The handler receives the decoded payload and a `HandlerContext`:
 
 - `signal` aborts when the hub cancels the request or the app stops;
 - `correlationId` is the request's `correlationId` header, or its id when the header is absent;
-- `caller` is the verified caller, or `undefined` for an anonymous one; without a JWKS (the guards slice) no token
-  is an identity, so a forwarded token leaves it `undefined`;
+- `caller` is the verified caller (its `subject`, `roles` and `claims`), or `undefined` for an anonymous one; without a
+  JWKS no token is an identity, so a forwarded token leaves it `undefined`;
 - `headers` holds every header of the request, the two schema-version headers included.
 
 A handler throw becomes the protocol's failure: `HandlerError(msg, { code })` answers that code (`HANDLER_ERROR` by
@@ -297,16 +334,18 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `tlsServerName` | `SNODRA_SERVER_TLS_SERVER_NAME` | the dialled host |
 | `clientCert` | `SNODRA_SERVER_TLS_CLIENT_CERT` | none (implies TLS; it is the credential) |
 | `clientKey` | `SNODRA_SERVER_TLS_CLIENT_KEY` | none |
+| `jwksUrl` | `SNODRA_JWKS_URL` | none (without it no token is an identity) |
+| `issuer` | `SNODRA_ISSUER` | none (required with `jwksUrl`) |
+| `rolesClaim` | `SNODRA_SECURITY_ROLES_CLAIM` | `roles` (a dotted path, or `scope`) |
+| `forwardJwt` | `SNODRA_FORWARD_JWT` | `true` |
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
 `SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`,
 `SNODRA_SERVER_MAX_SUBSCRIPTIONS`, `SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, the `SNODRA_SERVER_RETRY_*` policy,
-`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`, the identity settings (`SNODRA_JWKS_URL`, `SNODRA_ISSUER`,
-`SNODRA_SECURITY_ROLES_CLAIM`, `SNODRA_FORWARD_JWT`), and the events, sagas, stores and processors settings. No
-`SNODRA_*` variable configures the shutdown: the reference libraries use the protocol's own bounds, and so does
-`stop()`.
+`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`, and the events, sagas, stores and processors settings. No `SNODRA_*`
+variable configures the shutdown: the reference libraries use the protocol's own bounds, and so does `stop()`.
 
 ### Errors
 
@@ -374,17 +413,19 @@ This slice serves **one hub per app**: a comma-separated `SNODRA_SERVER_ADDRESS`
 round-robin, rendezvous hashing, permit top-ups (`Permits.grant`) and `InstanceStatus` reporting of the released
 libraries are later slices. It has command and query handlers, unary sending, flow-control permits, the message
 contracts of the handled types and their version headers, the static token/token file and OAuth2 credentials with
-their refreshes, TLS and mutual TLS, the forwarded caller's token and the reserved-header refusal, `authStatus()` and
-`ready()`, start/stop/run and the reconnect stack. It has no JWKS verification or handler guards (so `ctx.caller` is
-always `undefined`), no local in-process dispatch, request retry or move, event contracts, events, processors, sagas,
+their refreshes, TLS and mutual TLS, the forwarded caller's token and the reserved-header refusal, the JWKS verifier
+and the handler guards, the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect
+stack. It has no local in-process dispatch, request retry or move, event contracts, events, processors, sagas,
 stores, add-ons, gather, streaming, subscriptions or example service. Every registration refusal is retried at the
 cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the connection.
 
 The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the
-connect handshake, the reconnect loop, the handler context storage and the test fixtures are internal. The production
-dial uses `@grpc/grpc-js` with plain-text credentials unless TLS is configured, and `createSsl` with the CA and the
-client pair when it is. Tests never dial a real hub: they use the in-memory pair and the scripted hub, and the app
-takes its dial and clock from an internal test seam.
+connect handshake, the reconnect loop, the JWKS verifier, the trace floor, the handler context storage and the test
+fixtures are internal. The production dial uses `@grpc/grpc-js` with plain-text credentials unless TLS is configured,
+and `createSsl` with the CA and the client pair when it is. The JWKS fetch uses the built-in `fetch` bounded by an
+`AbortSignal`, and `node:crypto` verifies RS256; no new runtime dependency was added. Tests never dial a real hub or
+fetch real keys: they use the in-memory pair, the scripted hub and the local JWKS fixture, and the app takes its dial,
+clock and JWKS fetch from internal test seams.
 
 The handler's return value is validated at run time against the reply definition, not by the compiler: a value that
 does not match answers `HANDLER_ERROR`. Write `return OrderReceipt({...})` so the definition's own call checks it at

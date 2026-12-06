@@ -306,7 +306,10 @@ function rsaKey(jwk: Record<string, unknown>): KeyObject | undefined {
     return undefined;
   }
   try {
-    return createPublicKey({ key: { kty: 'RSA', n, e }, format: 'jwk' });
+    return createPublicKey({
+      key: { kty: 'RSA', n: n.replace(/=+$/, ''), e: e.replace(/=+$/, '') },
+      format: 'jwk',
+    });
   } catch {
     return undefined;
   }
