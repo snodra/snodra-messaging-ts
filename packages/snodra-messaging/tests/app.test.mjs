@@ -1,21 +1,49 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
-import { ErrorCode, Reply, Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
+import { Cancel, ErrorCode, Reply, Request, RequestKind, RequestMode, ServerMessage } from '../dist/hubpb/hub.js';
 import {
   App,
+  CancelledError,
   HandlerError,
+  MessageTimeoutError,
   message,
+  NeverSentError,
   NoHandlerError,
+  OutcomeUnknownError,
   PermissionDeniedError,
   RegistrationClosedError,
   Rejected,
   settingsFromEnv,
   t,
 } from '../dist/index.js';
+import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
 const appTest = (name, fn) => test(name, { timeout: 5000 }, fn);
+
+// Every app is stopped after its test, so a failed assertion cannot leave the heartbeat timer
+// running and hang node --test. The hub's side is ended as soon as our side half-closes.
+const resources = [];
+function track(app, hub, clock) {
+  resources.push({ app, hub, clock });
+  return app;
+}
+test.afterEach(async () => {
+  for (const { app, hub, clock } of resources) {
+    const stopping = app.stop();
+    void hub.halfClosed.then(() => hub.end());
+    // A fake clock must be advanced past the shutdown's bounds, or a failed test would wait
+    // forever on a timer no test will run.
+    clock?.advance(10_000);
+    try {
+      await stopping;
+    } catch {
+      // A test that already failed must not fail again in its cleanup.
+    }
+  }
+  resources.length = 0;
+});
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -31,10 +59,23 @@ const Order = message('orders.Order', { shape: t.object({ orderId: t.string(), t
 const CheckStock = message('stock.CheckStock', { shape: t.object({ quantity: t.integer() }) });
 const Stock = message('stock.Stock', { shape: t.object({ available: t.boolean() }) });
 
-function newApp(hub, overrides = {}) {
-  return new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
-    { dial: () => hub.client },
+function placeOrder(overrides = {}) {
+  return PlaceOrder({
+    orderId: 'o-1',
+    quantity: 2,
+    placedAt: new Date('2026-01-02T03:04:05Z'),
+    ...overrides,
+  });
+}
+
+function newApp(hub, overrides = {}, options = {}) {
+  return track(
+    new App(
+      { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+      { dial: () => hub.client, ...options },
+    ),
+    hub,
+    options.clock,
   );
 }
 
@@ -55,7 +96,7 @@ async function stopApp(app, hub) {
   await stopping;
 }
 
-function incoming(type, payload, kind = RequestKind.COMMAND, id = 'r-1', headers = {}) {
+function incoming(type, payload, kind = RequestKind.COMMAND, id = 'r-1', headers = {}, mode = RequestMode.UNARY) {
   return ServerMessage.create({
     message: {
       $case: 'request',
@@ -65,6 +106,7 @@ function incoming(type, payload, kind = RequestKind.COMMAND, id = 'r-1', headers
         type,
         payload: encoder.encode(JSON.stringify(payload)),
         headers,
+        mode,
       }),
     },
   });
@@ -158,6 +200,76 @@ appTest('an unknown type is answered NO_HANDLER', async () => {
   assert.equal(reply.result.$case, 'error');
   assert.equal(reply.result.error.code, ErrorCode.NO_HANDLER);
   assert.equal(reply.result.error.message, 'no handler for type orders.Unknown');
+
+  await stopApp(app, hub);
+});
+
+appTest('a query to a command handler is NO_HANDLER', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.commandHandler(PlaceOrder, OrderReceipt, () => {
+    called += 1;
+    return { orderId: 'o-1', total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.QUERY,
+      'q-1',
+    ),
+  );
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.NO_HANDLER);
+  assert.equal(error.message, 'no handler for type orders.PlaceOrder');
+  assert.equal(called, 0);
+
+  await stopApp(app, hub);
+});
+
+appTest('a command to a query handler is NO_HANDLER', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.queryHandler(GetOrder, Order, () => {
+    called += 1;
+    return { orderId: 'o-1', total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.COMMAND, 'c-1'));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.NO_HANDLER);
+  assert.equal(error.message, 'no handler for type orders.GetOrder');
+  assert.equal(called, 0);
+
+  await stopApp(app, hub);
+});
+
+appTest('a streaming request to a unary handler is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.queryHandler(GetOrder, Order, () => {
+    called += 1;
+    return { orderId: 'o-1', total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.STREAMING));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'orders.GetOrder is not a streaming query handler (it answers mode UNARY)');
+  assert.equal(called, 0);
 
   await stopApp(app, hub);
 });
@@ -321,6 +433,211 @@ appTest('app.send writes a command and returns the decoded reply', async () => {
   await stopApp(app, hub);
 });
 
+appTest('a shared query handler registers its type as shared', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }), { shared: true });
+
+  await startApp(app, hub);
+  assert.deepEqual(hub.registers[0].sharedQueryTypes, ['orders.GetOrder']);
+  assert.deepEqual(hub.registers[0].queryTypes, []);
+
+  await stopApp(app, hub);
+});
+
+appTest('app.send forwards the routing key', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const sent = app.send(placeOrder(), OrderReceipt, { routingKey: 'o-1' });
+  await flush();
+  const [request] = requests(hub);
+  assert.equal(request.routingKey, 'o-1');
+
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'reply',
+        reply: Reply.create({
+          requestId: request.id,
+          result: { $case: 'payload', payload: encoder.encode('{"orderId":"o-1","total":42}') },
+        }),
+      },
+    }),
+  );
+  assert.deepEqual(await sent, { orderId: 'o-1', total: 42 });
+
+  await stopApp(app, hub);
+});
+
+appTest('a timed call sends Cancel and answers TIMEOUT', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
+  await flush();
+  const [request] = requests(hub);
+  assert.equal(request.timeoutMs, 1000);
+
+  clock.advance(6000);
+  await assert.rejects(sent, (error) => error instanceof MessageTimeoutError && error.code === 'TIMEOUT');
+  const cancel = hub.received.find((message) => message.message?.$case === 'cancel')?.message.cancel;
+  assert.equal(cancel.requestId, request.id);
+
+  await stopApp(app, hub);
+});
+
+appTest('an abort after the write sends Cancel and answers CANCELLED', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  const sent = app.send(placeOrder(), OrderReceipt, { signal: controller.signal });
+  await flush();
+  const [request] = requests(hub);
+
+  controller.abort();
+  await assert.rejects(sent, (error) => error instanceof CancelledError && error.code === 'CANCELLED');
+  const cancel = hub.received.find((message) => message.message?.$case === 'cancel')?.message.cancel;
+  assert.equal(cancel.requestId, request.id);
+
+  await stopApp(app, hub);
+});
+
+appTest('a stream that ends with a call pending answers OUTCOME_UNKNOWN', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  hub.end();
+
+  await assert.rejects(sent, (error) => error instanceof OutcomeUnknownError && error.code === 'OUTCOME_UNKNOWN');
+  await app.stop();
+});
+
+appTest('a hub Cancel aborts the handler and writes no reply', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let signal;
+  app.commandHandler(PlaceOrder, OrderReceipt, async (_payload, ctx) => {
+    signal = ctx.signal;
+    await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+    return { orderId: 'o-1', total: 0 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+  assert.equal(signal.aborted, false);
+
+  hub.send(
+    ServerMessage.create({
+      message: { $case: 'cancel', cancel: Cancel.create({ requestId: 'r-1', reason: 'test' }) },
+    }),
+  );
+  await flush();
+  assert.equal(signal.aborted, true);
+  assert.equal(replies(hub).length, 0);
+
+  await stopApp(app, hub);
+});
+
+appTest('a handler return the reply definition refuses answers HANDLER_ERROR', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1' })); // total is required
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.HANDLER_ERROR);
+  assert.match(error.message, /total/);
+
+  await stopApp(app, hub);
+});
+
+appTest('a hand-built value is refused before it is sent', () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  assert.throws(
+    () => app.send({ orderId: 'o-1', quantity: 1, placedAt: new Date() }, OrderReceipt),
+    /built by its message definition/,
+  );
+});
+
+appTest('a readiness wait answers NEVER_SENT, not TIMEOUT', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const app = newApp(hub, {}, { clock });
+  await app.start();
+  await flush();
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  clock.advance(5000);
+
+  await assert.rejects(
+    sent,
+    (error) =>
+      error instanceof NeverSentError &&
+      error.code === 'NEVER_SENT' &&
+      error.message === "no hub took 'orders.PlaceOrder' within 5000 ms",
+  );
+  assert.equal(requests(hub).length, 0);
+  await app.stop();
+});
+
+appTest('an abort before the write answers NEVER_SENT', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    app.send(placeOrder(), OrderReceipt, { signal: controller.signal }),
+    (error) => error instanceof NeverSentError && error.code === 'NEVER_SENT',
+  );
+  assert.equal(requests(hub).length, 0);
+
+  await stopApp(app, hub);
+});
+
+appTest('an abort while waiting for the hub answers NEVER_SENT', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const app = newApp(hub, {}, { clock });
+  await app.start();
+  await flush();
+
+  const controller = new AbortController();
+  const sent = app.send(placeOrder(), OrderReceipt, { signal: controller.signal });
+  await flush();
+  controller.abort();
+
+  await assert.rejects(sent, (error) => error instanceof NeverSentError && error.code === 'NEVER_SENT');
+  assert.equal(requests(hub).length, 0);
+  await app.stop();
+});
+
+appTest('stop before start closes without opening a stream', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await app.stop();
+  assert.equal(hub.received.length, 0);
+  await assert.rejects(app.start(), RegistrationClosedError);
+});
+
 appTest('start and stop are idempotent', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
@@ -345,7 +662,10 @@ appTest('start and stop are idempotent', async () => {
 appTest('an explicit setting wins over the environment', async () => {
   const hub = scriptedHub();
   const env = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_MAX_CONCURRENT_HANDLERS: '9' });
-  const app = new App({ ...env, instance: 'instance-1', maxConcurrentHandlers: 3 }, { dial: () => hub.client });
+  const app = track(
+    new App({ ...env, instance: 'instance-1', maxConcurrentHandlers: 3 }, { dial: () => hub.client }),
+    hub,
+  );
 
   await startApp(app, hub);
   assert.equal(hub.registers[0].initialPermits, 3);

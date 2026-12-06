@@ -120,8 +120,14 @@ app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
   void signal;
   void correlationId;
   void caller;
-  return { orderId: cmd.orderId, total: cmd.quantity };
+  // The definition's own call is the compiler-checked reply pattern; the library re-encodes the
+  // same value and answers HANDLER_ERROR at run time if a hand-built return does not match.
+  return OrderReceipt({ orderId: cmd.orderId, total: cmd.quantity });
 });
+
+const checkedReply: { orderId: string; total: number } = OrderReceipt({ orderId: 'o-1', total: 1 });
+// @ts-expect-error total is required by the reply definition
+const refusedReply = OrderReceipt({ orderId: 'o-1' });
 
 const sent: Promise<{ orderId: string; total: number }> = app.send(PlaceOrder(minimal), OrderReceipt);
 const queried: Promise<{ orderId: string; total: number }> = app.query(PlaceOrder(minimal), OrderReceipt);
@@ -147,3 +153,5 @@ void queried;
 void instance;
 void code;
 void failureCode;
+void checkedReply;
+void refusedReply;

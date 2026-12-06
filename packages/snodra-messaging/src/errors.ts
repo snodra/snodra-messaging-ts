@@ -198,7 +198,10 @@ export class HandlerBusyError extends SnodraError {
   }
 }
 
-/** The hub ended the stream or subscription (it outlived the hub's maximum duration). */
+/**
+ * The request or stream was cancelled: the hub ended it, or the caller aborted a call after it
+ * was written.
+ */
 export class CancelledError extends SnodraError {
   override readonly code = 'CANCELLED' as const;
   constructor(message = 'cancelled by the hub') {

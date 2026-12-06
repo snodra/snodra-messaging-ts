@@ -20,6 +20,7 @@ import {
   HubClient,
   Request,
   RequestKind,
+  RequestMode,
   type ServerMessage,
   Error as WireError,
   ErrorCode as WireErrorCode,
@@ -138,8 +139,10 @@ class Slots {
  *
  * Handlers receive the decoded payload and a `HandlerContext`; a send made inside a handler
  * carries the handled request's correlation id through `AsyncLocalStorage`. The app reconnects
- * with the protocol's jittered backoff and stops in order: the empty `Register`, its ack wait, the
- * half-close and the bounded wait for the hub's side.
+ * with the protocol's jittered backoff. `stop()` aborts the handlers in flight, fails the calls
+ * still pending, then runs the connection's ordered shutdown: the empty `Register`, its ack wait,
+ * the half-close and the bounded wait for the hub's side, followed by a bounded wait for the
+ * aborted handlers.
  */
 export class App {
   private readonly settings: ResolvedSettings;
@@ -438,7 +441,12 @@ export class App {
   private async serve(request: Request, connection: RegisteredConnection): Promise<void> {
     const entry = this.handlers.get(request.type);
     if (entry === undefined) {
-      this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, `no handler for type ${request.type}`);
+      this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, noHandlerText(request.type));
+      return;
+    }
+    const refusal = refusalFor(entry, request);
+    if (refusal !== undefined) {
+      this.replyError(connection, request.id, refusal.code, refusal.message);
       return;
     }
     const controller = new AbortController();
@@ -609,11 +617,11 @@ export class App {
       throw new NoHandlerError(definition.type);
     }
     if (options.signal?.aborted) {
-      throw new CancelledError('the request was cancelled');
+      throw new NeverSentError('the request was cancelled before it was sent');
     }
     const connection = await this.connectionFor(definition.type, options.signal);
     if (options.signal?.aborted) {
-      throw new CancelledError('the request was cancelled');
+      throw new NeverSentError('the request was cancelled before it was sent');
     }
     const timeoutMs = options.timeoutMs ?? this.settings.requestTimeoutMs ?? 0;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
@@ -694,10 +702,10 @@ export class App {
       const stop = this.loop?.done ?? new Promise<ReconnectStop>(() => {});
       const result = await Promise.race([ready, stop, timedOut, aborted]);
       if (result === 'timeout') {
-        throw new MessageTimeoutError(type);
+        throw new NeverSentError(`no hub took '${type}' within ${READY_TIMEOUT_MS} ms`);
       }
       if (result === 'aborted') {
-        throw new CancelledError('the request was cancelled');
+        throw new NeverSentError('the request was cancelled before it was sent');
       }
       if (result === undefined) {
         throw new NeverSentError('the app stopped before a hub acknowledged the registration');
@@ -774,6 +782,96 @@ function stopError(address: string, stop: ReconnectStop): SnodraError {
     case 'shutdown':
     case 'aborted':
       return new NeverSentError('the app stopped before a hub acknowledged the registration');
+  }
+}
+
+interface Refusal {
+  readonly code: WireErrorCode;
+  readonly message: string;
+}
+
+/**
+ * The protocol's answer for a request whose kind or mode the handler does not serve, or undefined
+ * when it may run. The table is the one the base implementation applies: the wrong unary kind is
+ * `NO_HANDLER` (no instance serves that type in that kind), while a mode a unary handler cannot
+ * answer is `INVALID_REQUEST` (the caller used the wrong call).
+ */
+function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined {
+  switch (request.mode) {
+    case RequestMode.UNARY:
+    case RequestMode.SCATTER_GATHER:
+      break;
+    case RequestMode.STREAMING:
+      if (entry.kind === 'command') {
+        return { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+      }
+      return {
+        code: WireErrorCode.INVALID_REQUEST,
+        message: `${request.type} is not a streaming query handler (it answers mode UNARY)`,
+      };
+    case RequestMode.SUBSCRIPTION:
+      if (entry.kind === 'command') {
+        return {
+          code: WireErrorCode.INVALID_REQUEST,
+          message: `no subscription handler for ${request.type} on this instance`,
+        };
+      }
+      return {
+        code: WireErrorCode.INVALID_REQUEST,
+        message: `${request.type} is not a subscription query handler (it answers mode UNARY)`,
+      };
+    default:
+      return {
+        code: WireErrorCode.INVALID_REQUEST,
+        message: `unsupported request mode ${modeName(request.mode)}`,
+      };
+  }
+  switch (request.kind) {
+    case RequestKind.COMMAND:
+      return entry.kind === 'command'
+        ? undefined
+        : { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+    case RequestKind.QUERY:
+      return entry.kind === 'query'
+        ? undefined
+        : { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+    default:
+      return {
+        code: WireErrorCode.INVALID_REQUEST,
+        message: `unsupported request kind ${kindName(request.kind)}`,
+      };
+  }
+}
+
+function noHandlerText(type: string): string {
+  return `no handler for type ${type}`;
+}
+
+function kindName(kind: number): string {
+  switch (kind) {
+    case RequestKind.COMMAND:
+      return 'COMMAND';
+    case RequestKind.QUERY:
+      return 'QUERY';
+    case RequestKind.REQUEST_KIND_UNSPECIFIED:
+      return 'REQUEST_KIND_UNSPECIFIED';
+    default:
+      return 'UNRECOGNIZED';
+  }
+}
+
+function modeName(mode: number): string {
+  switch (mode) {
+    case RequestMode.UNARY:
+      return 'UNARY';
+    case RequestMode.SCATTER_GATHER:
+      return 'SCATTER_GATHER';
+    case RequestMode.STREAMING:
+      return 'STREAMING';
+    case RequestMode.SUBSCRIPTION:
+      return 'SUBSCRIPTION';
+    default:
+      return 'UNRECOGNIZED';
   }
 }
 
