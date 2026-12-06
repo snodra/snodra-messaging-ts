@@ -141,7 +141,8 @@ command or query type, sorted by type, with the wire type, the kind, the shared 
 and response schemas as they are sent (generated canonical text, or a checked-in override byte for byte). Every
 `Register` carries the same entries in `Register.contracts`; `Register.event_contracts` is empty until events land. A
 version below 1 or a schema outside the hub's limits raises `InvalidContractError` naming the type, before anything
-connects.
+connects: `message()` itself already refuses a version below 1 with a `RangeError` and such a schema with a
+`TypeError`, so the contract error is what a definition that bypassed `message()` gets.
 
 Every request carries `snodra-schema-version` (the request type's version) and `snodra-response-schema-version` (the
 reply type's version), always explicit also for version 1; the handler sees both in `ctx.headers`. A hub that refuses
