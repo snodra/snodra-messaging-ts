@@ -4,8 +4,9 @@
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
-blocks for the hub's duplex stream. Its public surface today is the message shape builder and the message definition:
-`message()`, `t` and their types. Everything else is internal.
+blocks for the hub's duplex stream. Its public surface today is the message shape builder and definition (`message()`,
+`t` and their types), the `App` with command and query handlers over one hub, `settingsFromEnv()`, and the stable error
+classes. Everything else is internal.
 
 ## What is in this repository
 
@@ -16,9 +17,25 @@ blocks for the hub's duplex stream. Its public surface today is the message shap
   TypeScript type of the message a shape describes.
 - A public message definition (`packages/snodra-messaging/src/message.ts`): `message(name, { version?, shape, schema? })`
   returns a callable that builds and validates a value, carries the wire name and version, and holds the generated
-  JSON Schema (or a checked-in override kept byte for byte).
-- A public entry point (`packages/snodra-messaging/src/index.ts`) that exports only `message`, `t` and their types;
-  `package.json` maps the package's `exports` to the built ESM with its declarations.
+  JSON Schema (or a checked-in override kept byte for byte). A value a definition built is linked to it internally, so
+  `app.send(PlaceOrder({...}), OrderReceipt)` finds the request's wire type without a second argument.
+- A public `App` (`packages/snodra-messaging/src/app.ts`) over one hub: `commandHandler` and `queryHandler` register a
+  request definition, a reply definition and a handler; `send` and `query` carry a call through the hub; `start`,
+  `stop` and `run` drive the lifecycle. Handlers receive the decoded payload and a `HandlerContext` with `signal`, the
+  correlation id and the caller. A request sent inside a handler carries the handled request's correlation id through
+  `AsyncLocalStorage` (`packages/snodra-messaging/src/internal/scope.ts`). Unknown types answer `NO_HANDLER`; a handler
+  throw answers its stable code.
+- A public settings reader (`packages/snodra-messaging/src/settings.ts`): `settingsFromEnv()` reads the released
+  libraries' `SNODRA_*` names for one hub, materialises every default and validates every value; a field passed to
+  `new App` wins over what the environment gave.
+- A public error surface (`packages/snodra-messaging/src/errors.ts`): `SnodraError` and one class per protocol code
+  (`NoHandlerError`, `MessageTimeoutError`, `HandlerDisconnectedError`, `RemoteHandlerError`,
+  `UnauthenticatedError`, `InvalidRequestError`, `PermissionDeniedError`, `HandlerBusyError`, `CancelledError`), plus
+  `HandlerError`, `Rejected`, `NeverSentError`, `OutcomeUnknownError`, `RegistrationClosedError` and
+  `ConfigurationError`.
+- A public entry point (`packages/snodra-messaging/src/index.ts`) that exports `message`, `t`, `App`,
+  `settingsFromEnv`, the stable errors and the types their signatures need; `package.json` maps the package's `exports`
+  to the built ESM with its declarations.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - An internal stream wrapper (`packages/snodra-messaging/src/internal/transport.ts`) that opens one `Hub.Connect`
@@ -38,9 +55,9 @@ blocks for the hub's duplex stream. Its public surface today is the message shap
   `RegisterAck`, retains every message that arrives before the ack (a routed request may) for the reader to deliver
   first, and starts the heartbeat loop on the ack's cadence. A hub refusal (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
   `ALREADY_EXISTS`, `UNAUTHENTICATED`, `PERMISSION_DENIED`) becomes a structured terminal rejection; `UNAVAILABLE` and
-  `DEADLINE_EXCEEDED` stay ordinary closures. The result offers an ordered `shutdown()` (empty `Register`, its
-  `Heartbeat`, at most 1 s for its `RegisterAck`, stop the loop, half-close, at most 2 s more for the hub) and an abrupt
-  `abort()`. It adds no reconnect, retry policy, request serving or handlers.
+  `DEADLINE_EXCEEDED` stay ordinary closures. The result offers a `send()` for one `ClientMessage`, an ordered
+  `shutdown()` (empty `Register`, its `Heartbeat`, at most 1 s for its `RegisterAck`, stop the loop, half-close, at most
+  2 s more for the hub) and an abrupt `abort()`. It adds no reconnect, retry policy, request serving or handlers.
 - An internal reconnect loop (`packages/snodra-messaging/src/internal/reconnect.ts`) that keeps one stream registered
   to the configured hub. A clean end, a non-refusal transport error, a handshake timeout or the heartbeat loop's
   silent-hub close re-dials after the reference jittered exponential backoff (500 ms doubling to 5 s, ±20 %, at the cap
@@ -57,9 +74,9 @@ blocks for the hub's duplex stream. Its public surface today is the message shap
   values the library wrote.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec, the generated bindings, the
   stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the shape builder,
-  the message definitions, the golden schema documents and the payload refusals; the stream and hub tests use the
-  in-memory pair and the scripted hub rather than a real hub. `packages/snodra-messaging/tests/types.test.ts` checks
-  `t.Infer` at the type level.
+  the message definitions, the golden schema documents, the payload refusals, the settings reader, the stable errors
+  and the `App`; the stream, hub and app tests use the in-memory pair and the scripted hub rather than a real hub.
+  `packages/snodra-messaging/tests/types.test.ts` checks `t.Infer` and the handler/send types at the type level.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
 
 ## Public API
@@ -85,8 +102,8 @@ export type PlaceOrder = t.Infer<typeof PlaceOrder>;
 
 `message(name, { version?, shape, schema? })` returns a callable definition. Calling it builds and validates a value
 and returns it in its native form: a `Date` for a timestamp, a `Uint8Array` for bytes, a `Set` for a set and a plain
-object for a map. A value that does not match the shape is refused with an error whose `code` is `INVALID_REQUEST`
-(the error class is internal until the public error surface ships). Integers are safe integers only; `-0` reads as
+object for a map. A value that does not match the shape is refused with `InvalidRequestError`, whose `code` is
+`INVALID_REQUEST` and whose `path` names the field. Integers are safe integers only; `-0` reads as
 `0`, and a bigint is refused. The internal encoder writes a timestamp as an ISO 8601 string in UTC, bytes as base64, a
 set as an array and a map as an object; the message tests pin the wire form.
 
@@ -100,8 +117,85 @@ file `URL`) replaces generation and is kept byte for byte; the hub's local limit
 64 KiB, a JSON object, at most 100 levels) are checked without reformatting it. A recursive shape without an override
 is refused.
 
-The package exposes only `message`, `t` and their types. The codec, the stream wrapper, the heartbeat loop, the stream
-reader, the connect handshake, the reconnect loop and the test fixtures are internal.
+The package exposes `message`, `t`, `App`, `settingsFromEnv`, the stable errors and the types their signatures need.
+The codec, the stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the
+handler context storage and the test fixtures are internal.
+
+### An app, a command handler and a query handler
+
+```ts
+import { App, HandlerError, settingsFromEnv } from 'snodra-messaging';
+
+const app = new App(settingsFromEnv());        // the SNODRA_* variables; fields passed here win
+
+app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
+  // A request sent while a request is handled carries its correlation id.
+  const stock = await app.query(CheckStock({ quantity: cmd.quantity }), Stock);
+  if (!stock.available) throw new HandlerError('out of stock', { details: { orderId: cmd.orderId } });
+  return { orderId: cmd.orderId, total: 42 };
+});
+
+app.queryHandler(GetOrder, Order, async (q) => orders.get(q.orderId));
+
+await app.start();   // opens the stream, registers and serves; returns at once
+// ...
+await app.stop();    // the empty Register, its ack wait, the handler drain, the half-close
+
+// or, inside another program's lifecycle:
+await app.run();     // start, serve until SIGTERM/SIGINT, stop
+```
+
+`commandHandler(request, reply, handler, options?)` and `queryHandler(...)` register one type each; the handler receives
+the decoded payload and a `HandlerContext`:
+
+- `signal` aborts when the hub cancels the request or the app stops;
+- `correlationId` is the request's `correlationId` header, or its id when the header is absent;
+- `caller` is the verified caller, or `undefined` while identity is not configured (a later slice).
+
+A handler throw becomes the protocol's failure: `HandlerError` answers `HANDLER_ERROR` with its JSON `details`,
+`UnauthenticatedError`/`PermissionDeniedError`/`InvalidRequestError` answer their own codes, and any other error is
+`HANDLER_ERROR` with its message on one line. A request for a type the instance does not handle answers `NO_HANDLER`.
+
+`app.send(PlaceOrder({...}), OrderReceipt, options?)` sends a command and resolves with the decoded reply;
+`app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
+value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs` and `signal`;
+a timeout or an abort sends the hub a `Cancel`. `start()` and `stop()` are idempotent.
+
+### Settings
+
+`settingsFromEnv()` reads the released libraries' names for one hub, materialises every default and validates every
+value. A blank variable changes nothing; a field passed to `new App` wins over the environment.
+
+| Field | Variable | Default |
+|---|---|---|
+| `service` | `SNODRA_SERVICE_NAME` | required |
+| `instance` | `SNODRA_INSTANCE_ID` | a fresh UUID |
+| `address` | `SNODRA_SERVER_ADDRESS` | `static://snodra-server:7000` |
+| `hubEnabled` | `SNODRA_SERVER_ENABLED` | `true` |
+| `maxConcurrentHandlers` | `SNODRA_MAX_CONCURRENT_HANDLERS` | `256` |
+| `reconnectBackoffMinMs` | `SNODRA_RECONNECT_BACKOFF_MIN_MS` | `500` |
+| `reconnectBackoffMaxMs` | `SNODRA_RECONNECT_BACKOFF_MAX_MS` | `5000` |
+| `requestTimeoutMs` | `SNODRA_SERVER_REQUEST_TIMEOUT_MS` | none (`0`) |
+| `statusIntervalMs` | `SNODRA_SERVER_STATUS_INTERVAL_MS` | `5000` (read now; status reporting is a later slice) |
+| `token` | `SNODRA_SERVER_TOKEN` | none (kept for the credentials slice; not sent yet) |
+| `tokenFile` | `SNODRA_SERVER_TOKEN_FILE` | none (wins over `token` in the credentials slice; not read yet) |
+
+The other `SNODRA_*` names of the released libraries are deferred to the slices that use them: `SNODRA_SERVER_LOAD_FACTOR`,
+`SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, `SNODRA_SERVER_MAX_SUBSCRIPTIONS`,
+`SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, the `SNODRA_SERVER_RETRY_*` policy, `SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`,
+the identity settings (`SNODRA_JWKS_URL`, `SNODRA_ISSUER`, `SNODRA_SECURITY_ROLES_CLAIM`, `SNODRA_FORWARD_JWT`), TLS
+and OAuth2, and the events, sagas, stores and processors settings. No `SNODRA_*` variable configures the shutdown: the
+reference libraries use the protocol's own bounds, and so does `stop()`.
+
+### Errors
+
+Every error the library raises has a stable `code`; match the code, not the message text. The protocol codes are
+`NO_HANDLER`, `TIMEOUT`, `HANDLER_DISCONNECTED`, `HANDLER_ERROR`, `UNAUTHENTICATED`, `INVALID_REQUEST`,
+`PERMISSION_DENIED`, `RESOURCE_EXHAUSTED` and `CANCELLED`, each with a class of the same meaning. The library adds
+`NEVER_SENT` (the request was not written), `OUTCOME_UNKNOWN` (it was written but no answer came), `REJECTED` (the hub
+refused the `Register`), `REGISTRATION_CLOSED` (a handler registered after `start()`), `CONFIGURATION` (a bad setting)
+and `CONNECTION_FAILED`. `HandlerError` is the one a handler throws; `RemoteHandlerError` is the one a caller receives
+for a handler's `HANDLER_ERROR`.
 
 ## Payload codec
 
@@ -136,6 +230,7 @@ npm run typecheck
 npm run build
 npm run format:check
 npm run lint
+npm run check
 bash scripts/check-proto-sync.test.sh
 bash scripts/gen-proto.sh
 ```
@@ -152,17 +247,29 @@ for generator output; it is still typechecked and tested.
 
 ## Limits
 
-This repository has no public hub connection, handlers, sending, contract registration, stores, add-ons or example
-service. The shape builder and the message definitions are public; the generated bindings, the `@grpc/grpc-js`
-dependency, the stream wrapper, the heartbeat loop, the stream reader, the connect handshake and the reconnect loop are
-internal preparation for the level-1 work, not a public API. Nothing dials a real hub yet: the handshake and the
-reconnect loop take their streams from an injected dial. A hub refusal ends reconnection with the rejection kept,
-rather than being retried; there is no public retry policy, request serving, handler drain or subscription ending.
-Messages go to one internal consumer callback, not to handlers, and `shutdown()` waits at most 1 s for the empty
-Register's ack before the half-close (a missed ack is reported through `onDeregisterTimeout`) and at most 2 s more for
-the hub to finish its side. There is no release workflow and nothing is published. Integers wider than the JavaScript
-safe range remain refused rather than represented by a private extension. The open specification questions are in
-[`SPEC-GAPS.md`](SPEC-GAPS.md).
+This slice serves **one hub per app**: a comma-separated `SNODRA_SERVER_ADDRESS` is refused, and the pool, failover,
+round-robin, rendezvous hashing and `InstanceStatus` reporting of the released libraries are later slices. It has
+command and query handlers, unary sending, start/stop/run and the reconnect stack; it has no contracts (so no
+`Register.contracts` and no schema-version headers), credentials or identity (a token is read but not sent, `caller` is
+always `undefined`, TLS is not configured), local in-process dispatch, flow-control permit returns, request retry or
+move, `ready(timeoutMs)`, `authStatus()`, `contracts()`, events, processors, sagas, stores, add-ons, gather, streaming,
+subscriptions or example service. A hub refusal ends reconnection with the rejection kept and surfaces as `Rejected` on
+the next call rather than being retried.
+
+The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the
+connect handshake, the reconnect loop, the handler context storage and the test fixtures are internal. The production
+dial uses `@grpc/grpc-js` with insecure credentials for now. Tests never dial a real hub: they use the in-memory pair
+and the scripted hub, and the app takes its dial and clock from an internal test seam.
+
+The handler's return value is validated at run time against the reply definition, not by the compiler: a value that
+does not match answers `HANDLER_ERROR`. `app.send` finds the request's definition from the value that definition built
+(a `WeakMap`), so a hand-built object is refused with a `TypeError`; pass `PlaceOrder({...})`. The local guard of a
+timed call waits 5 s beyond the request's timeout before it answers `TIMEOUT` and sends `Cancel`. `stop()` aborts the
+handlers in flight through their `signal`, waits at most 5 s for them, fails calls still waiting for an answer with
+`OUTCOME_UNKNOWN`, and then lets the connection's ordered shutdown run (at most 1 s for the empty `Register`'s ack and
+at most 2 s more for the hub's side). There is no release workflow and nothing is published. Integers wider than the
+JavaScript safe range remain refused rather than represented by a private extension. The open specification questions
+are in [`SPEC-GAPS.md`](SPEC-GAPS.md).
 
 ## License
 
