@@ -225,7 +225,32 @@ const fetchJwks: JwksHttp = async (url, init) => {
     headers: { accept: 'application/json' },
     redirect: 'error',
   });
-  return { ok: response.ok, status: response.status, text: () => response.text() };
+  return {
+    ok: response.ok,
+    status: response.status,
+    async text(): Promise<string> {
+      const body = response.body;
+      if (body === null) {
+        return '';
+      }
+      const reader = body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        total += value.byteLength;
+        if (total > MAX_JWKS_BYTES) {
+          await reader.cancel();
+          throw new Error('the JWKS document is too large');
+        }
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    },
+  };
 };
 
 const BASE64URL = /^[A-Za-z0-9_-]+={0,2}$/;
