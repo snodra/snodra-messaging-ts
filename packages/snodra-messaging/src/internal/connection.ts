@@ -111,8 +111,9 @@ export class RegisterHandshakeError extends Error {
 /**
  * The hub refused this `Register` with one of the five refusal codes: a terminal rejection of the
  * attempt, not a transport failure to retry blindly. The gRPC code, the hub's details/message and
- * the metadata are kept whole; 6c decides when to try again (a refusal waits 80-100 % of the
- * backoff cap) and keeps the rejection as the connection's last one. No retry happens here.
+ * the metadata are kept whole. The reference libraries retry a refusal at 80-100 % of the backoff
+ * cap; this library's reconnect loop stops instead and keeps the rejection as the connection's last
+ * one. No retry happens here; the public slice decides whether to retry.
  */
 export class RegisterRejectedError extends RegisterHandshakeError {
   declare readonly rejection: RegisterRejection;
@@ -232,8 +233,8 @@ function heartbeatMessage(now: number): ClientMessage {
  * every one of them; the caller iterates nothing itself. Only after the ack is the heartbeat loop
  * started, on the cadence and eviction threshold the ack announced. The wait for the ack is bounded
  * at `HANDSHAKE_TIMEOUT_MS` (10 s, L1-HANDSHAKE-ACK): a stream that brings none is closed and the
- * early messages are discarded. A hub refusal is classified here; the refusal retry policy and
- * reconnect belong to the connection slices after this one.
+ * early messages are discarded. A hub refusal is classified here; the reconnect loop stops on it
+ * and the public slice decides whether to retry.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);

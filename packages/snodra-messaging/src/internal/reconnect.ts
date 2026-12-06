@@ -40,7 +40,11 @@ export interface ReconnectOptions {
   readonly input: RegisterInput;
   /** The consumer seam, as for `connectRegister`: every message of the current attempt. */
   readonly onMessage?: (message: ServerMessage) => void;
-  /** Called once per attempt when its stream ends, with how it ended. */
+  /**
+   * Called once per acknowledged attempt when its stream ends, with how it ended. A failure before
+   * the ack never reaches the reader, so it is not reported here; the handshake error carries that
+   * end reason instead.
+   */
   readonly onEnd?: (end: HubStreamEnd) => void;
   /** Called when an attempt's empty `Register` was not acknowledged within the shutdown bound. */
   readonly onDeregisterTimeout?: (timeoutMs: number) => void;
@@ -71,7 +75,7 @@ export interface ReconnectOptions {
  *   doubles per consecutive failure up to 5 s, and is jittered by ±20 % (at the cap, downward
  *   only over 80–100 %). Every wait is scheduled on the injected `Clock`.
  * - A stream that reached the ack resets the wait to 500 ms and the failure count to zero
- *   (`HubConnection.kt:1021-1027`, `connection.go:299-302`, `connection.rs:1288-1294`,
+ *   (`HubConnection.kt:1021-1027`, `connection.go:298-301`, `connection.rs:1288-1294`,
  *   `_connection.py:720-721`): the hub proved it is back.
  * - A hub refusal — the five codes of `isRegisterRefusal` — is terminal. `lastRejection` keeps
  *   it and no attempt follows. (The reference libraries retry a refusal at 80–100 % of the cap;
