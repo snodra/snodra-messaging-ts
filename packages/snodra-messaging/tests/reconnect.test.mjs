@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
 import { Register } from '../dist/hubpb/hub.js';
-import { HANDSHAKE_TIMEOUT_MS } from '../dist/internal/connection.js';
+import { HANDSHAKE_TIMEOUT_MS, SHUTDOWN_CLOSE_TIMEOUT_MS } from '../dist/internal/connection.js';
 import { RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from '../dist/internal/backoff.js';
 import { reconnectHub } from '../dist/internal/reconnect.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -322,4 +322,110 @@ test('exports the first ack values of every attempt, including a new hub id', { 
 
   reconnecting.abort();
   await reconnecting.done;
+});
+
+test('shutdown during a backoff clears the timer and never dials again', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const delays = [];
+  const reconnecting = reconnectHub({
+    dial,
+    clock,
+    input: input(),
+    random: () => 0.5,
+    onBackoff: (delayMs) => delays.push(delayMs),
+  });
+  const first = await reconnecting.ready;
+  assert.ok(first !== undefined);
+  hubs[0].end();
+  await first.reader.ended;
+  await flush();
+  assert.deepEqual(delays, [500]);
+  assert.equal(clock.pendingTimers(), 1); // the backoff timer
+
+  await reconnecting.shutdown();
+
+  assert.equal(clock.pendingTimers(), 0); // no timer
+  assert.deepEqual(await reconnecting.done, { kind: 'shutdown' });
+  assert.equal(reconnecting.current, undefined);
+  assert.equal(hubs[0].client.readableEnded, true); // the ended stream is not read again
+  assert.equal((await first.heartbeat.stopped).kind, 'stream-end');
+
+  clock.advance(RECONNECT_BACKOFF_MAX_MS * 10);
+  await flush();
+  assert.equal(hubs.length, 1); // the cancelled wait never dialled
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('abort during a backoff cancels the timer and leaves nothing scheduled', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const reconnecting = reconnectHub({ dial, clock, input: input(), random: () => 0.5 });
+  const first = await reconnecting.ready;
+  assert.ok(first !== undefined);
+  hubs[0].end();
+  await first.reader.ended;
+  await flush();
+  assert.equal(clock.pendingTimers(), 1);
+
+  reconnecting.abort();
+  reconnecting.abort(); // idempotent
+  assert.deepEqual(await reconnecting.done, { kind: 'aborted' });
+
+  assert.equal(clock.pendingTimers(), 0);
+  clock.advance(RECONNECT_BACKOFF_MAX_MS * 10);
+  await flush();
+  assert.equal(hubs.length, 1);
+});
+
+test('shutdown during a handshake cancels the attempt and leaves no timer or stream', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ silent: true }); // the Register is never acknowledged
+  const reconnecting = reconnectHub({ dial, clock, input: input(), random: () => 0.5 });
+  await flush();
+  assert.equal(hubs.length, 1);
+  assert.equal(clock.pendingTimers(), 1); // the 10 s handshake deadline
+
+  await reconnecting.shutdown();
+
+  assert.equal(clock.pendingTimers(), 0); // the deadline was cleared by the cancelled attempt
+  assert.deepEqual(await reconnecting.done, { kind: 'shutdown' });
+  assert.equal(await reconnecting.ready, undefined); // stopped before any ack
+  assert.equal(reconnecting.attempts, 1);
+  assert.equal(hubs[0].client.destroyed, true); // the handshaking stream was cancelled
+
+  clock.advance(HANDSHAKE_TIMEOUT_MS * 2);
+  await flush();
+  assert.equal(hubs.length, 1);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('shutdown bounds the wait for the hub side at the protocol 2 s, through the reconnect loop', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const reconnecting = reconnectHub({ dial, clock, input: input(), random: () => 0.5 });
+  await reconnecting.ready;
+
+  const shutting = reconnecting.shutdown();
+  await hubs[0].halfClosed; // the empty Register was acknowledged and our side is half-closed
+  let settled = false;
+  shutting.then(() => {
+    settled = true;
+  });
+
+  assert.equal(SHUTDOWN_CLOSE_TIMEOUT_MS, 2000); // the bound the earlier review found unpinned
+  clock.advance(SHUTDOWN_CLOSE_TIMEOUT_MS - 1);
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(clock.pendingTimers(), 1);
+
+  clock.advance(1);
+  await flush();
+  await shutting;
+  assert.equal(settled, true);
+  assert.equal(hubs[0].client.destroyed, true); // the hub never ended it; the client closed the stream
+  assert.equal(clock.pendingTimers(), 0);
+  assert.deepEqual(await reconnecting.done, { kind: 'shutdown' });
 });
