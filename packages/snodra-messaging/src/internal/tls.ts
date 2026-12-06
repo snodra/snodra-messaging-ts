@@ -10,10 +10,11 @@ import type { ResolvedSettings } from '../settings.js';
  * a client certificate pair for mutual TLS. Plain text is the default; a client certificate implies
  * TLS, and it is the instance's credential (no token is sent beside it).
  *
- * The CA is read once, when the app is built; the client certificate pair is read at every
- * connection, so a renewed pair is presented at the next one (the reference libraries read it at
- * every connection and roll over to it). A pair that cannot be used keeps the last good one.
- * Kotlin `HubTlsChannel.kt`, Go `tls.go`, Rust `hub/channel.rs`, Python `_tls.py`.
+ * The CA and the client certificate pair are read at every connection, so a renewed CA or pair is
+ * presented at the next one, as the reference libraries do (Kotlin `HubChannels.kt`, Go `tls.go`,
+ * Rust `hub/tls.rs`, Python `_tls.py`); a file that cannot be used keeps the last good one. The
+ * files are checked when the app is built too, so a configured secret that is not there is a
+ * deployment error before any dial.
  */
 
 /** What `authStatus()` reports of the client certificate the hub was told. */
@@ -28,6 +29,21 @@ export interface ClientCertificateInfo {
   readonly service: string;
 }
 
+/** The gRPC credential constructors, a seam a test spies on; the production ones are `@grpc/grpc-js`'s. */
+export interface TlsSeams {
+  readonly createSsl: (
+    rootCerts: Buffer | null,
+    privateKey: Buffer | null,
+    certChain: Buffer | null,
+  ) => ChannelCredentials;
+  readonly createInsecure: () => ChannelCredentials;
+}
+
+const GRPC_SEAMS: TlsSeams = {
+  createSsl: (rootCerts, privateKey, certChain) => grpcCredentials.createSsl(rootCerts, privateKey, certChain),
+  createInsecure: () => grpcCredentials.createInsecure(),
+};
+
 /** The channel credentials and options of one connection, and the client certificate state. */
 export interface HubTransport {
   /** The gRPC channel credentials for a new connection; a client certificate is read again here. */
@@ -41,6 +57,15 @@ export interface HubTransport {
 }
 
 const SERVICE_SAN_PREFIX = 'snodra://service/';
+
+/** The CA file's certificates; a file that holds none is a configuration error naming the setting. */
+function readCa(path: string): Buffer {
+  const pem = readPem(path, 'CA file (tlsCa, SNODRA_SERVER_TLS_CA)');
+  if (!hasPem(pem, (type) => type === 'CERTIFICATE')) {
+    throw new ConfigurationError(`the CA file (tlsCa, SNODRA_SERVER_TLS_CA) ${path} holds no PEM certificate`);
+  }
+  return pem;
+}
 
 /** The PEM file's bytes; a file that cannot be read names itself and never its content. */
 function readPem(path: string, what: string): Buffer {
@@ -159,8 +184,14 @@ function readClientCertificate(
 }
 
 class InsecureTransport implements HubTransport {
+  private readonly seams: TlsSeams;
+
+  constructor(seams: TlsSeams) {
+    this.seams = seams;
+  }
+
   channelCredentials(): ChannelCredentials {
-    return grpcCredentials.createInsecure();
+    return this.seams.createInsecure();
   }
 
   channelOptions(): undefined {
@@ -177,7 +208,9 @@ class InsecureTransport implements HubTransport {
 }
 
 class TlsTransport implements HubTransport {
-  private readonly ca: Buffer | undefined;
+  private readonly caPath: string | undefined;
+  private readonly seams: TlsSeams;
+  private ca: Buffer | undefined;
   private readonly certPath: string | undefined;
   private readonly keyPath: string | undefined;
   private readonly service: string;
@@ -189,20 +222,16 @@ class TlsTransport implements HubTransport {
   private presented = false;
   private rotationCount = 0;
 
-  constructor(settings: ResolvedSettings, now: () => number) {
+  constructor(settings: ResolvedSettings, now: () => number, seams: TlsSeams) {
     this.now = now;
+    this.seams = seams;
     this.service = settings.service;
     this.serverName = settings.tlsServerName;
+    this.caPath = settings.tlsCa;
     this.certPath = settings.clientCert;
     this.keyPath = settings.clientKey;
-    if (settings.tlsCa !== undefined) {
-      const ca = readPem(settings.tlsCa, 'CA file (tlsCa, SNODRA_SERVER_TLS_CA)');
-      if (!hasPem(ca, (type) => type === 'CERTIFICATE')) {
-        throw new ConfigurationError(
-          `the CA file (tlsCa, SNODRA_SERVER_TLS_CA) ${settings.tlsCa} holds no PEM certificate`,
-        );
-      }
-      this.ca = ca;
+    if (this.caPath !== undefined) {
+      this.ca = readCa(this.caPath);
     }
     if (this.certPath !== undefined && this.keyPath !== undefined) {
       // A configured pair that cannot be used is a deployment error, better at startup than as a
@@ -212,8 +241,16 @@ class TlsTransport implements HubTransport {
   }
 
   channelCredentials(): ChannelCredentials {
+    // The CA is read again for this connection; a file caught half way keeps the last good one.
+    if (this.caPath !== undefined) {
+      try {
+        this.ca = readCa(this.caPath);
+      } catch {
+        // Keep the last good CA; the next connection looks again.
+      }
+    }
     if (this.certPath === undefined || this.keyPath === undefined) {
-      return grpcCredentials.createSsl(this.ca ?? null);
+      return this.seams.createSsl(this.ca ?? null, null, null);
     }
     const read = this.readNow();
     if (read !== undefined) {
@@ -223,7 +260,7 @@ class TlsTransport implements HubTransport {
       this.current = read;
       this.presented = true;
     }
-    return grpcCredentials.createSsl(this.ca ?? null, this.current?.keyPem ?? null, this.current?.certPem ?? null);
+    return this.seams.createSsl(this.ca ?? null, this.current?.keyPem ?? null, this.current?.certPem ?? null);
   }
 
   channelOptions(): Partial<ClientOptions> | undefined {
@@ -253,7 +290,14 @@ class TlsTransport implements HubTransport {
   }
 }
 
-/** The transport of the app: plain text unless TLS is configured, with the client certificate read per connection. */
-export function buildHubTransport(settings: ResolvedSettings, now: () => number): HubTransport {
-  return settings.tls ? new TlsTransport(settings, now) : new InsecureTransport();
+/**
+ * The transport of the app: plain text unless TLS is configured, with the CA and the client
+ * certificate read per connection. `seams` lets a test assert what `createSsl` receives.
+ */
+export function buildHubTransport(
+  settings: ResolvedSettings,
+  now: () => number,
+  seams: TlsSeams = GRPC_SEAMS,
+): HubTransport {
+  return settings.tls ? new TlsTransport(settings, now, seams) : new InsecureTransport(seams);
 }

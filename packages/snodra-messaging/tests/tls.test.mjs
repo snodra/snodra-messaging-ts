@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -123,4 +123,86 @@ test('a bad CA file is a ConfigurationError and a bad certificate fails before a
     (error) => error instanceof ConfigurationError && /names service/.test(error.message),
   );
   assert.equal(dials, 0);
+});
+
+
+// ---- what the channel credentials are built from ---------------------------------------------
+
+/** A spy on the two gRPC credential constructors; the sentinel is what `channelCredentials()` returns. */
+function spySeams() {
+  const calls = { ssl: [], insecure: 0 };
+  const sentinel = { sentinel: true };
+  return {
+    calls,
+    sentinel,
+    seams: {
+      createSsl: (ca, key, cert) => {
+        calls.ssl.push({ ca, key, cert });
+        return sentinel;
+      },
+      createInsecure: () => {
+        calls.insecure += 1;
+        return sentinel;
+      },
+    },
+  };
+}
+
+test('plain text builds the insecure credentials and never createSsl', () => {
+  const { calls, sentinel, seams } = spySeams();
+  const transport = buildHubTransport(settings({}), () => Date.now(), seams);
+  assert.equal(transport.channelCredentials(), sentinel);
+  assert.equal(calls.insecure, 1);
+  assert.equal(calls.ssl.length, 0);
+});
+
+test('TLS passes the CA file to createSsl and no client pair', () => {
+  const { calls, sentinel, seams } = spySeams();
+  const transport = buildHubTransport(settings({ tls: true, tlsCa: ca }), () => Date.now(), seams);
+  assert.equal(transport.channelCredentials(), sentinel);
+  assert.equal(calls.insecure, 0);
+  assert.equal(calls.ssl.length, 1);
+  assert.deepEqual(calls.ssl[0].ca, readFileSync(ca));
+  assert.equal(calls.ssl[0].key, null);
+  assert.equal(calls.ssl[0].cert, null);
+});
+
+test('mutual TLS passes the CA, the key and the certificate to createSsl', () => {
+  const withCa = spySeams();
+  const transport = buildHubTransport(settings({ clientCert: cert, clientKey: key, tlsCa: ca }), () => Date.now(), withCa.seams);
+  assert.equal(transport.channelCredentials(), withCa.sentinel);
+  assert.equal(withCa.calls.insecure, 0);
+  assert.deepEqual(withCa.calls.ssl[0], {
+    ca: readFileSync(ca),
+    key: readFileSync(key),
+    cert: readFileSync(cert),
+  });
+
+  const withoutCa = spySeams();
+  const noCa = buildHubTransport(settings({ clientCert: cert, clientKey: key }), () => Date.now(), withoutCa.seams);
+  noCa.channelCredentials();
+  assert.equal(withoutCa.calls.ssl[0].ca, null);
+  assert.deepEqual(withoutCa.calls.ssl[0].key, readFileSync(key));
+  assert.deepEqual(withoutCa.calls.ssl[0].cert, readFileSync(cert));
+});
+
+test('the CA is read again at every connection, keeping the last good one on a broken file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'snodra-ca-'));
+  const liveCa = join(directory, 'ca.pem');
+  copyFileSync(ca, liveCa);
+  const { calls, seams } = spySeams();
+  const transport = buildHubTransport(settings({ tls: true, tlsCa: liveCa }), () => Date.now(), seams);
+
+  transport.channelCredentials();
+  assert.deepEqual(calls.ssl[0].ca, readFileSync(ca));
+
+  // A renewed CA applies at the next connection.
+  copyFileSync(cert, liveCa);
+  transport.channelCredentials();
+  assert.deepEqual(calls.ssl[1].ca, readFileSync(cert));
+
+  // A file caught half way keeps the last good CA.
+  writeFileSync(liveCa, 'not a certificate');
+  transport.channelCredentials();
+  assert.deepEqual(calls.ssl[2].ca, readFileSync(cert));
 });
