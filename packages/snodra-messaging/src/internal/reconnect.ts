@@ -104,6 +104,8 @@ export interface ReconnectingConnection {
   readonly current: RegisteredConnection | undefined;
   /** The hub's refusal that ended reconnection, if it did. Terminal; never cleared. */
   readonly lastRejection: RegisterRejection | undefined;
+  /** `RegisterAck.hub_id` of the latest acknowledged attempt, or undefined before the first ack. */
+  readonly hubId: string | undefined;
   /**
    * Resolves with the first acknowledged attempt, or with undefined if the connection stopped
    * (refused, shut down, aborted or failed) before any stream registered. Never rejects.
@@ -140,6 +142,7 @@ class ReconnectLoop implements ReconnectingConnection {
   private readonly backoffMaxMs: number;
   private attemptsStarted = 0;
   private live: RegisteredConnection | undefined;
+  private ackedHubId: string | undefined;
   private rejection: RegisterRejection | undefined;
   private stopping: Stopping | undefined;
   private finished = false;
@@ -186,6 +189,10 @@ class ReconnectLoop implements ReconnectingConnection {
 
   get lastRejection(): RegisterRejection | undefined {
     return this.rejection;
+  }
+
+  get hubId(): string | undefined {
+    return this.ackedHubId;
   }
 
   async deregister(): Promise<void> {
@@ -267,6 +274,7 @@ class ReconnectLoop implements ReconnectingConnection {
       backoff = this.backoffMinMs;
       failures = 0;
       this.live = connection;
+      this.ackedHubId = connection.ack.hubId;
       this.settleReady(connection);
       try {
         this.options.onConnect?.(connection, this.attemptsStarted);

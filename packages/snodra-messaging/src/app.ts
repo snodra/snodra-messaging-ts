@@ -385,7 +385,7 @@ export class App {
    */
   rejection(): Rejection | undefined {
     const rejection = this.loop?.lastRejection;
-    return rejection === undefined ? undefined : rejectionOf(this.settings.address, rejection);
+    return rejection === undefined ? undefined : rejectionOf(this.settings.address, rejection, this.loop?.hubId);
   }
 
   private declared(): Declared {
@@ -811,7 +811,7 @@ export class App {
         throw new NeverSentError('the app stopped before a hub acknowledged the registration');
       }
       if ('kind' in result) {
-        throw stopError(this.settings.address, result);
+        throw stopError(this.settings.address, result, this.loop?.hubId);
       }
       return result;
     } finally {
@@ -891,10 +891,10 @@ export class App {
   }
 }
 
-function stopError(address: string, stop: ReconnectStop): SnodraError {
+function stopError(address: string, stop: ReconnectStop, hubId: string | undefined): SnodraError {
   switch (stop.kind) {
     case 'refused': {
-      const rejection = rejectionOf(address, stop.rejection);
+      const rejection = rejectionOf(address, stop.rejection, hubId);
       // FAILED_PRECONDITION is the hub's catalogue: a contract is live with another schema. It is
       // as terminal as any refusal and gets its own class, so a caller can tell the two apart.
       return stop.rejection.code === status.FAILED_PRECONDITION
@@ -912,10 +912,14 @@ function stopError(address: string, stop: ReconnectStop): SnodraError {
   }
 }
 
-/** The public view of one hub refusal, from the structured rejection the stream carried. */
-function rejectionOf(address: string, rejection: RegisterRejection): Rejection {
+/**
+ * The public view of one hub refusal, from the structured rejection the stream carried. The hub is
+ * its `RegisterAck.hub_id` once an attempt was acknowledged (the reference libraries name the hub
+ * by id), else the configured address.
+ */
+function rejectionOf(address: string, rejection: RegisterRejection, hubId: string | undefined): Rejection {
   return {
-    hub: address,
+    hub: hubId ?? address,
     code: status[rejection.code] ?? String(rejection.code),
     message: rejection.details || rejection.message,
   };

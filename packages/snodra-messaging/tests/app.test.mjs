@@ -979,6 +979,41 @@ appTest('a refused registration surfaces as Rejected on the next call', async ()
   await app.stop();
 });
 
+appTest('a refusal after an acknowledged attempt names the hub by its id', async () => {
+  const clock = fakeClock(0);
+  const hubs = [];
+  const dial = () => {
+    const hub = scriptedHub({ hubId: 'hub-1' });
+    if (hubs.length === 1) {
+      hub.refuseNextRegister(status.ALREADY_EXISTS, 'type orders.PlaceOrder is owned by other-service');
+    }
+    hubs.push(hub);
+    return hub.client;
+  };
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { dial, clock, random: () => 0.5 },
+  );
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+  await app.start();
+  await flush();
+  assert.equal(hubs.length, 1);
+
+  // The first stream is acknowledged (its hub id is known), then an ordinary closure reconnects
+  // and the second attempt is refused.
+  hubs[0].drop(status.UNAVAILABLE, 'the hub went away');
+  await flush();
+  clock.advance(500);
+  await flush();
+  assert.equal(hubs.length, 2);
+
+  const rejection = app.rejection();
+  assert.ok(rejection !== undefined);
+  assert.equal(rejection.hub, 'hub-1');
+  assert.equal(rejection.code, 'ALREADY_EXISTS');
+  await app.stop();
+});
+
 appTest('a contract conflict is a terminal, readable ContractRejected', async () => {
   const clock = fakeClock(0);
   const details =
