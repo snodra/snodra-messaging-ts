@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { rootCertificates } from 'node:tls';
 import { status } from '@grpc/grpc-js';
 import {
   App,
@@ -443,7 +444,10 @@ appTest('authStatus reports the last token fetch failure', async () => {
   assert.equal(status.kind, 'jwt');
   assert.equal(status.tokenFetches, 1);
   assert.match(status.lastTokenError ?? '', /the endpoint is down/);
-  assert.match(app.rejection()?.message ?? '', /no access token: the token endpoint cannot be reached: Error: the endpoint is down/);
+  assert.match(
+    app.rejection()?.message ?? '',
+    /no access token: the token endpoint cannot be reached: Error: the endpoint is down/,
+  );
   assert.equal(farm.hubs.length, 0); // no stream without a credential
 });
 
@@ -594,4 +598,123 @@ appTest('ready rejects at once on a refusal while the loop keeps retrying it', a
   await app.ready(10_000); // the retried attempt registered
   assert.equal(retried.hubs.length, 2);
   await stopApp(app, retried.hubs[1]);
+});
+
+// ---- OAuth2 request and response rules -------------------------------------------------------
+
+const tlsFixtures = new URL('./fixtures/tls/', import.meta.url);
+
+appTest('the OAuth2 CA file is added to the system roots of the token fetch', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const caPath = new URL('hub-ca.pem', tlsFixtures).pathname;
+  const { http, calls } = tokenHttp([tokenResponse('jwt-1')]);
+  const app = newApp(
+    { oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret', oauth2Ca: caPath },
+    farm,
+    clock,
+    { tokenHttp: http },
+  );
+
+  await app.start();
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.ok(Array.isArray(calls[0].ca));
+  assert.equal(calls[0].ca.length, rootCertificates.length + 1);
+  assert.equal(calls[0].ca.at(-1), readFileSync(caPath, 'utf8'));
+  await stopApp(app, farm.hubs[0]);
+});
+
+appTest('an OAuth2 CA file with no certificate is refused before any fetch', () => {
+  const notPem = new URL('client-key.pem', tlsFixtures).pathname;
+  assert.throws(
+    () =>
+      new App(
+        {
+          service: 'orders-service',
+          oauth2TokenUrl: 'https://idp.test/token',
+          oauth2ClientSecret: 's',
+          oauth2Ca: notPem,
+        },
+        { dial: () => scriptedHub().client },
+      ),
+    (error) => error instanceof ConfigurationError && /holds no PEM certificate/.test(error.message),
+  );
+});
+
+appTest('the OAuth2 client id and secret are form-encoded before Basic', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const { http, calls } = tokenHttp([tokenResponse('jwt-1')]);
+  const app = newApp(
+    {
+      oauth2TokenUrl: 'https://idp.test/token',
+      oauth2ClientId: "a b!c'd(e)f*g~h@i:j/k",
+      oauth2ClientSecret: "s p!q'r(s)t*u~v@w:x/y",
+    },
+    farm,
+    clock,
+    { tokenHttp: http },
+  );
+
+  await app.start();
+  await flush();
+  const id = 'a+b%21c%27d%28e%29f%2Ag%7Eh%40i%3Aj%2Fk';
+  const secret = 's+p%21q%27r%28s%29t%2Au%7Ev%40w%3Ax%2Fy';
+  assert.equal(calls[0].authorization, `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`);
+  await stopApp(app, farm.hubs[0]);
+});
+
+appTest('an expires_in that is missing reads as 60 s and one past the cap as 10 years', async () => {
+  for (const { response, expected } of [
+    { response: { status: 200, body: JSON.stringify({ access_token: 'jwt-1' }) }, expected: 60_000 },
+    {
+      response: { status: 200, body: JSON.stringify({ access_token: 'jwt-1', expires_in: 999_999_999 }) },
+      expected: 10 * 365 * 24 * 3600 * 1000,
+    },
+  ]) {
+    const clock = fakeClock(0);
+    const farm = hubFarm({ heartbeatIntervalMs: 1_000_000 });
+    const { http } = tokenHttp([response]);
+    const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+      tokenHttp: http,
+    });
+    await app.start();
+    await flush();
+    assert.equal(app.authStatus().tokenExpiresAt, expected);
+    await stopApp(app, farm.hubs[0]);
+  }
+});
+
+appTest('a token_type that is not Bearer is refused and opens no stream', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const { http } = tokenHttp([{ status: 200, body: JSON.stringify({ access_token: 'jwt-1', token_type: 'mac' }) }]);
+  const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+    tokenHttp: http,
+  });
+
+  await app.start();
+  await flush();
+  assert.equal(farm.hubs.length, 0);
+  assert.match(app.authStatus().lastTokenError ?? '', /token_type that is not Bearer/);
+  assert.equal(app.rejection()?.code, 'UNAUTHENTICATED');
+});
+
+appTest('a deleted token file keeps the last token read', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const path = tokenFile('file-1\n');
+  const app = newApp({ tokenFile: path }, farm, clock);
+
+  await app.start();
+  await flush();
+  rmSync(path);
+  farm.hubs[0].drop(status.UNAVAILABLE, 'the hub went away');
+  await flush();
+  clock.advance(500);
+  await flush();
+  assert.equal(farm.hubs.length, 2);
+  assert.equal(tokenOf(farm.hubs[1].registers[0]), 'file-1');
+  await stopApp(app, farm.hubs[1]);
 });

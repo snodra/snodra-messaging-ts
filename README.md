@@ -178,8 +178,10 @@ A static token (`token`, or a file that wins over it and is read again at every 
 in `Register.credentials.token` of every stream, the empty Register of the shutdown included. An OAuth2
 client-credentials grant (`oauth2TokenUrl` and its settings) fetches an access token before the first stream opens and
 renews it when a fifth of its lifetime is left (at least 5 s, at most half of it, on the injected clock); a renewed
-token, like a changed token file, reaches the live stream as `ClientMessage.credentials`. No credential is ever
-logged, and an error names the file or the endpoint, never the token or the secret.
+token, like a changed token file, reaches the live stream as `ClientMessage.credentials`. The exchange is bounded at
+10 s, trusts the system's roots plus `oauth2Ca`, and a failure to get a token is kept as the connection's last
+`UNAUTHENTICATED` rejection while it is retried at the ordinary backoff. No credential is ever logged, and an error
+names the file or the endpoint, never the token or the secret.
 
 Every refusal of the `Register` — `ALREADY_EXISTS`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `UNAUTHENTICATED`,
 `PERMISSION_DENIED` — is retried at 80–100 % of the reconnect cap and the registration attempt stays alive, as the
@@ -191,7 +193,9 @@ stays readable: `app.rejection()` keeps the latest view, and `app.ready()` repor
 
 TLS is off by default. `tls` with `tlsCa` and `tlsServerName` verifies the hub's certificate; `clientCert` and
 `clientKey` present a client certificate (mutual TLS), whose `snodra://service/<name>` URI SAN must name the service.
-The pair is read at every connection, so a renewed one is presented at the next connection.
+The CA and the pair are read at every connection, so a renewed one is presented at the next connection; a file caught
+half way keeps the last good one. The hub's close of a certificate session at its `notAfter` (`UNAUTHENTICATED`
+"certificate expired") is an ordinary reconnect at the backoff floor, not a refusal.
 
 The hub forwards the caller's `authorization` header (`Bearer <JWT>`) untouched. A request sent while a request is
 handled carries the same header on; the handler sees the token in `ctx.headers.authorization`. Without a JWKS no token

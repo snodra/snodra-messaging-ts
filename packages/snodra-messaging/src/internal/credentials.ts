@@ -435,10 +435,15 @@ export type TokenHttp = (request: {
   readonly body: string;
   readonly authorization: string;
   readonly timeoutMs: number;
-  readonly ca: Buffer | undefined;
+  /** The system's roots plus the OAuth2 CA file, as PEM texts; undefined trusts the system's only. */
+  readonly ca: readonly string[] | undefined;
 }) => Promise<TokenHttpResponse>;
 
-/** The production token POST: no redirect, a 10 s bound, a 1 MiB answer, the CA file added to the system's roots. */
+/**
+ * The production token POST: no redirect, a 10 s bound (a hard `AbortSignal` over the whole
+ * exchange, as Kotlin/Go/Python bound it, plus the socket-inactivity timeout), a 1 MiB answer, the
+ * CA file added to the system's roots.
+ */
 const nodeTokenHttp: TokenHttp = (request) =>
   new Promise((resolve, reject) => {
     const url = new URL(request.url);
@@ -449,15 +454,15 @@ const nodeTokenHttp: TokenHttp = (request) =>
       {
         method: 'POST',
         timeout: request.timeoutMs,
+        signal: AbortSignal.timeout(request.timeoutMs),
         headers: {
           'content-type': 'application/x-www-form-urlencoded',
           accept: 'application/json',
           authorization: request.authorization,
           'content-length': body.length,
         },
-        // The CA file is added to the system's roots, as the references add it (Go
-        // `systemRootsWith`, Kotlin `trust`): an endpoint signed by either is trusted.
-        ...(request.ca === undefined ? {} : { ca: [...rootCertificates, request.ca.toString('utf8')] }),
+        // The CA file was added to the system's roots when the source was built.
+        ...(request.ca === undefined ? {} : { ca: [...request.ca] }),
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -485,7 +490,7 @@ class OAuth2Source implements TokenSource {
   private readonly grant: OAuth2Settings;
   private readonly clock: Clock;
   private readonly http: TokenHttp;
-  private readonly ca: Buffer | undefined;
+  private readonly ca: readonly string[] | undefined;
   private readonly secret: string | undefined;
 
   constructor(
@@ -498,7 +503,9 @@ class OAuth2Source implements TokenSource {
     this.grant = grant;
     this.clock = clock;
     this.http = http;
-    this.ca = ca;
+    // The CA file is added to the system's roots, as the references add it (Go `systemRootsWith`,
+    // Kotlin `trust`): an endpoint signed by either is trusted.
+    this.ca = ca === undefined ? undefined : [...rootCertificates, ca.toString('utf8')];
     this.secret = secret;
   }
 

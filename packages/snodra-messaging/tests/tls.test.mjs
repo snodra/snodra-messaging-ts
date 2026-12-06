@@ -125,7 +125,6 @@ test('a bad CA file is a ConfigurationError and a bad certificate fails before a
   assert.equal(dials, 0);
 });
 
-
 // ---- what the channel credentials are built from ---------------------------------------------
 
 /** A spy on the two gRPC credential constructors; the sentinel is what `channelCredentials()` returns. */
@@ -169,7 +168,11 @@ test('TLS passes the CA file to createSsl and no client pair', () => {
 
 test('mutual TLS passes the CA, the key and the certificate to createSsl', () => {
   const withCa = spySeams();
-  const transport = buildHubTransport(settings({ clientCert: cert, clientKey: key, tlsCa: ca }), () => Date.now(), withCa.seams);
+  const transport = buildHubTransport(
+    settings({ clientCert: cert, clientKey: key, tlsCa: ca }),
+    () => Date.now(),
+    withCa.seams,
+  );
   assert.equal(transport.channelCredentials(), withCa.sentinel);
   assert.equal(withCa.calls.insecure, 0);
   assert.deepEqual(withCa.calls.ssl[0], {

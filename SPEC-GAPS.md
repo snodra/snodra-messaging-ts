@@ -107,8 +107,21 @@ is settled; where an entry is settled its behaviour is the specification. The co
   client certificate is presented in the TLS handshake and the hub closes the session at its `notAfter`; it does not
   say how a library rolls a live session over to a renewed pair.
 - **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection, so a renewed
-  pair is presented at the next reconnect, and `authStatus()` counts the rotations. The references additionally roll a
-  live stream over before `notAfter` (a random delay, one hub at a time); this slice serves one hub and leaves the
-  rollover to the multi-hub slice.
+  pair is presented at the next reconnect, and `authStatus()` counts the rotations; the hub's close of a certificate
+  session at `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff floor, not a
+  refusal. The references additionally roll a live stream over before `notAfter` (a random delay, one hub at a time);
+  this slice serves one hub and leaves the rollover to the multi-hub slice.
 - **Question:** open: should a library roll a live stream over, or is the next reconnect enough?
+- **Wire change:** no.
+
+### SG-8: the token fetch's bound and the lenient response forms
+
+- **Specification:** [protocol.md, Credentials](https://snodra.damoreira.com/docs/library-authors/protocol/) says a
+  token endpoint is asked with the OAuth2 client-credentials grant but not how long the exchange may take, nor which
+  `expires_in` forms and status codes are accepted.
+- **This library:** `packages/snodra-messaging/src/internal/credentials.ts` bounds the exchange at 10 s with an
+  `AbortSignal.timeout` over the whole request plus Node's socket-inactivity timeout, accepts any 2xx status and an
+  `expires_in` that is a number or a numeric string (Kotlin requires 200 and a number), reads a missing `expires_in`
+  as 60 s, caps a lifetime at 10 years, and refuses a `token_type` that is present and not `Bearer` in any case.
+- **Question:** settled for this library; the extra lenience changes nothing the references accept.
 - **Wire change:** no.
