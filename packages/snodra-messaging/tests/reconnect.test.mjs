@@ -331,6 +331,71 @@ test('a refusal that ends an acknowledged stream is retried at the cap too', { t
   await reconnecting.done;
 });
 
+test('a certificate-expired close is an ordinary reconnect at the floor, not a refusal', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+  const delays = [];
+  const reconnecting = reconnectHub({
+    dial,
+    clock,
+    input: input(),
+    presentsCertificate: true,
+    random: () => 0.5,
+    onBackoff: (delayMs) => delays.push(delayMs),
+  });
+  assert.ok((await reconnecting.ready) !== undefined);
+
+  hubs[0].drop(status.UNAUTHENTICATED, 'certificate expired');
+  await flush();
+
+  // L1-MTLS: the certificate's notAfter close is an ordinary closure, never a refusal.
+  assert.equal(reconnecting.lastRejection, undefined);
+  assert.equal(reconnecting.currentRejection, undefined);
+  assert.deepEqual(delays, [500]); // the floor, not the cap
+  assert.equal(hubs.length, 1);
+  assert.equal(clock.pendingTimers(), 1);
+
+  clock.advance(500);
+  await flush();
+  assert.equal(hubs.length, 2);
+  assert.equal(reconnecting.attempts, 2);
+  assert.equal(reconnecting.lastRejection, undefined);
+
+  reconnecting.abort();
+  await reconnecting.done;
+});
+
+test('another UNAUTHENTICATED close with a certificate, and the text without one, stay refusals', {
+  timeout: 5000,
+}, async () => {
+  for (const { presentsCertificate, details } of [
+    { presentsCertificate: true, details: 'the token expired' },
+    { presentsCertificate: false, details: 'certificate expired' },
+  ]) {
+    const clock = fakeClock(0);
+    const { hubs, dial } = hubFarm({ heartbeatIntervalMs: 1000 });
+    const delays = [];
+    const reconnecting = reconnectHub({
+      dial,
+      clock,
+      input: input(),
+      presentsCertificate,
+      random: () => 0.5,
+      onBackoff: (delayMs) => delays.push(delayMs),
+    });
+    assert.ok((await reconnecting.ready) !== undefined);
+
+    hubs[0].drop(status.UNAUTHENTICATED, details);
+    await flush();
+    assert.equal(reconnecting.lastRejection?.code, status.UNAUTHENTICATED, details);
+    assert.deepEqual(delays, [4500], details); // the cap
+    reconnecting.abort();
+    await reconnecting.done;
+  }
+});
+
 test('an UNAUTHENTICATED refusal retires the token it presented; PERMISSION_DENIED keeps it', {
   timeout: 5000,
 }, async () => {

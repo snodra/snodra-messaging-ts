@@ -469,6 +469,31 @@ appTest('authStatus reports the client certificate it presents', async () => {
   await stopApp(app, hub);
 });
 
+appTest('a certificate-expired close stays out of the rejection surface', async () => {
+  const clock = fakeClock(Date.now()); // the fixture certificate is valid now, not at epoch 0
+  const farm = hubFarm({ heartbeatIntervalMs: 1000 });
+  const fixtures = new URL('./fixtures/tls/', import.meta.url);
+  const app = newApp(
+    {
+      clientCert: new URL('client-cert.pem', fixtures).pathname,
+      clientKey: new URL('client-key.pem', fixtures).pathname,
+    },
+    farm,
+    clock,
+  );
+
+  await app.start();
+  await flush();
+  farm.hubs[0].drop(status.UNAUTHENTICATED, 'certificate expired');
+  await flush();
+  assert.equal(app.rejection(), undefined);
+  clock.advance(500);
+  await flush();
+  assert.equal(farm.hubs.length, 2);
+  assert.equal(app.rejection(), undefined);
+  await stopApp(app, farm.hubs[1]);
+});
+
 // ---- ready() ---------------------------------------------------------------------------------
 
 appTest('ready resolves once the hub acknowledged the registration', async () => {

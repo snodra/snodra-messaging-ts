@@ -46,6 +46,12 @@ export interface ReconnectOptions {
    * attempt goes in its `Register`.
    */
   readonly credentials?: CredentialProvider;
+  /**
+   * True when the instance presents a client certificate. The hub closes a certificate session at
+   * the certificate's `notAfter` with `UNAUTHENTICATED` "certificate expired": that is an ordinary
+   * reconnect at the backoff floor, not a refusal (`protocol.md`, Refusals; L1-MTLS).
+   */
+  readonly presentsCertificate?: boolean;
   /** The consumer seam, as for `connectRegister`: every message of the current attempt. */
   readonly onMessage?: (message: ServerMessage) => void;
   /**
@@ -162,6 +168,7 @@ class ReconnectLoop implements ReconnectingConnection {
   private readonly clock: Clock;
   private readonly input: RegisterInput;
   private readonly credentials: CredentialProvider | undefined;
+  private readonly presentsCertificate: boolean;
   private readonly random: () => number;
   private readonly backoffMinMs: number;
   private readonly backoffMaxMs: number;
@@ -190,6 +197,7 @@ class ReconnectLoop implements ReconnectingConnection {
     this.clock = options.clock;
     this.input = options.input;
     this.credentials = options.credentials;
+    this.presentsCertificate = options.presentsCertificate === true;
     this.random = options.random ?? Math.random;
     this.backoffMinMs = options.backoffMinMs ?? RECONNECT_BACKOFF_MIN_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? RECONNECT_BACKOFF_MAX_MS;
@@ -359,6 +367,13 @@ class ReconnectLoop implements ReconnectingConnection {
       if (this.stopping !== undefined) {
         break;
       }
+      // The hub ends a certificate session at the certificate's notAfter ("certificate expired"):
+      // an ordinary reconnect at the floor, not a refusal, and never in `lastRejection`.
+      if (this.presentsCertificate && isCertificateExpiredClose(end)) {
+        failures += 1;
+        await this.waitBeforeRetry(this.backoffMinMs, failures);
+        continue;
+      }
       const refusal = refusalOf(end);
       if (refusal !== undefined) {
         // A stream the hub refused after its ack is a refusal too, retried at the cap.
@@ -499,6 +514,19 @@ function isOrdinaryClosure(error: unknown): boolean {
     return true;
   }
   return error instanceof RegisterHandshakeError && error.rejection === undefined;
+}
+
+/**
+ * True for the hub's close of a certificate session at the certificate's `notAfter`:
+ * `UNAUTHENTICATED` whose text says "certificate expired" (Kotlin `HubConnection.kt:1044-1052`,
+ * Rust `connection.rs:1319-1332`, Go `connection.go:333-343`, Python `_connection.py:794-805`).
+ */
+function isCertificateExpiredClose(end: HubStreamEnd): boolean {
+  if (end.kind !== 'transport-error' || end.error.code !== status.UNAUTHENTICATED) {
+    return false;
+  }
+  const text = `${end.error.details} ${end.error.message}`.toLowerCase();
+  return text.includes('certificate expired');
 }
 
 function refusalOf(end: HubStreamEnd): RegisterRejection | undefined {

@@ -600,6 +600,7 @@ export class App {
       dial: this.dial,
       clock: this.clock,
       credentials: this.credentials,
+      presentsCertificate: this.settings.clientCert !== undefined,
       onTick: () => this.refreshCredentials(),
       input: {
         serviceName: this.settings.service,
