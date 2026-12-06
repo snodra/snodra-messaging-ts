@@ -24,8 +24,9 @@ is settled; where an entry is settled its behaviour is the specification. The co
   `{"type":"integer"}`. It does not say how a JavaScript service holds a JSON integer above `2^53 - 1` without losing
   precision.
 - **This library:** `packages/snodra-messaging/src/internal/payload.ts` reads the exact JSON number token and refuses
-  an integer outside `-(2^53 - 1) .. 2^53 - 1` on read and write, rather than rounding. Once the message layer exists,
-  a payload refused this way is an `INVALID_REQUEST`.
+  an integer outside `-(2^53 - 1) .. 2^53 - 1` on read and write, rather than rounding. The message layer
+  (`packages/snodra-messaging/src/message.ts`) refuses such a payload with an `INVALID_REQUEST` error before any
+  bytes are written.
 - **Question:** open: should the specification add a wider integer type, or keep the safe range? A wider type changes
   the bytes on the wire, so the owner decides.
 - **Wire change:** yes, if a wider integer type is added; no change for the current refusal.

@@ -4,11 +4,21 @@
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
-blocks for the hub's duplex stream. It exposes no public API and no entry point yet.
+blocks for the hub's duplex stream. Its public surface today is the message shape builder and the message definition:
+`message()`, `t` and their types. Everything else is internal.
 
 ## What is in this repository
 
 - An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging`.
+- A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
+  specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
+  nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
+  TypeScript type of the message a shape describes.
+- A public message definition (`packages/snodra-messaging/src/message.ts`): `message(name, { version?, shape, schema? })`
+  returns a callable that builds and validates a value, carries the wire name and version, and holds the generated
+  JSON Schema (or a checked-in override kept byte for byte).
+- A public entry point (`packages/snodra-messaging/src/index.ts`) that exports only `message`, `t` and their types;
+  `package.json` maps the package's `exports` to the built ESM with its declarations.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - An internal stream wrapper (`packages/snodra-messaging/src/internal/transport.ts`) that opens one `Hub.Connect`
@@ -46,12 +56,52 @@ blocks for the hub's duplex stream. It exposes no public API and no entry point 
   refusals, silence and a message before the ack, advance time without real timers, and observe the `ClientMessage`
   values the library wrote.
 - Standalone tests run by Node.js's built-in test runner. They exercise the real codec, the generated bindings, the
-  stream wrapper, the heartbeat loop, the stream reader, the connect handshake and the reconnect loop; the stream and
-  hub tests use the in-memory pair and the scripted hub rather than a real hub.
+  stream wrapper, the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the shape builder,
+  the message definitions, the golden schema documents and the payload refusals; the stream and hub tests use the
+  in-memory pair and the scripted hub rather than a real hub. `packages/snodra-messaging/tests/types.test.ts` checks
+  `t.Infer` at the type level.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
 
-The package is private and exposes no entry point. The codec, the stream wrapper, the heartbeat loop, the stream
-reader, the connect handshake, the reconnect loop and the test fixtures are deliberately not part of a public API.
+## Public API
+
+```ts
+import { message, t } from 'snodra-messaging';
+
+export const PlaceOrder = message('orders.PlaceOrder', {
+  version: 2,
+  shape: t.object({
+    orderId: t.string(),
+    quantity: t.integer(),
+    note: t.nullable(t.string()),
+    placedAt: t.timestamp(),
+  }),
+});
+export type PlaceOrder = t.Infer<typeof PlaceOrder>;
+```
+
+`t` offers exactly the specification's field table: `string`, `integer`, `number`, `boolean`, `timestamp`, `uuid`,
+`bytes`, `array`, `set`, `map`, `enum`, `object`, `anyJson`, `nullable` and `optional`. A shape is a frozen value;
+`t.Infer<typeof M>` gives the message's TypeScript type, with nullable and optional fields marked optional.
+
+`message(name, { version?, shape, schema? })` returns a callable definition. Calling it builds and validates a value
+and returns it in its native form: a `Date` for a timestamp, a `Uint8Array` for bytes, a `Set` for a set and a plain
+object for a map. A value that does not match the shape is refused with an error whose `code` is `INVALID_REQUEST`
+(the error class is internal until the public error surface ships). Integers are safe integers only; `-0` reads as
+`0`, and a bigint is refused. The internal encoder writes a timestamp as an ISO 8601 string in UTC, bytes as base64, a
+set as an array and a map as an object; the message tests pin the wire form.
+
+The definition carries the wire name (`type`), the `version` (1 by default), the `shape`, the generated `schema` as
+canonical JSON text, the same document as `schemaBytes`, and `schemaOverride`. The generated document follows the
+published rules: the `{"$schema":…,"title":…}` envelope merged with the body, `required` sorted by code point and
+omitted when empty, a nullable field also optional, a nested object without `$schema` or `title`, and the field
+schemas of the specification (timestamp `date-time`, UUID `uuid`, bytes `contentEncoding: base64`, a set with
+`uniqueItems`, a map with `additionalProperties`, any-JSON `{}`). A checked-in `schema` (a string, a `Uint8Array` or a
+file `URL`) replaces generation and is kept byte for byte; the hub's local limits (UTF-8 without a BOM, at most
+64 KiB, a JSON object, at most 100 levels) are checked without reformatting it. A recursive shape without an override
+is refused.
+
+The package exposes only `message`, `t` and their types. The codec, the stream wrapper, the heartbeat loop, the stream
+reader, the connect handshake, the reconnect loop and the test fixtures are internal.
 
 ## Payload codec
 
@@ -69,8 +119,8 @@ Fields not named as integers are left to the JSON encoder and decoder. The codec
 JSON, a root that is not an object, and an encoding input that is not a plain object. A leading UTF-8 BOM is stripped,
 and duplicate keys keep the last value, as `JSON.parse` does; tests pin both.
 
-This slice checks top-level fields only. Nested integer fields need the message shape that the public API will carry,
-which is not part of this scaffold.
+This slice checks top-level fields only. The public message layer validates every integer in the shape, nested ones
+included, before it hands the top-level integer names to the codec.
 
 ## Requirements
 
@@ -91,7 +141,8 @@ bash scripts/gen-proto.sh
 ```
 
 `npm test` builds the package first, then runs the tests. The payload tests import the TypeScript sources directly;
-the binding and stream tests import the built ESM output. `npm run build` emits JavaScript under
+the message, binding and stream tests import the built ESM output. `npm run typecheck` also checks the type-level
+tests in `packages/snodra-messaging/tests/types.test.ts`. `npm run build` emits JavaScript under
 `packages/snodra-messaging/dist`, which is ignored by Git.
 
 `scripts/check-proto-sync.sh` compares `proto/hub.proto` with the server's copy. `scripts/gen-proto.sh` regenerates the
@@ -101,16 +152,17 @@ for generator output; it is still typechecked and tested.
 
 ## Limits
 
-This repository has no public hub connection, handlers, message definitions, schema generation, stores, add-ons or
-example service. The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the
-stream reader, the connect handshake and the reconnect loop are internal preparation for the level-1 work, not a
-public API. Nothing dials a real hub yet: the handshake and the reconnect loop take their streams from an injected
-dial. A hub refusal ends reconnection with the rejection kept, rather than being retried; there is no public retry
-policy, request serving, handler drain or subscription ending. Messages go to one internal consumer callback, not to
-handlers, and `shutdown()` waits at most 1 s for the empty Register's ack before the half-close (a missed ack is
-reported through `onDeregisterTimeout`) and at most 2 s more for the hub to finish its side. There is no release
-workflow and nothing is published. Integers wider than the JavaScript safe range remain refused rather than represented
-by a private extension. The open specification questions are in [`SPEC-GAPS.md`](SPEC-GAPS.md).
+This repository has no public hub connection, handlers, sending, contract registration, stores, add-ons or example
+service. The shape builder and the message definitions are public; the generated bindings, the `@grpc/grpc-js`
+dependency, the stream wrapper, the heartbeat loop, the stream reader, the connect handshake and the reconnect loop are
+internal preparation for the level-1 work, not a public API. Nothing dials a real hub yet: the handshake and the
+reconnect loop take their streams from an injected dial. A hub refusal ends reconnection with the rejection kept,
+rather than being retried; there is no public retry policy, request serving, handler drain or subscription ending.
+Messages go to one internal consumer callback, not to handlers, and `shutdown()` waits at most 1 s for the empty
+Register's ack before the half-close (a missed ack is reported through `onDeregisterTimeout`) and at most 2 s more for
+the hub to finish its side. There is no release workflow and nothing is published. Integers wider than the JavaScript
+safe range remain refused rather than represented by a private extension. The open specification questions are in
+[`SPEC-GAPS.md`](SPEC-GAPS.md).
 
 ## License
 

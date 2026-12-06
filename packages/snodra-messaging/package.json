@@ -8,7 +8,13 @@
   "engines": {
     "node": ">=24"
   },
-  "exports": {},
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "dependencies": {
     "@bufbuild/protobuf": "2.14.1",
     "@grpc/grpc-js": "1.14.7"
