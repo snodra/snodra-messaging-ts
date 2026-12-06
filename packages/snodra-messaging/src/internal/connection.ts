@@ -145,11 +145,10 @@ export class RegisterHandshakeError extends Error {
 }
 
 /**
- * The hub refused this `Register` with one of the five refusal codes: a terminal rejection of the
- * attempt, not a transport failure to retry blindly. The gRPC code, the hub's details/message and
- * the metadata are kept whole. The reference libraries retry a refusal at 80-100 % of the backoff
- * cap; this library's reconnect loop stops instead and keeps the rejection as the connection's last
- * one. No retry happens here; the public slice decides whether to retry.
+ * The hub refused this `Register` with one of the five refusal codes: not a transport failure to
+ * retry blindly. The gRPC code, the hub's details/message and the metadata are kept whole. The
+ * reconnect loop decides: an access-control refusal (`UNAUTHENTICATED`, `PERMISSION_DENIED`) is
+ * retried at 80-100 % of the cap, a catalogue one ends reconnection.
  */
 export class RegisterRejectedError extends RegisterHandshakeError {
   declare readonly rejection: RegisterRejection;

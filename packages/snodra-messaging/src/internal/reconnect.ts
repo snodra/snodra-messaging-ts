@@ -88,10 +88,11 @@ export interface ReconnectOptions {
  * - A stream that reached the ack resets the wait to 500 ms and the failure count to zero
  *   (`HubConnection.kt:1021-1027`, `connection.go:298-301`, `connection.rs:1288-1294`,
  *   `_connection.py:720-721`): the hub proved it is back.
- * - A hub refusal — the five codes of `isRegisterRefusal` — is terminal. `lastRejection` keeps
- *   it and no attempt follows. (The reference libraries retry a refusal at 80–100 % of the cap;
- *   this slice deliberately exposes it instead, as the slice brief requires. Retrying a refusal is
- *   the public service slice's decision, not this loop's.)
+ * - An access-control refusal (`UNAUTHENTICATED`, `PERMISSION_DENIED`) is retried at 80–100 % of
+ *   the cap, as the reference libraries retry a refusal; an `UNAUTHENTICATED` one also retires the
+ *   access token the attempt presented, so the next attempt fetches a new one. A catalogue refusal
+ *   (`FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`) is terminal: `lastRejection`
+ *   keeps it and no attempt follows. `lastRejection` is never cleared.
  * - Every attempt is a **fresh stream to the same configured hub**: `dial` is called again, a new
  *   `Register` is built from `input` and sent with its own `Heartbeat`, a new reader starts at
  *   the ack, and a new heartbeat loop starts from the new ack. The previous duplex is left ended
