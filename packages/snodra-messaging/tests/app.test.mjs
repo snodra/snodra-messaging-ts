@@ -83,6 +83,14 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 async function startApp(app, hub) {
   await app.start();
   await flush();
@@ -120,6 +128,12 @@ function requests(hub) {
   return hub.received
     .filter((message) => message.message?.$case === 'request')
     .map((message) => message.message.request);
+}
+
+function permits(hub) {
+  return hub.received
+    .filter((message) => message.message?.$case === 'permits')
+    .map((message) => message.message.permits);
 }
 
 appTest('start registers the handled command and query types', async () => {
@@ -327,15 +341,86 @@ appTest('a payload that does not match the shape is INVALID_REQUEST', async () =
   await stopApp(app, hub);
 });
 
-appTest('the handler signal aborts when the app stops', async () => {
+appTest('a handler that finishes during stop() gets its reply', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
+  const gate = deferred();
   let signal;
-  let aborted = false;
+  app.commandHandler(PlaceOrder, OrderReceipt, async (_payload, ctx) => {
+    signal = ctx.signal;
+    await gate.promise;
+    return { orderId: 'o-1', total: 42 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+
+  const stopping = app.stop();
+  await flush();
+  // The drain does not abort a running handler: the reference order lets it finish and reply.
+  assert.equal(signal.aborted, false);
+  gate.resolve();
+  await flush();
+
+  assert.equal(replies(hub).length, 1);
+  assert.deepEqual(JSON.parse(decoder.decode(replies(hub)[0].result.payload)), { orderId: 'o-1', total: 42 });
+
+  await hub.halfClosed;
+  hub.end();
+  await stopping;
+});
+
+appTest('stop deregisters before it drains, so the reply goes out on the open stream', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const gate = deferred();
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    await gate.promise;
+    return { orderId: 'o-1', total: 7 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+
+  let writtenAtHalfClose = -1;
+  void hub.halfClosed.then(() => {
+    writtenAtHalfClose = hub.received.length;
+  });
+  const stopping = app.stop();
+  await flush();
+
+  // The empty Register and its Heartbeat went out first, while the handler is still running.
+  assert.deepEqual(
+    hub.received.map((message) => message.message?.$case),
+    ['register', 'heartbeat', 'register', 'heartbeat'],
+  );
+  assert.deepEqual(hub.registers[1].commandTypes, []);
+  assert.deepEqual(hub.registers[1].queryTypes, []);
+  assert.equal(replies(hub).length, 0);
+
+  gate.resolve();
+  await flush();
+  const replyIndex = hub.received.findIndex((message) => message.message?.$case === 'reply');
+  assert.ok(replyIndex >= 0);
+  assert.equal(hub.received[replyIndex].message.reply.requestId, 'r-1');
+
+  await hub.halfClosed;
+  hub.end();
+  await stopping;
+  // The reply was written before the half-close, not after it.
+  assert.ok(replyIndex < writtenAtHalfClose);
+});
+
+appTest('stop aborts what is still running at the 5 s drain bound', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  let signal;
   app.commandHandler(PlaceOrder, OrderReceipt, async (_payload, ctx) => {
     signal = ctx.signal;
     await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
-    aborted = true;
     return { orderId: 'o-1', total: 0 };
   });
 
@@ -346,13 +431,57 @@ appTest('the handler signal aborts when the app stops', async () => {
 
   const stopping = app.stop();
   await flush();
+  assert.equal(signal.aborted, false); // the drain waits for the bound; it does not abort at once
+  clock.advance(5000);
+  await flush();
   assert.equal(signal.aborted, true);
-  assert.equal(aborted, true);
   assert.equal(replies(hub).length, 0); // an aborted handler writes nothing
 
   await hub.halfClosed;
   hub.end();
   await stopping;
+});
+
+appTest('stop stops the heartbeat before it half-closes', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000 });
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  clock.advance(3000);
+  await flush();
+  const before = hub.heartbeats.length;
+  assert.equal(before, 4); // the Register's own and one per interval
+
+  const stopping = app.stop();
+  await flush();
+  await hub.halfClosed;
+  assert.equal(hub.heartbeats.length, before + 1); // the empty Register's Heartbeat, and no more
+  clock.advance(10_000);
+  await flush();
+  assert.equal(hub.heartbeats.length, before + 1);
+
+  hub.end();
+  await stopping;
+});
+
+appTest('stop fails a call still pending with OUTCOME_UNKNOWN', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  const settled = sent.then(
+    () => assert.fail('the call resolved after the app stopped'),
+    (error) => error,
+  );
+  await flush();
+
+  const stopping = app.stop();
+  await hub.halfClosed;
+  hub.end();
+  await stopping;
+  assert.ok((await settled) instanceof OutcomeUnknownError);
 });
 
 appTest('a send inside a handler carries the handled request correlation id', async () => {
@@ -715,5 +844,190 @@ appTest('a call before start is refused, and registration closes at start', asyn
     () => app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o', total: 1 })),
     RegistrationClosedError,
   );
+  await stopApp(app, hub);
+});
+
+appTest('a finished request returns its permit at once when the hub runs low', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  assert.equal(hub.registers[0].initialPermits, 1);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+
+  // With one permit the hub holds none once the request arrived, so the grant goes back at once.
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+  const written = hub.received.map((message) => message.message?.$case);
+  assert.ok(written.indexOf('reply') < written.indexOf('permits')); // answered, then granted
+  await stopApp(app, hub);
+});
+
+appTest('a refused request returns its permit too', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.Unknown', { value: 1 }));
+  await flush();
+
+  assert.equal(replies(hub)[0].result.error.code, ErrorCode.NO_HANDLER);
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a subscription request takes no permit', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
+  await flush();
+
+  assert.equal(replies(hub)[0].result.error.code, ErrorCode.INVALID_REQUEST);
+  // A subscription target is passive at the hub: it spent no permit, so none is given back.
+  assert.deepEqual(permits(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('permits are batched: the 16th completion flushes one Permits', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub); // 256 permits, so the hub still holds plenty
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  for (let index = 0; index < 16; index += 1) {
+    hub.send(
+      incoming(
+        'orders.PlaceOrder',
+        { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+        RequestKind.COMMAND,
+        `r-${index}`,
+      ),
+    );
+  }
+  await flush();
+
+  assert.equal(replies(hub).length, 16);
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [16],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('the first grant waits 50 ms before its batch goes out', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
+  await flush();
+  assert.deepEqual(permits(hub), []); // the hub still holds 255 of its 256
+
+  clock.advance(49);
+  await flush();
+  assert.deepEqual(permits(hub), []);
+
+  clock.advance(1);
+  await flush();
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('the low-water mark comes from the stream initial permits', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 3 });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  // One request at a time, so the ledger sees the completions against a known arrival count.
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.COMMAND,
+      'r-1',
+    ),
+  );
+  await flush();
+  assert.deepEqual(permits(hub), []); // the hub still holds 2, above the mark of 1: the timer waits
+
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.COMMAND,
+      'r-2',
+    ),
+  );
+  await flush();
+
+  // min(16, 3 / 2) = 1: the second completion leaves the hub one permit, so both go back at once.
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [2],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('the local budget is the announced permits: no more handlers run at once', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  const started = [];
+  const gates = new Map();
+  app.commandHandler(PlaceOrder, OrderReceipt, async (payload) => {
+    started.push(payload.orderId);
+    const gate = deferred();
+    gates.set(payload.orderId, gate);
+    await gate.promise;
+    return { orderId: payload.orderId, total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.COMMAND,
+      'r-1',
+    ),
+  );
+  hub.send(
+    incoming(
+      'orders.PlaceOrder',
+      { orderId: 'o-2', quantity: 1, placedAt: '2026-01-02T03:04:05Z' },
+      RequestKind.COMMAND,
+      'r-2',
+    ),
+  );
+  await flush();
+  assert.deepEqual(started, ['o-1']); // the budget is exhausted; the second request waits
+
+  gates.get('o-1').resolve();
+  await flush();
+  assert.deepEqual(started, ['o-1', 'o-2']); // the grant resumes the queue
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+
+  gates.get('o-2').resolve();
+  await flush();
+  assert.equal(replies(hub).length, 2);
   await stopApp(app, hub);
 });

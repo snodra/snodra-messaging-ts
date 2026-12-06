@@ -112,10 +112,17 @@ export interface ReconnectingConnection {
   /** Resolves once, when reconnecting stops and nothing is left scheduled or open. */
   readonly done: Promise<ReconnectStop>;
   /**
-   * Stops reconnecting and, when a stream is live, shuts it down in the ordered way
-   * (`connectRegister`'s empty `Register`, its `Heartbeat`, ≤1 s ack wait, half-close, ≤2 s for
-   * the hub). A pending backoff timer is cleared and a handshake in flight is cancelled, so the
-   * promise resolves only once no timer, stream or read is left. Idempotent.
+   * Stops reconnecting and, when a stream is live, deregisters it (`connectRegister`'s empty
+   * `Register`, its `Heartbeat`, ≤1 s ack wait) while leaving the stream open for a handler drain.
+   * A pending backoff timer is cleared and a handshake in flight is cancelled. The caller then
+   * `shutdown()`s to half-close. Idempotent.
+   */
+  deregister(): Promise<void>;
+  /**
+   * Stops reconnecting and, when a stream is live, shuts it down in the ordered way (the empty
+   * `Register`, its `Heartbeat`, ≤1 s ack wait, half-close, ≤2 s for the hub). A pending backoff
+   * timer is cleared and a handshake in flight is cancelled, so the promise resolves only once no
+   * timer, stream or read is left. Idempotent.
    */
   shutdown(): Promise<void>;
   /** Abrupt local stop: cancels a backoff wait or a handshake and closes a live stream; idempotent. */
@@ -179,6 +186,21 @@ class ReconnectLoop implements ReconnectingConnection {
 
   get lastRejection(): RegisterRejection | undefined {
     return this.rejection;
+  }
+
+  async deregister(): Promise<void> {
+    if (this.finished) {
+      return;
+    }
+    // No attempt may follow this one: the empty Register is the last thing this connection says to
+    // the hub, and a stream that ends during the caller's drain must not be re-dialled.
+    this.stopping ??= 'shutdown';
+    this.cancelWait();
+    this.cancelDialled();
+    const live = this.live;
+    if (live !== undefined) {
+      await live.deregister();
+    }
   }
 
   shutdown(): Promise<void> {

@@ -11,6 +11,7 @@ import {
 } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
+import { StreamPermits } from './permits.js';
 import { type StreamReader, startReader } from './reader.js';
 import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './transport.js';
 
@@ -72,18 +73,32 @@ export interface RegisteredConnection {
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
   /**
+   * The flow control of this stream (`L1-PERMITS`): `arrived()` for every forwarded request, then
+   * `finished()` when it is done, which writes the permit back on this stream. Its flush timer is
+   * stopped with the stream.
+   */
+  readonly permits: StreamPermits;
+  /**
    * Writes one message on the live stream. Throws `HubStreamClosedError` after a half-close or an
    * end, so a caller can tell a reply that was never written from one that may have been.
    */
   send(message: ClientMessage): void;
   /**
-   * Ordered shutdown: sends the empty `Register` (the hub stops routing new work here), writes the
-   * `Heartbeat` that must follow it, waits at most `DEREGISTER_ACK_TIMEOUT_MS` for its
-   * `RegisterAck`, stops the heartbeat loop, half-closes, and resolves once the stream ends or
-   * `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream locally). A missed ack is
-   * reported to `onDeregisterTimeout` and the half-close goes on after the bound.
+   * The first half of the shutdown (protocol.md, "Shutting down"): sends the empty `Register` (the
+   * hub stops routing new work here and hands what it queued to the other instances), writes the
+   * `Heartbeat` that must follow it, and waits at most `DEREGISTER_ACK_TIMEOUT_MS` for its
+   * `RegisterAck`. The stream stays open and the heartbeat keeps running, so a handler still in
+   * flight can reply; a missed ack is reported to `onDeregisterTimeout` and the caller goes on.
    * Idempotent and safe after an end or a drop.
    */
+  deregister(): Promise<void>;
+  /**
+   * The second half: stops the heartbeat loop and the permits' flush timer, half-closes, and
+   * resolves once the stream ends or `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream
+   * locally). Nothing more can be written after it. Idempotent.
+   */
+  close(): Promise<void>;
+  /** `deregister()` then `close()`: the ordered shutdown for a caller with nothing to drain. Idempotent. */
   shutdown(): Promise<void>;
   /** Abrupt local close: stops the loop and cancels the stream, with no empty Register or half-close. Idempotent. */
   abort(): void;
@@ -308,26 +323,53 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     contracts: [],
     eventContracts: [],
   });
+  const permits = new StreamPermits(options.input.initialPermits ?? 0, options.clock, (message) =>
+    duplex.send(message),
+  );
+  let deregistered: Promise<void> | undefined;
+  let closed: Promise<void> | undefined;
   let shutdown: Promise<void> | undefined;
+  const deregister = (): Promise<void> =>
+    (deregistered ??= announceDeregistration(
+      duplex,
+      options.clock,
+      heartbeat,
+      reader,
+      emptyRegister,
+      options.onDeregisterTimeout,
+    ));
+  const close = (): Promise<void> => (closed ??= finishClose(duplex, options.clock, heartbeat, permits));
   return {
     ack,
     reader,
     heartbeat,
+    permits,
     send(message) {
       duplex.send(message);
     },
+    deregister,
+    close,
     shutdown() {
-      shutdown ??= finishShutdown(duplex, options.clock, heartbeat, reader, emptyRegister, options.onDeregisterTimeout);
+      shutdown ??= (async () => {
+        await deregister();
+        await close();
+      })();
       return shutdown;
     },
     abort() {
+      permits.stop();
       heartbeat.stop();
       reader.stop();
     },
   };
 }
 
-async function finishShutdown(
+/**
+ * The deregistration half of the shutdown: write the empty `Register` and its `Heartbeat`, then
+ * wait at most `DEREGISTER_ACK_TIMEOUT_MS` for the ack. Nothing is ended here, so a handler that is
+ * still running can reply on the stream while the caller drains it.
+ */
+async function announceDeregistration(
   duplex: HubDuplex,
   clock: Clock,
   heartbeat: HeartbeatMonitor,
@@ -347,11 +389,11 @@ async function finishShutdown(
     heartbeat.noteHeartbeatSent();
   } catch {
     // The stream already ended or was half-closed: there is nothing to announce, and the ack wait
-    // and the close wait below settle at once.
+    // below settles at once.
   }
   // The references take the instance out of routing before ending anything else and drain the
-  // handlers only once the hub answered; this slice has neither step, but the ack still gates the
-  // half-close, so the hub has stopped routing to this stream before its reads are ended.
+  // handlers only once the hub answered; this ack is therefore the point after which the caller may
+  // drain, and the half-close stays in `finishClose`.
   if (!(await waitForDeregisterAck(acknowledged, clock))) {
     try {
       onDeregisterTimeout?.(DEREGISTER_ACK_TIMEOUT_MS);
@@ -359,6 +401,16 @@ async function finishShutdown(
       // A diagnostic hook must not break the ordered shutdown.
     }
   }
+}
+
+/** The closing half of the shutdown: no more heartbeat or permits, half-close, bounded wait for the hub. */
+async function finishClose(
+  duplex: HubDuplex,
+  clock: Clock,
+  heartbeat: HeartbeatMonitor,
+  permits: StreamPermits,
+): Promise<void> {
+  permits.stop();
   heartbeat.stop();
   duplex.halfClose();
   await waitForStreamEnd(duplex, clock);

@@ -24,7 +24,8 @@ classes. Everything else is internal.
   `stop` and `run` drive the lifecycle. Handlers receive the decoded payload and a `HandlerContext` with `signal`, the
   correlation id and the caller. A request sent inside a handler carries the handled request's correlation id through
   `AsyncLocalStorage` (`packages/snodra-messaging/src/internal/scope.ts`). Unknown types answer `NO_HANDLER`; a handler
-  throw answers its stable code.
+  throw answers its stable code. It offers `SNODRA_MAX_CONCURRENT_HANDLERS` as `Register.initial_permits` and returns
+  one flow-control permit to the hub for every request it finishes.
 - A public settings reader (`packages/snodra-messaging/src/settings.ts`): `settingsFromEnv()` reads the released
   libraries' `SNODRA_*` names for one hub, materialises every default and validates every value; a field passed to
   `new App` wins over what the environment gave.
@@ -55,9 +56,15 @@ classes. Everything else is internal.
   `RegisterAck`, retains every message that arrives before the ack (a routed request may) for the reader to deliver
   first, and starts the heartbeat loop on the ack's cadence. A hub refusal (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
   `ALREADY_EXISTS`, `UNAUTHENTICATED`, `PERMISSION_DENIED`) becomes a structured terminal rejection; `UNAVAILABLE` and
-  `DEADLINE_EXCEEDED` stay ordinary closures. The result offers a `send()` for one `ClientMessage`, an ordered
-  `shutdown()` (empty `Register`, its `Heartbeat`, at most 1 s for its `RegisterAck`, stop the loop, half-close, at most
-  2 s more for the hub) and an abrupt `abort()`. It adds no reconnect, retry policy, request serving or handlers.
+  `DEADLINE_EXCEEDED` stay ordinary closures. The result offers a `send()` for one `ClientMessage`, the two halves of
+  the ordered shutdown (`deregister()`: the empty `Register`, its `Heartbeat`, at most 1 s for its `RegisterAck`, with
+  the stream left open for a drain; `close()`: stop the heartbeat, half-close, at most 2 s more for the hub),
+  `shutdown()` for both, and an abrupt `abort()`. It adds no reconnect, retry policy, request serving or handlers.
+- An internal permit ledger (`packages/snodra-messaging/src/internal/permits.ts`): one stream's flow control
+  (`L1-PERMITS`, the protocol's "Flow control"). The hub holds `initial - received + returned` of the stream's permits;
+  a finished request gives its permit back on the stream it arrived on, at once when the hub is down to
+  `min(16, initial_permits / 2)` (with one permit: every completion) or 16 grants are pending, otherwise 50 ms after the
+  first grant not sent yet. A subscription request takes no permit.
 - An internal reconnect loop (`packages/snodra-messaging/src/internal/reconnect.ts`) that keeps one stream registered
   to the configured hub. A clean end, a non-refusal transport error, a handshake timeout or the heartbeat loop's
   silent-hub close re-dials after the reference jittered exponential backoff (500 ms doubling to 5 s, ±20 %, at the cap
@@ -139,7 +146,7 @@ app.queryHandler(GetOrder, Order, async (q) => orders.get(q.orderId));
 
 await app.start();   // opens the stream, registers and serves; returns at once
 // ...
-await app.stop();    // abort the handlers, fail pending calls, the empty Register and its ack, the half-close
+await app.stop();    // the empty Register and its ack, the handler drain, the half-close
 
 // or, inside another program's lifecycle:
 await app.run();     // start, serve until SIGTERM/SIGINT, stop
@@ -257,13 +264,13 @@ for generator output; it is still typechecked and tested.
 ## Limits
 
 This slice serves **one hub per app**: a comma-separated `SNODRA_SERVER_ADDRESS` is refused, and the pool, failover,
-round-robin, rendezvous hashing and `InstanceStatus` reporting of the released libraries are later slices. It has
-command and query handlers, unary sending, start/stop/run and the reconnect stack; it has no contracts (so no
-`Register.contracts` and no schema-version headers), credentials or identity (a token is read but not sent, `caller` is
-always `undefined`, TLS is not configured), local in-process dispatch, flow-control permit returns, request retry or
-move, `ready(timeoutMs)`, `authStatus()`, `contracts()`, events, processors, sagas, stores, add-ons, gather, streaming,
-subscriptions or example service. A hub refusal ends reconnection with the rejection kept and surfaces as `Rejected` on
-the next call rather than being retried.
+round-robin, rendezvous hashing, permit top-ups (`Permits.grant`) and `InstanceStatus` reporting of the released
+libraries are later slices. It has command and query handlers, unary sending, flow-control permits, start/stop/run and
+the reconnect stack; it has no contracts (so no `Register.contracts` and no schema-version headers), credentials or
+identity (a token is read but not sent, `caller` is always `undefined`, TLS is not configured), local in-process
+dispatch, request retry or move, `ready(timeoutMs)`, `authStatus()`, `contracts()`, events, processors, sagas, stores,
+add-ons, gather, streaming, subscriptions or example service. A hub refusal ends reconnection with the rejection kept
+and surfaces as `Rejected` on the next call rather than being retried.
 
 The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the
 connect handshake, the reconnect loop, the handler context storage and the test fixtures are internal. The production
@@ -278,12 +285,11 @@ type level, so the request/reply pairing is not checked: a phantom brand on the 
 pre-v1 improvement for that. The local guard of a timed call waits 5 s beyond the request's timeout before it answers
 `TIMEOUT` and sends `Cancel`; a call with no timeout has no local guard yet.
 
-`stop()` aborts the handlers in flight through their `signal`, fails calls still waiting for an answer with
-`OUTCOME_UNKNOWN`, then runs the connection's ordered shutdown (empty `Register`, its ack at most 1 s, half-close, at
-most 2 s more for the hub's side) and waits at most 5 s for the handlers it aborted. The reference order — deregister,
-drain the handlers with their replies still going through, then half-close — is the next slice's first change, together
-with returning a `Permits` message for every finished request: without it a long-lived instance starves after its
-initial 256 requests. There is no release workflow and nothing is published. Integers wider than the JavaScript safe
+`stop()` follows the reference order: the empty `Register` and its ack (at most 1 s), then the handlers in flight
+finish with their replies still going out (at most 5 s), then whatever is still running is aborted through its
+`signal`, then the heartbeat stops and the stream half-closes (at most 2 s more for the hub's side), and only then do
+calls still waiting for an answer fail with `OUTCOME_UNKNOWN`. A handler that finishes during `stop()` therefore still
+gets its reply. There is no release workflow and nothing is published. Integers wider than the JavaScript safe
 range remain refused rather than represented by a private extension. The open specification questions are in
 [`SPEC-GAPS.md`](SPEC-GAPS.md).
 

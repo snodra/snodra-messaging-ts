@@ -657,3 +657,47 @@ test('abort closes the stream abruptly and is idempotent', { timeout: 5000 }, as
   assert.equal(hub.client.destroyed, true);
   assert.deepEqual(await connection.reader.ended, { kind: 'local-close' });
 });
+
+test('deregister announces the empty Register and leaves the stream open for a drain', {
+  timeout: 5000,
+}, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+
+  await connection.deregister();
+  assert.deepEqual(
+    hub.received.map((message) => message.message?.$case),
+    ['register', 'heartbeat', 'register', 'heartbeat'],
+  );
+  assert.deepEqual(hub.registers[1].commandTypes, []);
+  assert.deepEqual(hub.registers[1].contracts, []);
+  // Nothing is ended yet: the stream still writes and its heartbeat loop still ticks.
+  assert.equal(hub.client.destroyed, false);
+  const beats = hub.heartbeats.length;
+  clock.advance(1000);
+  await flush();
+  assert.equal(hub.heartbeats.length, beats + 1);
+
+  const closing = connection.close();
+  await hub.halfClosed; // our side is half-closed only now
+  hub.end();
+  await closing;
+  assert.deepEqual(await connection.reader.ended, { kind: 'server-end' });
+});
+
+test('close alone stops the heartbeat and half-closes without a Register', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  const written = hub.received.length;
+
+  const closing = connection.close();
+  await hub.halfClosed;
+  assert.equal(hub.received.length, written); // no empty Register was written
+  assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
+
+  hub.end();
+  await closing;
+  assert.deepEqual(await connection.reader.ended, { kind: 'server-end' });
+});

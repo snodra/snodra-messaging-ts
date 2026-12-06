@@ -51,7 +51,7 @@ const READY_TIMEOUT_MS = 5000;
 /** Room after a request's own timeout before the local guard gives up on the hub. */
 const GUARD_MS = 5000;
 
-/** How long the shutdown waits for handlers that were aborted. */
+/** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
 
 /** Options a handler registration accepts. Guards, contracts and processors land in later slices. */
@@ -139,10 +139,11 @@ class Slots {
  *
  * Handlers receive the decoded payload and a `HandlerContext`; a send made inside a handler
  * carries the handled request's correlation id through `AsyncLocalStorage`. The app reconnects
- * with the protocol's jittered backoff. `stop()` aborts the handlers in flight, fails the calls
- * still pending, then runs the connection's ordered shutdown: the empty `Register`, its ack wait,
- * the half-close and the bounded wait for the hub's side, followed by a bounded wait for the
- * aborted handlers.
+ * with the protocol's jittered backoff and returns one flow-control permit to the hub for every
+ * request it finishes. `stop()` follows the reference order: the empty `Register` and its ack wait
+ * first, then the handlers in flight finish with their replies still going out (aborted at the
+ * 5 s bound), then the heartbeat stops and the stream is half-closed, and only then do the calls
+ * still waiting fail.
  */
 export class App {
   private readonly settings: ResolvedSettings;
@@ -245,9 +246,11 @@ export class App {
   }
 
   /**
-   * Stops serving and shuts the stream down in order. A second call returns the same promise.
-   * Handlers in flight are aborted through their `signal` and awaited for at most 5 s; calls
-   * still waiting for an answer fail with `OutcomeUnknownError`.
+   * Stops serving and shuts the stream down in the reference order. A second call returns the same
+   * promise. The empty `Register` is sent first (the hub stops routing here); handlers in flight
+   * finish for at most 5 s and their replies still go out, then whatever remains is aborted through
+   * its `signal`; the heartbeat stops and the stream half-closes; calls still waiting for an answer
+   * then fail with `OutcomeUnknownError`.
    */
   stop(): Promise<void> {
     switch (this.state) {
@@ -399,6 +402,8 @@ export class App {
     this.connection = undefined;
     this.preConnect.length = 0;
     if (connection !== undefined) {
+      // The stream is gone: its permits go with it, and no flush timer may outlive it.
+      connection.permits.stop();
       this.failPending(connection);
     }
   }
@@ -415,7 +420,12 @@ export class App {
   private route(message: ServerMessage, connection: RegisteredConnection): void {
     switch (message.message?.$case) {
       case 'request': {
-        const task = this.serve(message.message.request, connection);
+        const request = message.message.request;
+        // A subscription request is passive at the hub: it spent no permit and gets none back.
+        if (request.mode !== RequestMode.SUBSCRIPTION) {
+          connection.permits.arrived();
+        }
+        const task = this.serve(request, connection);
         this.inflight.add(task);
         void task.then(
           () => this.inflight.delete(task),
@@ -439,58 +449,69 @@ export class App {
   }
 
   private async serve(request: Request, connection: RegisteredConnection): Promise<void> {
-    const entry = this.handlers.get(request.type);
-    if (entry === undefined) {
-      this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, noHandlerText(request.type));
-      return;
-    }
-    const refusal = refusalFor(entry, request);
-    if (refusal !== undefined) {
-      this.replyError(connection, request.id, refusal.code, refusal.message);
-      return;
-    }
-    const controller = new AbortController();
-    this.active.set(request.id, { requestId: request.id, controller });
-    await this.slots.acquire();
+    // The hub spent one of this stream's permits on a non-subscription request; its grant goes back
+    // whatever the outcome, refused or answered (protocol.md, Flow control: L1-PERMITS).
+    const counted = request.mode !== RequestMode.SUBSCRIPTION;
     try {
-      if (controller.signal.aborted) {
+      const entry = this.handlers.get(request.type);
+      if (entry === undefined) {
+        this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, noHandlerText(request.type));
         return;
       }
-      let payload: unknown;
-      try {
-        payload = decodeMessageValue(entry.request, request.payload);
-      } catch (error) {
-        this.replyError(connection, request.id, WireErrorCode.INVALID_REQUEST, messageOf(error));
+      const refusal = refusalFor(entry, request);
+      if (refusal !== undefined) {
+        this.replyError(connection, request.id, refusal.code, refusal.message);
         return;
       }
-      const context: HandlerContext = {
-        signal: controller.signal,
-        correlationId: correlationOf(request),
-        caller: undefined,
-      };
-      let result: unknown;
+      const controller = new AbortController();
+      this.active.set(request.id, { requestId: request.id, controller });
+      // The local capacity, announced as `Register.initial_permits`: no more handlers run at once,
+      // so a hub that ignores flow control still cannot overrun the instance.
+      await this.slots.acquire();
       try {
-        result = await runInHandlerContext(context, () => entry.handler(payload, context));
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          this.replyFailure(connection, request.id, error);
+        if (controller.signal.aborted) {
+          return;
         }
-        return;
+        let payload: unknown;
+        try {
+          payload = decodeMessageValue(entry.request, request.payload);
+        } catch (error) {
+          this.replyError(connection, request.id, WireErrorCode.INVALID_REQUEST, messageOf(error));
+          return;
+        }
+        const context: HandlerContext = {
+          signal: controller.signal,
+          correlationId: correlationOf(request),
+          caller: undefined,
+        };
+        let result: unknown;
+        try {
+          result = await runInHandlerContext(context, () => entry.handler(payload, context));
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            this.replyFailure(connection, request.id, error);
+          }
+          return;
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
+        let bytes: Uint8Array;
+        try {
+          bytes = encodeMessageValue(entry.reply, result);
+        } catch (error) {
+          this.replyFailure(connection, request.id, new HandlerError(messageOf(error), { cause: error }));
+          return;
+        }
+        this.sendReply(connection, request.id, { $case: 'payload', payload: bytes });
+      } finally {
+        this.active.delete(request.id);
+        this.slots.release();
       }
-      if (controller.signal.aborted) {
-        return;
-      }
-      let bytes: Uint8Array;
-      try {
-        bytes = encodeMessageValue(entry.reply, result);
-      } catch (error) {
-        this.replyFailure(connection, request.id, new HandlerError(messageOf(error), { cause: error }));
-        return;
-      }
-      this.sendReply(connection, request.id, { $case: 'payload', payload: bytes });
     } finally {
-      this.active.delete(request.id);
-      this.slots.release();
+      if (counted) {
+        connection.permits.finished();
+      }
     }
   }
 
@@ -724,15 +745,23 @@ export class App {
     }
   }
 
+  /**
+   * The reference shutdown order (protocol.md, "Shutting down"): the empty `Register` first, so the
+   * hub stops routing here; then the handlers in flight finish, their replies still going out; then
+   * the stream is closed (heartbeat stopped, half-close) and only then do the calls still waiting
+   * fail. Whatever is still running at the drain bound is aborted; there are no subscriptions yet.
+   */
   private async doStop(): Promise<void> {
-    for (const active of this.active.values()) {
-      active.controller.abort();
-    }
-    this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
+    const loop = this.loop;
     try {
-      await this.loop?.shutdown();
-    } finally {
+      await loop?.deregister();
       await this.waitForHandlers();
+      for (const active of this.active.values()) {
+        active.controller.abort();
+      }
+      await loop?.shutdown();
+    } finally {
+      this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
       this.client?.close();
       this.client = undefined;
       this.connection = undefined;
@@ -847,19 +876,6 @@ function noHandlerText(type: string): string {
   return `no handler for type ${type}`;
 }
 
-function kindName(kind: number): string {
-  switch (kind) {
-    case RequestKind.COMMAND:
-      return 'COMMAND';
-    case RequestKind.QUERY:
-      return 'QUERY';
-    case RequestKind.REQUEST_KIND_UNSPECIFIED:
-      return 'REQUEST_KIND_UNSPECIFIED';
-    default:
-      return 'UNRECOGNIZED';
-  }
-}
-
 function modeName(mode: number): string {
   switch (mode) {
     case RequestMode.UNARY:
@@ -870,6 +886,19 @@ function modeName(mode: number): string {
       return 'STREAMING';
     case RequestMode.SUBSCRIPTION:
       return 'SUBSCRIPTION';
+    default:
+      return 'UNRECOGNIZED';
+  }
+}
+
+function kindName(kind: number): string {
+  switch (kind) {
+    case RequestKind.COMMAND:
+      return 'COMMAND';
+    case RequestKind.QUERY:
+      return 'QUERY';
+    case RequestKind.REQUEST_KIND_UNSPECIFIED:
+      return 'REQUEST_KIND_UNSPECIFIED';
     default:
       return 'UNRECOGNIZED';
   }
