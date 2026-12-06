@@ -3,7 +3,7 @@
  *
  * The formula matches every reference library exactly:
  *
- * - Kotlin  `HubConnection.kt:142-148` (`ReconnectBackoff.next` / `ReconnectBackoff.jittered`)
+ * - Kotlin  `HubConnection.kt:142-149` (`ReconnectBackoff.next` / `ReconnectBackoff.jittered`)
  * - Rust    `retry.rs:114-122`         (`jittered`)
  * - Go      `internal/backoff/backoff.go:9-27` (`Next` / `Jitter`)
  * - Python  `_backoff.py:9-21`         (`next_wait` / `jitter`)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS, jitterMs, nextBackoff } from '../dist/internal/backoff.js';
+import { jitterMs, nextBackoff, RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from '../dist/internal/backoff.js';
 
 // The schedule every reference library follows (protocol.md, "Reconnect and backoff"):
 // 500 ms doubling to 5 s, each wait jittered by ±20 %, and at the cap 80-100 % of it.

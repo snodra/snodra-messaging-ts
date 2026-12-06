@@ -5,11 +5,11 @@ import {
   connectRegister,
   HandshakeTimeoutError,
   isRegisterRefusal,
-  type RegisterInput,
-  type RegisterRejection,
-  RegisterHandshakeError,
-  RegisterRejectedError,
   type RegisteredConnection,
+  RegisterHandshakeError,
+  type RegisterInput,
+  RegisterRejectedError,
+  type RegisterRejection,
   rejectionFrom,
 } from './connection.js';
 import type { HubDial, HubStream, HubStreamEnd } from './transport.js';
@@ -71,13 +71,12 @@ export interface ReconnectOptions {
  *   doubles per consecutive failure up to 5 s, and is jittered by ±20 % (at the cap, downward
  *   only over 80–100 %). Every wait is scheduled on the injected `Clock`.
  * - A stream that reached the ack resets the wait to 500 ms and the failure count to zero
- *   (`HubConnection.kt:1007-1010`, `connection.go:298-301`, `connection.rs:1287-1292`,
- *   `_connection.py:719-721`): the hub proved it is back.
+ *   (`HubConnection.kt:1021-1027`, `connection.go:299-302`, `connection.rs:1288-1294`,
+ *   `_connection.py:720-721`): the hub proved it is back.
  * - A hub refusal — the five codes of `isRegisterRefusal` — is terminal. `lastRejection` keeps
  *   it and no attempt follows. (The reference libraries retry a refusal at 80–100 % of the cap;
- *   this slice deliberately exposes it instead, matching the design's "refusals kept as a
- *   readable rejection" and the API proposal's terminal registration error. The retry policy
- *   belongs to the public service slice.)
+ *   this slice deliberately exposes it instead, as the slice brief requires. Retrying a refusal is
+ *   the public service slice's decision, not this loop's.)
  * - Every attempt is a **fresh stream to the same configured hub**: `dial` is called again, a new
  *   `Register` is built from `input` and sent with its own `Heartbeat`, a new reader starts at
  *   the ack, and a new heartbeat loop starts from the new ack. The previous duplex is left ended

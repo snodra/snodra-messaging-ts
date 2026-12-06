@@ -326,8 +326,10 @@ async function finishShutdown(
   emptyRegister: Register,
   onDeregisterTimeout: ((timeoutMs: number) => void) | undefined,
 ): Promise<void> {
-  // Armed before the write, so an ack the hub answers at once is still seen by a waiter that was
-  // registered earlier; it settles at once if the stream already ended.
+  // Armed before the write, as the reference libraries arm their ack future before sending, so a
+  // waiter exists before the hub can answer. Belt-and-braces under Node's microtask delivery: no
+  // microtask can run inside this synchronous block, so arming after the sends is equivalent here
+  // (review M-2); kept as the reference shape. It settles at once if the stream already ended.
   const acknowledged = reader.waitForAck();
   try {
     // L1-REGISTER-FIRST applies to every Register, the shutdown one included.
@@ -353,7 +355,11 @@ async function finishShutdown(
   await waitForStreamEnd(duplex, clock);
 }
 
-/** True when the empty `Register` was acknowledged within `DEREGISTER_ACK_TIMEOUT_MS`. */
+/**
+ * True when an event that settles the ack wait arrived within `DEREGISTER_ACK_TIMEOUT_MS`: the next
+ * `RegisterAck`, or the stream's end. An end is not a missed ack, so the shutdown goes on without
+ * reporting a timeout in that case.
+ */
 async function waitForDeregisterAck(acknowledged: Promise<void>, clock: Clock): Promise<boolean> {
   let timer: ClockTimer | undefined;
   const bound = new Promise<false>((resolve) => {
