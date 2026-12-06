@@ -771,13 +771,22 @@ export class App {
    */
   private async doStop(): Promise<void> {
     const loop = this.loop;
+    let failure: unknown;
     try {
       await loop?.deregister();
       await this.waitForHandlers();
       for (const active of this.active.values()) {
         active.controller.abort();
       }
+    } catch (error) {
+      // A failed deregistration (a Clock seam that threw) must not skip the close below: the
+      // stream would stay open and the loop alive while the app reported itself stopped.
+      failure = error;
+    }
+    try {
       await loop?.shutdown();
+    } catch (error) {
+      failure ??= error;
     } finally {
       this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
       this.client?.close();
@@ -785,6 +794,9 @@ export class App {
       this.connection = undefined;
       this.state = 'stopped';
       this.notifyStopped();
+    }
+    if (failure !== undefined) {
+      throw failure;
     }
   }
 

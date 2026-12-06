@@ -367,12 +367,14 @@ class ReconnectLoop implements ReconnectingConnection {
     this.cancelWait();
     this.cancelDialled();
     const live = this.live;
-    if (live !== undefined) {
-      await live.shutdown();
+    try {
+      await live?.shutdown();
+    } finally {
+      // The loop sees the end of the live stream (or the cancelled handshake) and finishes, so
+      // resolving here guarantees no timer, stream or read is left. A shutdown that rejected still
+      // closed its stream, so `done` settles and must not be left unobserved.
+      await this.done;
     }
-    // The loop sees the end of the live stream (or the cancelled handshake) and finishes, so
-    // resolving here guarantees no timer, stream or read is left.
-    await this.done;
   }
 
   private refuse(rejection: RegisterRejection): void {

@@ -504,6 +504,30 @@ appTest('stop fails a call still pending with OUTCOME_UNKNOWN', async () => {
   assert.ok((await settled) instanceof OutcomeUnknownError);
 });
 
+appTest('a failed deregistration still closes the stream and settles stop', async () => {
+  const base = fakeClock(0);
+  const clock = {
+    ...base,
+    setTimeout(callback, delayMs) {
+      // The 1 s wait for the empty Register's ack is the only timer of this size in the test.
+      if (delayMs === 1000) {
+        throw new Error('the clock failed');
+      }
+      return base.setTimeout(callback, delayMs);
+    },
+  };
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const stopping = app.stop();
+  // The close ran even though the deregistration rejected: the hub sees the half-close.
+  await hub.halfClosed;
+  hub.end();
+  await assert.rejects(stopping, /the clock failed/);
+  assert.equal(base.pendingTimers(), 0);
+});
+
 appTest('a send inside a handler carries the handled request correlation id', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);

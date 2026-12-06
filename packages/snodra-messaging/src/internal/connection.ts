@@ -351,8 +351,13 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     close,
     shutdown() {
       shutdown ??= (async () => {
-        await deregister();
-        await close();
+        try {
+          await deregister();
+        } finally {
+          // The close always runs: a deregistration that failed (a Clock seam that threw) must
+          // still stop the heartbeat and half-close, never leave the stream open.
+          await close();
+        }
       })();
       return shutdown;
     },
