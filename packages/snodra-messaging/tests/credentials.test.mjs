@@ -309,6 +309,13 @@ appTest('a token endpoint that refuses opens no stream and is retried at the bac
   await flush();
   assert.equal(calls.length, 1);
   assert.equal(farm.hubs.length, 0); // no stream without a credential
+  // protocol.md, Credentials: the token failure is the connection's last rejection.
+  assert.equal(app.rejection()?.code, 'UNAUTHENTICATED');
+  assert.match(app.rejection()?.message ?? '', /invalid_client: bad secret/);
+  await assert.rejects(
+    app.ready(1000),
+    (error) => error instanceof Rejected && error.rejectionCode === 'UNAUTHENTICATED',
+  );
   clock.advance(500);
   await flush();
   assert.equal(calls.length, 2);
@@ -436,6 +443,7 @@ appTest('authStatus reports the last token fetch failure', async () => {
   assert.equal(status.kind, 'jwt');
   assert.equal(status.tokenFetches, 1);
   assert.match(status.lastTokenError ?? '', /the endpoint is down/);
+  assert.match(app.rejection()?.message ?? '', /no access token: the token endpoint cannot be reached: Error: the endpoint is down/);
   assert.equal(farm.hubs.length, 0); // no stream without a credential
 });
 

@@ -1,4 +1,4 @@
-import { status } from '@grpc/grpc-js';
+import { Metadata, status } from '@grpc/grpc-js';
 import type { Credentials, ServerMessage } from '../hubpb/hub.js';
 import { jitterMs, nextBackoff, RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
@@ -300,11 +300,15 @@ class ReconnectLoop implements ReconnectingConnection {
         // The credential answers first: a token endpoint that refuses opens no stream, and a token
         // file is read again for this attempt (a rotated secret applies without a restart).
         presented = await this.credentials?.forRegister();
-      } catch {
+      } catch (error) {
         this.dialled = undefined;
         if (this.stopping !== undefined) {
           break;
         }
+        // protocol.md, Credentials: a token that cannot be had is kept as the connection's last
+        // rejection (`UNAUTHENTICATED`, naming the access token) and retried at the ordinary
+        // backoff, as Kotlin/Go/Rust/Python do.
+        this.noteRejection(tokenRejection(error));
         failures += 1;
         backoff = await this.waitBeforeRetry(backoff, failures);
         continue;
@@ -507,6 +511,13 @@ class ReconnectLoop implements ReconnectingConnection {
     this.settleReady(undefined);
     this.resolveDone(stop);
   }
+}
+
+/** The rejection a token-endpoint failure is kept as: `UNAUTHENTICATED`, naming the token. */
+function tokenRejection(error: unknown): RegisterRejection {
+  const message = error instanceof Error ? error.message : String(error);
+  const text = `no access token: ${message}`;
+  return { code: status.UNAUTHENTICATED, details: text, message: text, metadata: new Metadata() };
 }
 
 function isOrdinaryClosure(error: unknown): boolean {
