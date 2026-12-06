@@ -14,6 +14,7 @@ import {
 } from '../dist/hubpb/hub.js';
 import {
   connectRegister,
+  DEREGISTER_ACK_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   HandshakeTimeoutError,
   isRegisterRefusal,
@@ -485,6 +486,91 @@ test('shutdown announces an empty Register, stops the loop, half-closes, then wa
   await shutting;
   assert.equal(clock.pendingTimers(), 0);
   assert.deepEqual(await connection.reader.ended, { kind: 'server-end' });
+});
+
+test('pins the protocol shutdown bounds', () => {
+  assert.equal(HANDSHAKE_TIMEOUT_MS, 10_000); // L1-HANDSHAKE-ACK
+  assert.equal(DEREGISTER_ACK_TIMEOUT_MS, 1000); // the empty Register's ack wait
+  assert.equal(SHUTDOWN_CLOSE_TIMEOUT_MS, 2000); // the wait for the hub to finish its side
+});
+
+test('shutdown half-closes only after the empty Register is acknowledged', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 3000, heartbeatTimeoutMs: 10_000 });
+  const seen = [];
+  let halfClosed = false;
+  hub.halfClosed.then(() => {
+    halfClosed = true;
+  });
+  const connection = await connectRegister({
+    dial: () => hub.client,
+    clock,
+    input: suppliedRegister(),
+    onMessage: (message) => seen.push(message),
+  });
+  hub.holdRegisters(); // the empty Register is read but its ack is withheld
+
+  const shutting = connection.shutdown();
+  await flush();
+  assert.equal(hub.received.length, 4); // the empty Register and its Heartbeat were written
+  assert.equal(hub.registers.length, 1); // the ack is outstanding, so the hub took no second Register
+  assert.equal(halfClosed, false); // and our side is still open
+  assert.equal(clock.pendingTimers(), 2); // the heartbeat loop and the 1 s ack bound
+
+  hub.releaseRegisters();
+  await flush();
+  assert.equal(hub.registers.length, 2);
+  assert.equal(halfClosed, true); // the ack was read before the half-close
+  assert.equal(seen.filter((message) => message.message?.$case === 'registerAck').length, 1); // the reader saw it
+  assert.equal(clock.pendingTimers(), 1); // only the bounded wait for the hub's side
+
+  hub.end();
+  await shutting;
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+test('shutdown goes on after the 1 s bound when the ack never comes', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 3000, heartbeatTimeoutMs: 10_000 });
+  const reported = [];
+  let halfClosed = false;
+  hub.halfClosed.then(() => {
+    halfClosed = true;
+  });
+  const connection = await connectRegister({
+    dial: () => hub.client,
+    clock,
+    input: suppliedRegister(),
+    onDeregisterTimeout: (timeoutMs) => reported.push(timeoutMs),
+  });
+  hub.holdRegisters(); // never released: the hub stays silent about the empty Register
+
+  const shutting = connection.shutdown();
+  let settled = false;
+  shutting.then(() => {
+    settled = true;
+  });
+  await flush();
+  assert.equal(halfClosed, false);
+
+  clock.advance(DEREGISTER_ACK_TIMEOUT_MS - 1);
+  await flush();
+  assert.equal(halfClosed, false); // still inside the bound
+  assert.deepEqual(reported, []);
+
+  clock.advance(1);
+  await flush();
+  assert.deepEqual(reported, [DEREGISTER_ACK_TIMEOUT_MS]); // the missed ack is reported, not hidden
+  assert.equal(halfClosed, true); // the half-close goes on after the bound
+  assert.equal(settled, false); // the 2 s wait for the hub's side starts now
+  assert.equal(clock.pendingTimers(), 1);
+
+  clock.advance(SHUTDOWN_CLOSE_TIMEOUT_MS);
+  await flush();
+  await shutting;
+  assert.equal(settled, true);
+  assert.equal(hub.client.destroyed, true); // the hub never ended it; the client closed the stream
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 test('shutdown is idempotent and sends the empty Register once', { timeout: 5000 }, async () => {

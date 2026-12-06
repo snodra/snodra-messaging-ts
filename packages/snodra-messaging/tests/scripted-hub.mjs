@@ -11,7 +11,8 @@ function statusFailure(code, details) {
  * accepted `Register` with a `RegisterAck` (all fields the proto has, with the reference defaults
  * and per-test overrides), echoes `Heartbeat.sent_at_ms` unchanged, and records what it received.
  * A script can mark a type taken (`takeType`), refuse the next Register (`refuseNextRegister`),
- * go silent (`silence`), or end/drop/abort the stream on demand.
+ * hold or release the answers to later Registers (`holdRegisters`, `releaseRegisters`), go silent
+ * (`silence`), or end/drop/abort the stream on demand.
  *
  * Scope: this is a handshake oracle, not a registry. `takeType` models an exclusive type owned by
  * another service only; it refuses every Register naming that type, whatever service sent it.
@@ -46,6 +47,8 @@ export function scriptedHub({
   const heartbeats = [];
   let refusal;
   let isSilent = silent;
+  let holdingRegisters = false;
+  const heldRegisters = [];
   let closed = false;
 
   const registerAck = () =>
@@ -87,6 +90,10 @@ export function scriptedHub({
   };
 
   const answerRegister = (register) => {
+    if (holdingRegisters) {
+      heldRegisters.push(register);
+      return;
+    }
     if (refusal !== undefined) {
       const { code, details } = refusal;
       refusal = undefined;
@@ -167,6 +174,19 @@ export function scriptedHub({
     },
     answer() {
       isSilent = false;
+      return hub;
+    },
+    /** Holds every later Register unanswered (heartbeats still echo) until releaseRegisters(). */
+    holdRegisters() {
+      holdingRegisters = true;
+      return hub;
+    },
+    /** Answers the held Registers in arrival order, as if the hub had read them now. */
+    releaseRegisters() {
+      holdingRegisters = false;
+      for (const register of heldRegisters.splice(0)) {
+        answerRegister(register);
+      }
       return hub;
     },
     end: endStream,

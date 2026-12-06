@@ -49,6 +49,12 @@ export interface ConnectRegisterOptions {
   readonly onMessage?: (message: ServerMessage) => void;
   /** Called once when the stream's reader stops, with how the stream ended: the reconnect end hook. */
   readonly onEnd?: (end: HubStreamEnd) => void;
+  /**
+   * Called when the hub did not acknowledge the empty `Register` within
+   * `DEREGISTER_ACK_TIMEOUT_MS`; the shutdown then goes on with the half-close. A diagnostic seam
+   * for the next slices, which add logging.
+   */
+  readonly onDeregisterTimeout?: (timeoutMs: number) => void;
 }
 
 /**
@@ -67,10 +73,11 @@ export interface RegisteredConnection {
   readonly heartbeat: HeartbeatMonitor;
   /**
    * Ordered shutdown: sends the empty `Register` (the hub stops routing new work here), writes the
-   * `Heartbeat` that must follow it, stops the heartbeat loop, half-closes, and resolves once the
-   * stream ends or `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream locally).
-   * Idempotent and safe after an end or a drop. The empty Register's ack is not awaited here: the
-   * reader owns the stream's single consumer.
+   * `Heartbeat` that must follow it, waits at most `DEREGISTER_ACK_TIMEOUT_MS` for its
+   * `RegisterAck`, stops the heartbeat loop, half-closes, and resolves once the stream ends or
+   * `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream locally). A missed ack is
+   * reported to `onDeregisterTimeout` and the half-close goes on after the bound.
+   * Idempotent and safe after an end or a drop.
    */
   shutdown(): Promise<void>;
   /** Abrupt local close: stops the loop and cancels the stream, with no empty Register or half-close. Idempotent. */
@@ -174,6 +181,14 @@ export class HandshakeTimeoutError extends Error {
     this.timeoutMs = timeoutMs;
   }
 }
+
+/**
+ * How long `shutdown()` waits for the hub to acknowledge the empty `Register`, from
+ * library-authors/protocol, "Shutting down": the official libraries wait at most 1 s for the acks
+ * of the empty `Register`. On expiry the shutdown proceeds with the half-close and reports it
+ * through `onDeregisterTimeout`.
+ */
+export const DEREGISTER_ACK_TIMEOUT_MS = 1000;
 
 /**
  * How long `shutdown()` waits for the hub to finish a stream it half-closed, from
@@ -292,7 +307,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     reader,
     heartbeat,
     shutdown() {
-      shutdown ??= finishShutdown(duplex, options.clock, heartbeat, emptyRegister);
+      shutdown ??= finishShutdown(duplex, options.clock, heartbeat, reader, emptyRegister, options.onDeregisterTimeout);
       return shutdown;
     },
     abort() {
@@ -306,20 +321,50 @@ async function finishShutdown(
   duplex: HubDuplex,
   clock: Clock,
   heartbeat: HeartbeatMonitor,
+  reader: StreamReader,
   emptyRegister: Register,
+  onDeregisterTimeout: ((timeoutMs: number) => void) | undefined,
 ): Promise<void> {
+  // Armed before the write, so an ack the hub answers at once is still seen by a waiter that was
+  // registered earlier; it settles at once if the stream already ended.
+  const acknowledged = reader.waitForAck();
   try {
     // L1-REGISTER-FIRST applies to every Register, the shutdown one included.
     duplex.send(ClientMessage.create({ message: { $case: 'register', register: emptyRegister } }));
     duplex.send(heartbeatMessage(clock.now()));
     heartbeat.noteHeartbeatSent();
   } catch {
-    // The stream already ended or was half-closed: there is nothing to announce, and the wait
-    // below settles at once.
+    // The stream already ended or was half-closed: there is nothing to announce, and the ack wait
+    // and the close wait below settle at once.
+  }
+  // The references take the instance out of routing before ending anything else and drain the
+  // handlers only once the hub answered; this slice has neither step, but the ack still gates the
+  // half-close, so the hub has stopped routing to this stream before its reads are ended.
+  if (!(await waitForDeregisterAck(acknowledged, clock))) {
+    try {
+      onDeregisterTimeout?.(DEREGISTER_ACK_TIMEOUT_MS);
+    } catch {
+      // A diagnostic hook must not break the ordered shutdown.
+    }
   }
   heartbeat.stop();
   duplex.halfClose();
   await waitForStreamEnd(duplex, clock);
+}
+
+/** True when the empty `Register` was acknowledged within `DEREGISTER_ACK_TIMEOUT_MS`. */
+async function waitForDeregisterAck(acknowledged: Promise<void>, clock: Clock): Promise<boolean> {
+  let timer: ClockTimer | undefined;
+  const bound = new Promise<false>((resolve) => {
+    timer = clock.setTimeout(() => resolve(false), DEREGISTER_ACK_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([acknowledged.then(() => true as const), bound]);
+  } finally {
+    if (timer !== undefined) {
+      clock.clearTimeout(timer);
+    }
+  }
 }
 
 async function waitForStreamEnd(duplex: HubDuplex, clock: Clock): Promise<void> {
