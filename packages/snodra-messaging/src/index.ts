@@ -1,6 +1,7 @@
 export type { CommandHandlerOptions, HandlerOptions, SendOptions } from './app.js';
 export { App } from './app.js';
 export type { Caller, HandlerContext } from './context.js';
+export type { Contracts, EventContract, MessageContract } from './contracts.js';
 export type { ErrorCode, HandlerErrorCode, HandlerErrorOptions, Rejection, StableCode } from './errors.js';
 export {
   CancelledError,
@@ -8,6 +9,7 @@ export {
   HandlerBusyError,
   HandlerDisconnectedError,
   HandlerError,
+  InvalidContractError,
   InvalidRequestError,
   MessageTimeoutError,
   NeverSentError,

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
 import type { HandlerContext } from './context.js';
+import { type Contracts, type Declared, declareContracts } from './contracts.js';
 import {
   CancelledError,
   ConfigurationError,
@@ -97,6 +98,7 @@ interface InternalAppOptions {
 
 interface HandlerEntry {
   readonly kind: 'command' | 'query';
+  readonly shared: boolean;
   readonly request: MessageDefinition;
   readonly reply: MessageDefinition;
   readonly handler: (payload: unknown, context: HandlerContext) => unknown;
@@ -353,6 +355,28 @@ export class App {
     >;
   }
 
+  /**
+   * The message contracts this app declares to a hub, sorted by type: one per handled command or
+   * query type, carrying the versions and the schema bytes as they are sent. It works before
+   * `start()` (what would be declared) and after it (what is), as the released libraries'
+   * `contracts()` does. A version below 1 or a schema outside the hub's limits raises
+   * `InvalidContractError` naming the type, before any connection.
+   */
+  contracts(): Contracts {
+    return this.declared().view;
+  }
+
+  private declared(): Declared {
+    return declareContracts(
+      [...this.handlers.values()].map((entry) => ({
+        kind: entry.kind,
+        shared: entry.shared,
+        request: entry.request,
+        reply: entry.reply,
+      })),
+    );
+  }
+
   private register(
     kind: 'command' | 'query',
     request: MessageDefinition,
@@ -369,7 +393,7 @@ export class App {
     if (this.handlers.has(request.type)) {
       throw new TypeError(`a handler for ${request.type} is already registered`);
     }
-    this.handlers.set(request.type, { kind, request, reply, handler });
+    this.handlers.set(request.type, { kind, shared, request, reply, handler });
     if (kind === 'command') {
       this.commandTypes.push(request.type);
     } else if (shared) {
@@ -380,6 +404,9 @@ export class App {
   }
 
   private async doStart(): Promise<void> {
+    // The contracts are built and checked before anything connects: a bad version or schema fails
+    // start locally, naming the type, rather than as a hub refusal after the stream opened.
+    const declared = this.declared();
     if (!this.settings.hubEnabled) {
       this.state = 'started';
       return;
@@ -398,6 +425,8 @@ export class App {
         sharedQueryTypes: [...this.sharedQueryTypes].sort(),
         initialPermits: this.settings.maxConcurrentHandlers,
         clientVersion: this.clientVersion,
+        contracts: declared.declared.contracts,
+        eventContracts: declared.declared.eventContracts,
       },
       onMessage: (message) => this.receive(message),
       onConnect: (connection) => this.connected(connection),

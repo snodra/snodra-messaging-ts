@@ -29,7 +29,8 @@ export type StableCode =
   | 'REJECTED'
   | 'REGISTRATION_CLOSED'
   | 'CONFIGURATION'
-  | 'CONNECTION_FAILED';
+  | 'CONNECTION_FAILED'
+  | 'INVALID_CONTRACT';
 
 /** The base of every error the library raises. */
 export class SnodraError extends Error {
@@ -53,6 +54,17 @@ export class ConfigurationError extends SnodraError {
   override readonly code = 'CONFIGURATION' as const;
   constructor(message: string, options: { cause?: unknown } = {}) {
     super(message, { code: 'CONFIGURATION', cause: options.cause });
+  }
+}
+
+/**
+ * A message contract cannot be declared: a version below 1, a schema the library cannot describe
+ * or one outside the hub's limits. Raised before anything connects, naming the type.
+ */
+export class InvalidContractError extends SnodraError {
+  override readonly code = 'INVALID_CONTRACT' as const;
+  constructor(message: string, options: { cause?: unknown } = {}) {
+    super(message, { code: 'INVALID_CONTRACT', cause: options.cause });
   }
 }
 
