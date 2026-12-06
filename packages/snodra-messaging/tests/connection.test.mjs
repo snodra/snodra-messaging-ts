@@ -82,7 +82,6 @@ test('sends the caller-supplied Register fields unchanged and surfaces the ack',
   assert.deepEqual(hub.received[0].message.register, expected);
   assert.deepEqual(hub.received[1].message.heartbeat, Heartbeat.create({ sentAtMs: 1000n }));
   assert.deepEqual(hub.registers, [expected]);
-  assert.deepEqual(connection.preAck, []);
 
   assert.deepEqual(
     connection.ack,
@@ -125,10 +124,10 @@ test('starts the heartbeat from the ack one interval later, and abort clears it'
   assert.deepEqual(await connection.heartbeat.stopped, { kind: 'stopped' });
   assert.equal(clock.pendingTimers(), 0);
   assert.equal(hub.client.destroyed, true);
-  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
+  assert.deepEqual(await connection.reader.ended, { kind: 'local-close' });
 });
 
-test('retains a request that arrives before the ack and still finds the ack', { timeout: 5000 }, async () => {
+test('delivers a request that arrived before the ack before the live messages', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub();
   const request = ServerMessage.create({
@@ -143,15 +142,43 @@ test('retains a request that arrives before the ack and still finds the ack', { 
     },
   });
   hub.send(request); // delivered before the Register is answered
+  const seen = [];
 
-  const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
+  const connection = await connectRegister({
+    dial: () => hub.client,
+    clock,
+    input: suppliedRegister(),
+    onMessage: (message) => seen.push(message),
+  });
 
-  // The protocol lets the hub route a request before the ack (L1-EARLY-REQUESTS); this slice keeps
-  // it for the routing slice instead of dropping it, and never mistakes it for the ack.
-  assert.deepEqual(connection.preAck, [request]);
+  // The protocol lets the hub route a request before the ack (L1-EARLY-REQUESTS); the reader drains
+  // it to the consumer first, in order, so the routing slice serves it before anything live.
+  assert.deepEqual(
+    seen.filter((message) => message.message?.$case === 'request'),
+    [request],
+  );
+  assert.equal(seen[0], request); // the pre-ack request reaches the consumer before the live stream
   assert.deepEqual(connection.ack, hub.acks[0]);
   assert.equal(hub.acks.length, 1);
   assert.equal(hub.registers.length, 1);
+
+  const live = ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: Request.create({
+        id: 'r-2',
+        kind: RequestKind.COMMAND,
+        type: 'orders.PlaceOrder',
+        payload: new TextEncoder().encode('{"id":"o-2"}'),
+      }),
+    },
+  });
+  hub.send(live);
+  await flush();
+  assert.deepEqual(
+    seen.filter((message) => message.message?.$case === 'request').map((message) => message.message.request.id),
+    ['r-1', 'r-2'],
+  );
 
   connection.abort();
 });
@@ -169,7 +196,7 @@ test('starts the unanswered tally at zero at the ack', { timeout: 5000 }, async 
   assert.deepEqual(stopped, { kind: 'silent', silence: { sinceLastEchoMs: 4000, unanswered: 3, intervalMs: 1000 } });
   assert.equal(hub.heartbeats.length, 4); // the pre-ack beat plus three loop writes
   assert.equal(clock.pendingTimers(), 0);
-  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' }); // the loop closed it
+  assert.deepEqual(await connection.reader.ended, { kind: 'local-close' }); // the loop closed it
 });
 
 test('a third tick 200 ms late keeps the stream open', { timeout: 5000 }, async () => {
@@ -357,20 +384,41 @@ test('clears the handshake deadline when the ack arrives', { timeout: 5000 }, as
   assert.equal(clock.pendingTimers(), 0);
 });
 
-test('leaves the duplex open for the messages after the ack', { timeout: 5000 }, async () => {
+test('delivers the messages after the ack through the reader', { timeout: 5000 }, async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
+  const seen = [];
+  const connection = await connectRegister({
+    dial: () => hub.client,
+    clock,
+    input: suppliedRegister(),
+    onMessage: (message) => seen.push(message),
+  });
+
+  // The hub echoed the Register's Heartbeat after the ack; only the reader consumes the stream now.
+  await flush();
+  assert.deepEqual(seen, [
+    ServerMessage.create({ message: { $case: 'heartbeat', heartbeat: Heartbeat.create({ sentAtMs: 0n }) } }),
+  ]);
+
+  connection.abort();
+});
+
+test('feeds the heartbeat loop every echo the reader delivers', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub({ heartbeatIntervalMs: 1000, heartbeatTimeoutMs: 10_000 });
   const connection = await connectRegister({ dial: () => hub.client, clock, input: suppliedRegister() });
 
-  // The hub echoed the Register's Heartbeat after the ack; the next read from the returned duplex sees it.
-  const next = await connection.duplex[Symbol.asyncIterator]().next();
-  assert.equal(next.done, false);
-  assert.deepEqual(next.value.message, {
-    $case: 'heartbeat',
-    heartbeat: Heartbeat.create({ sentAtMs: 0n }),
-  });
+  // Six intervals of unanswered writes would make the loop close a stream whose echoes were not fed.
+  for (let interval = 0; interval < 6; interval += 1) {
+    clock.advance(1000);
+    await flush();
+  }
+  assert.equal(hub.client.destroyed, false);
+  assert.equal(clock.pendingTimers(), 1); // the loop is still running
 
   connection.abort();
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 test('a heartbeat loop that cannot start closes the stream', { timeout: 5000 }, async () => {
@@ -436,7 +484,7 @@ test('shutdown announces an empty Register, stops the loop, half-closes, then wa
   hub.end();
   await shutting;
   assert.equal(clock.pendingTimers(), 0);
-  assert.deepEqual(await connection.duplex.ended, { kind: 'server-end' });
+  assert.deepEqual(await connection.reader.ended, { kind: 'server-end' });
 });
 
 test('shutdown is idempotent and sends the empty Register once', { timeout: 5000 }, async () => {
@@ -488,7 +536,7 @@ test('shutdown after the stream already ended resolves without writing', { timeo
   const written = hub.received.length;
 
   hub.end();
-  await connection.duplex.ended;
+  await connection.reader.ended;
   assert.equal((await connection.heartbeat.stopped).kind, 'stream-end');
 
   await connection.shutdown();
@@ -504,7 +552,7 @@ test('shutdown after the stream was dropped resolves without writing', { timeout
   const written = hub.received.length;
 
   hub.drop(status.UNAVAILABLE, 'the hub went away');
-  await connection.duplex.ended;
+  await connection.reader.ended;
 
   await connection.shutdown();
   assert.equal(hub.received.length, written);
@@ -521,5 +569,5 @@ test('abort closes the stream abruptly and is idempotent', { timeout: 5000 }, as
   connection.abort();
 
   assert.equal(hub.client.destroyed, true);
-  assert.deepEqual(await connection.duplex.ended, { kind: 'local-close' });
+  assert.deepEqual(await connection.reader.ended, { kind: 'local-close' });
 });

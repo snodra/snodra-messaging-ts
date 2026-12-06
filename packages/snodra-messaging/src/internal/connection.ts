@@ -11,6 +11,7 @@ import {
 } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
+import { type StreamReader, startReader } from './reader.js';
 import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './transport.js';
 
 /**
@@ -41,20 +42,27 @@ export interface ConnectRegisterOptions {
   /** The seam the handshake and the heartbeat loop read and schedule on (`sent_at_ms`, cadence). */
   readonly clock: Clock;
   readonly input: RegisterInput;
+  /**
+   * Where the stream's one reader hands each message, in arrival order, the messages read before
+   * the ack first. This is the consumer seam of the connection; no handler or routing lives here.
+   */
+  readonly onMessage?: (message: ServerMessage) => void;
+  /** Called once when the stream's reader stops, with how the stream ended: the reconnect end hook. */
+  readonly onEnd?: (end: HubStreamEnd) => void;
 }
 
-/** The acknowledged stream the caller keeps: the ack values, the open duplex and an abrupt stop. */
+/**
+ * The acknowledged stream the caller keeps: the ack values, the reader that owns the stream, the
+ * heartbeat loop, an ordered `shutdown()` and an abrupt `abort()`.
+ */
 export interface RegisteredConnection {
   /** The first `RegisterAck`: hub id, heartbeat cadence and the request timeout rules. */
   readonly ack: RegisterAck;
-  /** The open stream; the pre-ack messages and the ack are consumed, so iterate it for the rest. */
-  readonly duplex: HubDuplex;
   /**
-   * Every `ServerMessage` received before the ack, in arrival order. The hub may route a request
-   * to a new instance before the ack (L1-EARLY-REQUESTS); this slice keeps those messages here for
-   * the routing slice to serve before it reads the duplex. Empty when the ack arrived first.
+   * The single reader of the open stream. It has already delivered every message received before
+   * the ack, in order, then reads the rest; feed nothing else to the duplex.
    */
-  readonly preAck: readonly ServerMessage[];
+  readonly reader: StreamReader;
   /** The heartbeat loop, started from the ack's cadence and eviction threshold. */
   readonly heartbeat: HeartbeatMonitor;
   /**
@@ -62,7 +70,7 @@ export interface RegisteredConnection {
    * `Heartbeat` that must follow it, stops the heartbeat loop, half-closes, and resolves once the
    * stream ends or `SHUTDOWN_CLOSE_TIMEOUT_MS` passes (then it closes the stream locally).
    * Idempotent and safe after an end or a drop. The empty Register's ack is not awaited here: the
-   * caller owns the stream's single reader.
+   * reader owns the stream's single consumer.
    */
   shutdown(): Promise<void>;
   /** Abrupt local close: stops the loop and cancels the stream, with no empty Register or half-close. Idempotent. */
@@ -203,13 +211,13 @@ function heartbeatMessage(now: number): ClientMessage {
  * `Heartbeat` the protocol requires (L1-REGISTER-FIRST), and waits for the first `RegisterAck`,
  * which may not be the first message: the hub may route a request before it. Such messages are
  * retained in `preAck`, in arrival order, rather than dropped (serving them belongs to the
- * routing slice). Every `ServerMessage` after the ack reaches the caller through the returned
- * duplex, and the caller must feed each one to `heartbeat.noteServerMessage` so echoes count as
- * liveness. Only after the ack is the heartbeat loop started, on the cadence and eviction
- * threshold the ack announced. The wait for the ack is bounded at `HANDSHAKE_TIMEOUT_MS` (10 s,
- * L1-HANDSHAKE-ACK): a stream that brings none is closed and the early messages are discarded. A
- * hub refusal is classified here; the refusal retry policy, the post-ack reader and reconnect
- * belong to the connection slices after this one.
+ * routing slice). After the ack the stream has a single reader, which drains `preAck` to
+ * `onMessage` first and then delivers the live messages, feeding `heartbeat.noteServerMessage` for
+ * every one of them; the caller iterates nothing itself. Only after the ack is the heartbeat loop
+ * started, on the cadence and eviction threshold the ack announced. The wait for the ack is bounded
+ * at `HANDSHAKE_TIMEOUT_MS` (10 s, L1-HANDSHAKE-ACK): a stream that brings none is closed and the
+ * early messages are discarded. A hub refusal is classified here; the refusal retry policy and
+ * reconnect belong to the connection slices after this one.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
@@ -251,6 +259,22 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     duplex.close();
     throw error;
   }
+  let reader: StreamReader;
+  try {
+    reader = startReader({
+      duplex,
+      heartbeat,
+      preAck,
+      onMessage: options.onMessage,
+      onEnd: options.onEnd,
+    });
+  } catch (error) {
+    // A dial that handed back a stream that already has a consumer is a programming error: leave
+    // no heartbeat loop and no stream open while it surfaces.
+    heartbeat.stop();
+    duplex.close();
+    throw error;
+  }
   // The empty Register that takes this instance out of the hub's routing: the caller's Register
   // with every type list and contract cleared, as the reference libraries send at shutdown.
   const emptyRegister = registerFrom({
@@ -265,8 +289,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   let shutdown: Promise<void> | undefined;
   return {
     ack,
-    duplex,
-    preAck,
+    reader,
     heartbeat,
     shutdown() {
       shutdown ??= finishShutdown(duplex, options.clock, heartbeat, emptyRegister);
@@ -274,7 +297,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     },
     abort() {
       heartbeat.stop();
-      duplex.close();
+      reader.stop();
     },
   };
 }
