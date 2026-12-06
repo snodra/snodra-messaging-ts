@@ -464,13 +464,12 @@ export class App {
   }
 
   /**
-   * Resolves once the hub acknowledged this instance's registration. It rejects at once when the
-   * registration is refused for good (a catalogue refusal, as `Rejected`/`ContractRejected`), when
-   * the app is not running (start it first; after `stop()` nothing can acknowledge it), and with
-   * `NeverSentError` after `timeoutMs` without an ack. A refusal of the registration is readable
-   * here at once as `Rejected`/`ContractRejected` while the connection keeps retrying it at the
-   * cap (the released libraries' `Ready` ends the wait on a refusal too, without stopping the
-   * loop).
+   * Resolves once the hub acknowledged this instance's registration. A refusal of the registration
+   * is reported here at once as `Rejected`/`ContractRejected` while the connection keeps retrying
+   * it at the cap (the released libraries' `Ready` ends the wait on a refusal too, without
+   * stopping the loop). It rejects at once when the app is not running (start it first; after
+   * `stop()` nothing can acknowledge it), and with `NeverSentError` after `timeoutMs` without an
+   * ack.
    */
   async ready(timeoutMs?: number): Promise<void> {
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {

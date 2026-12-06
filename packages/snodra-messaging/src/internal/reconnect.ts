@@ -553,8 +553,8 @@ function asError(error: unknown): Error {
 
 /**
  * Starts a connection that keeps a stream registered to one hub: it dials at once, retries an
- * ordinary closure with the reference jittered exponential backoff on `options.clock`, and stops
- * for good on a hub refusal (`lastRejection`).
+ * ordinary closure with the reference jittered exponential backoff on `options.clock`, and retries
+ * a registration refusal at 80-100 % of the cap (`lastRejection`).
  */
 export function reconnectHub(options: ReconnectOptions): ReconnectingConnection {
   return new ReconnectLoop(options);

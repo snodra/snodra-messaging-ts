@@ -15,8 +15,8 @@
  *   - At the cap the wait is spread downward only (80–100 % of cap), so a fleet waiting
  *     at the cap does not all land on exactly the maximum together.
  *   - A refused `Register` is retried at 80–100 % of the cap (`jitterMs(cap, cap, unit)`), as the
- *     reference libraries do; the reconnect loop uses it for the access-control refusals and
- *     stops on the catalogue ones (see `reconnect.ts`).
+ *     reference libraries do; the reconnect loop uses it for every registration refusal (see
+ *     `reconnect.ts`).
  *   - After a stream that reached the ack the next wait resets to the floor.
  *
  * The `unit` parameter is a uniform value in [0, 1); the caller supplies it so tests can fix it

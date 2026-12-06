@@ -111,8 +111,10 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection, so a renewed
   pair is presented at the next reconnect, and `authStatus()` counts the rotations; the hub's close of a certificate
   session at `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff floor, not a
-  refusal. The references additionally roll a live stream over before `notAfter` (a random delay, one hub at a time);
-  this slice serves one hub and leaves the rollover to the multi-hub slice.
+  refusal. A pair that has already expired is not rejected locally before a dial (the references do reject one there):
+  it is presented, and the hub's "certificate expired" close is the ordinary reconnect, so L1-MTLS observes the same
+  reconnect either way. The references additionally roll a live stream over before `notAfter` (a random delay, one hub
+  at a time); this slice serves one hub and leaves the rollover to the multi-hub slice.
 - **Question:** open: should a library roll a live stream over, or is the next reconnect enough?
 - **Wire change:** no.
 

@@ -78,8 +78,8 @@ the stable error classes. Everything else is internal.
   protocol's first `Heartbeat`, waits at most 10 s (`L1-HANDSHAKE-ACK`) for the first
   `RegisterAck`, retains every message that arrives before the ack (a routed request may) for the reader to deliver
   first, and starts the heartbeat loop on the ack's cadence. A hub refusal (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`,
-  `ALREADY_EXISTS`, `UNAUTHENTICATED`, `PERMISSION_DENIED`) becomes a structured terminal rejection; `UNAVAILABLE` and
-  `DEADLINE_EXCEEDED` stay ordinary closures. The result offers a `send()` for one `ClientMessage`, the two halves of
+  `ALREADY_EXISTS`, `UNAUTHENTICATED`, `PERMISSION_DENIED`) becomes a structured rejection, which the reconnect loop
+  retries at the backoff cap; `UNAVAILABLE` and `DEADLINE_EXCEEDED` stay ordinary closures. The result offers a `send()` for one `ClientMessage`, the two halves of
   the ordered shutdown (`deregister()`: the empty `Register`, its `Heartbeat`, at most 1 s for its `RegisterAck`, with
   the stream left open for a drain; `close()`: stop the heartbeat, half-close, at most 2 s more for the hub),
   `shutdown()` for both, and an abrupt `abort()`. It adds no reconnect, retry policy, request serving or handlers.
@@ -168,9 +168,10 @@ connects: `message()` itself already refuses a version below 1 with a `RangeErro
 
 Every request carries `snodra-schema-version` (the request type's version) and `snodra-response-schema-version` (the
 reply type's version), always explicit also for version 1; the handler sees both in `ctx.headers`. A hub that refuses
-a `Register` because a contract is live with another schema answers `FAILED_PRECONDITION`: reconnection stops,
-`app.rejection()` keeps the refusal, and the next call fails with `ContractRejected` (`CONTRACT_REJECTED`), distinct
-from the other `Rejected` refusals.
+a `Register` because a contract is live with another schema answers `FAILED_PRECONDITION`: the refusal is retried at
+the backoff cap and the registration attempt stays alive, `app.rejection()` keeps it, `ready()` reports it as
+`ContractRejected` (`CONTRACT_REJECTED`, distinct from the other `Rejected` refusals), and a call made while it is
+retried waits for a hub and fails `NEVER_SENT` rather than carrying the refusal.
 
 ### Credentials, TLS and identity
 

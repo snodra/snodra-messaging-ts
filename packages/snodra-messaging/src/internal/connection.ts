@@ -147,8 +147,8 @@ export class RegisterHandshakeError extends Error {
 /**
  * The hub refused this `Register` with one of the five refusal codes: not a transport failure to
  * retry blindly. The gRPC code, the hub's details/message and the metadata are kept whole. The
- * reconnect loop decides: an access-control refusal (`UNAUTHENTICATED`, `PERMISSION_DENIED`) is
- * retried at 80-100 % of the cap, a catalogue one ends reconnection.
+ * reconnect loop retries every one of them at 80-100 % of the cap and keeps the latest in
+ * `lastRejection`.
  */
 export class RegisterRejectedError extends RegisterHandshakeError {
   declare readonly rejection: RegisterRejection;
@@ -286,8 +286,8 @@ function heartbeatMessage(now: number): ClientMessage {
  * every one of them; the caller iterates nothing itself. Only after the ack is the heartbeat loop
  * started, on the cadence and eviction threshold the ack announced. The wait for the ack is bounded
  * at `HANDSHAKE_TIMEOUT_MS` (10 s, L1-HANDSHAKE-ACK): a stream that brings none is closed and the
- * early messages are discarded. A hub refusal is classified here; the reconnect loop stops on it
- * and the public slice decides whether to retry.
+ * early messages are discarded. A hub refusal is classified here; the reconnect loop retries
+ * every one of them at the cap.
  */
 export async function connectRegister(options: ConnectRegisterOptions): Promise<RegisteredConnection> {
   const duplex = openDuplex(options.dial);
