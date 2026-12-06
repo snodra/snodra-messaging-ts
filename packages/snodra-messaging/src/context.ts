@@ -21,7 +21,11 @@ export interface HandlerContext {
    * from inside the handler carries it on.
    */
   readonly correlationId: string;
-  /** The verified caller, or undefined for an anonymous caller. Identity lands in a later slice. */
+  /**
+   * The verified caller, or undefined for an anonymous caller. A forwarded token is a caller's
+   * identity only once it is verified against the issuer's JWKS; without one (the guards slice
+   * supplies it) no token is an identity, so this stays undefined even when a token is forwarded.
+   */
   readonly caller: Caller | undefined;
   /**
    * Every header of the request, the library's own included: `snodra-schema-version` and

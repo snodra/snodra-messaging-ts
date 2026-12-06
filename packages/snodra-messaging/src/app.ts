@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { status } from '@grpc/grpc-js';
-import type { HandlerContext } from './context.js';
+import type { Caller, HandlerContext } from './context.js';
 import { type Contracts, type Declared, declareContracts } from './contracts.js';
 import {
   CancelledError,
@@ -33,11 +33,12 @@ import {
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
+import { identityResolver, type CallerVerifier, type IdentityResolver } from './internal/identity.js';
 import { buildHubTransport, type HubTransport } from './internal/tls.js';
 import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
-import { currentHandlerContext, runInHandlerContext } from './internal/scope.js';
+import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import type { HubDial, HubStream } from './internal/transport.js';
 import {
   decodeMessageValue,
@@ -78,6 +79,20 @@ const PAYLOAD_VERSION_HEADER = 'snodra-schema-version';
 /** The request header that names the response version the sender expects. */
 const RESPONSE_VERSION_HEADER = 'snodra-response-schema-version';
 
+/**
+ * The request header names the library sets itself, in lower case: a caller may not give them
+ * through `SendOptions.headers` (library-authors/messages.md, Request headers; L1-PROPAGATION).
+ */
+const RESERVED_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  'traceparent',
+  'tracestate',
+  'correlationid',
+  'correlation-id',
+  PAYLOAD_VERSION_HEADER,
+  RESPONSE_VERSION_HEADER,
+]);
+
 /** Options a handler registration accepts. Guards and processors land in later slices. */
 export interface HandlerOptions {
   /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
@@ -98,6 +113,12 @@ export interface SendOptions {
   readonly timeoutMs?: number;
   /** Aborts the call; the hub is sent a `Cancel` for the request. */
   readonly signal?: AbortSignal;
+  /**
+   * Extra request headers the handler sees. The names the library sets itself (`authorization`,
+   * `traceparent`, `tracestate`, `correlationId`, `correlation-id` and the two schema-version
+   * headers, in any letter case) are refused with `InvalidRequestError` before anything is sent.
+   */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 /** @internal The seams a test supplies instead of a real hub and the real clock. */
@@ -109,6 +130,11 @@ interface InternalAppOptions {
   readonly packageVersion?: string;
   /** The token endpoint seam; the production one POSTs, a test answers without the network. */
   readonly tokenHttp?: TokenHttp;
+  /**
+   * Verifies a forwarded token. The guards/JWKS slice supplies the real verifier; without one the
+   * caller is anonymous and the token is only checked for its JWS shape.
+   */
+  readonly identity?: CallerVerifier;
 }
 
 interface HandlerEntry {
@@ -188,6 +214,7 @@ export class App {
   private readonly clientVersion: string;
   private readonly credentials: CredentialProvider;
   private readonly transport: HubTransport;
+  private readonly identities: IdentityResolver;
   private readonly clients = new Set<HubClient>();
   private readonly slots: Slots;
 
@@ -226,6 +253,7 @@ export class App {
     // The TLS material is checked here too: a client certificate that cannot be used is a
     // deployment error before any dial.
     this.transport = buildHubTransport(this.settings, () => this.clock.now());
+    this.identities = identityResolver(options.identity);
     this.dial = options.dial ?? (() => this.dialHub());
   }
 
@@ -581,6 +609,17 @@ export class App {
     // whatever the outcome, refused or answered (protocol.md, Flow control: L1-PERMITS).
     const counted = request.mode !== RequestMode.SUBSCRIPTION;
     try {
+      // The forwarded token is checked before the handler is looked up, for every handler and for
+      // a type this instance does not serve: a token that fails is UNAUTHENTICATED, never
+      // NO_HANDLER (library-authors/messages.md, Forwarded identity).
+      const authorization = request.headers.authorization;
+      let caller: Caller | undefined;
+      try {
+        caller = await this.identities.resolve(authorization);
+      } catch (error) {
+        this.replyError(connection, request.id, WireErrorCode.UNAUTHENTICATED, messageOf(error));
+        return;
+      }
       const entry = this.handlers.get(request.type);
       if (entry === undefined) {
         const unserved = unservedRefusal(request);
@@ -614,12 +653,12 @@ export class App {
         const context: HandlerContext = {
           signal: controller.signal,
           correlationId: correlationOf(request),
-          caller: undefined,
+          caller,
           headers: { ...request.headers },
         };
         let result: unknown;
         try {
-          result = await runInHandlerContext(context, () => entry.handler(payload, context));
+          result = await runInHandlerContext(context, authorization, () => entry.handler(payload, context));
         } catch (error) {
           if (!controller.signal.aborted) {
             this.replyFailure(connection, request.id, error);
@@ -761,6 +800,16 @@ export class App {
     reply: MessageDefinition,
     options: SendOptions,
   ): Promise<unknown> {
+    // A reserved header is the caller's mistake: refused before anything is sent, never silently
+    // overwritten (library-authors/messages.md, Request headers).
+    const own = options.headers ?? {};
+    for (const name of Object.keys(own)) {
+      if (RESERVED_HEADERS.has(name.toLowerCase())) {
+        throw new InvalidRequestError(
+          `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
+        );
+      }
+    }
     if (this.state === 'stopped') {
       throw new RegistrationClosedError('the app was shut down');
     }
@@ -795,7 +844,7 @@ export class App {
       type: definition.type,
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(definition, reply),
+      headers: outgoingHeaders(definition, reply, own),
       timeoutMs,
       priority: 0,
     });
@@ -1087,18 +1136,29 @@ function kindName(kind: number): string {
 }
 
 /**
- * The headers of a request: both schema versions, always explicit also for version 1
- * (`library-authors/contracts.md`, Request headers), plus the handled request's correlation id
- * when this call is made inside a handler.
+ * The headers of a request: the caller's own first (already checked), then both schema versions,
+ * always explicit also for version 1 (`library-authors/contracts.md`, Request headers), the
+ * handled request's correlation id and its `authorization` when this call is made inside a handler
+ * (library-authors/messages.md, Forwarded identity; a saga's commands and events carry no token,
+ * and events do not exist yet).
  */
-function outgoingHeaders(request: MessageDefinition, reply: MessageDefinition): Record<string, string> {
+function outgoingHeaders(
+  request: MessageDefinition,
+  reply: MessageDefinition,
+  own: Readonly<Record<string, string>>,
+): Record<string, string> {
   const headers: Record<string, string> = {
+    ...own,
     [PAYLOAD_VERSION_HEADER]: String(request.version),
     [RESPONSE_VERSION_HEADER]: String(reply.version),
   };
   const context = currentHandlerContext();
   if (context !== undefined && context.correlationId !== '') {
     headers.correlationId = context.correlationId;
+  }
+  const authorization = currentAuthorization();
+  if (authorization !== undefined) {
+    headers.authorization = authorization;
   }
   return headers;
 }
