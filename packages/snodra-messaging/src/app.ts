@@ -19,6 +19,7 @@ import {
   type Rejection,
   SnodraError,
 } from './errors.js';
+import type { Guard } from './guards.js';
 import {
   Cancel,
   ClientMessage,
@@ -95,16 +96,24 @@ const RESERVED_HEADERS: ReadonlySet<string> = new Set([
   RESPONSE_VERSION_HEADER,
 ]);
 
-/** Options a handler registration accepts. Guards and processors land in later slices. */
+/** Options a handler registration accepts. */
 export interface HandlerOptions {
   /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
   readonly shared?: boolean;
+  /**
+   * Who may call the handler (`authenticated()`, `role()`, `callerMatches()`, `messageMatches()`),
+   * or several guards, every one of which must allow. A guard needs a JWKS: without one `start()`
+   * fails with a `ConfigurationError` naming the handler.
+   */
+  readonly guard?: Guard | readonly Guard[];
 }
 
 /** What a command handler accepts: `shared` is a query's, and `true` is refused at the call site. */
 export interface CommandHandlerOptions {
   /** Commands are never shared, so the only accepted value is `false` (or leaving it out). */
   readonly shared?: false;
+  /** The handler's guard(s); see `HandlerOptions.guard`. */
+  readonly guard?: Guard | readonly Guard[];
 }
 
 /** What a send or a query may choose. */
@@ -147,6 +156,7 @@ interface HandlerEntry {
   readonly request: MessageDefinition;
   readonly reply: MessageDefinition;
   readonly handler: (payload: unknown, context: HandlerContext) => unknown;
+  readonly guards: readonly Guard[];
 }
 
 interface PendingCall {
@@ -219,6 +229,8 @@ export class App {
   private readonly credentials: CredentialProvider;
   private readonly transport: HubTransport;
   private readonly identities: IdentityResolver;
+  /** True when forwarded tokens are verified (a JWKS or a test verifier is configured). */
+  private readonly verifies: boolean;
   private readonly clients = new Set<HubClient>();
   private readonly slots: Slots;
 
@@ -268,6 +280,7 @@ export class App {
             now: () => this.clock.now(),
             ...(options.jwksHttp === undefined ? {} : { http: options.jwksHttp }),
           }));
+    this.verifies = verifier !== undefined;
     this.identities = identityResolver(verifier);
     this.dial = options.dial ?? (() => this.dialHub());
   }
@@ -320,6 +333,7 @@ export class App {
       reply as unknown as MessageDefinition,
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       false,
+      guardsOf(options.guard),
     );
   }
 
@@ -336,6 +350,7 @@ export class App {
       reply as unknown as MessageDefinition,
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       options.shared === true,
+      guardsOf(options.guard),
     );
   }
 
@@ -578,6 +593,7 @@ export class App {
     reply: MessageDefinition,
     handler: (payload: unknown, context: HandlerContext) => unknown,
     shared: boolean,
+    guards: readonly Guard[],
   ): void {
     if (this.state !== 'new') {
       throw new RegistrationClosedError();
@@ -588,7 +604,7 @@ export class App {
     if (this.handlers.has(request.type)) {
       throw new TypeError(`a handler for ${request.type} is already registered`);
     }
-    this.handlers.set(request.type, { kind, shared, request, reply, handler });
+    this.handlers.set(request.type, { kind, shared, request, reply, handler, guards });
     if (kind === 'command') {
       this.commandTypes.push(request.type);
     } else if (shared) {
@@ -599,6 +615,21 @@ export class App {
   }
 
   private async doStart(): Promise<void> {
+    // A guarded handler without a JWKS could only ever refuse its callers, or act on claims
+    // nobody verified: that is a deployment error, named at startup (library-authors/messages.md,
+    // Forwarded identity; Kotlin `RequiresAuthenticationGuard`, Rust `app.rs`, Go `identity.go`,
+    // Python `_app.py`).
+    if (!this.verifies) {
+      const guarded = [...this.handlers.values()]
+        .filter((entry) => entry.guards.length > 0)
+        .map((entry) => entry.request.type)
+        .sort();
+      if (guarded.length > 0) {
+        throw new ConfigurationError(
+          `${guarded.join(', ')} ${guarded.length === 1 ? 'requires' : 'require'} an authenticated caller (a guard) but no JWKS is configured to verify forwarded tokens: set jwksUrl (SNODRA_JWKS_URL) and issuer (SNODRA_ISSUER); without them every caller is anonymous`,
+        );
+      }
+    }
     // The contracts are built and checked before anything connects: a bad version or schema fails
     // start locally, naming the type, rather than as a hub refusal after the stream opened.
     const declared = this.declared();
@@ -740,6 +771,12 @@ export class App {
         this.replyError(connection, request.id, refusal.code, refusal.message);
         return;
       }
+      // Before the payload is decoded: an anonymous caller cannot probe its shape, whatever the
+      // guard's rule would decide (library-authors/messages.md, Forwarded identity; L1-IDENTITY).
+      if (entry.guards.length > 0 && caller === undefined) {
+        this.replyError(connection, request.id, WireErrorCode.UNAUTHENTICATED, 'handler requires authentication');
+        return;
+      }
       const controller = new AbortController();
       this.active.set(request.id, { requestId: request.id, controller });
       // The local capacity, announced as `Register.initial_permits`: no more handlers run at once,
@@ -757,6 +794,13 @@ export class App {
           payload = decodeMessageValue(entry.request, request.payload);
         } catch (error) {
           this.replyError(connection, request.id, WireErrorCode.INVALID_REQUEST, messageOf(error));
+          return;
+        }
+        // The guard's rule runs once the payload decoded, so a message rule can read it: a
+        // caller it refuses is PERMISSION_DENIED and the handler never runs (a payload that does
+        // not decode was INVALID_REQUEST for any authenticated caller).
+        if (!allowsGuards(entry.guards, caller, payload)) {
+          this.replyError(connection, request.id, WireErrorCode.PERMISSION_DENIED, 'access denied');
           return;
         }
         const context: HandlerContext = {
@@ -1284,6 +1328,45 @@ function correlationOf(request: Request): string {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The guards a registration named: none, one, or several that must all allow. */
+function guardsOf(guard: Guard | readonly Guard[] | undefined): readonly Guard[] {
+  if (guard === undefined) {
+    return [];
+  }
+  const guards = Array.isArray(guard) ? guard : [guard];
+  for (const entry of guards) {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      typeof (entry as Guard).allows !== 'function' ||
+      typeof (entry as Guard).describe !== 'string'
+    ) {
+      throw new TypeError('a guard must be made by authenticated(), role(), callerMatches() or messageMatches()');
+    }
+  }
+  return guards;
+}
+
+/** True when every guard allows the caller (and the decoded message); a guard that throws refuses. */
+function allowsGuards(guards: readonly Guard[], caller: Caller | undefined, message: unknown): boolean {
+  if (guards.length === 0) {
+    return true;
+  }
+  if (caller === undefined) {
+    return false;
+  }
+  for (const guard of guards) {
+    try {
+      if (guard.allows(caller, message) !== true) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isDefinition(value: unknown): value is MessageDefinition {
