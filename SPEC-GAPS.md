@@ -97,7 +97,9 @@ is settled; where an entry is settled its behaviour is the specification. The co
   Kotlin and Go wait until their timeout or context ends.
 - **This library:** `packages/snodra-messaging/src/app.ts` refuses `ready()` before `start()`, after `stop()` and when
   `hubEnabled` is false with `RegistrationClosedError`, because nothing can ever acknowledge the registration there.
-  With a hub it waits through an access refusal (it is retried) and rejects at once on a terminal catalogue refusal.
+  With a hub it rejects at once on a refusal (`Rejected`, or `ContractRejected` for `FAILED_PRECONDITION`) while the
+  connection keeps retrying it at the cap — the released libraries' `Ready` ends the wait on a refusal too — and
+  resolves once a retried attempt is acknowledged.
 - **Question:** open: should the specification fix one behaviour for all libraries?
 - **Wire change:** no.
 
