@@ -1,4 +1,4 @@
-import type { ServerMessage } from '../hubpb/hub.js';
+import type { Credentials, ServerMessage } from '../hubpb/hub.js';
 import { jitterMs, nextBackoff, RECONNECT_BACKOFF_MAX_MS, RECONNECT_BACKOFF_MIN_MS } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 import {
@@ -12,6 +12,7 @@ import {
   type RegisterRejection,
   rejectionFrom,
 } from './connection.js';
+import type { CredentialProvider } from './credentials.js';
 import type { HubDial, HubStream, HubStreamEnd } from './transport.js';
 
 /**
@@ -38,6 +39,12 @@ export interface ReconnectOptions {
   readonly clock: Clock;
   /** The `Register` fields every attempt sends, unchanged. */
   readonly input: RegisterInput;
+  /**
+   * The instance's credential. It answers before every dial (a stream is never opened without its
+   * credential), so a token file is re-read and a JWT fetched per attempt; the credential of each
+   * attempt goes in its `Register`.
+   */
+  readonly credentials?: CredentialProvider;
   /** The consumer seam, as for `connectRegister`: every message of the current attempt. */
   readonly onMessage?: (message: ServerMessage) => void;
   /**
@@ -137,6 +144,7 @@ class ReconnectLoop implements ReconnectingConnection {
   private readonly dial: HubDial;
   private readonly clock: Clock;
   private readonly input: RegisterInput;
+  private readonly credentials: CredentialProvider | undefined;
   private readonly random: () => number;
   private readonly backoffMinMs: number;
   private readonly backoffMaxMs: number;
@@ -162,6 +170,7 @@ class ReconnectLoop implements ReconnectingConnection {
     this.dial = options.dial;
     this.clock = options.clock;
     this.input = options.input;
+    this.credentials = options.credentials;
     this.random = options.random ?? Math.random;
     this.backoffMinMs = options.backoffMinMs ?? RECONNECT_BACKOFF_MIN_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? RECONNECT_BACKOFF_MAX_MS;
@@ -241,12 +250,29 @@ class ReconnectLoop implements ReconnectingConnection {
         break;
       }
       this.attemptsStarted += 1;
+      let presented: Credentials | undefined;
+      try {
+        // The credential answers first: a token endpoint that refuses opens no stream, and a token
+        // file is read again for this attempt (a rotated secret applies without a restart).
+        presented = await this.credentials?.forRegister();
+      } catch {
+        this.dialled = undefined;
+        if (this.stopping !== undefined) {
+          break;
+        }
+        failures += 1;
+        backoff = await this.waitBeforeRetry(backoff, failures);
+        continue;
+      }
+      if (this.stopping !== undefined) {
+        break;
+      }
       let connection: RegisteredConnection;
       try {
         connection = await connectRegister({
           dial: this.dialThrough,
           clock: this.clock,
-          input: this.input,
+          input: presented === undefined ? this.input : { ...this.input, credentials: presented },
           onMessage: this.options.onMessage,
           onEnd: this.options.onEnd,
           onDeregisterTimeout: this.options.onDeregisterTimeout,

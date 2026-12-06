@@ -55,15 +55,51 @@ export interface AppSettings {
    */
   readonly statusIntervalMs?: number;
   /**
-   * A static pre-shared token (`SNODRA_SERVER_TOKEN`). Read and kept for the credentials slice;
-   * this slice sends no credential.
+   * A static pre-shared token (`SNODRA_SERVER_TOKEN`), sent in `Register.credentials.token` on
+   * every stream. A blank value is no token.
    */
   readonly token?: string;
   /**
-   * A file holding the static token (`SNODRA_SERVER_TOKEN_FILE`); it wins over `token` in the
-   * credentials slice. Read and kept here; this slice sends no credential.
+   * A file holding the static token (`SNODRA_SERVER_TOKEN_FILE`); it wins over `token` and is read
+   * again at every connection and on every heartbeat of a registered stream.
    */
   readonly tokenFile?: string;
+  /**
+   * The OAuth2 client-credentials endpoint (`SNODRA_SERVER_OAUTH2_TOKEN_URI`): the access token it
+   * gives is sent in `Register.credentials.jwt` and renewed before it expires. It is the other
+   * credential kind: it cannot be combined with a token or a client certificate.
+   */
+  readonly oauth2TokenUrl?: string;
+  /** The OAuth2 client (`SNODRA_SERVER_OAUTH2_CLIENT_ID`); the service name when absent. */
+  readonly oauth2ClientId?: string;
+  /** The OAuth2 client's secret (`SNODRA_SERVER_OAUTH2_CLIENT_SECRET`). */
+  readonly oauth2ClientSecret?: string;
+  /** A file holding the client secret (`SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE`), read at every fetch; wins over the secret. */
+  readonly oauth2ClientSecretFile?: string;
+  /** The scope sent with the grant (`SNODRA_SERVER_OAUTH2_SCOPE`), space-separated. */
+  readonly oauth2Scope?: string;
+  /** PEM CA certificates trusted for the token endpoint, beside the system's (`SNODRA_SERVER_OAUTH2_CA`). */
+  readonly oauth2Ca?: string;
+  /** TLS towards the hub (`SNODRA_SERVER_TLS`); false by default, and a client certificate implies it. */
+  readonly tls?: boolean;
+  /** PEM CA certificates that sign the hub's certificate (`SNODRA_SERVER_TLS_CA`); needs `tls`. */
+  readonly tlsCa?: string;
+  /** The name the hub's certificate must carry, also sent as SNI (`SNODRA_SERVER_TLS_SERVER_NAME`); needs `tls`. */
+  readonly tlsServerName?: string;
+  /** A client certificate (mutual TLS, `SNODRA_SERVER_TLS_CLIENT_CERT`): it is the credential, so no token is sent. */
+  readonly clientCert?: string;
+  /** The client certificate's private key (`SNODRA_SERVER_TLS_CLIENT_KEY`). */
+  readonly clientKey?: string;
+}
+
+/** The OAuth2 client-credentials grant after defaults and validation. */
+export interface OAuth2Settings {
+  readonly tokenUrl: string;
+  readonly clientId: string;
+  readonly clientSecret: string | undefined;
+  readonly clientSecretFile: string | undefined;
+  readonly scope: string | undefined;
+  readonly caFile: string | undefined;
 }
 
 /** What `new App` accepts: every field optional except the service name, checked when built. */
@@ -83,6 +119,12 @@ export interface ResolvedSettings {
   readonly statusIntervalMs: number;
   readonly token: string | undefined;
   readonly tokenFile: string | undefined;
+  readonly oauth2: OAuth2Settings | undefined;
+  readonly tls: boolean;
+  readonly tlsCa: string | undefined;
+  readonly tlsServerName: string | undefined;
+  readonly clientCert: string | undefined;
+  readonly clientKey: string | undefined;
 }
 
 function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -228,6 +270,46 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     TIMER_MAX,
   );
 
+  const token = input.token?.trim() || undefined;
+  const tokenFile = input.tokenFile?.trim() || undefined;
+  const oauth2 = resolveOAuth2(input, service);
+  const clientCert = input.clientCert?.trim() || undefined;
+  const clientKey = input.clientKey?.trim() || undefined;
+  if ((clientCert === undefined) !== (clientKey === undefined)) {
+    throw new ConfigurationError(
+      'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT) and clientKey (SNODRA_SERVER_TLS_CLIENT_KEY) go together',
+    );
+  }
+  if (clientCert !== undefined && (token !== undefined || tokenFile !== undefined || oauth2 !== undefined)) {
+    throw new ConfigurationError(
+      'a client certificate (SNODRA_SERVER_TLS_CLIENT_CERT) is the credential: it cannot be combined with a token or an OAuth2 grant',
+    );
+  }
+  if (oauth2 !== undefined && (token !== undefined || tokenFile !== undefined)) {
+    throw new ConfigurationError(
+      'an OAuth2 grant (SNODRA_SERVER_OAUTH2_TOKEN_URI) is the credential: it cannot be combined with SNODRA_SERVER_TOKEN or SNODRA_SERVER_TOKEN_FILE',
+    );
+  }
+  let tls = input.tls ?? false;
+  if (typeof tls !== 'boolean') {
+    throw new ConfigurationError(`tls (SNODRA_SERVER_TLS) must be true or false, got ${String(input.tls)}`);
+  }
+  if (clientCert !== undefined) {
+    if (input.tls === false) {
+      throw new ConfigurationError(
+        'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT) needs TLS, but tls (SNODRA_SERVER_TLS) is false',
+      );
+    }
+    tls = true;
+  }
+  const tlsCa = input.tlsCa?.trim() || undefined;
+  const tlsServerName = input.tlsServerName?.trim() || undefined;
+  if ((tlsCa !== undefined || tlsServerName !== undefined) && !tls) {
+    throw new ConfigurationError(
+      'tlsCa (SNODRA_SERVER_TLS_CA) and tlsServerName (SNODRA_SERVER_TLS_SERVER_NAME) need tls (SNODRA_SERVER_TLS=true)',
+    );
+  }
+
   return {
     service,
     instance: instance === undefined ? randomUUID() : instance,
@@ -239,8 +321,65 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     reconnectBackoffMaxMs,
     requestTimeoutMs,
     statusIntervalMs,
-    token: input.token?.trim() || undefined,
-    tokenFile: input.tokenFile?.trim() || undefined,
+    token,
+    tokenFile,
+    oauth2,
+    tls,
+    tlsCa,
+    tlsServerName,
+    clientCert,
+    clientKey,
+  };
+}
+
+/** The OAuth2 grant, or undefined when no `SNODRA_SERVER_OAUTH2_*` field was given. */
+function resolveOAuth2(input: AppSettingsInput, service: string): OAuth2Settings | undefined {
+  const tokenUrl = input.oauth2TokenUrl?.trim() || undefined;
+  const clientId = input.oauth2ClientId?.trim() || undefined;
+  const clientSecret = input.oauth2ClientSecret?.trim() || undefined;
+  const clientSecretFile = input.oauth2ClientSecretFile?.trim() || undefined;
+  const scope = input.oauth2Scope?.trim() || undefined;
+  const caFile = input.oauth2Ca?.trim() || undefined;
+  if (
+    tokenUrl === undefined &&
+    clientId === undefined &&
+    clientSecret === undefined &&
+    clientSecretFile === undefined &&
+    scope === undefined &&
+    caFile === undefined
+  ) {
+    return undefined;
+  }
+  if (tokenUrl === undefined) {
+    throw new ConfigurationError(
+      'the SNODRA_SERVER_OAUTH2_* settings need the token endpoint (oauth2TokenUrl, SNODRA_SERVER_OAUTH2_TOKEN_URI)',
+    );
+  }
+  let url: URL;
+  try {
+    url = new URL(tokenUrl);
+  } catch {
+    throw new ConfigurationError(
+      `oauth2TokenUrl (SNODRA_SERVER_OAUTH2_TOKEN_URI) must be an http:// or https:// URL, got ${JSON.stringify(tokenUrl)}`,
+    );
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.hostname === '') {
+    throw new ConfigurationError(
+      `oauth2TokenUrl (SNODRA_SERVER_OAUTH2_TOKEN_URI) must be an http:// or https:// URL, got ${JSON.stringify(tokenUrl)}`,
+    );
+  }
+  if (clientSecret === undefined && clientSecretFile === undefined) {
+    throw new ConfigurationError(
+      'the OAuth2 grant needs a client secret: oauth2ClientSecret (SNODRA_SERVER_OAUTH2_CLIENT_SECRET) or oauth2ClientSecretFile (SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE)',
+    );
+  }
+  return {
+    tokenUrl,
+    clientId: clientId ?? service,
+    clientSecret,
+    clientSecretFile,
+    scope,
+    caFile,
   };
 }
 
@@ -263,6 +402,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const backoffMax = read(env, 'SNODRA_RECONNECT_BACKOFF_MAX_MS');
   const requestTimeout = read(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS');
   const statusInterval = read(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS');
+  const tls = read(env, 'SNODRA_SERVER_TLS');
 
   const input: AppSettingsInput = {
     service,
@@ -291,6 +431,17 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
         : envUint('SNODRA_SERVER_STATUS_INTERVAL_MS', statusInterval, 1, TIMER_MAX),
     token: read(env, 'SNODRA_SERVER_TOKEN'),
     tokenFile: read(env, 'SNODRA_SERVER_TOKEN_FILE'),
+    oauth2TokenUrl: read(env, 'SNODRA_SERVER_OAUTH2_TOKEN_URI'),
+    oauth2ClientId: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_ID'),
+    oauth2ClientSecret: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET'),
+    oauth2ClientSecretFile: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE'),
+    oauth2Scope: read(env, 'SNODRA_SERVER_OAUTH2_SCOPE'),
+    oauth2Ca: read(env, 'SNODRA_SERVER_OAUTH2_CA'),
+    tls: tls === undefined ? undefined : envFlag('SNODRA_SERVER_TLS', tls),
+    tlsCa: read(env, 'SNODRA_SERVER_TLS_CA'),
+    tlsServerName: read(env, 'SNODRA_SERVER_TLS_SERVER_NAME'),
+    clientCert: read(env, 'SNODRA_SERVER_TLS_CLIENT_CERT'),
+    clientKey: read(env, 'SNODRA_SERVER_TLS_CLIENT_KEY'),
   };
 
   const resolved = resolveSettings(input);
@@ -306,5 +457,16 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     statusIntervalMs: resolved.statusIntervalMs,
     token: resolved.token,
     tokenFile: resolved.tokenFile,
+    oauth2TokenUrl: resolved.oauth2?.tokenUrl,
+    oauth2ClientId: resolved.oauth2?.clientId,
+    oauth2ClientSecret: resolved.oauth2?.clientSecret,
+    oauth2ClientSecretFile: resolved.oauth2?.clientSecretFile,
+    oauth2Scope: resolved.oauth2?.scope,
+    oauth2Ca: resolved.oauth2?.caFile,
+    tls: resolved.tls,
+    tlsCa: resolved.tlsCa,
+    tlsServerName: resolved.tlsServerName,
+    clientCert: resolved.clientCert,
+    clientKey: resolved.clientKey,
   };
 }

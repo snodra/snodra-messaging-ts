@@ -45,6 +45,17 @@ test('reads every variable this slice knows', () => {
       statusIntervalMs: 2500,
       token: 'static-token',
       tokenFile: '/run/secrets/snodra-token',
+      oauth2TokenUrl: undefined,
+      oauth2ClientId: undefined,
+      oauth2ClientSecret: undefined,
+      oauth2ClientSecretFile: undefined,
+      oauth2Scope: undefined,
+      oauth2Ca: undefined,
+      tls: false,
+      tlsCa: undefined,
+      tlsServerName: undefined,
+      clientCert: undefined,
+      clientKey: undefined,
     },
   );
 });

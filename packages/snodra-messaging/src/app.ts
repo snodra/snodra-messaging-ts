@@ -32,6 +32,7 @@ import {
   Reply as WireReply,
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
+import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
@@ -105,6 +106,8 @@ interface InternalAppOptions {
   readonly random?: () => number;
   /** The package version `client_version` is derived from; the manifest's unless a test says otherwise. */
   readonly packageVersion?: string;
+  /** The token endpoint seam; the production one POSTs, a test answers without the network. */
+  readonly tokenHttp?: TokenHttp;
 }
 
 interface HandlerEntry {
@@ -182,6 +185,7 @@ export class App {
   private readonly random: (() => number) | undefined;
   private readonly dial: HubDial;
   private readonly clientVersion: string;
+  private readonly credentials: CredentialProvider;
   private client: HubClient | undefined;
   private readonly slots: Slots;
 
@@ -212,6 +216,9 @@ export class App {
     this.random = options.random;
     this.clientVersion = clientVersionOf(options.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
+    // The credential's files are checked here, before anything dials: a configured secret that is
+    // not there is a deployment error, not a stream of failed fetches.
+    this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, options.tokenHttp);
     if (options.dial !== undefined) {
       this.dial = options.dial;
     } else {
@@ -439,6 +446,7 @@ export class App {
     this.loop = reconnectHub({
       dial: this.dial,
       clock: this.clock,
+      credentials: this.credentials,
       input: {
         serviceName: this.settings.service,
         instanceId: this.settings.instance,
