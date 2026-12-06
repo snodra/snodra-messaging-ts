@@ -105,4 +105,12 @@ test('refuses more than one hub address in this slice', () => {
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'ftp://hub:7000' }),
     (error) => error instanceof ConfigurationError && /host:port/.test(error.message),
   );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:99999' }),
+    (error) => error instanceof ConfigurationError && /valid port/.test(error.message),
+  );
+  assert.equal(
+    settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000' }).address,
+    'dns:///hub:7000',
+  );
 });

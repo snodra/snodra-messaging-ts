@@ -254,6 +254,8 @@ export class App {
         return this.stopPromise as Promise<void>;
       case 'new':
         this.state = 'stopped';
+        this.client?.close();
+        this.client = undefined;
         this.notifyStopped();
         return Promise.resolve();
       case 'starting':

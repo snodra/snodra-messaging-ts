@@ -143,8 +143,13 @@ export function hubTarget(address: string): string {
   let entry = entries[0] as string;
   if (entry.startsWith('dns:///')) {
     const name = entry.slice('dns:///'.length);
-    if (name === '' || !name.includes(':')) {
+    const match = /^(.+):([0-9]{1,5})$/.exec(name);
+    if (match === null) {
       throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} is not dns:///name:port`);
+    }
+    const port = Number(match[2]);
+    if (port < 1 || port > 65535) {
+      throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} has no valid port`);
     }
     return entry;
   }
