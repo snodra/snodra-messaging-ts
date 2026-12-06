@@ -279,3 +279,26 @@ test('a clean end and a dropped status are different end reasons', { timeout: 50
   assert.equal(end.error.code, status.UNAVAILABLE);
   assert.equal(end.error.details, 'the hub went away');
 });
+
+test('a later credentials message is accepted and recorded', { timeout: 5000 }, async () => {
+  const hub = scriptedHub();
+  const duplex = openDuplex(() => hub.client);
+  duplex.send(registerMessage());
+  await within(duplex[Symbol.asyncIterator]().next());
+
+  duplex.send(
+    ClientMessage.create({
+      message: {
+        $case: 'credentials',
+        credentials: { kind: { $case: 'token', token: 'rotated' } },
+      },
+    }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(hub.credentials.length, 1);
+  assert.equal(hub.credentials[0].kind?.$case, 'token');
+  assert.equal(hub.credentials[0].kind.token, 'rotated');
+  assert.equal(hub.received.at(-1).message?.$case, 'credentials');
+  duplex.close();
+});

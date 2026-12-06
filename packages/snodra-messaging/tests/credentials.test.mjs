@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
-import { App, ConfigurationError, message, t } from '../dist/index.js';
+import {
+  App,
+  ConfigurationError,
+  message,
+  NeverSentError,
+  RegistrationClosedError,
+  Rejected,
+  t,
+} from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -365,4 +374,187 @@ appTest('a PERMISSION_DENIED refusal is retried with the same token', async () =
   assert.equal(jwtOf(farm.hubs[1].registers[0]), 'jwt-1');
 
   await stopApp(app, farm.hubs[1]);
+});
+
+// ---- authStatus() ----------------------------------------------------------------------------
+
+appTest('authStatus reports the jwt kind, its expiry, the fetches and the refreshes', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm({ heartbeatIntervalMs: 1_000_000 });
+  const { http } = tokenHttp([tokenResponse('jwt-1', 100), tokenResponse('jwt-2', 100)]);
+  const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+    tokenHttp: http,
+  });
+
+  await app.start();
+  await flush();
+  assert.deepEqual(app.authStatus(), {
+    kind: 'jwt',
+    tokenExpiresAt: 100_000,
+    lastTokenError: undefined,
+    tokenFetches: 1,
+    credentialsRefreshesSent: 0,
+    certificateFingerprint: undefined,
+    certificateNotAfter: undefined,
+    certificateRotations: 0,
+  });
+
+  clock.advance(80_000);
+  await flush();
+  const renewed = app.authStatus();
+  assert.equal(renewed.tokenExpiresAt, 180_000);
+  assert.equal(renewed.tokenFetches, 2);
+  assert.equal(renewed.credentialsRefreshesSent, 1);
+
+  await stopApp(app, farm.hubs[0]);
+});
+
+appTest('authStatus reports a static token and no credential', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const tokenApp = newApp({ token: 'secret-1' }, farm, clock);
+  assert.equal(tokenApp.authStatus().kind, 'token');
+  assert.equal(tokenApp.authStatus().tokenExpiresAt, undefined);
+  assert.equal(tokenApp.authStatus().tokenFetches, 0);
+
+  const noneFarm = hubFarm();
+  const noneApp = newApp({}, noneFarm, clock);
+  assert.equal(noneApp.authStatus().kind, 'none');
+});
+
+appTest('authStatus reports the last token fetch failure', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const { http } = tokenHttp([new Error('the endpoint is down')]);
+  const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+    tokenHttp: http,
+  });
+
+  await app.start();
+  await flush();
+  const status = app.authStatus();
+  assert.equal(status.kind, 'jwt');
+  assert.equal(status.tokenFetches, 1);
+  assert.match(status.lastTokenError ?? '', /the endpoint is down/);
+  assert.equal(farm.hubs.length, 0); // no stream without a credential
+});
+
+appTest('authStatus reports the client certificate it presents', async () => {
+  const fixtures = new URL('./fixtures/tls/', import.meta.url);
+  const cert = new URL('client-cert.pem', fixtures);
+  const key = new URL('client-key.pem', fixtures);
+  const hub = scriptedHub();
+  const app = new App(
+    {
+      service: 'orders-service',
+      instance: 'instance-1',
+      address: 'static://hub:7000',
+      clientCert: cert.pathname,
+      clientKey: key.pathname,
+    },
+    { dial: () => hub.client },
+  );
+
+  const status = app.authStatus();
+  assert.equal(status.kind, 'certificate');
+  assert.equal(
+    status.certificateFingerprint,
+    new X509Certificate(readFileSync(cert.pathname)).fingerprint256.replaceAll(':', '').toLowerCase().slice(0, 8),
+  );
+  assert.ok((status.certificateNotAfter ?? 0) > Date.now());
+  assert.equal(status.certificateRotations, 0);
+
+  await app.start();
+  await flush();
+  await stopApp(app, hub);
+});
+
+// ---- ready() ---------------------------------------------------------------------------------
+
+appTest('ready resolves once the hub acknowledged the registration', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const app = newApp({}, farm, clock);
+  await app.start();
+  await flush();
+  await app.ready(1000);
+  assert.equal(farm.hubs.length, 1);
+  await stopApp(app, farm.hubs[0]);
+});
+
+appTest('ready is refused before start, after stop and without a hub', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm();
+  const app = newApp({}, farm, clock);
+  await assert.rejects(app.ready(1000), (error) => error instanceof RegistrationClosedError);
+
+  await app.start();
+  await flush();
+  await stopApp(app, farm.hubs[0]);
+  await assert.rejects(app.ready(1000), (error) => error instanceof RegistrationClosedError);
+
+  const hubless = new App(
+    { service: 'orders-service', hubEnabled: false },
+    { dial: () => scriptedHub().client, clock },
+  );
+  await hubless.start();
+  await assert.rejects(hubless.ready(1000), (error) => error instanceof RegistrationClosedError);
+  await hubless.stop();
+
+  await assert.rejects(app.ready(0), (error) => error instanceof ConfigurationError);
+});
+
+appTest('ready times out while no ack arrives', async () => {
+  const clock = fakeClock(0);
+  const hubs = [];
+  const holding = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    {
+      dial: () => {
+        const hub = scriptedHub();
+        hub.holdRegisters();
+        hubs.push(hub);
+        return hub.client;
+      },
+      clock,
+    },
+  );
+  await holding.start();
+  await flush();
+  const waiting = holding.ready(100);
+  clock.advance(100);
+  await assert.rejects(waiting, (error) => error instanceof NeverSentError && /within 100 ms/.test(error.message));
+  assert.equal(hubs.length, 1);
+  await holding.stop();
+});
+
+appTest('ready fails at once on a catalogue refusal and waits through an access refusal', async () => {
+  const clock = fakeClock(0);
+  const refused = hubFarm({}, (hub) => hub.refuseNextRegister(status.ALREADY_EXISTS, 'type is owned'));
+  const refusedApp = newApp({}, refused, clock);
+  await refusedApp.start();
+  await flush();
+  await assert.rejects(
+    refusedApp.ready(5000),
+    (error) => error instanceof Rejected && error.rejectionCode === 'ALREADY_EXISTS',
+  );
+  await refusedApp.stop();
+
+  const retried = hubFarm({}, (hub, index) => {
+    if (index === 0) {
+      hub.refuseNextRegister(status.UNAUTHENTICATED, 'the token expired');
+    }
+  });
+  const { http } = tokenHttp([tokenResponse('jwt-1'), tokenResponse('jwt-2')]);
+  const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, retried, clock, {
+    tokenHttp: http,
+  });
+  await app.start();
+  await flush();
+  const waiting = app.ready(10_000);
+  clock.advance(4500);
+  await flush();
+  await waiting; // the access refusal was retried and the second attempt registered
+  assert.equal(retried.hubs.length, 2);
+  await stopApp(app, retried.hubs[1]);
 });

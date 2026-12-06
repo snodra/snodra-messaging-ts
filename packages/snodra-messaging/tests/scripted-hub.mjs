@@ -45,6 +45,7 @@ export function scriptedHub({
   const registers = [];
   const acks = [];
   const heartbeats = [];
+  const credentials = [];
   let refusal;
   let isSilent = silent;
   let holdingRegisters = false;
@@ -121,6 +122,12 @@ export function scriptedHub({
     if (closed) {
       return;
     }
+    if (message.message?.$case === 'credentials') {
+      // A refresh is accepted like the hub's own access control would read it: recorded, and it
+      // does not change the session's registration here.
+      credentials.push(message.message.credentials);
+      return;
+    }
     if (message.message?.$case === 'heartbeat') {
       const heartbeat = message.message.heartbeat;
       heartbeats.push(heartbeat);
@@ -152,6 +159,7 @@ export function scriptedHub({
     registers,
     acks,
     heartbeats,
+    credentials,
     /** Pushes one ServerMessage to the wrapper, for example a request before the ack. */
     send(message) {
       if (!closed) {

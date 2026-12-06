@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { status } from '@grpc/grpc-js';
+import type { AuthStatus } from './auth.js';
 import type { Caller, HandlerContext } from './context.js';
 import { type Contracts, type Declared, declareContracts } from './contracts.js';
 import {
@@ -32,13 +33,13 @@ import {
   Reply as WireReply,
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
-import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
-import { identityResolver, type CallerVerifier, type IdentityResolver } from './internal/identity.js';
-import { buildHubTransport, type HubTransport } from './internal/tls.js';
 import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
+import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
+import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
+import { buildHubTransport, type HubTransport } from './internal/tls.js';
 import type { HubDial, HubStream } from './internal/transport.js';
 import {
   decodeMessageValue,
@@ -440,6 +441,84 @@ export class App {
    */
   contracts(): Contracts {
     return this.declared().view;
+  }
+
+  /**
+   * How this instance authenticates to the hub and the health of its credential: the kind, an
+   * access token's expiry, the last fetch failure, the fetch and refresh counts, and the client
+   * certificate with its rotations. Cheap and safe at any time, before or after `start()`.
+   */
+  authStatus(): AuthStatus {
+    const status = this.credentials.status();
+    const certificate = this.transport.certificate();
+    return {
+      kind: this.settings.clientCert !== undefined ? 'certificate' : this.credentials.kind,
+      tokenExpiresAt: status.tokenExpiresAt,
+      lastTokenError: status.lastTokenError,
+      tokenFetches: status.tokenFetches,
+      credentialsRefreshesSent: this.refreshesSent,
+      certificateFingerprint: certificate?.fingerprint,
+      certificateNotAfter: certificate?.notAfter,
+      certificateRotations: this.transport.rotations(),
+    };
+  }
+
+  /**
+   * Resolves once the hub acknowledged this instance's registration. It rejects at once when the
+   * registration is refused for good (a catalogue refusal, as `Rejected`/`ContractRejected`), when
+   * the app is not running (start it first; after `stop()` nothing can acknowledge it), and with
+   * `NeverSentError` after `timeoutMs` without an ack. An access refusal (`UNAUTHENTICATED`,
+   * `PERMISSION_DENIED`) is retried, so the wait goes on through it, as the released libraries'
+   * `ready()`/`Ready` waits for a hub that answers.
+   */
+  async ready(timeoutMs?: number): Promise<void> {
+    if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {
+      throw new ConfigurationError(
+        `ready(timeoutMs) must be an integer from 1 to 2147483647, got ${String(timeoutMs)}`,
+      );
+    }
+    if (!this.settings.hubEnabled) {
+      throw new RegistrationClosedError(
+        'the app has no hub (hubEnabled false): nothing can acknowledge the registration',
+      );
+    }
+    if (this.state !== 'starting' && this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not running: call start() before ready()');
+    }
+    const loop = this.loop;
+    if (loop === undefined) {
+      throw new RegistrationClosedError('the app is not running: call start() before ready()');
+    }
+    let timer: ClockTimer | undefined;
+    const timedOut = new Promise<'timeout'>((resolve) => {
+      if (timeoutMs !== undefined) {
+        timer = this.clock.setTimeout(() => resolve('timeout'), timeoutMs);
+      }
+    });
+    try {
+      const outcome = await Promise.race([
+        loop.ready.then((connection): 'ready' | 'stopped' => (connection === undefined ? 'stopped' : 'ready')),
+        loop.done,
+        timedOut,
+      ]);
+      if (outcome === 'timeout') {
+        throw new NeverSentError(`the hub did not acknowledge the registration within ${timeoutMs} ms`);
+      }
+      if (outcome === 'ready') {
+        return;
+      }
+      if (outcome === 'stopped') {
+        throw stopError(this.settings.address, await loop.done, loop.hubId);
+      }
+      if (outcome.kind === 'shutdown' || outcome.kind === 'aborted') {
+        throw new RegistrationClosedError('the app stopped before the hub acknowledged the registration');
+      }
+      throw stopError(this.settings.address, outcome, loop.hubId);
+    } finally {
+      if (timer !== undefined) {
+        this.clock.clearTimeout(timer);
+      }
+    }
   }
 
   /**
