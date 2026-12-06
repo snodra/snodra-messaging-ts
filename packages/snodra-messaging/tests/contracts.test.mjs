@@ -184,6 +184,8 @@ appTest('contracts() answers before and after start, with copies of the document
     ['fixtures.GetOrder', 'fixtures.PlaceOrder'],
   );
   assert.deepEqual(before.events, []);
+  // No hub ever refused this instance.
+  assert.equal(app.rejection(), undefined);
   const payloadBefore = before.messages[1].payloadSchema;
   assert.deepEqual(payloadBefore, PlaceOrder.schemaBytes);
 
@@ -202,6 +204,7 @@ appTest('contracts() answers before and after start, with copies of the document
     ['fixtures.GetOrder', 'fixtures.PlaceOrder'],
   );
   assert.deepEqual(after.messages[1].responseSchema, OrderPlaced.schemaBytes);
+  assert.equal(app.rejection(), undefined);
   await stopApp(app, hub);
 });
 

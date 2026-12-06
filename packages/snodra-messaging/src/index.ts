@@ -6,6 +6,7 @@ export type { ErrorCode, HandlerErrorCode, HandlerErrorOptions, Rejection, Stabl
 export {
   CancelledError,
   ConfigurationError,
+  ContractRejected,
   HandlerBusyError,
   HandlerDisconnectedError,
   HandlerError,

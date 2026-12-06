@@ -27,6 +27,7 @@ export type StableCode =
   | 'NEVER_SENT'
   | 'OUTCOME_UNKNOWN'
   | 'REJECTED'
+  | 'CONTRACT_REJECTED'
   | 'REGISTRATION_CLOSED'
   | 'CONFIGURATION'
   | 'CONNECTION_FAILED'
@@ -104,7 +105,8 @@ export interface Rejection {
 
 /** The hub refused this instance's registration; reconnecting is terminal until the app restarts. */
 export class Rejected extends SnodraError {
-  override readonly code = 'REJECTED' as const;
+  /** `CONTRACT_REJECTED` on the `ContractRejected` subclass; `REJECTED` for every other refusal. */
+  override readonly code: 'REJECTED' | 'CONTRACT_REJECTED' = 'REJECTED';
   readonly hub: string;
   readonly rejectionCode: string;
 
@@ -114,6 +116,21 @@ export class Rejected extends SnodraError {
     });
     this.hub = rejection.hub;
     this.rejectionCode = rejection.code;
+  }
+}
+
+/**
+ * The hub refused the registration because a message contract is live with another schema
+ * (`FAILED_PRECONDITION`): the version number is taken, and a changed schema needs a new version.
+ * Terminal like `Rejected`, and distinct so a caller can tell a schema conflict from the other
+ * registration refusals.
+ */
+export class ContractRejected extends Rejected {
+  override readonly code = 'CONTRACT_REJECTED' as const;
+
+  constructor(rejection: Rejection) {
+    super(rejection);
+    this.message = `hub ${rejection.hub} refused the message contracts: ${rejection.code} (${rejection.message}); a changed schema needs a new version`;
   }
 }
 

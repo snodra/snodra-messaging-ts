@@ -6,6 +6,7 @@ import { type Contracts, type Declared, declareContracts } from './contracts.js'
 import {
   CancelledError,
   ConfigurationError,
+  ContractRejected,
   HandlerError,
   InvalidRequestError,
   MessageTimeoutError,
@@ -14,6 +15,7 @@ import {
   OutcomeUnknownError,
   RegistrationClosedError,
   Rejected,
+  type Rejection,
   SnodraError,
 } from './errors.js';
 import {
@@ -30,7 +32,7 @@ import {
   Reply as WireReply,
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
-import type { RegisteredConnection } from './internal/connection.js';
+import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentHandlerContext, runInHandlerContext } from './internal/scope.js';
@@ -370,6 +372,17 @@ export class App {
    */
   contracts(): Contracts {
     return this.declared().view;
+  }
+
+  /**
+   * The latest refusal of this instance's registration by the hub, or undefined while none ever
+   * refused it; a later acceptance does not clear it, as the released libraries keep it. A
+   * `FAILED_PRECONDITION` is the hub's catalogue refusing a contract that is live with another
+   * schema: `ContractRejected` is what a call then fails with.
+   */
+  rejection(): Rejection | undefined {
+    const rejection = this.loop?.lastRejection;
+    return rejection === undefined ? undefined : rejectionOf(this.settings.address, rejection);
   }
 
   private declared(): Declared {
@@ -872,12 +885,14 @@ export class App {
 
 function stopError(address: string, stop: ReconnectStop): SnodraError {
   switch (stop.kind) {
-    case 'refused':
-      return new Rejected({
-        hub: address,
-        code: status[stop.rejection.code] ?? String(stop.rejection.code),
-        message: stop.rejection.details || stop.rejection.message,
-      });
+    case 'refused': {
+      const rejection = rejectionOf(address, stop.rejection);
+      // FAILED_PRECONDITION is the hub's catalogue: a contract is live with another schema. It is
+      // as terminal as any refusal and gets its own class, so a caller can tell the two apart.
+      return stop.rejection.code === status.FAILED_PRECONDITION
+        ? new ContractRejected(rejection)
+        : new Rejected(rejection);
+    }
     case 'failed':
       return new SnodraError(`the hub connection failed: ${stop.error.message}`, {
         code: 'CONNECTION_FAILED',
@@ -887,6 +902,15 @@ function stopError(address: string, stop: ReconnectStop): SnodraError {
     case 'aborted':
       return new NeverSentError('the app stopped before a hub acknowledged the registration');
   }
+}
+
+/** The public view of one hub refusal, from the structured rejection the stream carried. */
+function rejectionOf(address: string, rejection: RegisterRejection): Rejection {
+  return {
+    hub: address,
+    code: status[rejection.code] ?? String(rejection.code),
+    message: rejection.details || rejection.message,
+  };
 }
 
 interface Refusal {

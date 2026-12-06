@@ -5,6 +5,7 @@ import { Cancel, ErrorCode, Reply, Request, RequestKind, RequestMode, ServerMess
 import {
   App,
   CancelledError,
+  ContractRejected,
   HandlerError,
   InvalidRequestError,
   MessageTimeoutError,
@@ -947,7 +948,53 @@ appTest('a refused registration surfaces as Rejected on the next call', async ()
 
   await assert.rejects(
     app.query(CheckStock({ quantity: 1 }), Stock),
-    (error) => error instanceof Rejected && error.rejectionCode === 'ALREADY_EXISTS',
+    (error) =>
+      error instanceof Rejected &&
+      !(error instanceof ContractRejected) &&
+      error.code === 'REJECTED' &&
+      error.rejectionCode === 'ALREADY_EXISTS',
+  );
+  assert.deepEqual(app.rejection(), {
+    hub: 'static://hub:7000',
+    code: 'ALREADY_EXISTS',
+    message: 'type orders.PlaceOrder is owned by billing-service',
+  });
+  await app.stop();
+});
+
+appTest('a contract conflict is a terminal, readable ContractRejected', async () => {
+  const clock = fakeClock(0);
+  const details =
+    'fixtures.PlaceOrder (payload 1, response 1) already has a live definition with a different schema; ' +
+    'a changed schema needs a new version';
+  const hub = scriptedHub().refuseNextRegister(status.FAILED_PRECONDITION, details);
+  const app = newApp(hub, {}, { clock });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await app.start();
+  await flush();
+  // The hub's catalogue state is readable without a failed call, and a later acceptance would not
+  // clear it (the reference libraries keep the latest refusal).
+  assert.deepEqual(app.rejection(), {
+    hub: 'static://hub:7000',
+    code: 'FAILED_PRECONDITION',
+    message: details,
+  });
+
+  // Terminal: no timer and no second attempt, even long past the backoff floor.
+  clock.advance(10_000);
+  await flush();
+  assert.equal(hub.received.filter((message) => message.message?.$case === 'register').length, 1);
+
+  await assert.rejects(
+    app.query(CheckStock({ quantity: 1 }), Stock),
+    (error) =>
+      error instanceof ContractRejected &&
+      error instanceof Rejected &&
+      error.code === 'CONTRACT_REJECTED' &&
+      error.rejectionCode === 'FAILED_PRECONDITION' &&
+      error.message.includes(details) &&
+      error.message.includes('a changed schema needs a new version'),
   );
   await app.stop();
 });
