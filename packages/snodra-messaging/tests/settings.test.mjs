@@ -125,3 +125,68 @@ test('refuses more than one hub address in this slice', () => {
     'dns:///hub:7000',
   );
 });
+
+test('reads the OAuth2, TLS and client-certificate settings', () => {
+  const settings = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'orders-service',
+    SNODRA_SERVER_OAUTH2_TOKEN_URI: 'https://idp.test/token',
+    SNODRA_SERVER_OAUTH2_CLIENT_SECRET: 's3cret',
+    SNODRA_SERVER_OAUTH2_SCOPE: 'hub',
+    SNODRA_SERVER_TLS: 'true',
+    SNODRA_SERVER_TLS_CA: '/run/ca.pem',
+    SNODRA_SERVER_TLS_SERVER_NAME: 'hub.test',
+  });
+  assert.equal(settings.oauth2TokenUrl, 'https://idp.test/token');
+  assert.equal(settings.oauth2ClientId, 'orders-service'); // the default
+  assert.equal(settings.oauth2ClientSecret, 's3cret');
+  assert.equal(settings.oauth2Scope, 'hub');
+  assert.equal(settings.tls, true);
+  assert.equal(settings.tlsCa, '/run/ca.pem');
+  assert.equal(settings.tlsServerName, 'hub.test');
+
+  const mutual = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'orders-service',
+    SNODRA_SERVER_TLS_CLIENT_CERT: '/run/client.pem',
+    SNODRA_SERVER_TLS_CLIENT_KEY: '/run/client.key',
+  });
+  assert.equal(mutual.tls, true); // a client certificate implies TLS
+  assert.equal(mutual.clientCert, '/run/client.pem');
+  assert.equal(mutual.clientKey, '/run/client.key');
+});
+
+test('refuses the credential and TLS combinations the references refuse', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  const refused = (environment, pattern) =>
+    assert.throws(
+      () => settingsFromEnv({ ...base, ...environment }),
+      (error) => error instanceof ConfigurationError && pattern.test(error.message),
+    );
+
+  refused({ SNODRA_SERVER_OAUTH2_CLIENT_ID: 'c' }, /SNODRA_SERVER_OAUTH2_TOKEN_URI/);
+  refused(
+    { SNODRA_SERVER_OAUTH2_TOKEN_URI: 'ftp://idp.test/token', SNODRA_SERVER_OAUTH2_CLIENT_SECRET: 's' },
+    /http:\/\/ or https:\/\//,
+  );
+  refused({ SNODRA_SERVER_OAUTH2_TOKEN_URI: 'https://idp.test/token' }, /client secret/);
+  refused(
+    {
+      SNODRA_SERVER_TOKEN: 't',
+      SNODRA_SERVER_OAUTH2_TOKEN_URI: 'https://idp.test/token',
+      SNODRA_SERVER_OAUTH2_CLIENT_SECRET: 's',
+    },
+    /cannot be combined/,
+  );
+  refused(
+    { SNODRA_SERVER_TOKEN: 't', SNODRA_SERVER_TLS_CLIENT_CERT: 'c', SNODRA_SERVER_TLS_CLIENT_KEY: 'k' },
+    /cannot be combined/,
+  );
+  refused({ SNODRA_SERVER_TLS_CLIENT_CERT: 'c' }, /go together/);
+  refused({ SNODRA_SERVER_TLS_CLIENT_KEY: 'k' }, /go together/);
+  refused(
+    { SNODRA_SERVER_TLS: 'false', SNODRA_SERVER_TLS_CLIENT_CERT: 'c', SNODRA_SERVER_TLS_CLIENT_KEY: 'k' },
+    /needs TLS/,
+  );
+  refused({ SNODRA_SERVER_TLS_CA: '/run/ca.pem' }, /SNODRA_SERVER_TLS=true/);
+  refused({ SNODRA_SERVER_TLS_SERVER_NAME: 'hub' }, /SNODRA_SERVER_TLS=true/);
+  refused({ SNODRA_SERVER_TLS: 'yes please' }, /SNODRA_SERVER_TLS/);
+});

@@ -1,0 +1,259 @@
+import { createPrivateKey, createPublicKey, X509Certificate } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import type { ChannelCredentials, ClientOptions } from '@grpc/grpc-js';
+import { credentials as grpcCredentials } from '@grpc/grpc-js';
+import { ConfigurationError } from '../errors.js';
+import type { ResolvedSettings } from '../settings.js';
+
+/**
+ * The TLS settings of the hub connection: `SNODRA_SERVER_TLS` with a CA file and a server name, and
+ * a client certificate pair for mutual TLS. Plain text is the default; a client certificate implies
+ * TLS, and it is the instance's credential (no token is sent beside it).
+ *
+ * The CA is read once, when the app is built; the client certificate pair is read at every
+ * connection, so a renewed pair is presented at the next one (the reference libraries read it at
+ * every connection and roll over to it). A pair that cannot be used keeps the last good one.
+ * Kotlin `HubTlsChannel.kt`, Go `tls.go`, Rust `hub/channel.rs`, Python `_tls.py`.
+ */
+
+/** What `authStatus()` reports of the client certificate the hub was told. */
+export interface ClientCertificateInfo {
+  /** The first 8 hex characters of the SHA-256 of the leaf certificate, what the hub logs too. */
+  readonly fingerprint: string;
+  /** The leaf's notAfter, epoch milliseconds. */
+  readonly notAfter: number;
+  /** The leaf's notBefore, epoch milliseconds. */
+  readonly notBefore: number;
+  /** The service the certificate names (`snodra://service/<name>`). */
+  readonly service: string;
+}
+
+/** The channel credentials and options of one connection, and the client certificate state. */
+export interface HubTransport {
+  /** The gRPC channel credentials for a new connection; a client certificate is read again here. */
+  channelCredentials(): ChannelCredentials;
+  /** The gRPC channel options, or undefined when there are none (a server-name override). */
+  channelOptions(): Partial<ClientOptions> | undefined;
+  /** The client certificate last read (the files' at build before the first connection). */
+  certificate(): ClientCertificateInfo | undefined;
+  /** How many renewed client certificates were presented since the app was built. */
+  rotations(): number;
+}
+
+const SERVICE_SAN_PREFIX = 'snodra://service/';
+
+/** The PEM file's bytes; a file that cannot be read names itself and never its content. */
+function readPem(path: string, what: string): Buffer {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    throw new ConfigurationError(
+      `the ${what} ${path} cannot be read: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
+      { cause: error },
+    );
+  }
+}
+
+/** True when the PEM data holds a block whose type the predicate accepts. */
+function hasPem(data: Buffer, wanted: (type: string) => boolean): boolean {
+  const text = data.toString('utf8');
+  const blocks = text.matchAll(/-----BEGIN ([^-]+)-----/g);
+  for (const block of blocks) {
+    if (wanted(block[1] as string)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reads and checks one client certificate pair for `service`: both files parse, the key is the
+ * leaf's, the leaf names exactly one `snodra://service/<service>` URI SAN, and it is valid now. A
+ * problem is a `ConfigurationError` naming the file, never the key.
+ */
+function readClientCertificate(
+  certPath: string,
+  keyPath: string,
+  service: string,
+  now: number,
+): { readonly certPem: Buffer; readonly keyPem: Buffer; readonly info: ClientCertificateInfo } {
+  const certPem = readPem(certPath, 'client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT)');
+  const keyPem = readPem(keyPath, 'client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY)');
+  if (!hasPem(certPem, (type) => type === 'CERTIFICATE')) {
+    throw new ConfigurationError(
+      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT) ${certPath} holds no PEM certificate`,
+    );
+  }
+  if (!hasPem(keyPem, (type) => type.endsWith('PRIVATE KEY'))) {
+    throw new ConfigurationError(
+      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} holds no PEM private key`,
+    );
+  }
+  let leaf: X509Certificate;
+  try {
+    leaf = new X509Certificate(certPem);
+  } catch (error) {
+    throw new ConfigurationError(
+      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT) ${certPath} cannot be parsed`,
+      { cause: error },
+    );
+  }
+  // The key must be the leaf's: derive its public key and compare it with the certificate's.
+  try {
+    const fromKey = createPublicKey(createPrivateKey(keyPem)).export({ type: 'spki', format: 'der' });
+    const fromCert = leaf.publicKey.export({ type: 'spki', format: 'der' });
+    if (!fromKey.equals(fromCert)) {
+      throw new ConfigurationError(
+        `the client key (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} does not match the first certificate in ${certPath} (the leaf goes first)`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ConfigurationError) {
+      throw error;
+    }
+    throw new ConfigurationError(
+      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} cannot be used: it must be a PEM private key`,
+      { cause: error },
+    );
+  }
+  const named = [...(leaf.subjectAltName ?? '').matchAll(/URI:snodra:\/\/service\/([^,\s]+)/g)].map(
+    (match) => match[1] as string,
+  );
+  if (named.length === 0) {
+    throw new ConfigurationError(
+      `the client certificate ${certPath} carries no ${SERVICE_SAN_PREFIX}<name> URI SAN, so the hub cannot tell which service it is`,
+    );
+  }
+  if (named.length > 1) {
+    throw new ConfigurationError(
+      `the client certificate ${certPath} carries more than one ${SERVICE_SAN_PREFIX}<name> URI SAN; the hub refuses it`,
+    );
+  }
+  if (named[0] !== service) {
+    throw new ConfigurationError(
+      `the client certificate ${certPath} names service '${named[0]}', but this service is '${service}': the hub requires the same name`,
+    );
+  }
+  const notBefore = leaf.validFromDate.getTime();
+  const notAfter = leaf.validToDate.getTime();
+  if (now < notBefore) {
+    throw new ConfigurationError(
+      `the client certificate ${certPath} is not valid before ${leaf.validFromDate.toISOString()}`,
+    );
+  }
+  if (now >= notAfter) {
+    throw new ConfigurationError(
+      `the client certificate ${certPath} expired at ${leaf.validToDate.toISOString()}: renew the files`,
+    );
+  }
+  return {
+    certPem,
+    keyPem,
+    info: {
+      fingerprint: leaf.fingerprint256.replaceAll(':', '').toLowerCase().slice(0, 8),
+      notAfter,
+      notBefore,
+      service,
+    },
+  };
+}
+
+class InsecureTransport implements HubTransport {
+  channelCredentials(): ChannelCredentials {
+    return grpcCredentials.createInsecure();
+  }
+
+  channelOptions(): undefined {
+    return undefined;
+  }
+
+  certificate(): undefined {
+    return undefined;
+  }
+
+  rotations(): number {
+    return 0;
+  }
+}
+
+class TlsTransport implements HubTransport {
+  private readonly ca: Buffer | undefined;
+  private readonly certPath: string | undefined;
+  private readonly keyPath: string | undefined;
+  private readonly service: string;
+  private readonly serverName: string | undefined;
+  private readonly now: () => number;
+  private current:
+    | { readonly certPem: Buffer; readonly keyPem: Buffer; readonly info: ClientCertificateInfo }
+    | undefined;
+  private presented = false;
+  private rotationCount = 0;
+
+  constructor(settings: ResolvedSettings, now: () => number) {
+    this.now = now;
+    this.service = settings.service;
+    this.serverName = settings.tlsServerName;
+    this.certPath = settings.clientCert;
+    this.keyPath = settings.clientKey;
+    if (settings.tlsCa !== undefined) {
+      const ca = readPem(settings.tlsCa, 'CA file (tlsCa, SNODRA_SERVER_TLS_CA)');
+      if (!hasPem(ca, (type) => type === 'CERTIFICATE')) {
+        throw new ConfigurationError(
+          `the CA file (tlsCa, SNODRA_SERVER_TLS_CA) ${settings.tlsCa} holds no PEM certificate`,
+        );
+      }
+      this.ca = ca;
+    }
+    if (this.certPath !== undefined && this.keyPath !== undefined) {
+      // A configured pair that cannot be used is a deployment error, better at startup than as a
+      // stream of refused handshakes.
+      this.current = readClientCertificate(this.certPath, this.keyPath, this.service, now());
+    }
+  }
+
+  channelCredentials(): ChannelCredentials {
+    if (this.certPath === undefined || this.keyPath === undefined) {
+      return grpcCredentials.createSsl(this.ca ?? null);
+    }
+    const read = this.readNow();
+    if (read !== undefined) {
+      if (this.presented && read.info.fingerprint !== this.current?.info.fingerprint) {
+        this.rotationCount += 1;
+      }
+      this.current = read;
+      this.presented = true;
+    }
+    return grpcCredentials.createSsl(this.ca ?? null, this.current?.keyPem ?? null, this.current?.certPem ?? null);
+  }
+
+  channelOptions(): Partial<ClientOptions> | undefined {
+    return this.serverName === undefined ? undefined : { 'grpc.ssl_target_name_override': this.serverName };
+  }
+
+  certificate(): ClientCertificateInfo | undefined {
+    return this.current?.info;
+  }
+
+  rotations(): number {
+    return this.rotationCount;
+  }
+
+  /** The pair the files hold now, or undefined while they cannot be used (the last good stays). */
+  private readNow(): ReturnType<typeof readClientCertificate> | undefined {
+    if (this.certPath === undefined || this.keyPath === undefined) {
+      return undefined;
+    }
+    try {
+      return readClientCertificate(this.certPath, this.keyPath, this.service, this.now());
+    } catch {
+      // A rotation caught half way, a file being replaced, or a pair that has expired: keep what
+      // the last connection presented; the hub closes an expired session at notAfter.
+      return undefined;
+    }
+  }
+}
+
+/** The transport of the app: plain text unless TLS is configured, with the client certificate read per connection. */
+export function buildHubTransport(settings: ResolvedSettings, now: () => number): HubTransport {
+  return settings.tls ? new TlsTransport(settings, now) : new InsecureTransport();
+}

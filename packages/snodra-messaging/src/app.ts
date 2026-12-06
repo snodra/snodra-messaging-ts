@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
+import { status } from '@grpc/grpc-js';
 import type { HandlerContext } from './context.js';
 import { type Contracts, type Declared, declareContracts } from './contracts.js';
 import {
@@ -33,11 +33,12 @@ import {
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
+import { buildHubTransport, type HubTransport } from './internal/tls.js';
 import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentHandlerContext, runInHandlerContext } from './internal/scope.js';
-import { type HubDial, hubDial } from './internal/transport.js';
+import type { HubDial, HubStream } from './internal/transport.js';
 import {
   decodeMessageValue,
   definitionOfValue,
@@ -186,7 +187,8 @@ export class App {
   private readonly dial: HubDial;
   private readonly clientVersion: string;
   private readonly credentials: CredentialProvider;
-  private client: HubClient | undefined;
+  private readonly transport: HubTransport;
+  private readonly clients = new Set<HubClient>();
   private readonly slots: Slots;
 
   private readonly handlers = new Map<string, HandlerEntry>();
@@ -221,12 +223,38 @@ export class App {
     // The credential's files are checked here, before anything dials: a configured secret that is
     // not there is a deployment error, not a stream of failed fetches.
     this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, options.tokenHttp);
-    if (options.dial !== undefined) {
-      this.dial = options.dial;
-    } else {
-      this.client = new HubClient(this.settings.target, grpcCredentials.createInsecure());
-      this.dial = hubDial(this.client);
+    // The TLS material is checked here too: a client certificate that cannot be used is a
+    // deployment error before any dial.
+    this.transport = buildHubTransport(this.settings, () => this.clock.now());
+    this.dial = options.dial ?? (() => this.dialHub());
+  }
+
+  /**
+   * The production dial: one fresh channel per attempt, with the TLS material read now (a renewed
+   * client certificate is presented at the next connection). The channel is closed when its stream
+   * ends.
+   */
+  private dialHub(): HubStream {
+    const channelCredentials = this.transport.channelCredentials();
+    const channelOptions = this.transport.channelOptions();
+    const client =
+      channelOptions === undefined
+        ? new HubClient(this.settings.target, channelCredentials)
+        : new HubClient(this.settings.target, channelCredentials, channelOptions);
+    this.clients.add(client);
+    const stream = client.connect();
+    stream.once('close', () => {
+      this.clients.delete(client);
+      client.close();
+    });
+    return stream;
+  }
+
+  private closeClients(): void {
+    for (const client of this.clients) {
+      client.close();
     }
+    this.clients.clear();
   }
 
   /**
@@ -304,8 +332,7 @@ export class App {
       case 'new':
         this.state = 'stopped';
         this.credentials.close();
-        this.client?.close();
-        this.client = undefined;
+        this.closeClients();
         this.notifyStopped();
         return Promise.resolve();
       case 'starting':
@@ -887,8 +914,7 @@ export class App {
       this.unsubscribeCredentials?.();
       this.unsubscribeCredentials = undefined;
       this.credentials.close();
-      this.client?.close();
-      this.client = undefined;
+      this.closeClients();
       this.connection = undefined;
       this.state = 'stopped';
       this.notifyStopped();
