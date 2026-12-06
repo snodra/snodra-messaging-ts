@@ -597,6 +597,9 @@ export class App {
     reply: MessageDefinition,
     options: SendOptions,
   ): Promise<unknown> {
+    if (this.state === 'stopped') {
+      throw new RegistrationClosedError('the app was shut down');
+    }
     if (this.state !== 'started') {
       throw new RegistrationClosedError('the app is not started');
     }
@@ -658,6 +661,9 @@ export class App {
         const onAbort = () => this.cancelPending(id, new CancelledError('the request was cancelled'));
         pending.onAbort = onAbort;
         options.signal.addEventListener('abort', onAbort, { once: true });
+        if (options.signal.aborted) {
+          onAbort();
+        }
       }
     });
   }
@@ -778,6 +784,9 @@ function outgoingHeaders(): Record<string, string> {
 }
 
 function correlationOf(request: Request): string {
+  if (!Object.hasOwn(request.headers, 'correlationId')) {
+    return request.id;
+  }
   const value = request.headers.correlationId;
   return typeof value === 'string' ? value : request.id;
 }
