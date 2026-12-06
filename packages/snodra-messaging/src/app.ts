@@ -37,6 +37,7 @@ import type { RegisteredConnection, RegisterRejection } from './internal/connect
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
+import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { buildHubTransport, type HubTransport } from './internal/tls.js';
@@ -136,6 +137,8 @@ interface InternalAppOptions {
    * caller is anonymous and the token is only checked for its JWS shape.
    */
   readonly identity?: CallerVerifier;
+  /** The JWKS fetch seam; a test answers from a local fixture instead of the network. */
+  readonly jwksHttp?: JwksHttp;
 }
 
 interface HandlerEntry {
@@ -254,7 +257,18 @@ export class App {
     // The TLS material is checked here too: a client certificate that cannot be used is a
     // deployment error before any dial.
     this.transport = buildHubTransport(this.settings, () => this.clock.now());
-    this.identities = identityResolver(options.identity);
+    const verifier =
+      options.identity ??
+      (this.settings.jwksUrl === undefined || this.settings.issuer === undefined
+        ? undefined
+        : jwksVerifier({
+            url: this.settings.jwksUrl,
+            issuer: this.settings.issuer,
+            rolesClaim: this.settings.rolesClaim,
+            now: () => this.clock.now(),
+            ...(options.jwksHttp === undefined ? {} : { http: options.jwksHttp }),
+          }));
+    this.identities = identityResolver(verifier);
     this.dial = options.dial ?? (() => this.dialHub());
   }
 
