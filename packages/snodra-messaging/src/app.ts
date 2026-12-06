@@ -835,14 +835,19 @@ export class App {
     let failure: unknown;
     try {
       await loop?.deregister();
+    } catch (error) {
+      // A failed deregistration (a Clock seam that threw) must not skip the drain, the abort or
+      // the close below: the stream would stay open and the loop alive while the app reported
+      // itself stopped.
+      failure = error;
+    }
+    try {
       await this.waitForHandlers();
       for (const active of this.active.values()) {
         active.controller.abort();
       }
     } catch (error) {
-      // A failed deregistration (a Clock seam that threw) must not skip the close below: the
-      // stream would stay open and the loop alive while the app reported itself stopped.
-      failure = error;
+      failure ??= error;
     }
     try {
       await loop?.shutdown();

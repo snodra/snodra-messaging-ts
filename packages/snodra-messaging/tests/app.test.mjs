@@ -522,10 +522,24 @@ appTest('a failed deregistration still closes the stream and settles stop', asyn
   };
   const hub = scriptedHub();
   const app = newApp(hub, {}, { clock });
+  let handlerSignal;
+  app.commandHandler(PlaceOrder, OrderReceipt, async (_payload, context) => {
+    handlerSignal = context.signal;
+    await new Promise(() => {});
+    return { orderId: 'o-1', total: 1 };
+  });
   await startApp(app, hub);
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05.000Z' }));
+  await flush();
+  assert.equal(handlerSignal.aborted, false);
 
   const stopping = app.stop();
-  // The close ran even though the deregistration rejected: the hub sees the half-close.
+  // The drain still runs after the rejected deregistration: the 5 s bound aborts the handler.
+  await flush();
+  base.advance(5000);
+  await flush();
+  assert.equal(handlerSignal.aborted, true);
+  // The close ran too: the hub sees the half-close.
   await hub.halfClosed;
   hub.end();
   await assert.rejects(stopping, /the clock failed/);
