@@ -197,6 +197,18 @@ test('a map or any-JSON key named __proto__ stays an own property', () => {
   assert.equal(Object.getOwnPropertyDescriptor(wire.any, '__proto__')?.value, 'x');
 });
 
+test('a recursive shape with an override is refused before a value is walked forever', () => {
+  const node = { kind: 'object', fields: {} };
+  node.fields.self = node;
+  const Node = message('t.Node', {
+    shape: node,
+    schema: '{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"t.Node"}',
+  });
+  const value = {};
+  value.self = value;
+  assert.throws(() => Node(value), /recursive/);
+});
+
 // ---- versions, names and shapes -------------------------------------------------------------
 
 test('a version is a positive 32-bit integer, 1 by default', () => {

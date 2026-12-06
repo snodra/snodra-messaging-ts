@@ -134,12 +134,18 @@ function readOverride(name: string, source: string | Uint8Array | URL): Uint8Arr
   throw new TypeError(`the schema of ${JSON.stringify(name)} must be a string, a Uint8Array or a file URL`);
 }
 
-function validateShape(shape: t.Shape, value: unknown, path: string): unknown {
+function validateShape(shape: t.Shape, value: unknown, path: string, seen: Set<t.Shape> = new Set<t.Shape>()): unknown {
   switch (shape.kind) {
-    case 'optional':
-      return value === undefined ? undefined : validateShape(shape.inner, value, path);
-    case 'nullable':
-      return value === null ? null : validateShape(shape.inner, value, path);
+    case 'optional': {
+      const wrapper = shape;
+      return value === undefined
+        ? undefined
+        : withShape(wrapper, seen, () => validateShape(wrapper.inner, value, path, seen));
+    }
+    case 'nullable': {
+      const wrapper = shape;
+      return value === null ? null : withShape(wrapper, seen, () => validateShape(wrapper.inner, value, path, seen));
+    }
     case 'string':
       if (typeof value !== 'string') refuse(path, 'must be a string', value);
       return value;
@@ -173,71 +179,95 @@ function validateShape(shape: t.Shape, value: unknown, path: string): unknown {
       }
       return value;
     case 'array': {
-      if (!Array.isArray(value)) refuse(path, 'must be an array', value);
-      const items: unknown[] = [];
-      for (let index = 0; index < value.length; index += 1) {
-        const at = `${path}[${index}]`;
-        if (!(index in value)) refuse(at, 'must not be a hole', undefined);
-        const item = validateShape(shape.item, value[index], at);
-        if (item === undefined) refuse(at, 'must not be undefined', undefined);
-        items.push(item);
-      }
-      return items;
+      const array = shape;
+      return withShape(array, seen, () => {
+        if (!Array.isArray(value)) refuse(path, 'must be an array', value);
+        const items: unknown[] = [];
+        for (let index = 0; index < value.length; index += 1) {
+          const at = `${path}[${index}]`;
+          if (!(index in value)) refuse(at, 'must not be a hole', undefined);
+          const item = validateShape(array.item, value[index], at, seen);
+          if (item === undefined) refuse(at, 'must not be undefined', undefined);
+          items.push(item);
+        }
+        return items;
+      });
     }
     case 'set': {
-      if (!(value instanceof Set)) refuse(path, 'must be a Set', value);
-      const items = new Set<unknown>();
-      const seen = new Set<string>();
-      let index = 0;
-      for (const element of value) {
-        const at = `${path}[${index}]`;
-        const item = validateShape(shape.item, element, at);
-        if (item === undefined) refuse(at, 'must not be undefined', element);
-        const key = canonicalJson(toWire(shape.item, item) as WireValue);
-        if (seen.has(key)) refuse(at, 'must be unique', element);
-        seen.add(key);
-        items.add(item);
-        index += 1;
-      }
-      return items;
+      const set = shape;
+      return withShape(set, seen, () => {
+        if (!(value instanceof Set)) refuse(path, 'must be a Set', value);
+        const items = new Set<unknown>();
+        const keys = new Set<string>();
+        let index = 0;
+        for (const element of value) {
+          const at = `${path}[${index}]`;
+          const item = validateShape(set.item, element, at, seen);
+          if (item === undefined) refuse(at, 'must not be undefined', element);
+          const key = canonicalJson(toWire(set.item, item) as WireValue);
+          if (keys.has(key)) refuse(at, 'must be unique', element);
+          keys.add(key);
+          items.add(item);
+          index += 1;
+        }
+        return items;
+      });
     }
     case 'map': {
-      if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
-      const entries: Record<string, unknown> = {};
-      for (const [key, element] of Object.entries(value)) {
-        const at = child(path, key);
-        const item = validateShape(shape.value, element, at);
-        if (item === undefined) refuse(at, 'must not be undefined', element);
-        setOwn(entries, key, item);
-      }
-      return entries;
+      const map = shape;
+      return withShape(map, seen, () => {
+        if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
+        const entries: Record<string, unknown> = {};
+        for (const [key, element] of Object.entries(value)) {
+          const at = child(path, key);
+          const item = validateShape(map.value, element, at, seen);
+          if (item === undefined) refuse(at, 'must not be undefined', element);
+          setOwn(entries, key, item);
+        }
+        return entries;
+      });
     }
     case 'object': {
-      if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
-      const fields: Record<string, unknown> = {};
-      for (const [name, field] of Object.entries(shape.fields)) {
-        const at = child(path, name);
-        const present = Object.hasOwn(value, name) && value[name] !== undefined;
-        if (!present) {
-          if (isOptionalField(field)) continue;
-          refuse(at, 'is required', undefined);
+      const object = shape;
+      return withShape(object, seen, () => {
+        if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
+        const fields: Record<string, unknown> = {};
+        for (const [name, field] of Object.entries(object.fields)) {
+          const at = child(path, name);
+          const present = Object.hasOwn(value, name) && value[name] !== undefined;
+          if (!present) {
+            if (isOptionalField(field)) continue;
+            refuse(at, 'is required', undefined);
+          }
+          const fieldValue = validateShape(field, value[name], at, seen);
+          if (fieldValue === undefined) {
+            if (isOptionalField(field)) continue;
+            refuse(at, 'is required', undefined);
+          }
+          setOwn(fields, name, fieldValue);
         }
-        const fieldValue = validateShape(field, value[name], at);
-        if (fieldValue === undefined) {
-          if (isOptionalField(field)) continue;
-          refuse(at, 'is required', undefined);
+        for (const key of Object.keys(value)) {
+          if (!Object.hasOwn(object.fields, key)) {
+            refuse(child(path, key), 'is not a field of this message', value[key]);
+          }
         }
-        setOwn(fields, name, fieldValue);
-      }
-      for (const key of Object.keys(value)) {
-        if (!Object.hasOwn(shape.fields, key)) refuse(child(path, key), 'is not a field of this message', value[key]);
-      }
-      return fields;
+        return fields;
+      });
     }
     case 'anyJson':
       return validateJson(value, path, new Set<object>());
     default:
       throw new TypeError(`unknown shape kind ${JSON.stringify((shape as { kind: string }).kind)}`);
+  }
+}
+
+function withShape<Result>(shape: t.Shape, seen: Set<t.Shape>, build: () => Result): Result {
+  if (seen.has(shape)) throw new TypeError('the message shape is recursive');
+  seen.add(shape);
+  try {
+    return build();
+  } finally {
+    seen.delete(shape);
   }
 }
 
