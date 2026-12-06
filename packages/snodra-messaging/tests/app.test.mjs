@@ -419,6 +419,9 @@ appTest('stop deregisters before it drains, so the reply goes out on the open st
   );
   assert.deepEqual(hub.registers[1].commandTypes, []);
   assert.deepEqual(hub.registers[1].queryTypes, []);
+  // A Register with no types carries no contracts either (L1-EMPTY-CONTRACTS).
+  assert.deepEqual(hub.registers[1].contracts, []);
+  assert.deepEqual(hub.registers[1].eventContracts, []);
   assert.equal(replies(hub).length, 0);
 
   gate.resolve();

@@ -152,21 +152,38 @@ appTest('the Register carries one contract per handled type, sorted, with the ki
   await stopApp(app, hub);
 });
 
-appTest('a checked-in schema is declared byte for byte and flags schema_override', async () => {
-  const text = '{ "title" : "orders.Checked",\n  "type" : "object" }';
-  const Checked = message('orders.Checked', { shape: t.object({}), schema: text });
-  const CheckedReply = message('orders.CheckedReply', { shape: t.object({ ok: t.boolean() }) });
+appTest('a checked-in schema is declared byte for byte on either side and flags schema_override', async () => {
+  const payloadText = '{ "title" : "orders.Checked",\n  "type" : "object" }';
+  const replyText = '{ "title" : "orders.CheckedAnswer" }';
+  const Checked = message('orders.Checked', { shape: t.object({}), schema: payloadText });
+  const PlainReply = message('orders.PlainReply', { shape: t.object({ ok: t.boolean() }) });
+  const Plain = message('orders.Plain', { shape: t.object({ n: t.integer() }) });
+  const CheckedAnswer = message('orders.CheckedAnswer', {
+    shape: t.object({ ok: t.boolean() }),
+    schema: replyText,
+  });
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.commandHandler(Checked, CheckedReply, () => ({ ok: true }));
+  app.commandHandler(Checked, PlainReply, () => ({ ok: true }));
+  app.commandHandler(Plain, CheckedAnswer, () => ({ ok: true }));
 
   await app.start();
   await flush();
-  const contract = hub.registers[0].contracts[0];
-  assert.equal(contract.type, 'orders.Checked');
-  assert.deepEqual(contract.payloadSchema, encoder.encode(text));
-  assert.equal(decoder.decode(contract.payloadSchema), text);
-  assert.equal(contract.schemaOverride, true);
+  const [checked, plain] = hub.registers[0].contracts;
+
+  // The payload override: exact bytes, and the generated reply is not flagged on its own.
+  assert.equal(checked.type, 'orders.Checked');
+  assert.deepEqual(checked.payloadSchema, encoder.encode(payloadText));
+  assert.equal(decoder.decode(checked.payloadSchema), payloadText);
+  assert.deepEqual(checked.responseSchema, PlainReply.schemaBytes);
+  assert.equal(checked.schemaOverride, true);
+
+  // The reply override: the flag is set by either side, and the bytes stay as written.
+  assert.equal(plain.type, 'orders.Plain');
+  assert.deepEqual(plain.payloadSchema, Plain.schemaBytes);
+  assert.deepEqual(plain.responseSchema, encoder.encode(replyText));
+  assert.equal(decoder.decode(plain.responseSchema), replyText);
+  assert.equal(plain.schemaOverride, true);
   await stopApp(app, hub);
 });
 
