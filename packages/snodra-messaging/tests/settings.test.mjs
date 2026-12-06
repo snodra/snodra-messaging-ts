@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ConfigurationError, settingsFromEnv } from '../dist/index.js';
+
+test('reads the released libraries SNODRA_* names with their defaults', () => {
+  const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
+  assert.equal(settings.service, 'orders-service');
+  assert.match(settings.instance ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(settings.address, 'static://snodra-server:7000');
+  assert.equal(settings.hubEnabled, true);
+  assert.equal(settings.maxConcurrentHandlers, 256);
+  assert.equal(settings.reconnectBackoffMinMs, 500);
+  assert.equal(settings.reconnectBackoffMaxMs, 5000);
+  assert.equal(settings.requestTimeoutMs, undefined);
+  assert.equal(settings.statusIntervalMs, 5000);
+  assert.equal(settings.token, undefined);
+  assert.equal(settings.tokenFile, undefined);
+});
+
+test('reads every variable this slice knows', () => {
+  const settings = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'orders-service',
+    SNODRA_INSTANCE_ID: 'instance-1',
+    SNODRA_SERVER_ADDRESS: 'static://hub.example:7000',
+    SNODRA_SERVER_ENABLED: 'false',
+    SNODRA_MAX_CONCURRENT_HANDLERS: '8',
+    SNODRA_RECONNECT_BACKOFF_MIN_MS: '100',
+    SNODRA_RECONNECT_BACKOFF_MAX_MS: '2000',
+    SNODRA_SERVER_REQUEST_TIMEOUT_MS: '1500',
+    SNODRA_SERVER_STATUS_INTERVAL_MS: '2500',
+    SNODRA_SERVER_TOKEN: 'static-token',
+    SNODRA_SERVER_TOKEN_FILE: '/run/secrets/snodra-token',
+  });
+  assert.deepEqual(
+    { ...settings },
+    {
+      service: 'orders-service',
+      instance: 'instance-1',
+      address: 'static://hub.example:7000',
+      hubEnabled: false,
+      maxConcurrentHandlers: 8,
+      reconnectBackoffMinMs: 100,
+      reconnectBackoffMaxMs: 2000,
+      requestTimeoutMs: 1500,
+      statusIntervalMs: 2500,
+      token: 'static-token',
+      tokenFile: '/run/secrets/snodra-token',
+    },
+  );
+});
+
+test('a blank variable changes nothing and a zero request timeout means none', () => {
+  const settings = settingsFromEnv({
+    SNODRA_SERVICE_NAME: ' orders-service ',
+    SNODRA_INSTANCE_ID: '   ',
+    SNODRA_SERVER_ADDRESS: '',
+    SNODRA_SERVER_REQUEST_TIMEOUT_MS: '0',
+    SNODRA_SERVER_ENABLED: 'YES',
+  });
+  assert.equal(settings.service, 'orders-service');
+  assert.match(settings.instance ?? '', /^[0-9a-f]{8}-/);
+  assert.equal(settings.address, 'static://snodra-server:7000');
+  assert.equal(settings.requestTimeoutMs, undefined);
+  assert.equal(settings.hubEnabled, true);
+});
+
+test('refuses a missing service name, a bad flag and a bad number, naming the variable', () => {
+  assert.throws(
+    () => settingsFromEnv({}),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVICE_NAME/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ENABLED: 'maybe' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVER_ENABLED/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_MAX_CONCURRENT_HANDLERS: '0' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_MAX_CONCURRENT_HANDLERS/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_STATUS_INTERVAL_MS: 'soon' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVER_STATUS_INTERVAL_MS/.test(error.message),
+  );
+  assert.throws(
+    () =>
+      settingsFromEnv({
+        SNODRA_SERVICE_NAME: 'svc',
+        SNODRA_RECONNECT_BACKOFF_MIN_MS: '2000',
+        SNODRA_RECONNECT_BACKOFF_MAX_MS: '1000',
+      }),
+    (error) => error instanceof ConfigurationError && /SNODRA_RECONNECT_BACKOFF_MAX_MS/.test(error.message),
+  );
+});
+
+test('refuses more than one hub address in this slice', () => {
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'one:7000,two:7000' }),
+    (error) => error instanceof ConfigurationError && /one hub/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'hub-without-port' }),
+    (error) => error instanceof ConfigurationError && /host:port/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'ftp://hub:7000' }),
+    (error) => error instanceof ConfigurationError && /host:port/.test(error.message),
+  );
+});

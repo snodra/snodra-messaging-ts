@@ -19,4 +19,6 @@ export {
 } from './errors.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
+export type { AppSettings, AppSettingsInput } from './settings.js';
+export { settingsFromEnv } from './settings.js';
 export { t } from './shape.js';
