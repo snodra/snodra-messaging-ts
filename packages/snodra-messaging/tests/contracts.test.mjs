@@ -270,6 +270,16 @@ appTest('a missing, extra, oversized or versionless schema is refused before the
       definition: handBuilt('t.Versionless', { version: 0 }),
       message: /positive 32-bit integer/,
     },
+    {
+      what: 'bytes that are not UTF-8',
+      definition: handBuilt('t.Broken', { schema: '{"$schema":"x"}', schemaBytes: new Uint8Array([0x7b, 0xff, 0x7d]) }),
+      message: /not valid UTF-8/,
+    },
+    {
+      what: 'bytes that differ from the schema text',
+      definition: handBuilt('t.Split', { schema: '{"$schema":"x"}', schemaBytes: encoder.encode('{"$schema":"y"}') }),
+      message: /differ from its schema text/,
+    },
   ];
 
   for (const { what, definition, message: pattern } of cases) {

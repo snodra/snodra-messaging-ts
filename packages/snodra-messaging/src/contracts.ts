@@ -137,6 +137,17 @@ function checkDocument(type: string, role: 'payload' | 'response', definition: M
   if (!(definition.schemaBytes instanceof Uint8Array) || typeof definition.schema !== 'string') {
     throw new InvalidContractError(`The ${role} of '${type}' has no JSON Schema document`);
   }
+  // The bytes are what the Register sends; the text is what is checked. A hand-built definition
+  // must not carry one document as text and another on the wire.
+  let sent: string;
+  try {
+    sent = new TextDecoder('utf-8', { fatal: true }).decode(definition.schemaBytes);
+  } catch {
+    throw new InvalidContractError(`The ${role} of '${type}' is not valid UTF-8`);
+  }
+  if (sent !== definition.schema) {
+    throw new InvalidContractError(`The ${role} of '${type}' carries schema bytes that differ from its schema text`);
+  }
   try {
     checkSchemaDocument(type, definition.schemaBytes, definition.schema);
   } catch (error) {
