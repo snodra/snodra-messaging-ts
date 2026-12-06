@@ -132,14 +132,14 @@ app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
   // A request sent while a request is handled carries its correlation id.
   const stock = await app.query(CheckStock({ quantity: cmd.quantity }), Stock);
   if (!stock.available) throw new HandlerError('out of stock', { details: { orderId: cmd.orderId } });
-  return { orderId: cmd.orderId, total: 42 };
+  return OrderReceipt({ orderId: cmd.orderId, total: 42 });
 });
 
 app.queryHandler(GetOrder, Order, async (q) => orders.get(q.orderId));
 
 await app.start();   // opens the stream, registers and serves; returns at once
 // ...
-await app.stop();    // the empty Register, its ack wait, the handler drain, the half-close
+await app.stop();    // abort the handlers, fail pending calls, the empty Register and its ack, the half-close
 
 // or, inside another program's lifecycle:
 await app.run();     // start, serve until SIGTERM/SIGINT, stop
@@ -155,11 +155,20 @@ the decoded payload and a `HandlerContext`:
 A handler throw becomes the protocol's failure: `HandlerError` answers `HANDLER_ERROR` with its JSON `details`,
 `UnauthenticatedError`/`PermissionDeniedError`/`InvalidRequestError` answer their own codes, and any other error is
 `HANDLER_ERROR` with its message on one line. A request for a type the instance does not handle answers `NO_HANDLER`.
+The request's kind and mode are checked too: a query sent to a command handler (or a command sent to a query handler)
+answers `NO_HANDLER`; a streaming or subscription request sent to a unary handler answers `INVALID_REQUEST`; an
+unknown kind or mode answers `INVALID_REQUEST` naming it.
+
+The handler's return is not inferred against the reply definition (a compiler instantiation-depth limit), so write
+`return OrderReceipt({ ... })`: the definition's own call is compiler-checked, and the library re-encodes the same
+value. A hand-built return that does not match answers `HANDLER_ERROR` at run time.
 
 `app.send(PlaceOrder({...}), OrderReceipt, options?)` sends a command and resolves with the decoded reply;
 `app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
-value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs` and `signal`;
-a timeout or an abort sends the hub a `Cancel`. `start()` and `stop()` are idempotent.
+value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs` and `signal`.
+A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
+5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry.
+`start()` and `stop()` are idempotent.
 
 ### Settings
 
@@ -192,10 +201,10 @@ reference libraries use the protocol's own bounds, and so does `stop()`.
 Every error the library raises has a stable `code`; match the code, not the message text. The protocol codes are
 `NO_HANDLER`, `TIMEOUT`, `HANDLER_DISCONNECTED`, `HANDLER_ERROR`, `UNAUTHENTICATED`, `INVALID_REQUEST`,
 `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED` and `CANCELLED`, each with a class of the same meaning. The library adds
-`NEVER_SENT` (the request was not written), `OUTCOME_UNKNOWN` (it was written but no answer came), `REJECTED` (the hub
-refused the `Register`), `REGISTRATION_CLOSED` (a handler registered after `start()`), `CONFIGURATION` (a bad setting)
-and `CONNECTION_FAILED`. `HandlerError` is the one a handler throws; `RemoteHandlerError` is the one a caller receives
-for a handler's `HANDLER_ERROR`.
+`NEVER_SENT` (the request was not written, including the readiness wait and a pre-write abort), `OUTCOME_UNKNOWN` (it
+was written but no answer came), `REJECTED` (the hub refused the `Register`), `REGISTRATION_CLOSED` (a handler
+registered after `start()`), `CONFIGURATION` (a bad setting) and `CONNECTION_FAILED`. `HandlerError` is the one a
+handler throws; `RemoteHandlerError` is the one a caller receives for a handler's `HANDLER_ERROR`.
 
 ## Payload codec
 
@@ -262,14 +271,21 @@ dial uses `@grpc/grpc-js` with insecure credentials for now. Tests never dial a 
 and the scripted hub, and the app takes its dial and clock from an internal test seam.
 
 The handler's return value is validated at run time against the reply definition, not by the compiler: a value that
-does not match answers `HANDLER_ERROR`. `app.send` finds the request's definition from the value that definition built
-(a `WeakMap`), so a hand-built object is refused with a `TypeError`; pass `PlaceOrder({...})`. The local guard of a
-timed call waits 5 s beyond the request's timeout before it answers `TIMEOUT` and sends `Cancel`. `stop()` aborts the
-handlers in flight through their `signal`, waits at most 5 s for them, fails calls still waiting for an answer with
-`OUTCOME_UNKNOWN`, and then lets the connection's ordered shutdown run (at most 1 s for the empty `Register`'s ack and
-at most 2 s more for the hub's side). There is no release workflow and nothing is published. Integers wider than the
-JavaScript safe range remain refused rather than represented by a private extension. The open specification questions
-are in [`SPEC-GAPS.md`](SPEC-GAPS.md).
+does not match answers `HANDLER_ERROR`. Write `return OrderReceipt({...})` so the definition's own call checks it at
+the call site. `app.send` finds the request's definition from the value that definition built (a `WeakMap`), so a
+hand-built object is refused with a `TypeError`; pass `PlaceOrder({...})`. `app.send`'s request is `unknown` at the
+type level, so the request/reply pairing is not checked: a phantom brand on the value `message()` returns is the
+pre-v1 improvement for that. The local guard of a timed call waits 5 s beyond the request's timeout before it answers
+`TIMEOUT` and sends `Cancel`; a call with no timeout has no local guard yet.
+
+`stop()` aborts the handlers in flight through their `signal`, fails calls still waiting for an answer with
+`OUTCOME_UNKNOWN`, then runs the connection's ordered shutdown (empty `Register`, its ack at most 1 s, half-close, at
+most 2 s more for the hub's side) and waits at most 5 s for the handlers it aborted. The reference order — deregister,
+drain the handlers with their replies still going through, then half-close — is the next slice's first change, together
+with returning a `Permits` message for every finished request: without it a long-lived instance starves after its
+initial 256 requests. There is no release workflow and nothing is published. Integers wider than the JavaScript safe
+range remain refused rather than represented by a private extension. The open specification questions are in
+[`SPEC-GAPS.md`](SPEC-GAPS.md).
 
 ## License
 
