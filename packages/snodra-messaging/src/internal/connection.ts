@@ -104,7 +104,7 @@ export class RegisterHandshakeError extends Error {
     this.name = 'RegisterHandshakeError';
     this.end = end;
     this.rejection =
-      end.kind === 'transport-error' && isRegisterRefusal(end.error.code) ? toRejection(end.error) : undefined;
+      end.kind === 'transport-error' && isRegisterRefusal(end.error.code) ? rejectionFrom(end.error) : undefined;
   }
 }
 
@@ -154,7 +154,8 @@ export interface RegisterRejection {
   readonly metadata: Metadata;
 }
 
-function toRejection(error: ServiceError): RegisterRejection {
+/** The structured refusal a hub's status carries, kept whole (code, details, message, metadata). */
+export function rejectionFrom(error: ServiceError): RegisterRejection {
   return { code: error.code, details: error.details, message: error.message, metadata: error.metadata };
 }
 
