@@ -42,6 +42,7 @@ import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { buildHubTransport, type HubTransport } from './internal/tls.js';
+import { validTraceparent } from './internal/trace.js';
 import type { HubDial, HubStream } from './internal/transport.js';
 import {
   decodeMessageValue,
@@ -997,7 +998,7 @@ export class App {
       type: definition.type,
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(definition, reply, own),
+      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
       timeoutMs,
       priority: 0,
     });
@@ -1293,14 +1294,15 @@ function kindName(kind: number): string {
 /**
  * The headers of a request: the caller's own first (already checked), then both schema versions,
  * always explicit also for version 1 (`library-authors/contracts.md`, Request headers), the
- * handled request's correlation id and its `authorization` when this call is made inside a handler
- * (library-authors/messages.md, Forwarded identity; a saga's commands and events carry no token,
- * and events do not exist yet).
+ * handled request's correlation id, its valid `traceparent` (with its `tracestate`) and, when
+ * `forwardJwt` is on, its `authorization` (`library-authors/messages.md`, Forwarded identity and
+ * Trace context; a saga's commands and events carry no token, and events do not exist yet).
  */
 function outgoingHeaders(
   request: MessageDefinition,
   reply: MessageDefinition,
   own: Readonly<Record<string, string>>,
+  forwardJwt: boolean,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     ...own,
@@ -1308,12 +1310,24 @@ function outgoingHeaders(
     [RESPONSE_VERSION_HEADER]: String(reply.version),
   };
   const context = currentHandlerContext();
-  if (context !== undefined && context.correlationId !== '') {
-    headers.correlationId = context.correlationId;
+  if (context !== undefined) {
+    if (context.correlationId !== '') {
+      headers.correlationId = context.correlationId;
+    }
+    const traceparent = validTraceparent(context.headers.traceparent);
+    if (traceparent !== undefined) {
+      headers.traceparent = traceparent;
+      const tracestate = context.headers.tracestate;
+      if (tracestate !== undefined && tracestate.trim() !== '') {
+        headers.tracestate = tracestate;
+      }
+    }
   }
-  const authorization = currentAuthorization();
-  if (authorization !== undefined) {
-    headers.authorization = authorization;
+  if (forwardJwt) {
+    const authorization = currentAuthorization();
+    if (authorization !== undefined) {
+      headers.authorization = authorization;
+    }
   }
   return headers;
 }
