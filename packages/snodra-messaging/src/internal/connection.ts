@@ -178,20 +178,6 @@ export function isRegisterRefusal(code: ServiceError['code']): boolean {
   return REFUSAL_CODES.has(code);
 }
 
-/**
- * True for the two refusals of the hub's access control (`UNAUTHENTICATED`, `PERMISSION_DENIED`).
- * The references retry both at 80-100 % of the backoff cap (Kotlin `HubConnection.kt:1044-1069`
- * `isRegistrationRejection` -> `ReconnectBackoff.jittered(backoffMax, backoffMax)`, Rust
- * `connection.rs` `is_rejection` -> `jittered(max, max)`, Go `connection.go:267,1015`); an
- * `UNAUTHENTICATED` additionally retires the access token the stream presented so the next attempt
- * fetches a new one, while `PERMISSION_DENIED` keeps it (a new token would not help). The catalogue
- * refusals (`FAILED_PRECONDITION`, `ALREADY_EXISTS`, `INVALID_ARGUMENT`) are terminal here, the
- * deviation the contracts slice pinned.
- */
-export function isAccessRefusal(code: ServiceError['code']): boolean {
-  return code === status.UNAUTHENTICATED || code === status.PERMISSION_DENIED;
-}
-
 /** The hub's refusal of the `Register`, as the gRPC status carried it. */
 export interface RegisterRejection {
   /** One of the five refusal codes; see `isRegisterRefusal`. */
