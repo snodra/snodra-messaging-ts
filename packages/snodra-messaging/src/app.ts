@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
 import type { HandlerContext } from './context.js';
 import {
@@ -18,6 +19,7 @@ import {
   Cancel,
   ClientMessage,
   HubClient,
+  type RegisterAck,
   Request,
   RequestKind,
   RequestMode,
@@ -42,14 +44,20 @@ import {
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
 
-/** The identity the library announces in `Register.client_version`. */
-const CLIENT_VERSION = 'snodra-messaging/0.0.0';
+const nodeRequire = createRequire(import.meta.url);
+const { version: PACKAGE_VERSION } = nodeRequire('../package.json') as { version: string };
+
+/** The identity the library announces in `Register.client_version`, from the package version. */
+const CLIENT_VERSION = `snodra-messaging/${PACKAGE_VERSION}`;
 
 /** How long a call waits for a hub to acknowledge the registration before it gives up. */
 const READY_TIMEOUT_MS = 5000;
 
-/** Room after a request's own timeout before the local guard gives up on the hub. */
-const GUARD_MS = 5000;
+/** Room after the hub's own bound for a request before the local guard gives up (references: 1 s). */
+const LOCAL_GUARD_MARGIN_MS = 1000;
+
+/** The hub's maximum request timeout when its ack names none (a hub always does; defensive). */
+const FALLBACK_MAX_TIMEOUT_MS = 60_000;
 
 /** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
@@ -58,6 +66,12 @@ const HANDLER_DRAIN_MS = 5000;
 export interface HandlerOptions {
   /** Registers a query type as shared (`Register.shared_query_types`); commands are never shared. */
   readonly shared?: boolean;
+}
+
+/** What a command handler accepts: `shared` is a query's, and `true` is refused at the call site. */
+export interface CommandHandlerOptions {
+  /** Commands are never shared, so the only accepted value is `false` (or leaving it out). */
+  readonly shared?: false;
 }
 
 /** What a send or a query may choose. */
@@ -195,9 +209,10 @@ export class App {
     request: RequestDefinition,
     reply: ReplyDefinition,
     handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
-    options: HandlerOptions = {},
+    options: CommandHandlerOptions = {},
   ): void {
-    if (options.shared === true) {
+    // A JavaScript caller can still pass `true`; the type refuses it at the call site.
+    if ((options as HandlerOptions).shared === true) {
       throw new TypeError('commands are never shared: shared applies to a query');
     }
     this.register(
@@ -455,7 +470,8 @@ export class App {
     try {
       const entry = this.handlers.get(request.type);
       if (entry === undefined) {
-        this.replyError(connection, request.id, WireErrorCode.NO_HANDLER, noHandlerText(request.type));
+        const unserved = unservedRefusal(request);
+        this.replyError(connection, request.id, unserved.code, unserved.message);
         return;
       }
       const refusal = refusalFor(entry, request);
@@ -650,6 +666,11 @@ export class App {
         `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
       );
     }
+    // The local guard is the hub's own bound for this request plus 1 s (Go `requestTiming`, Rust
+    // `request_timing`, Kotlin `HubProtocol.hubDeadlineBoundMs`): a chosen timeout is sent and
+    // bounded by the type override or the ack's maximum; a call that sends 0 is bounded by the
+    // override or the maximum, because the hub applies its own default to it.
+    const guard = guardMs(connection.ack, definition.type, timeoutMs);
     const id = randomUUID();
     const request = Request.create({
       id,
@@ -681,13 +702,10 @@ export class App {
         reject(new NeverSentError(messageOf(error)));
         return;
       }
-      if (timeoutMs > 0) {
-        const guard = Math.min(timeoutMs + GUARD_MS, 0x7fffffff);
-        pending.timer = this.clock.setTimeout(
-          () => this.cancelPending(id, new MessageTimeoutError(definition.type)),
-          guard,
-        );
-      }
+      pending.timer = this.clock.setTimeout(
+        () => this.cancelPending(id, new MessageTimeoutError(definition.type)),
+        guard,
+      );
       if (options.signal !== undefined) {
         const onAbort = () => this.cancelPending(id, new CancelledError('the request was cancelled'));
         pending.onAbort = onAbort;
@@ -820,10 +838,29 @@ interface Refusal {
 }
 
 /**
+ * The protocol's answer for a request of a type this instance does not serve at all, which is the
+ * table's "type not served" column (protocol.md, "A request in a mode its handler does not serve"):
+ * a subscription request for a type with no subscription handler is `INVALID_REQUEST` with the
+ * reference's own text (Rust `dispatcher.rs`, "a command, or not served at all"); every other mode
+ * is `NO_HANDLER`.
+ */
+function unservedRefusal(request: Request): Refusal {
+  if (request.mode === RequestMode.SUBSCRIPTION) {
+    return {
+      code: WireErrorCode.INVALID_REQUEST,
+      message: `no subscription handler for ${request.type} on this instance`,
+    };
+  }
+  return { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+}
+
+/**
  * The protocol's answer for a request whose kind or mode the handler does not serve, or undefined
  * when it may run. The table is the one the base implementation applies: the wrong unary kind is
  * `NO_HANDLER` (no instance serves that type in that kind), while a mode a unary handler cannot
- * answer is `INVALID_REQUEST` (the caller used the wrong call).
+ * answer is `INVALID_REQUEST` (the caller used the wrong call). Any mode value other than
+ * `STREAMING` or `SUBSCRIPTION` is served as unary, as the protocol says and as Kotlin's
+ * `HubConnection.dispatch` and Rust's dispatcher branch only on those two.
  */
 function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined {
   switch (request.mode) {
@@ -849,11 +886,6 @@ function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined 
         code: WireErrorCode.INVALID_REQUEST,
         message: `${request.type} is not a subscription query handler (it answers mode UNARY)`,
       };
-    default:
-      return {
-        code: WireErrorCode.INVALID_REQUEST,
-        message: `unsupported request mode ${modeName(request.mode)}`,
-      };
   }
   switch (request.kind) {
     case RequestKind.COMMAND:
@@ -876,19 +908,18 @@ function noHandlerText(type: string): string {
   return `no handler for type ${type}`;
 }
 
-function modeName(mode: number): string {
-  switch (mode) {
-    case RequestMode.UNARY:
-      return 'UNARY';
-    case RequestMode.SCATTER_GATHER:
-      return 'SCATTER_GATHER';
-    case RequestMode.STREAMING:
-      return 'STREAMING';
-    case RequestMode.SUBSCRIPTION:
-      return 'SUBSCRIPTION';
-    default:
-      return 'UNRECOGNIZED';
-  }
+/**
+ * The local guard of one call: the hub's bound for the request plus `LOCAL_GUARD_MARGIN_MS`. The
+ * bound is the ack's per-type override when it names a positive one, else its maximum (or the
+ * reference fallback of 60 s), and a chosen timeout is bounded by it. The hub answers `TIMEOUT`
+ * first normally; the guard only catches a hub that never answers.
+ */
+function guardMs(ack: RegisterAck, type: string, chosen: number): number {
+  const max = ack.maxTimeoutMs > 0 ? ack.maxTimeoutMs : FALLBACK_MAX_TIMEOUT_MS;
+  const override = ack.typeTimeoutsMs[type];
+  const limit = override !== undefined && override > 0 ? override : max;
+  const bound = chosen > 0 ? Math.min(chosen, limit) : limit;
+  return Math.min(bound + LOCAL_GUARD_MARGIN_MS, 0x7fffffff);
 }
 
 function kindName(kind: number): string {

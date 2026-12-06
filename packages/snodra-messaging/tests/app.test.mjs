@@ -6,17 +6,18 @@ import {
   App,
   CancelledError,
   HandlerError,
+  InvalidRequestError,
   MessageTimeoutError,
   message,
   NeverSentError,
   NoHandlerError,
   OutcomeUnknownError,
-  PermissionDeniedError,
   RegistrationClosedError,
   Rejected,
   settingsFromEnv,
   t,
 } from '../dist/index.js';
+import pkg from '../package.json' with { type: 'json' };
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -307,11 +308,11 @@ appTest('a handler throw becomes its stable code and details', async () => {
   await stopApp(app, hub);
 });
 
-appTest('a narrower handler error keeps its code', async () => {
+appTest('a HandlerError code is the one answered', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   app.queryHandler(GetOrder, Order, () => {
-    throw new PermissionDeniedError('not yours');
+    throw new HandlerError('not yours', { code: 'PERMISSION_DENIED' });
   });
 
   await startApp(app, hub);
@@ -321,6 +322,25 @@ appTest('a narrower handler error keeps its code', async () => {
   const error = replies(hub)[0].result.error;
   assert.equal(error.code, ErrorCode.PERMISSION_DENIED);
   assert.equal(error.message, 'not yours');
+
+  await stopApp(app, hub);
+});
+
+appTest('a received error that escapes a handler answers HANDLER_ERROR', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.queryHandler(GetOrder, Order, () => {
+    // What a nested call's refusal looks like; it is about the handler's own request, not its caller's.
+    throw new InvalidRequestError('the payload I sent was refused');
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.HANDLER_ERROR);
+  assert.equal(error.message, 'the payload I sent was refused');
 
   await stopApp(app, hub);
 });
@@ -847,6 +867,68 @@ appTest('a call before start is refused, and registration closes at start', asyn
   await stopApp(app, hub);
 });
 
+appTest('the Register announces the package version as client_version', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+  assert.equal(hub.registers[0].clientVersion, `snodra-messaging/${pkg.version}`);
+  await stopApp(app, hub);
+});
+
+appTest('an unknown request mode is served as unary', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.queryHandler(GetOrder, Order, () => {
+    called += 1;
+    return { orderId: 'o-1', total: 9 };
+  });
+
+  await startApp(app, hub);
+  // hub.proto defines no mode 9: the protocol serves any other mode value as unary.
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 'm-1', {}, 9));
+  await flush();
+
+  assert.equal(called, 1);
+  assert.deepEqual(JSON.parse(decoder.decode(replies(hub)[0].result.payload)), { orderId: 'o-1', total: 9 });
+  await stopApp(app, hub);
+});
+
+appTest('a subscription for a type the instance does not serve is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.Unknown', { value: 1 }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'no subscription handler for orders.Unknown on this instance');
+  await stopApp(app, hub);
+});
+
+appTest('a subscription request to a unary query handler is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.queryHandler(GetOrder, Order, () => {
+    called += 1;
+    return { orderId: 'o-1', total: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'orders.GetOrder is not a subscription query handler (it answers mode UNARY)');
+  assert.equal(called, 0);
+  await stopApp(app, hub);
+});
+
 appTest('a finished request returns its permit at once when the hub runs low', async () => {
   const hub = scriptedHub();
   const app = newApp(hub, { maxConcurrentHandlers: 1 });
@@ -1029,5 +1111,108 @@ appTest('the local budget is the announced permits: no more handlers run at once
   gates.get('o-2').resolve();
   await flush();
   assert.equal(replies(hub).length, 2);
+  await stopApp(app, hub);
+});
+
+appTest('a call that chose no timeout is guarded by the hub maximum plus 1 s', async () => {
+  const clock = fakeClock(0);
+  // A 5 s maximum keeps the advance below the heartbeat's 3-interval silence watch.
+  const hub = scriptedHub({ maxTimeoutMs: 5000 });
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  let settled = false;
+  const sent = app.send(placeOrder(), OrderReceipt);
+  void sent.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+  const [request] = requests(hub);
+  assert.equal(request.timeoutMs, 0); // the hub applies its own default
+
+  clock.advance(5999);
+  await flush();
+  assert.equal(settled, false); // the guard is the hub's bound plus 1 s
+
+  clock.advance(1);
+  await flush();
+  assert.equal(settled, true);
+  const error = await sent.then(
+    () => assert.fail('the call resolved'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof MessageTimeoutError);
+  assert.equal(hub.received.filter((message) => message.message?.$case === 'cancel').length, 1);
+  await stopApp(app, hub);
+});
+
+appTest('a per-type timeout override bounds the local guard', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ typeTimeoutsMs: { 'orders.PlaceOrder': 2000 } });
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  let settled = false;
+  const sent = app.send(placeOrder(), OrderReceipt);
+  void sent.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+
+  clock.advance(2999);
+  await flush();
+  assert.equal(settled, false);
+
+  clock.advance(1);
+  await flush();
+  assert.equal(settled, true);
+  const error = await sent.then(
+    () => assert.fail('the call resolved'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof MessageTimeoutError);
+  await stopApp(app, hub);
+});
+
+appTest('a timed call is guarded 1 s past its own timeout', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  let settled = false;
+  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
+  void sent.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+
+  clock.advance(1999);
+  await flush();
+  assert.equal(settled, false);
+
+  clock.advance(1);
+  await flush();
+  assert.equal(settled, true);
+  const error = await sent.then(
+    () => assert.fail('the call resolved'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof MessageTimeoutError);
   await stopApp(app, hub);
 });

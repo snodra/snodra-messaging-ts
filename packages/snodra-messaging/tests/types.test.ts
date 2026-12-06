@@ -125,6 +125,11 @@ app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
   return OrderReceipt({ orderId: cmd.orderId, total: cmd.quantity });
 });
 
+// A command is never shared: the option is refused at the call site (N-1).
+// @ts-expect-error shared is a query handler's option, never a command's
+app.commandHandler(PlaceOrder, OrderReceipt, () => OrderReceipt({ orderId: 'o-1', total: 1 }), { shared: true });
+app.commandHandler(PlaceOrder, OrderReceipt, () => OrderReceipt({ orderId: 'o-1', total: 1 }), { shared: false });
+
 const checkedReply: { orderId: string; total: number } = OrderReceipt({ orderId: 'o-1', total: 1 });
 // @ts-expect-error total is required by the reply definition
 const refusedReply = OrderReceipt({ orderId: 'o-1' });

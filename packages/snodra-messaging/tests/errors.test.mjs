@@ -44,11 +44,30 @@ test('a handler error keeps its details only with HANDLER_ERROR', () => {
   assert.equal(denied.details.length, 0);
 });
 
-test('the narrower handler errors answer their own codes', () => {
-  assert.equal(errorToWire('r-1', new UnauthenticatedError('who are you')).code, WireErrorCode.UNAUTHENTICATED);
-  assert.equal(errorToWire('r-1', new PermissionDeniedError('not yours')).code, WireErrorCode.PERMISSION_DENIED);
-  assert.equal(errorToWire('r-1', new InvalidRequestError('bad payload')).code, WireErrorCode.INVALID_REQUEST);
+test('only a HandlerError chooses the answered code', () => {
+  assert.equal(
+    errorToWire('r-1', new HandlerError('who are you', { code: 'UNAUTHENTICATED' })).code,
+    WireErrorCode.UNAUTHENTICATED,
+  );
+  assert.equal(
+    errorToWire('r-1', new HandlerError('not yours', { code: 'PERMISSION_DENIED' })).code,
+    WireErrorCode.PERMISSION_DENIED,
+  );
+  assert.equal(
+    errorToWire('r-1', new HandlerError('bad payload', { code: 'INVALID_REQUEST' })).code,
+    WireErrorCode.INVALID_REQUEST,
+  );
   assert.equal(errorToWire('r-1', new Error('boom')).code, WireErrorCode.HANDLER_ERROR);
+});
+
+test('a received error that escapes a handler answers HANDLER_ERROR, not its own code', () => {
+  // A nested call's INVALID_REQUEST is about the request the handler made, not the one it serves;
+  // the protocol wants the handler's own failure. Only HandlerError declares a code (Go errors.go).
+  const received = errorToWire('r-1', new InvalidRequestError('the payload I sent was refused'));
+  assert.equal(received.code, WireErrorCode.HANDLER_ERROR);
+  assert.equal(received.message, 'the payload I sent was refused');
+  assert.equal(errorToWire('r-1', new UnauthenticatedError('the hub said so')).code, WireErrorCode.HANDLER_ERROR);
+  assert.equal(errorToWire('r-1', new PermissionDeniedError('the hub said so')).code, WireErrorCode.HANDLER_ERROR);
 });
 
 test('a handler message is put on one line and never carries a stack trace', () => {

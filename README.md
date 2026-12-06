@@ -159,12 +159,14 @@ the decoded payload and a `HandlerContext`:
 - `correlationId` is the request's `correlationId` header, or its id when the header is absent;
 - `caller` is the verified caller, or `undefined` while identity is not configured (a later slice).
 
-A handler throw becomes the protocol's failure: `HandlerError` answers `HANDLER_ERROR` with its JSON `details`,
-`UnauthenticatedError`/`PermissionDeniedError`/`InvalidRequestError` answer their own codes, and any other error is
-`HANDLER_ERROR` with its message on one line. A request for a type the instance does not handle answers `NO_HANDLER`.
-The request's kind and mode are checked too: a query sent to a command handler (or a command sent to a query handler)
-answers `NO_HANDLER`; a streaming or subscription request sent to a unary handler answers `INVALID_REQUEST`; an
-unknown kind or mode answers `INVALID_REQUEST` naming it.
+A handler throw becomes the protocol's failure: `HandlerError(msg, { code })` answers that code (`HANDLER_ERROR` by
+default, with its JSON `details`; `UNAUTHENTICATED`, `PERMISSION_DENIED` or `INVALID_REQUEST` when it names one), and
+any other error — a received error that escaped the handler included — is `HANDLER_ERROR` with its message on one line.
+A request for a type the instance does not handle answers `NO_HANDLER`. The request's kind and mode are checked too: a
+query sent to a command handler (or a command sent to a query handler) answers `NO_HANDLER`; a streaming or subscription
+request sent to a unary query handler answers `INVALID_REQUEST`; a subscription request for a type the instance does not
+serve answers `INVALID_REQUEST` with `no subscription handler for <type> on this instance`; an unknown kind answers
+`INVALID_REQUEST` naming it, while a mode value hub.proto does not define is served as unary.
 
 The handler's return is not inferred against the reply definition (a compiler instantiation-depth limit), so write
 `return OrderReceipt({ ... })`: the definition's own call is compiler-checked, and the library re-encodes the same
@@ -174,13 +176,16 @@ value. A hand-built return that does not match answers `HANDLER_ERROR` at run ti
 `app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
 value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs` and `signal`.
 A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
-5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry.
+5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry. Every
+call is also guarded locally: the hub's own bound for the request plus 1 s, whether or not the call chose a timeout.
 `start()` and `stop()` are idempotent.
 
 ### Settings
 
 `settingsFromEnv()` reads the released libraries' names for one hub, materialises every default and validates every
-value. A blank variable changes nothing; a field passed to `new App` wins over the environment.
+value. A blank variable changes nothing; a field passed to `new App` wins over the environment. The materialised
+`instance` is one id, so two apps built from the same settings object register as one instance and the hub replaces the
+first session: call `settingsFromEnv()` once per app, or give each app its own `instance`.
 
 | Field | Variable | Default |
 |---|---|---|
@@ -282,8 +287,8 @@ does not match answers `HANDLER_ERROR`. Write `return OrderReceipt({...})` so th
 the call site. `app.send` finds the request's definition from the value that definition built (a `WeakMap`), so a
 hand-built object is refused with a `TypeError`; pass `PlaceOrder({...})`. `app.send`'s request is `unknown` at the
 type level, so the request/reply pairing is not checked: a phantom brand on the value `message()` returns is the
-pre-v1 improvement for that. The local guard of a timed call waits 5 s beyond the request's timeout before it answers
-`TIMEOUT` and sends `Cancel`; a call with no timeout has no local guard yet.
+pre-v1 improvement for that. The local guard is the hub's bound for the request plus 1 s (the per-type override or the
+ack's maximum; 60 s when an ack names neither), whether or not the call chose a timeout.
 
 `stop()` follows the reference order: the empty `Register` and its ack (at most 1 s), then the handlers in flight
 finish with their replies still going out (at most 5 s), then whatever is still running is aborted through its

@@ -9,7 +9,7 @@ import {
   NoHandlerError,
   PermissionDeniedError,
   RemoteHandlerError,
-  SnodraError,
+  type SnodraError,
   UnauthenticatedError,
 } from '../errors.js';
 import { Error as WireError, ErrorCode as WireErrorCode } from '../hubpb/hub.js';
@@ -67,13 +67,16 @@ function detailsBytes(details: unknown): Uint8Array<ArrayBuffer> {
 }
 
 /**
- * The `Error` a handler's failure answers with: the handler's own code when it named one, else
- * `HANDLER_ERROR`, on one line and without a stack trace. Details travel only with
- * `HANDLER_ERROR`.
+ * The `Error` a handler's failure answers with: `HandlerError` is the only way a handler declares a
+ * code, and any other thrown error — a received error that escaped the handler included — is
+ * `HANDLER_ERROR`, on one line and without a stack trace. A nested call's `INVALID_REQUEST` is
+ * about the request the handler made, not the one it was asked; the protocol means the declared
+ * code to come from the handler itself (Go honours only a `handlerError`'s code, `errors.go`).
+ * Details travel only with `HANDLER_ERROR`.
  */
 export function errorToWire(requestId: string, error: unknown): WireError {
   let code: ErrorCode = 'HANDLER_ERROR';
-  let message = messageOf(error);
+  const message = messageOf(error);
   let details = new Uint8Array();
 
   if (error instanceof HandlerError) {
@@ -81,17 +84,6 @@ export function errorToWire(requestId: string, error: unknown): WireError {
     if (code === 'HANDLER_ERROR') {
       details = detailsBytes(error.details);
     }
-  } else if (error instanceof UnauthenticatedError) {
-    code = 'UNAUTHENTICATED';
-    message = error.message || 'unauthenticated';
-  } else if (error instanceof PermissionDeniedError) {
-    code = 'PERMISSION_DENIED';
-    message = error.message || 'access denied';
-  } else if (error instanceof InvalidRequestError) {
-    code = 'INVALID_REQUEST';
-    message = error.message || 'invalid request';
-  } else if (error instanceof SnodraError && error.code === 'INVALID_REQUEST') {
-    code = 'INVALID_REQUEST';
   }
 
   return WireError.create({

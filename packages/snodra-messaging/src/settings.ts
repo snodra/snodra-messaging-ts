@@ -247,7 +247,9 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
 /**
  * Reads the `SNODRA_*` settings the released libraries read for one hub. A blank variable
  * changes nothing; the returned object has every default materialised, and a field passed to
- * `new App` wins over it.
+ * `new App` wins over it. The materialised `instance` is one id, so two `new App(settingsFromEnv())`
+ * calls from the same object register as one instance and the hub replaces the first session;
+ * call it once per app, or give each app its own `instance`.
  */
 export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettings {
   const service = read(env, 'SNODRA_SERVICE_NAME');
