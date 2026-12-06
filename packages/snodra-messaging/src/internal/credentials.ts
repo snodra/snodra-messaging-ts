@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { rootCertificates } from 'node:tls';
 import { ConfigurationError } from '../errors.js';
 import { Credentials } from '../hubpb/hub.js';
 import type { OAuth2Settings, ResolvedSettings } from '../settings.js';
@@ -454,7 +455,9 @@ const nodeTokenHttp: TokenHttp = (request) =>
           authorization: request.authorization,
           'content-length': body.length,
         },
-        ...(request.ca === undefined ? {} : { ca: request.ca }),
+        // The CA file is added to the system's roots, as the references add it (Go
+        // `systemRootsWith`, Kotlin `trust`): an endpoint signed by either is trusted.
+        ...(request.ca === undefined ? {} : { ca: [...rootCertificates, request.ca.toString('utf8')] }),
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -584,7 +587,7 @@ class OAuth2Source implements TokenSource {
 function formEncode(value: string): string {
   return encodeURIComponent(value)
     .replace(/%20/g, '+')
-    .replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+    .replace(/[!'()*~]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 /** Hides the client's credentials in a text an endpoint sent back, then clips it. */

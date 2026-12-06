@@ -19,7 +19,8 @@ import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './t
  * The `Register` the handshake sends, field by field as the caller supplies it. Nothing is
  * inferred: an absent repeated field is the proto's empty list, an absent scalar keeps the proto
  * default (0 or ""), and `contracts`/`eventContracts` are forwarded untouched (the contracts
- * slice supplies and validates them). `credentials` is forwarded too; the auth slice owns it.
+ * slice supplies and validates them). `credentials` is the credential of this attempt, supplied
+ * by the app's credential provider (a token file re-read or an access token fetched per attempt).
  */
 export interface RegisterInput {
   readonly serviceName: string;
