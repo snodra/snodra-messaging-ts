@@ -232,6 +232,28 @@ test('a checked-in schema is checked for the hub limits but never reformatted', 
   );
 });
 
+test('a checked-in schema that repeats a key is refused, escaped spelling included', () => {
+  assert.throws(
+    () => message('t.Repeat', { shape: t.object({}), schema: '{"title":"a","title":"b"}' }),
+    /repeats the key "title"/,
+  );
+  // "\u0074" is a "t": the decoded key is the same one, so the object repeats it.
+  assert.throws(
+    () => message('t.Escaped', { shape: t.object({}), schema: '{"title":"a","\\u0074itle":"b"}' }),
+    /repeats the key "title"/,
+  );
+  // The check is per object: two different nested objects may use the same key.
+  const nested = message('t.Nested', {
+    shape: t.object({}),
+    schema: '{"a":{"x":1},"b":{"x":2}}',
+  });
+  assert.deepEqual(JSON.parse(nested.schema), { a: { x: 1 }, b: { x: 2 } });
+  assert.throws(
+    () => message('t.NestedRepeat', { shape: t.object({}), schema: '{"a":{"x":1,"x":2}}' }),
+    /repeats the key "x"/,
+  );
+});
+
 test('a recursive shape without an override is refused, and an override is not generated', () => {
   const node = { kind: 'object', fields: {} };
   node.fields.self = node;

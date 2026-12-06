@@ -82,6 +82,72 @@ export function checkSchemaDocument(title: string, bytes: Uint8Array, text: stri
   } catch (error) {
     throw new TypeError(`${subject} is not valid JSON: ${(error as Error).message}`);
   }
+  checkNoRepeatedKeys(text, subject);
+}
+
+/**
+ * Refuses an object that names one key twice. `JSON.parse` keeps the last value and reports
+ * nothing, so the specification's "no repeated key" is checked on the text itself: a string is a
+ * key exactly when it opens a member of the object at the top of the stack. The text is already
+ * known to be valid JSON, so only the quotes and the brackets matter here.
+ */
+function checkNoRepeatedKeys(text: string, subject: string): void {
+  const frames: ({ readonly keys: Set<string>; expectKey: boolean } | null)[] = [];
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index] as string;
+    if (character === '"') {
+      const end = stringEnd(text, index);
+      const frame = frames[frames.length - 1];
+      if (frame?.expectKey) {
+        const key = JSON.parse(text.slice(index, end)) as string;
+        if (frame.keys.has(key)) {
+          throw new TypeError(`${subject} repeats the key ${JSON.stringify(key)} in an object`);
+        }
+        frame.keys.add(key);
+        frame.expectKey = false;
+      }
+      index = end;
+      continue;
+    }
+    switch (character) {
+      case '{':
+        frames.push({ keys: new Set<string>(), expectKey: true });
+        break;
+      case '[':
+        frames.push(null);
+        break;
+      case '}':
+      case ']':
+        frames.pop();
+        break;
+      case ',': {
+        const frame = frames[frames.length - 1];
+        if (frame) frame.expectKey = true;
+        break;
+      }
+      default:
+        break;
+    }
+    index += 1;
+  }
+}
+
+/** The index just past the string that starts at `start`, escapes included. */
+function stringEnd(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const character = text[index] as string;
+    if (character === '\\') {
+      index += 2;
+      continue;
+    }
+    if (character === '"') {
+      return index + 1;
+    }
+    index += 1;
+  }
+  throw new TypeError('unterminated string');
 }
 
 function unwrap(shape: t.Shape): Unwrapped {
