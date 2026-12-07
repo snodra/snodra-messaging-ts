@@ -63,6 +63,14 @@ import {
   type MessageDefinition,
   type MessageDefinitionLike,
 } from './message.js';
+import {
+  RETRY_MIN_REMAINING_MS,
+  type RetryPolicy,
+  type RetryPolicyOptions,
+  retryable,
+  retryBudgetMs,
+  retryPolicyOf,
+} from './retry.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
 import {
@@ -169,6 +177,13 @@ export interface SendOptions {
    * means no limit. A command and a point query ignore it.
    */
   readonly maxResults?: number;
+  /**
+   * This call's retry policy (a `RetryPolicy` or its options), or `false` for no retry whatever
+   * the app's policy. Absent uses the app's policy (`SNODRA_SERVER_RETRY_*`), which is none by
+   * default. Only a unary call is retried: a gather, a stream and a subscription are bound to the
+   * hub they were written to and are never replayed.
+   */
+  readonly retry?: RetryPolicy | RetryPolicyOptions | false;
 }
 
 /**
@@ -2597,6 +2612,7 @@ export class App {
     type: string,
     options: SendOptions,
     mode: 'unary' | 'multi',
+    readyBoundMs?: number,
   ): Promise<readonly RegisteredConnection[]> {
     // The caller's own cancellation first, whatever the app's state: it reports nothing, so a
     // pre-aborted call of a stopped, never-started or hubless app is not `unavailable`/`no_handler`.
@@ -2615,7 +2631,10 @@ export class App {
         ? new NeverSentError(`the app connects to no hub (sending ${type})`)
         : new NoHandlerError(type);
     }
-    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal, options.timeoutMs);
+    // A retry passes what is left of its budget, so a call whose hubs are all reconnecting does
+    // not outwait the budget it is spending.
+    const readyBound = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : readyBoundMs;
+    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal, readyBound);
     if (options.signal?.aborted) {
       throw new NeverSentError('the request was cancelled before it was sent');
     }
@@ -2708,64 +2727,27 @@ export class App {
     if (local !== undefined) {
       return this.callLocally(local, kind, definition, value, reply, options);
     }
-    // The caller's own part first: a refused option (a reserved header, a timeout out of range) or
-    // an unencodable payload reports no outcome, as the references exclude a refused call.
+    // The caller's own part first: a refused option (a reserved header, a timeout out of range, an
+    // impossible retry policy) or an unencodable payload reports no outcome, as the references
+    // exclude a refused call.
     const prepared = this.prepareRequest(definition, reply, value, options);
-    const { timeoutMs } = prepared;
+    const policy = retryPolicyOf(options.retry, this.settings.retry);
     // One outcome per call, from here to its result: the lifecycle checks, the wait for a live hub
     // and every hop and retry are inside, so a call that cannot reach a hub is reported too, with
     // the wait in its duration. A call the caller cancelled reports nothing (its own cancellation
     // is not an outcome).
     const started = this.clock.now();
     let cancelledByCaller = false;
+    const onCallerAbort = () => {
+      cancelledByCaller = true;
+    };
     let failure: unknown;
     let answered = false;
     try {
-      const candidates = await this.connectionsForCall(definition.type, options, 'unary');
-      const id = randomUUID();
-      const request = Request.create({
-        id,
-        kind,
-        type: definition.type,
-        routingKey: options.routingKey ?? '',
-        payload: prepared.payload,
-        headers: prepared.headers,
-        timeoutMs,
-        priority: 0,
-      });
-      const result = await new Promise<unknown>((resolve, reject) => {
-        const pending: PendingCall = {
-          id,
-          type: definition.type,
-          reply,
-          connection: candidates[0] as RegisteredConnection,
-          resolve,
-          reject,
-          timer: undefined,
-          signal: options.signal,
-          onAbort: undefined,
-          request,
-          candidates,
-          next: 0,
-          deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
-          timeoutMs,
-          moves: 0,
-        };
-        this.pending.set(id, pending);
-        if (options.signal !== undefined) {
-          const onAbort = () => {
-            cancelledByCaller = true;
-            this.cancelPending(id, new CancelledError('the request was cancelled'));
-          };
-          pending.onAbort = onAbort;
-          options.signal.addEventListener('abort', onAbort, { once: true });
-        }
-        this.sendPending(pending);
-        if (options.signal?.aborted) {
-          cancelledByCaller = true;
-          this.cancelPending(id, new CancelledError('the request was cancelled'));
-        }
-      });
+      const result =
+        policy !== undefined && policy.maxAttempts > 1
+          ? await this.retrying(kind, definition, reply, prepared, options, policy, onCallerAbort)
+          : await this.attemptCall(kind, definition, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
       answered = true;
       return result;
     } catch (error) {
@@ -2787,6 +2769,135 @@ export class App {
         );
       }
     }
+  }
+
+  /**
+   * One attempt of a unary call: the hubs a call may use, then one request written with `timeoutMs`
+   * and its fresh id. A retry calls it again with the remaining budget, so every attempt has its
+   * own id and its own deadline (`protocol.md`, "Never sent or outcome unknown").
+   */
+  private async attemptCall(
+    kind: RequestKind,
+    definition: MessageDefinition,
+    reply: MessageDefinition,
+    prepared: { readonly payload: Uint8Array; readonly headers: Record<string, string> },
+    options: SendOptions,
+    timeoutMs: number,
+    onCallerAbort: () => void,
+  ): Promise<unknown> {
+    const candidates = await this.connectionsForCall(definition.type, options, 'unary', timeoutMs);
+    const id = randomUUID();
+    const request = Request.create({
+      id,
+      kind,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: prepared.payload,
+      headers: prepared.headers,
+      timeoutMs,
+      priority: 0,
+    });
+    return new Promise<unknown>((resolve, reject) => {
+      const pending: PendingCall = {
+        id,
+        type: definition.type,
+        reply,
+        connection: candidates[0] as RegisteredConnection,
+        resolve,
+        reject,
+        timer: undefined,
+        signal: options.signal,
+        onAbort: undefined,
+        request,
+        candidates,
+        next: 0,
+        deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
+        timeoutMs,
+        moves: 0,
+      };
+      this.pending.set(id, pending);
+      if (options.signal !== undefined) {
+        const onAbort = () => {
+          onCallerAbort();
+          this.cancelPending(id, new CancelledError('the request was cancelled'));
+        };
+        pending.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.sendPending(pending);
+      if (options.signal?.aborted) {
+        onCallerAbort();
+        this.cancelPending(id, new CancelledError('the request was cancelled'));
+      }
+    });
+  }
+
+  /**
+   * A call under a retry policy (`policy.maxAttempts` > 1): the budget is the caller's timeout,
+   * else the hub's timeout for the type, else 5 s; every attempt sends what is left of it, and a
+   * retry starts only with at least `max(initial backoff, 250 ms)` left after its jittered wait.
+   * The failure that is not retried is the call's answer.
+   */
+  private async retrying(
+    kind: RequestKind,
+    definition: MessageDefinition,
+    reply: MessageDefinition,
+    prepared: { readonly timeoutMs: number; readonly payload: Uint8Array; readonly headers: Record<string, string> },
+    options: SendOptions,
+    policy: RetryPolicy,
+    onCallerAbort: () => void,
+  ): Promise<unknown> {
+    const ack = this.pool?.connections()[0]?.ack;
+    const budget = retryBudgetMs(ack, definition.type, prepared.timeoutMs, DEFAULT_CALL_DEADLINE_MS);
+    const deadline = this.clock.now() + budget;
+    const minLeft = Math.max(policy.initialBackoffMs, RETRY_MIN_REMAINING_MS);
+    for (let attempt = 1; ; attempt += 1) {
+      const remaining = Math.max(deadline - this.clock.now(), 1);
+      try {
+        return await this.attemptCall(kind, definition, reply, prepared, options, remaining, onCallerAbort);
+      } catch (error) {
+        if (attempt >= policy.maxAttempts || !retryable(kind, error) || this.state !== 'started') {
+          throw error;
+        }
+        const wait = policy.waitMs(attempt + 1, this.random?.() ?? Math.random());
+        // Too little of the budget left after the wait for a useful attempt: this error is the
+        // answer, now.
+        if (deadline - this.clock.now() - wait < minLeft) {
+          throw error;
+        }
+        await this.waitForRetry(wait, options.signal, onCallerAbort);
+        if (this.state !== 'started') {
+          throw error;
+        }
+      }
+    }
+  }
+
+  /** The jittered wait before a retry, on the injected clock; the caller's abort ends it at once. */
+  private waitForRetry(delayMs: number, signal: AbortSignal | undefined, onCallerAbort: () => void): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const timer = this.clock.setTimeout(() => {
+        if (signal !== undefined && onAbort !== undefined) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve();
+      }, delayMs);
+      if (signal !== undefined) {
+        if (signal.aborted) {
+          this.clock.clearTimeout(timer);
+          onCallerAbort();
+          reject(new CancelledError('the request was cancelled'));
+          return;
+        }
+        onAbort = () => {
+          this.clock.clearTimeout(timer);
+          onCallerAbort();
+          reject(new CancelledError('the request was cancelled'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
   }
 
   /**

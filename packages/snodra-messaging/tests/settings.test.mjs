@@ -53,6 +53,7 @@ test('reads every variable this slice knows', () => {
       reconnectBackoffMinMs: 100,
       reconnectBackoffMaxMs: 2000,
       requestTimeoutMs: 1500,
+      retry: undefined,
       statusIntervalMs: 2500,
       streamCreditTimeoutMs: 9000,
       maxSubscriptions: 16,
@@ -90,6 +91,40 @@ test('a blank variable changes nothing and a zero request timeout means none', (
   assert.equal(settings.address, 'static://snodra-server:7000');
   assert.equal(settings.requestTimeoutMs, undefined);
   assert.equal(settings.hubEnabled, true);
+});
+
+test('retries are opt-in: SNODRA_SERVER_RETRY_ENABLED builds the policy of SNODRA_SERVER_RETRY_*', () => {
+  // Off or absent is no policy at all; on is the reference default.
+  assert.equal(settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc' }).retry, undefined);
+  assert.equal(settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_RETRY_ENABLED: 'false' }).retry, undefined);
+  const on = settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_RETRY_ENABLED: 'true' });
+  assert.deepEqual({ ...on.retry }, { maxAttempts: 3, initialBackoffMs: 100, multiplier: 2, maxBackoffMs: 2000 });
+  const tuned = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'svc',
+    SNODRA_SERVER_RETRY_ENABLED: 'true',
+    SNODRA_SERVER_RETRY_MAX_ATTEMPTS: '5',
+    SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS: '50',
+    SNODRA_SERVER_RETRY_MULTIPLIER: '1.5',
+    SNODRA_SERVER_RETRY_MAX_BACKOFF_MS: '400',
+  });
+  assert.deepEqual({ ...tuned.retry }, { maxAttempts: 5, initialBackoffMs: 50, multiplier: 1.5, maxBackoffMs: 400 });
+});
+
+test('the retry variables are checked even while retry is off, naming the variable', () => {
+  for (const [name, value] of [
+    ['SNODRA_SERVER_RETRY_MAX_ATTEMPTS', '0'],
+    ['SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', 'soon'],
+    ['SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', '-1'],
+    ['SNODRA_SERVER_RETRY_MULTIPLIER', '0.5'],
+    ['SNODRA_SERVER_RETRY_MULTIPLIER', 'soon'],
+    ['SNODRA_SERVER_RETRY_MAX_BACKOFF_MS', '-1'],
+  ]) {
+    assert.throws(
+      () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [name]: value }),
+      (error) => error instanceof ConfigurationError && error.message.includes(name),
+      `${name}=${value}`,
+    );
+  }
 });
 
 test('refuses a missing service name, a bad flag and a bad number, naming the variable', () => {

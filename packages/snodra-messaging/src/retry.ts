@@ -97,10 +97,26 @@ export class RetryPolicy {
 }
 
 /**
+ * The policy a call uses: `undefined` takes the app's (`fallback`), `false` switches it off for
+ * this call, and an options object is validated into a policy.
+ */
+export function retryPolicyOf(
+  value: RetryPolicy | RetryPolicyOptions | false | undefined,
+  fallback: RetryPolicy | undefined,
+): RetryPolicy | undefined {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (value === false) {
+    return undefined;
+  }
+  return value instanceof RetryPolicy ? value : new RetryPolicy(value);
+}
+
+/**
  * Whether a call of `kind` that failed with `error` may be sent again (with a fresh id): always
  * when the handler never ran, and for a query also when the outcome is unknown.
- */
-export function retryable(kind: RequestKind, error: unknown): boolean {
+ */ export function retryable(kind: RequestKind, error: unknown): boolean {
   if (error instanceof NeverSentError) {
     return true;
   }

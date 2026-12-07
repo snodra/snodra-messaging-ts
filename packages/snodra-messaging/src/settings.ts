@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ConfigurationError } from './errors.js';
+import { RetryPolicy, type RetryPolicyOptions, retryPolicyOf } from './retry.js';
 
 /** The hub a service dials when `SNODRA_SERVER_ADDRESS` is not set. */
 export const DEFAULT_HUB_ADDRESS = 'static://snodra-server:7000';
@@ -62,6 +63,12 @@ export interface AppSettings {
    * leaves the hub's own default.
    */
   readonly requestTimeoutMs?: number;
+  /**
+   * The retry policy of every call that takes none (`SNODRA_SERVER_RETRY_*`): a `RetryPolicy` (or
+   * its options), or `false` for no retry. Retries are opt-in, so the default is none; a call may
+   * take its own policy or switch this one off with `SendOptions.retry`.
+   */
+  readonly retry?: RetryPolicy | RetryPolicyOptions | false;
   /**
    * How often every hub stream gets an `InstanceStatus` (`SNODRA_SERVER_STATUS_INTERVAL_MS`,
    * 5000 by default). Read and validated now; status reporting lands in a later slice.
@@ -162,6 +169,7 @@ export interface ResolvedSettings {
   readonly reconnectBackoffMinMs: number;
   readonly reconnectBackoffMaxMs: number;
   readonly requestTimeoutMs: number | undefined;
+  readonly retry: RetryPolicy | undefined;
   readonly statusIntervalMs: number;
   readonly streamCreditTimeoutMs: number;
   readonly maxSubscriptions: number;
@@ -214,6 +222,15 @@ function envUint(name: string, value: string, min: number, max: number): number 
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number < min || number > max) {
     throw new ConfigurationError(`${name} must be an integer from ${min} to ${max}, got ${JSON.stringify(value)}`);
+  }
+  return number;
+}
+
+/** A decimal number (a float for the retry multiplier), finite and at least `min`. */
+function envNumber(name: string, value: string, min: number): number {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < min) {
+    throw new ConfigurationError(`${name} must be a finite number of at least ${min}, got ${JSON.stringify(value)}`);
   }
   return number;
 }
@@ -356,6 +373,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     input.requestTimeoutMs === undefined || input.requestTimeoutMs === 0
       ? undefined
       : checkedInt('requestTimeoutMs (SNODRA_SERVER_REQUEST_TIMEOUT_MS)', input.requestTimeoutMs, 1, TIMER_MAX);
+  const retry = retryPolicyOf(input.retry, undefined);
   const statusIntervalMs = checkedInt(
     'statusIntervalMs (SNODRA_SERVER_STATUS_INTERVAL_MS)',
     input.statusIntervalMs ?? DEFAULT_STATUS_INTERVAL_MS,
@@ -462,6 +480,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     reconnectBackoffMinMs,
     reconnectBackoffMaxMs,
     requestTimeoutMs,
+    retry,
     statusIntervalMs,
     streamCreditTimeoutMs,
     maxSubscriptions,
@@ -550,11 +569,36 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const backoffMin = read(env, 'SNODRA_RECONNECT_BACKOFF_MIN_MS');
   const backoffMax = read(env, 'SNODRA_RECONNECT_BACKOFF_MAX_MS');
   const requestTimeout = read(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS');
+  const retryEnabled = read(env, 'SNODRA_SERVER_RETRY_ENABLED');
+  const retryMaxAttempts = read(env, 'SNODRA_SERVER_RETRY_MAX_ATTEMPTS');
+  const retryInitialBackoff = read(env, 'SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS');
+  const retryMultiplier = read(env, 'SNODRA_SERVER_RETRY_MULTIPLIER');
+  const retryMaxBackoff = read(env, 'SNODRA_SERVER_RETRY_MAX_BACKOFF_MS');
   const statusInterval = read(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS');
   const streamCreditTimeout = read(env, 'SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS');
   const maxSubscriptions = read(env, 'SNODRA_SERVER_MAX_SUBSCRIPTIONS');
   const tls = read(env, 'SNODRA_SERVER_TLS');
   const forwardJwt = read(env, 'SNODRA_FORWARD_JWT');
+
+  // The policy's variables are checked even while retry is off, as the references do; retry
+  // itself is opt-in, so an absent or false SNODRA_SERVER_RETRY_ENABLED is no policy at all.
+  const retryPolicy = new RetryPolicy({
+    ...(retryMaxAttempts === undefined
+      ? {}
+      : { maxAttempts: envUint('SNODRA_SERVER_RETRY_MAX_ATTEMPTS', retryMaxAttempts, 1, UINT32_MAX) }),
+    ...(retryInitialBackoff === undefined
+      ? {}
+      : {
+          initialBackoffMs: envUint('SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', retryInitialBackoff, 0, TIMER_MAX),
+        }),
+    ...(retryMultiplier === undefined
+      ? {}
+      : { multiplier: envNumber('SNODRA_SERVER_RETRY_MULTIPLIER', retryMultiplier, 1) }),
+    ...(retryMaxBackoff === undefined
+      ? {}
+      : { maxBackoffMs: envUint('SNODRA_SERVER_RETRY_MAX_BACKOFF_MS', retryMaxBackoff, 0, TIMER_MAX) }),
+  });
+  const retryOn = retryEnabled === undefined ? false : envFlag('SNODRA_SERVER_RETRY_ENABLED', retryEnabled);
 
   const input: AppSettingsInput = {
     service,
@@ -579,6 +623,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
       requestTimeout === undefined
         ? undefined
         : envUint('SNODRA_SERVER_REQUEST_TIMEOUT_MS', requestTimeout, 0, TIMER_MAX) || undefined,
+    retry: retryOn ? retryPolicy : false,
     statusIntervalMs:
       statusInterval === undefined
         ? DEFAULT_STATUS_INTERVAL_MS
@@ -621,6 +666,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     reconnectBackoffMinMs: resolved.reconnectBackoffMinMs,
     reconnectBackoffMaxMs: resolved.reconnectBackoffMaxMs,
     requestTimeoutMs: resolved.requestTimeoutMs,
+    retry: resolved.retry,
     statusIntervalMs: resolved.statusIntervalMs,
     streamCreditTimeoutMs: resolved.streamCreditTimeoutMs,
     maxSubscriptions: resolved.maxSubscriptions,

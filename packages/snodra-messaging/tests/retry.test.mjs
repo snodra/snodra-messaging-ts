@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigurationError, RetryPolicy } from '../dist/index.js';
+import { App, ConfigurationError, RetryPolicy } from '../dist/index.js';
 
 /** A wait compared without binary floating-point noise (1.6 s × 1.2 is 1920.0000000000002). */
 function close(actual, expected) {
   assert.ok(Math.abs(actual - expected) < 1e-6, `expected ${expected}, got ${actual}`);
 }
+
+test('an App refuses an impossible policy given in its settings', () => {
+  assert.throws(
+    () => new App({ service: 'orders-service', retry: { maxAttempts: 0 } }),
+    (error) => error instanceof ConfigurationError && error.message.includes('maxAttempts'),
+  );
+});
 
 test('the defaults are the references: 3 attempts, 100 ms doubling to 2 s', () => {
   const policy = new RetryPolicy();
