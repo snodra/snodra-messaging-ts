@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { credentials as grpcCredentials } from '@grpc/grpc-js';
-import { ErrorCode, Reply, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
-import { App, message, NeverSentError, NoHandlerError, t } from '../dist/index.js';
+import { ErrorCode, Register, Reply, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
+import { App, message, NeverSentError, NoHandlerError, RegistrationClosedError, t } from '../dist/index.js';
 import { MAX_UNWRITTEN_MOVES, shareOf } from '../dist/internal/pool.js';
 import { rank, score } from '../dist/internal/rendezvous.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -115,6 +115,22 @@ function replyError(hub, id, code) {
       },
     }),
   );
+}
+
+/** One forwarded unary command, as a hub would route it to this instance. */
+function incoming(type, payload, id) {
+  return ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: {
+        id,
+        kind: RequestKind.COMMAND,
+        type,
+        payload: encoder.encode(JSON.stringify(payload)),
+        headers: {},
+      },
+    },
+  });
 }
 
 /** Answers the one request any hub of the farm holds unanswered, and resolves the call. */
@@ -280,6 +296,33 @@ appTest('a single hub address keeps the single-hub routing and permits', async (
   await stopApp(app, hubs);
 });
 
+appTest('every hub receives the identical Register apart from the initial permits', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs, { maxConcurrentHandlers: 5 });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
+  await app.start();
+  await flush();
+
+  const a = hubs.hub('hub-a:7000').registers[0];
+  const b = hubs.hub('hub-b:7000').registers[0];
+  assert.equal(a.initialPermits, 3);
+  assert.equal(b.initialPermits, 3);
+  // A one-hub app of the same service offers the whole capacity; its Register is the same bytes
+  // once the permits are normalised, so `initial_permits` is the only field that differs.
+  const single = farm();
+  const one = newApp('hub-a:7000', single, { maxConcurrentHandlers: 5 });
+  one.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
+  await one.start();
+  await flush();
+  const whole = single.hub('hub-a:7000').registers[0];
+  assert.equal(whole.initialPermits, 5);
+  const bytes = (register) => Buffer.from(Register.encode({ ...register, initialPermits: 0 }).finish());
+  assert.deepEqual(bytes(a), bytes(b));
+  assert.deepEqual(bytes(a), bytes(whole));
+  await stopApp(app, hubs);
+  await stopApp(one, single);
+});
+
 // ---- permits and status ----------------------------------------------------------------------
 
 appTest('permits are split over the hubs and topped up when one leaves', async () => {
@@ -308,6 +351,51 @@ appTest('permits are split over the hubs and topped up when one leaves', async (
   back.end();
   await flush();
   assert.deepEqual(permits(hubs.hub('hub-a:7000')), [{ count: 2, grant: 5 }]);
+  await stopApp(app, hubs, clock);
+});
+
+appTest('the local handler bound stays the maximum although the per-hub shares add up to more', async () => {
+  // max 3 over two hubs: each stream offers 2, so the hub could forward 4 at once; the local slots
+  // still hold at most 3 handlers (`Slots(maxConcurrentHandlers)`, unchanged by the split).
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs, { maxConcurrentHandlers: 3 }, { clock, random: () => 0.5 });
+  let started = 0;
+  let running = 0;
+  let peak = 0;
+  const gates = [];
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    started += 1;
+    running += 1;
+    peak = Math.max(peak, running);
+    await new Promise((resolve) => gates.push(resolve));
+    running -= 1;
+    return receipt();
+  });
+  await app.start();
+  await flush();
+  assert.equal(hubs.hub('hub-a:7000').registers[0].initialPermits, 2);
+  assert.equal(hubs.hub('hub-b:7000').registers[0].initialPermits, 2);
+
+  const a = hubs.hub('hub-a:7000');
+  const b = hubs.hub('hub-b:7000');
+  a.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1 }, 'r-1'));
+  a.send(incoming('orders.PlaceOrder', { orderId: 'o-2', quantity: 1 }, 'r-2'));
+  b.send(incoming('orders.PlaceOrder', { orderId: 'o-3', quantity: 1 }, 'r-3'));
+  b.send(incoming('orders.PlaceOrder', { orderId: 'o-4', quantity: 1 }, 'r-4'));
+  await flush();
+  assert.equal(started, 3);
+  assert.equal(peak, 3);
+
+  // One finished handler frees its slot for the fourth request, and the peak stays the bound.
+  gates.shift()();
+  await flush();
+  assert.equal(started, 4);
+  assert.equal(peak, 3);
+  for (const release of gates.splice(0)) {
+    release();
+  }
+  await flush();
   await stopApp(app, hubs, clock);
 });
 
@@ -374,20 +462,29 @@ appTest('every live stream gets an InstanceStatus every status interval', async 
 
 // ---- failover --------------------------------------------------------------------------------
 
-appTest('a request lost before it was written moves to another hub with the same id', async () => {
+appTest('a request lost before it was written moves with the same id and its full timeout', async () => {
   const hubs = farm();
   const app = newApp('hub-a:7000,hub-b:7000', hubs);
   await app.start();
   await flush();
 
   // The first hub's transport refuses every write from now on: the request never left the library.
-  hubs.hub('hub-a:7000').client.write = () => {
+  const held = [];
+  hubs.hub('hub-a:7000').client.write = (message) => {
+    held.push(message);
     throw new Error('the stream is gone');
   };
-  const result = await ask(app, hubs, placeOrder());
-  assert.deepEqual(result, receipt());
+  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 4321 });
+  await flush();
+  const moved = requests(hubs.hub('hub-b:7000'))[0];
+  assert.equal(held.length, 1);
+  assert.equal(held[0].message.request.id, moved.id);
+  // The moved request is the same one: its full timeout rides every hop, never what is left of it.
+  assert.equal(held[0].message.request.timeoutMs, 4321);
+  assert.equal(moved.timeoutMs, 4321);
   assert.equal(requests(hubs.hub('hub-a:7000')).length, 0);
-  assert.equal(requests(hubs.hub('hub-b:7000')).length, 1);
+  replyPayload(hubs.hub('hub-b:7000'), moved.id, receipt());
+  assert.deepEqual(await call, receipt());
   await stopApp(app, hubs);
 });
 
@@ -479,6 +576,36 @@ appTest('when every hub declines, the last NO_HANDLER is the answer', async () =
   }
   await rejected;
   assert.equal(answered.size, 2);
+  await stopApp(app, hubs);
+});
+
+appTest("a written call stays on its hub and ignores another stream's answer", async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  const call = app.send(placeOrder(), OrderReceipt);
+  let settled = false;
+  void call.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+  const request = requests(hubs.hub('hub-a:7000'))[0];
+  // A reply, and a NO_HANDLER Error, for the same id from the other stream: both ignored, because
+  // the call is bound to the hub it was written to (`protocol.md`, Several hubs, L1-HUB-FAILOVER).
+  replyPayload(hubs.hub('hub-b:7000'), request.id, receipt('wrong'));
+  replyError(hubs.hub('hub-b:7000'), request.id, ErrorCode.NO_HANDLER);
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(requests(hubs.hub('hub-b:7000')).length, 0);
+  replyPayload(hubs.hub('hub-a:7000'), request.id, receipt());
+  assert.deepEqual(await call, receipt());
   await stopApp(app, hubs);
 });
 
@@ -593,4 +720,135 @@ appTest('a dns target is resolved again, connecting new addresses and draining v
   assert.deepEqual(vanished.registers[1].commandTypes, []);
   assert.equal(vanished.client.destroyed, true);
   await stopApp(app, hubs, clock);
+});
+
+appTest('a parked address is connected again when the owner leaves the DNS answer', async () => {
+  const clock = fakeClock(0);
+  const answers = [['10.0.0.1:7000', '10.0.0.2:7000'], ['10.0.0.2:7000']];
+  let resolution = 0;
+  const hubs = farm({
+    hubId: () => 'hub-x',
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const app = newApp(
+    'dns:///hubs.test:7000',
+    hubs,
+    {},
+    {
+      clock,
+      random: () => 0.5,
+      resolve: async () => answers[Math.min(resolution++, answers.length - 1)],
+    },
+  );
+  await app.start();
+  await flush();
+
+  // Both addresses reach one hub; the second was closed and parked (L1-HUBS).
+  const owner = hubs.hub('10.0.0.1:7000');
+  const parked = hubs.hub('10.0.0.2:7000');
+  assert.deepEqual(
+    hubs.dialled.map((entry) => entry.target),
+    ['10.0.0.1:7000', '10.0.0.2:7000'],
+  );
+  assert.equal(parked.client.destroyed, true);
+  assert.deepEqual(statuses(owner).at(-1).connectedHubIds, ['hub-x']);
+
+  // The owner's address leaves the answer. It drains, and the parked address is connected again at
+  // once, so the instance keeps a stream to that hub (`protocol.md`, Several hubs, L1-HUBS).
+  void owner.halfClosed.then(() => owner.end());
+  clock.advance(30_000);
+  for (let attempt = 0; attempt < 40 && hubs.hubs('10.0.0.2:7000').length < 2; attempt += 1) {
+    await flush();
+  }
+  const revived = hubs.hubs('10.0.0.2:7000')[1];
+  assert.ok(revived !== undefined);
+  assert.equal(revived.registers.length, 1);
+  assert.equal(revived.client.destroyed, false);
+  for (let attempt = 0; attempt < 20 && statuses(revived).length === 0; attempt += 1) {
+    await flush();
+  }
+  assert.deepEqual(statuses(revived).at(-1).connectedHubIds, ['hub-x']);
+  await stopApp(app, hubs, clock);
+});
+
+appTest('a parked address is connected again when its owner re-acks another hub id', async () => {
+  // The owner of hub-x reconnects and answers hub-y, which another target already keeps: it becomes
+  // a parked duplicate itself, and the address parked behind hub-x is connected again
+  // (`protocol.md`, Several hubs: "also when that makes the owner a parked duplicate itself").
+  const clock = fakeClock(0);
+  const ids = {
+    'hub-a:7000': ['hub-x', 'hub-y'],
+    'hub-b:7000': ['hub-x'],
+    'hub-c:7000': ['hub-y'],
+  };
+  const dials = new Map();
+  const hubs = farm({
+    hubId: (target) => {
+      const count = dials.get(target) ?? 0;
+      dials.set(target, count + 1);
+      const list = ids[target];
+      return list[Math.min(count, list.length - 1)];
+    },
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const app = newApp(
+    'hub-a:7000,hub-b:7000,hub-c:7000',
+    hubs,
+    { maxConcurrentHandlers: 3 },
+    { clock, random: () => 0.5 },
+  );
+  await app.start();
+  await flush();
+
+  const owner = hubs.hub('hub-a:7000');
+  assert.equal(owner.registers[0].initialPermits, 1);
+  assert.equal(hubs.hub('hub-b:7000').client.destroyed, true); // parked behind hub-x
+  assert.deepEqual([...statuses(owner).at(-1).connectedHubIds].sort(), ['hub-x', 'hub-y']);
+
+  // The owner drops and re-acks hub-y: it is closed as a duplicate, hub-x is free, hub-b connects.
+  owner.end();
+  await flush(); // let the end reach the reconnect loop, which then schedules its backoff
+  clock.advance(2000);
+  for (let attempt = 0; attempt < 40 && hubs.hubs('hub-b:7000').length < 2; attempt += 1) {
+    await flush();
+  }
+  const duplicate = hubs.hubs('hub-a:7000')[1];
+  const revived = hubs.hubs('hub-b:7000')[1];
+  assert.ok(duplicate !== undefined);
+  assert.equal(duplicate.client.destroyed, true);
+  assert.ok(revived !== undefined);
+  assert.equal(revived.registers.length, 1);
+  assert.equal(revived.client.destroyed, false);
+  for (let attempt = 0; attempt < 20 && statuses(revived).length === 0; attempt += 1) {
+    await flush();
+  }
+  assert.deepEqual([...statuses(revived).at(-1).connectedHubIds].sort(), ['hub-x', 'hub-y']);
+  await stopApp(app, hubs, clock);
+});
+
+appTest('ready() reports a stop before any ack as RegistrationClosedError', async () => {
+  const clock = fakeClock(0);
+  const made = [];
+  const dial = () => {
+    const hub = scriptedHub();
+    hub.holdRegisters();
+    made.push(hub);
+    return hub.client;
+  };
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { dial, clock },
+  );
+  await app.start();
+  await flush();
+  const rejected = assert.rejects(app.ready(), (error) => error instanceof RegistrationClosedError);
+  await flush();
+  const stopping = app.stop();
+  for (const hub of made) {
+    void hub.halfClosed.then(() => hub.end());
+  }
+  clock.advance(10_000);
+  await rejected;
+  await flush();
+  await stopping;
 });

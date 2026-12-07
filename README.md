@@ -408,7 +408,9 @@ call is also guarded locally: the hub's own bound for the request plus 1 s, whet
 repeats). The app opens one `Hub.Connect` stream per hub, all with the identical `Register` (only
 `Register.initial_permits` differs), and knows each hub by its `RegisterAck.hub_id` — or its target as `host:port` for
 an empty id. A target that answers an id another target keeps is closed and parked, out of the routing, the permit
-split and the status, and connected again once no kept target owns that id. An address that leaves a `dns:///` answer
+split and the status, and connected again at once once no kept target owns that id — the owner's address leaves a
+`dns:///` answer, or the owner re-acks another id (even when that makes the owner a parked duplicate itself); a parked
+address that itself left the DNS answer is dropped instead. An address that leaves a `dns:///` answer
 leaves the routing at once, gets the empty `Register` and is closed after that ack: calls already written to it are
 failed `OUTCOME_UNKNOWN` rather than awaited (a graceful drain waits for them; this slice does not — `SPEC-GAPS.md`,
 SG-15).
@@ -428,6 +430,8 @@ flight every `statusIntervalMs`, and at once whenever the set of live hubs chang
 A unary request that was never written (the write threw because the stream had closed) moves to the next hub with the
 same id and its full timeout, at most 8 moves; a hub that answers `NO_HANDLER` was never delivered, so the other live
 hubs get the request in turn, each at most once, and when every live hub declined the last `NO_HANDLER` is the answer.
+The candidates are the hubs that were live when the call started: a hub that joins later is not added (`SPEC-GAPS.md`,
+SG-16).
 A request already written — a unary call, a gather, a stream or a subscription — stays on its hub: a lost stream fails
 it as `OUTCOME_UNKNOWN` (`LOST_PARTS` for a gap). No new hop starts after the call's deadline (its timeout, else 5 s).
 A single-hub address keeps the one-stream routing: no split, no top-up and no move.
@@ -450,8 +454,9 @@ The owner's D-29 rules decide which calls this instance answers itself:
 A local call goes through the same mode table, decoding, guards, caller and error mapping a forwarded request does,
 with the headers a request through the hub would carry (both schema versions, the handled request's correlation id and
 trace, and its `authorization` when `SNODRA_FORWARD_JWT` is on), and nothing on the wire: no permit, no routing key,
-no timeout of the library's own and no retry. A point query of a type served by a streaming or subscription handler is
-`INVALID_REQUEST`, as it is through a hub. The caller of a local call made inside a handler is the handled request's
+no timeout of the library's own and no retry. An anonymous caller of a guarded handler is refused `UNAUTHENTICATED`
+before the payload is decoded, as through the hub. A point query of a type served by a streaming or subscription
+handler is `INVALID_REQUEST`, as it is through a hub. The caller of a local call made inside a handler is the handled request's
 caller, so its guards see the same identity the hub path would give them.
 
 ### Settings

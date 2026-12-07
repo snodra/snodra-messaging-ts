@@ -225,3 +225,18 @@ is settled; where an entry is settled its behaviour is the specification. The co
   `pending`, `gathers`, `outboundStreams`, `servedStreams` and the served subscriptions) and a bounded wait.
 - **Question:** open: should a drained stream wait for its in-flight calls and served requests, and for how long?
 - **Wire change:** no; it changes when the stream is closed and how a call already on it fails.
+
+### SG-16: the failover candidates are the live hubs when the call started
+
+- **Specification:** [protocol.md, Several hubs](https://snodra.damoreira.com/docs/library-authors/protocol/#several-hubs)
+  says a hub that did not take a request is not tried again in the same call, and that "only when no live hub is left
+  to try, none declined and the live hubs then change (a hub reconnected) does the call start over with the live hubs,
+  within its deadline". It does not say whether a hub that becomes live after the call started is added to the walk.
+- **This library:** `packages/snodra-messaging/src/app.ts` takes the routing order once, in `prepareCall`
+  (`connectionsFor`), and a move or a `NO_HANDLER` hop advances through that list only. A hub that reconnects while the
+  call runs is not added; when the list is exhausted the call fails `NEVER_SENT` (nothing was written) or answers the
+  last `NO_HANDLER` (every live hub declined), without starting over with a changed live set. Go re-ranks over the
+  current live hubs on every hop (`send.go`, `attempt`/`untried`) and would wait for one to appear until the deadline.
+- **Question:** open: should the walk re-rank over the current live hubs on every hop and start over when the live set
+  changed, or is the snapshot taken at the call's start acceptable?
+- **Wire change:** no.

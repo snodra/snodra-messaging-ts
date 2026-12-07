@@ -109,6 +109,8 @@ export class HubPool {
   private turn = 0;
   private statusTimer: ClockTimer | undefined;
   private dnsTimer: ClockTimer | undefined;
+  /** The latest `dns:///` answer applied; undefined for a fixed list. */
+  private resolved: string[] | undefined;
   private stopped = false;
   private closed = false;
   private readySettled = false;
@@ -297,7 +299,12 @@ export class HubPool {
     return entry;
   }
 
-  /** Starts one target's reconnect loop with the initial permits its share of N allows. */
+  /**
+   * Starts one target's reconnect loop with the initial permits its share of N allows. The share is
+   * captured when the loop starts: a stream that reconnects after N shrank offers the old share
+   * again and is topped up right after its ack (one extra `Permits`). Go recomputes the share at
+   * every connection (`connection.go`); the difference is self-correcting.
+   */
   private startLoop(entry: Entry): void {
     const initialPermits = shareOf(this.options.maxConcurrentHandlers, this.hubCount(entry));
     entry.loop = reconnectHub({
@@ -350,6 +357,8 @@ export class HubPool {
     if (owner !== undefined) {
       // The hub this address reaches is kept by another target: close this stream and park the
       // address. Its `Register` already replaced the owner's session, so the owner reconnects once.
+      // The id this target owned before is free now; an address parked behind it is connected again
+      // (`protocol.md`, Several hubs: "also when that makes the owner a parked duplicate itself").
       entry.role = 'duplicate';
       entry.parkedId = id;
       entry.hubId = undefined;
@@ -357,6 +366,7 @@ export class HubPool {
       entry.refusal = undefined;
       entry.pending.length = 0;
       entry.loop.abort();
+      this.reviveParked();
       this.changed();
       return;
     }
@@ -394,6 +404,12 @@ export class HubPool {
     }
     for (const entry of [...this.entries]) {
       if (entry.role !== 'duplicate' || entry.parkedId === undefined) {
+        continue;
+      }
+      // A parked address that itself left the DNS answer is dropped, not connected again
+      // (`protocol.md`, Several hubs, Addresses; Go `pool.go` `reviveLocked`).
+      if (this.resolved !== undefined && !this.resolved.includes(entry.target)) {
+        this.entries.splice(this.entries.indexOf(entry), 1);
         continue;
       }
       const owned = this.entries.some(
@@ -497,6 +513,7 @@ export class HubPool {
     if (this.closed) {
       return;
     }
+    this.resolved = [...addresses];
     for (const address of addresses) {
       if (!this.entries.some((entry) => entry.target === address)) {
         this.startEntry(address);
@@ -516,6 +533,9 @@ export class HubPool {
     const connection = entry.connection;
     const finish = (): void => {
       this.entries.splice(this.entries.indexOf(entry), 1);
+      // The hub id the drained address kept is free now: a parked address behind it connects again
+      // at once (`protocol.md`, Several hubs, L1-HUBS; Go `pool.go` `remove` → `reviveLocked`).
+      this.reviveParked();
     };
     if (connection === undefined) {
       void entry.loop.shutdown().then(finish, finish);
