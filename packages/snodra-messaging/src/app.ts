@@ -1133,8 +1133,8 @@ export class App {
 
   /**
    * The production dial: one fresh channel per attempt and per hub, with the TLS material read now
-   * (a renewed client certificate is presented at the next connection). The channel is closed when
-   * its stream ends.
+   * (a renewed client certificate is also rolled over on the heartbeat tick). The channel is closed
+   * when its stream ends.
    */
   private dialHub(target: string): HubStream {
     const channelCredentials = this.transport.channelCredentials();

@@ -220,8 +220,9 @@ file `URL`) replaces generation and is kept byte for byte; the hub's local limit
 64 KiB, a JSON object, at most 100 levels, no repeated key in an object) are checked without reformatting it. A
 recursive shape without an override is refused.
 
-The package exposes `message`, `t`, `App`, `AppOptions`, `Updates` (the handle a subscription handler returns),
-`settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`, the `Gathered`/`GatherPart` and
+The package exposes `message`, `t`, `App`, `AppOptions`, `RetryPolicy` and `RetryPolicyOptions`, `Updates` (the
+handle a subscription handler returns), `settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`,
+the `Gathered`/`GatherPart` and
 `Subscription` types, `Telemetry` with `NoTelemetry` and its `Gauges`, `Handling`, `CallKind`, `CallOutcome` and
 `TokenResult` types, the contracts and auth-status types, the stable errors and the types their signatures need. The
 codec, the stream wrapper,
@@ -273,9 +274,11 @@ stays readable: `app.rejection()` keeps the latest view, and `app.ready()` repor
 
 TLS is off by default. `tls` with `tlsCa` and `tlsServerName` verifies the hub's certificate; `clientCert` and
 `clientKey` present a client certificate (mutual TLS), whose `snodra://service/<name>` URI SAN must name the service.
-The CA and the pair are read at every connection, so a renewed one is presented at the next connection; a file caught
-half way keeps the last good one. The hub's close of a certificate session at its `notAfter` (`UNAUTHENTICATED`
-"certificate expired") is an ordinary reconnect at the backoff floor, not a refusal.
+The CA and the pair are read at every connection, and the heartbeat notices when the pair's files changed: a changed
+fingerprint counts one rotation and the live streams are closed, so the reconnect presents the renewed pair before the
+old certificate's `notAfter`, without a restart; a file caught half way keeps the last good one. The hub's close of a
+certificate session at its `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff
+floor, not a refusal.
 
 The hub forwards the caller's `authorization` header (`Bearer <JWT>`) untouched. A request sent while a request is
 handled carries the same header on when `forwardJwt` (`SNODRA_FORWARD_JWT`, true by default) is on; the handler sees
@@ -488,7 +491,9 @@ timeout, else 5 s; all attempts share it. The wait before attempt n is `initialB
 by ±20 % on the injected clock, at the cap downward only (80-100 %), and a retry starts only with at least
 `max(initialBackoffMs, 250 ms)` of the budget left after its wait; otherwise the last error is the answer. A gather, a
 stream and a subscription are bound to the hub they were written to and are never replayed, so the policy applies to
-`send` and `query`. The outcome the call reports is the one of its last attempt, with every attempt in its duration.
+`send` and `query`; Go, Python and Rust also retry a gather and a stream or subscription before its first part, and
+widening to that is a documented limitation for the next parity phase (SPEC-GAPS SG-18). The outcome the call reports
+is the one of its last attempt, with every attempt in its duration.
 
 ### Several hubs
 

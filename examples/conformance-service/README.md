@@ -20,6 +20,10 @@ SNODRA_HUB_PORT=17000 scripts/conformance.sh # when port 7000 is taken (AirPlay 
 The service is built to `dist/`; `npm run build` at the root builds it with the packages. The report names one line
 per check; a skipped check means the level was not reached, not that it passed.
 
+Eight of the vendored files are unused: the four `conformance.runner.Probe*` payload/response pairs are declared with
+generated schemas (the runner reads them from its fake hub, not from the hub's catalogue). They are kept byte-identical
+to `contract/overrides/` so the set matches that directory; removing them is a cleanup for a later pass (review F-7).
+
 `conformance.View.retry` reflects the configured policy: `CONFORMANCE_RETRY_MAX_ATTEMPTS` and
 `CONFORMANCE_RETRY_INITIAL_BACKOFF_MS` build the policy of every send, as the references read them, so the runner
 exercises `L1-RETRY` instead of skipping it. A `conformance.Send` may also take the contract's per-call `retry`.

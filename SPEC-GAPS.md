@@ -103,21 +103,23 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should the specification fix one behaviour for all libraries?
 - **Wire change:** no.
 
-### SG-7: a renewed client certificate without a live rollover
+### SG-7: a renewed client certificate and the live rollover
 
 - **Specification:** [protocol.md, Credentials](https://snodra.damoreira.com/docs/library-authors/protocol/) says a
   client certificate is presented in the TLS handshake and the hub closes the session at its `notAfter`; it does not
   say how a library rolls a live session over to a renewed pair.
-- **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection, so a renewed
-  pair is presented at the next reconnect — also on every hub of a several-hubs app, because the pool dials each
-  attempt with fresh credentials — and `authStatus()` counts the rotations; the hub's close of a certificate session at
-  `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff floor, not a refusal. A
-  pair that has already expired is not rejected locally before a dial (the references do reject one there): it is
-  presented, and the hub's "certificate expired" close is the ordinary reconnect, so L1-MTLS observes the same
-  reconnect either way. It does not roll a live stream over before `notAfter`; the owner's decision for this slice is
-  that a renewed certificate takes effect on the next connection (`tests/hubs.test.mjs` pins it at the app's dial).
-- **Question:** settled for this library; a proactive rollover before `notAfter` (the references' random delay, one hub
-  at a time) remains available if the owner wants it.
+- **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection and, on the
+  heartbeat tick (`renewed()`), notices when the pair's files changed: a changed fingerprint counts one rotation
+  (`authStatus()` and `certificateRotated()`), a half-written pair keeps the last good one, and the live streams are
+  closed so each reconnect presents the renewed pair before the old certificate's `notAfter`, without a restart — also
+  on every hub of a several-hubs app. The hub's close of a certificate session at `notAfter` (`UNAUTHENTICATED`
+  "certificate expired") is an ordinary reconnect at the backoff floor, not a refusal. A pair that has already expired
+  is not rejected locally before a dial (the references do reject one there): it is presented, and the hub's close is
+  the ordinary reconnect, so L1-MTLS observes the same reconnect either way.
+- **Question:** settled: the rollover closes every live stream at once. The references roll one hub at a time after a
+  random delay (at most a tenth of the remaining validity, at most 30 s), wait for the re-register, warn near expiry
+  and refuse a not-yet-valid pair; a multi-hub instance here is briefly unregistered everywhere. A follow-up may match
+  that schedule (review F-6).
 - **Wire change:** no.
 
 ### SG-8: the token fetch's bound and the lenient response forms
@@ -257,4 +259,19 @@ is settled; where an entry is settled its behaviour is the specification. The co
   message type as the server span's name and no span attributes.
 - **Question:** open: should the specification fix the interface, the label sets and the span shape, so that every
   library's telemetry is substitutable rather than merely similar?
+- **Wire change:** no.
+
+### SG-18: a retry policy on unary calls only
+
+- **Specification:** [protocol.md, Never sent or outcome unknown](https://snodra.damoreira.com/docs/library-authors/protocol/)
+  fixes what a library that retries must do — a fresh id per attempt, one shared budget, a retry only when the handler
+  never ran, a query also after an unknown outcome — and adds that "a streaming query is retried only until its first
+  part" and "a subscription is retried only until its initial result"; it also says retries are opt-in, so it does not
+  require a library to retry at all.
+- **This library:** the policy applies to `send` and `query` only. A gather, a stream and a subscription are bound to
+  the hub they were written to (`packages/snodra-messaging/src/app.ts`, `writeRequest`) and are never replayed, so a
+  failure after the write is reported as it is. Go, Python and Rust also retry a gather and a stream or subscription
+  before its first part (their `retryable` covers `Gather`, `Stream` and `Subscribe`).
+- **Question:** open: should the next parity phase widen the policy to a gather and to a stream or subscription before
+  its first part (each attempt a fresh id, the budget shared, the idle timeout sent whole), or keep unary-only?
 - **Wire change:** no.
