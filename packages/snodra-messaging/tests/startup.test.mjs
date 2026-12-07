@@ -245,3 +245,18 @@ startupTest('the store background work runs with the app and is aborted on stop'
   await app.stop();
   assert.equal(store.backgroundSignal?.aborted, true);
 });
+
+startupTest('the store check runs before the contract check, so the store is named first', async () => {
+  const first = message('orders.Placed', { shape: t.object({ id: t.string() }) });
+  const second = message('orders.Placed', { shape: t.object({ id: t.string(), note: t.string() }) });
+  const app = hubless();
+  app.eventHandler(first, function firstHandler() {});
+  app.eventHandler(second, function secondHandler() {}, { processor: 'billing' });
+  await assert.rejects(app.start(), (error) => {
+    assert.ok(error instanceof ConfigurationError);
+    assert.match(error.message, /message store/);
+    assert.doesNotMatch(error.message, /different schemas/);
+    return true;
+  });
+  await app.stop();
+});

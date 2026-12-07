@@ -19,6 +19,8 @@ test('reads the released libraries SNODRA_* names with their defaults', () => {
   assert.equal(settings.issuer, undefined);
   assert.equal(settings.rolesClaim, 'roles');
   assert.equal(settings.forwardJwt, true);
+  assert.equal(settings.consumerEnabled, true);
+  assert.equal(settings.consumerMaxAttempts, 5);
 });
 
 test('reads every variable this slice knows', () => {
@@ -40,6 +42,8 @@ test('reads every variable this slice knows', () => {
     SNODRA_ISSUER: 'https://issuer.example/',
     SNODRA_SECURITY_ROLES_CLAIM: 'realm_access.roles',
     SNODRA_FORWARD_JWT: 'false',
+    SNODRA_CONSUMER_ENABLED: 'false',
+    SNODRA_CONSUMER_MAX_ATTEMPTS: '7',
   });
   assert.deepEqual(
     { ...settings },
@@ -82,8 +86,8 @@ test('reads every variable this slice knows', () => {
       outboxMaxAttempts: 10,
       outboxLeaseMs: 120_000,
       storeInitSchema: true,
-      consumerEnabled: true,
-      consumerMaxAttempts: 5,
+      consumerEnabled: false,
+      consumerMaxAttempts: 7,
     },
   );
 });
@@ -149,6 +153,14 @@ test('refuses a missing service name, a bad flag and a bad number, naming the va
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_MAX_CONCURRENT_HANDLERS: '0' }),
     (error) => error instanceof ConfigurationError && /SNODRA_MAX_CONCURRENT_HANDLERS/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_CONSUMER_ENABLED: 'maybe' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_CONSUMER_ENABLED/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_CONSUMER_MAX_ATTEMPTS: '0' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_CONSUMER_MAX_ATTEMPTS/.test(error.message),
   );
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_STATUS_INTERVAL_MS: 'soon' }),

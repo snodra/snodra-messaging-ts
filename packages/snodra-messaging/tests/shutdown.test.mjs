@@ -40,6 +40,9 @@ function watchingEventStore(inner, state) {
         close: async () => {
           state.closes += 1;
           state.closed = true;
+          if (state.beforeClose !== undefined) {
+            await state.beforeClose();
+          }
           return subscription.close();
         },
       };
@@ -118,7 +121,21 @@ shutdownTest('after the hub leave the consumer closes and the relay stops, leavi
     await waitFor(() => handled === 1, 'the event to be handled');
     assert.equal(state.closed, false);
 
+    // The consumer's close is held open: the connection must not close before it returns.
+    let releaseClose;
+    const closeGate = new Promise((resolve) => {
+      releaseClose = resolve;
+    });
+    state.beforeClose = () => closeGate;
     const stopping = app.stop();
+    await waitFor(() => state.closed, 'the consumer to reach its close');
+    let connectionClosed = false;
+    void hub.halfClosed.then(() => {
+      connectionClosed = true;
+    });
+    await flush();
+    assert.equal(connectionClosed, false);
+    releaseClose();
     await hub.halfClosed;
     // The empty Register reached the hub: the leave comes before the connection close.
     assert.equal(hub.registers.length, 2);
