@@ -109,13 +109,15 @@ is settled; where an entry is settled its behaviour is the specification. The co
   client certificate is presented in the TLS handshake and the hub closes the session at its `notAfter`; it does not
   say how a library rolls a live session over to a renewed pair.
 - **This library:** `packages/snodra-messaging/src/internal/tls.ts` reads the pair at every connection, so a renewed
-  pair is presented at the next reconnect, and `authStatus()` counts the rotations; the hub's close of a certificate
-  session at `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff floor, not a
-  refusal. A pair that has already expired is not rejected locally before a dial (the references do reject one there):
-  it is presented, and the hub's "certificate expired" close is the ordinary reconnect, so L1-MTLS observes the same
-  reconnect either way. The references additionally roll a live stream over before `notAfter` (a random delay, one hub
-  at a time); this slice serves one hub and leaves the rollover to the multi-hub slice.
-- **Question:** open: should a library roll a live stream over, or is the next reconnect enough?
+  pair is presented at the next reconnect — also on every hub of a several-hubs app, because the pool dials each
+  attempt with fresh credentials — and `authStatus()` counts the rotations; the hub's close of a certificate session at
+  `notAfter` (`UNAUTHENTICATED` "certificate expired") is an ordinary reconnect at the backoff floor, not a refusal. A
+  pair that has already expired is not rejected locally before a dial (the references do reject one there): it is
+  presented, and the hub's "certificate expired" close is the ordinary reconnect, so L1-MTLS observes the same
+  reconnect either way. It does not roll a live stream over before `notAfter`; the owner's decision for this slice is
+  that a renewed certificate takes effect on the next connection (`tests/hubs.test.mjs` pins it at the app's dial).
+- **Question:** settled for this library; a proactive rollover before `notAfter` (the references' random delay, one hub
+  at a time) remains available if the owner wants it.
 - **Wire change:** no.
 
 ### SG-8: the token fetch's bound and the lenient response forms
@@ -193,4 +195,19 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** `packages/snodra-messaging/src/app.ts` (`refusalFor`) recognises the initial request by the `#0`
   suffix of `Request.id`, as the Go library does; through a hub no other unary request of the type reaches it.
 - **Question:** open: should a library track the initial requests it sent instead of trusting the id's suffix?
+- **Wire change:** no.
+
+### SG-14: a request that was never written, with no outbound buffer
+
+- **Specification:** [protocol.md, Several hubs](https://snodra.damoreira.com/docs/library-authors/protocol/#several-hubs)
+  says a request never handed to a stream's transport — "the stream dropped before the client noticed, or the request
+  still sat in the library's outbound buffer" — goes to another hub with the same id and its full timeout, at most 8
+  moves, and that a request already written is bound to its hub.
+- **This library:** `packages/snodra-messaging/src/app.ts` (`sendPending` and `movePending`) has no outbound buffer:
+  `RegisteredConnection.send` writes to the duplex at once and throws once the stream is closed. A request therefore
+  moves only when that write throws — the same id and the caller's full timeout on the next hub, at most 8 moves, and
+  no new hop after the call's deadline. A request written into a stream that then drops is `OUTCOME_UNKNOWN`, never
+  moved. The references' buffer is an artefact of their writer goroutine/task, not a protocol requirement.
+- **Question:** open: should a library with no buffer model the buffered case (for example by queueing a write while a
+  stream is being replaced), or is a throwing write the only observable "never written"?
 - **Wire change:** no.
