@@ -2698,3 +2698,25 @@ appTest('stop ends the served subscriptions before the half-close', async () => 
     [],
   );
 });
+
+appTest('a gather, a stream or a subscription without a hub answers NEVER_SENT', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { hubEnabled: false });
+  await app.start();
+
+  await assert.rejects(
+    app.gather(Inventory({ item: 'sku-1' }), InventoryLevel),
+    (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
+  );
+  await assert.rejects(
+    app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus),
+    (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
+  );
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  await assert.rejects(
+    items.next(),
+    (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
+  );
+  assert.equal(hub.received.length, 0);
+  await app.stop();
+});

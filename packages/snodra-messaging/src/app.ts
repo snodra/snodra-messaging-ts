@@ -1284,7 +1284,13 @@ export class App {
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
     }
-    const prepared = await this.prepareCall(definition, reply as unknown as MessageDefinition, request, options);
+    const prepared = await this.prepareCall(
+      definition,
+      reply as unknown as MessageDefinition,
+      request,
+      options,
+      'multi',
+    );
     const id = randomUUID();
     const wire = Request.create({
       id,
@@ -1374,7 +1380,13 @@ export class App {
       throw new TypeError('the request must be a value built by its message definition');
     }
     const credit = initialCreditOf(options.initialCredit);
-    const prepared = await this.prepareCall(definition, initial as unknown as MessageDefinition, request, options);
+    const prepared = await this.prepareCall(
+      definition,
+      initial as unknown as MessageDefinition,
+      request,
+      options,
+      'multi',
+    );
     const id = randomUUID();
     const wire = Request.create({
       id,
@@ -2342,6 +2354,7 @@ export class App {
     reply: MessageDefinition,
     value: unknown,
     options: SendOptions,
+    mode: 'unary' | 'multi' = 'unary',
   ): Promise<{
     readonly connection: RegisteredConnection;
     readonly timeoutMs: number;
@@ -2366,7 +2379,10 @@ export class App {
       throw new RegistrationClosedError('the app is not started');
     }
     if (!this.settings.hubEnabled) {
-      throw new NoHandlerError(definition.type);
+      // A gather, a stream and a subscription are the hub's: no hub exists, so the refusal says so.
+      throw mode === 'multi'
+        ? new NeverSentError(`the app connects to no hub (sending ${definition.type})`)
+        : new NoHandlerError(definition.type);
     }
     if (options.signal?.aborted) {
       throw new NeverSentError('the request was cancelled before it was sent');
@@ -2407,7 +2423,7 @@ export class App {
     options: SendOptions,
   ): Promise<StreamHandle> {
     const credit = initialCreditOf(options.initialCredit);
-    const prepared = await this.prepareCall(definition, item, value, options);
+    const prepared = await this.prepareCall(definition, item, value, options, 'multi');
     const id = randomUUID();
     const wire = Request.create({
       id,
