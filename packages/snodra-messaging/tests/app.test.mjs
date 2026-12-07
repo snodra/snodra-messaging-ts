@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
-import { Cancel, ErrorCode, Reply, Request, RequestKind, RequestMode, ServerMessage } from '../dist/hubpb/hub.js';
+import {
+  Cancel,
+  ErrorCode,
+  Reply,
+  ReplyEnd,
+  ReplyPart,
+  Request,
+  RequestKind,
+  RequestMode,
+  ServerMessage,
+  Error as WireError,
+} from '../dist/hubpb/hub.js';
 import {
   App,
   CancelledError,
@@ -60,6 +71,10 @@ const GetOrder = message('orders.GetOrder', { shape: t.object({ orderId: t.strin
 const Order = message('orders.Order', { shape: t.object({ orderId: t.string(), total: t.integer() }) });
 const CheckStock = message('stock.CheckStock', { shape: t.object({ quantity: t.integer() }) });
 const Stock = message('stock.Stock', { shape: t.object({ available: t.boolean() }) });
+const Inventory = message('stock.Inventory', { shape: t.object({ item: t.string() }) });
+const InventoryLevel = message('stock.InventoryLevel', {
+  shape: t.object({ item: t.string(), level: t.integer() }),
+});
 
 function placeOrder(overrides = {}) {
   return PlaceOrder({
@@ -136,6 +151,18 @@ function permits(hub) {
   return hub.received
     .filter((message) => message.message?.$case === 'permits')
     .map((message) => message.message.permits);
+}
+
+function parts(hub) {
+  return hub.received.filter((message) => message.message?.$case === 'part').map((message) => message.message.part);
+}
+
+function ends(hub) {
+  return hub.received.filter((message) => message.message?.$case === 'end').map((message) => message.message.end);
+}
+
+function cancels(hub) {
+  return hub.received.filter((message) => message.message?.$case === 'cancel').map((message) => message.message.cancel);
 }
 
 appTest('start registers the handled command and query types', async () => {
@@ -1558,4 +1585,175 @@ appTest('a timed call is guarded 1 s past its own timeout', async () => {
   );
   assert.ok(error instanceof MessageTimeoutError);
   await stopApp(app, hub);
+});
+
+function gatherPart(id, seq, payload, service, instance, failure) {
+  return ServerMessage.create({
+    message: {
+      $case: 'part',
+      part: ReplyPart.create({
+        requestId: id,
+        seq: BigInt(seq),
+        responderService: service,
+        responderInstance: instance,
+        ...(failure === undefined
+          ? { payload: encoder.encode(JSON.stringify(payload)) }
+          : { error: WireError.create({ requestId: id, code: failure.code, message: failure.message }) }),
+      }),
+    },
+  });
+}
+
+function gatherEnd(id, parts, failed = 0, timedOut = 0) {
+  return ServerMessage.create({
+    message: { $case: 'end', end: ReplyEnd.create({ requestId: id, parts, failed, timedOut }) },
+  });
+}
+
+appTest('a gather collects every target until the ReplyEnd', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 2000 });
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.mode, RequestMode.SCATTER_GATHER);
+  assert.equal(request.kind, RequestKind.QUERY);
+  assert.equal(request.timeoutMs, 2000);
+  assert.equal(request.headers['snodra-schema-version'], '1');
+  assert.equal(request.headers['snodra-response-schema-version'], '1');
+
+  hub.send(gatherPart(request.id, 0, { item: 'sku-1', level: 4 }, 'stock-a', 'a1'));
+  hub.send(
+    gatherPart(request.id, 1, undefined, 'stock-b', 'b1', {
+      code: ErrorCode.RESOURCE_EXHAUSTED,
+      message: 'queue full',
+    }),
+  );
+  hub.send(gatherEnd(request.id, 2, 1, 1));
+
+  const gathered = await gathering;
+  assert.equal(gathered.parts.length, 2);
+  assert.equal(gathered.targets, 3);
+  assert.equal(gathered.failed, 1);
+  assert.equal(gathered.timedOut, 1);
+  assert.deepEqual(
+    { ...gathered.parts[0], error: undefined },
+    { service: 'stock-a', instance: 'a1', value: { item: 'sku-1', level: 4 }, error: undefined },
+  );
+  assert.equal(gathered.parts[1].service, 'stock-b');
+  assert.equal(gathered.parts[1].value, undefined);
+  assert.equal(gathered.parts[1].error.code, 'RESOURCE_EXHAUSTED');
+  assert.equal(gathered.parts[1].error.detail, 'queue full');
+  await stopApp(app, hub);
+});
+
+appTest('a gather answer that does not decode is a failed part, not a failed gather', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 0, { level: 4 }, 'stock-a', 'a1'));
+  hub.send(gatherEnd(request.id, 1));
+
+  const gathered = await gathering;
+  assert.equal(gathered.parts.length, 1);
+  assert.equal(gathered.failed, 1);
+  assert.match(gathered.parts[0].error.message, /^cannot decode the answer of stock-a\/a1:/);
+  await stopApp(app, hub);
+});
+
+appTest('a gather answers the hub error that ends the whole request', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'error',
+        error: WireError.create({ requestId: request.id, code: ErrorCode.NO_HANDLER, message: 'no handler' }),
+      },
+    }),
+  );
+
+  await assert.rejects(gathering, (error) => error instanceof NoHandlerError && error.code === 'NO_HANDLER');
+  await stopApp(app, hub);
+});
+
+appTest('a gather that gets no ReplyEnd is TIMEOUT and cancels the gather', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  let settled = false;
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  void gathering.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+  const request = requests(hub)[0];
+
+  clock.advance(1999);
+  await flush();
+  assert.equal(settled, false);
+
+  clock.advance(1);
+  await flush();
+  assert.equal(settled, true);
+  const error = await gathering.then(
+    () => assert.fail('the gather resolved'),
+    (reason) => reason,
+  );
+  assert.ok(error instanceof MessageTimeoutError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('an abort after the gather was written sends Cancel and answers CANCELLED', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  await flush();
+  const request = requests(hub)[0];
+  controller.abort();
+
+  await assert.rejects(gathering, (error) => error instanceof CancelledError && error.code === 'CANCELLED');
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a hub stream that ends with a gather pending answers OUTCOME_UNKNOWN', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  await flush();
+  hub.end();
+
+  await assert.rejects(gathering, (error) => error instanceof OutcomeUnknownError);
+  await app.stop();
 });

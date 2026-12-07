@@ -25,6 +25,8 @@ import {
   ClientMessage,
   HubClient,
   type RegisterAck,
+  type ReplyEnd,
+  type ReplyPart,
   Request,
   RequestKind,
   RequestMode,
@@ -131,6 +133,41 @@ export interface SendOptions {
    * headers, in any letter case) are refused with `InvalidRequestError` before anything is sent.
    */
   readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * The credit window of a streaming query or a subscription (`Request.initial_credit`): the parts
+   * the hub may relay before the first refill. `0` or absent reads as the protocol's 64. A gather,
+   * a command and a point query ignore it.
+   */
+  readonly initialCredit?: number;
+}
+
+/**
+ * One target's answer to a gather: the service and instance that answered, and the decoded value
+ * or the target's failure. A target's failure is the protocol `Error` it answered with (its
+ * handler's error, or a hub failure for that target such as `HANDLER_DISCONNECTED`); an answer that
+ * does not decode as the reply type is a local `Error`, because the target did answer.
+ */
+export interface GatherPart<T> {
+  /** The service that answered (`ReplyPart.responder_service`). */
+  readonly service: string;
+  /** The instance that answered (`ReplyPart.responder_instance`). */
+  readonly instance: string;
+  /** The decoded answer; `undefined` when `error` is set. */
+  readonly value: T | undefined;
+  /** The target's failure; `undefined` when the answer decoded. */
+  readonly error: Error | undefined;
+}
+
+/** Everything a gather received by the hub's `ReplyEnd`: partial answers are answers. */
+export interface Gathered<T> {
+  /** One entry per answer, in arrival order, failed ones included. */
+  readonly parts: readonly GatherPart<T>[];
+  /** The targets that answered plus those that timed out (`ReplyEnd.parts + timedOut`). */
+  readonly targets: number;
+  /** How many parts carry an error. */
+  readonly failed: number;
+  /** Targets that had not answered by the deadline (no part was sent for them). */
+  readonly timedOut: number;
 }
 
 /** @internal The seams a test supplies instead of a real hub and the real clock. */
@@ -175,6 +212,19 @@ interface PendingCall {
 interface ActiveHandler {
   readonly requestId: string;
   readonly controller: AbortController;
+}
+
+interface PendingGather {
+  readonly id: string;
+  readonly type: string;
+  readonly reply: MessageDefinition;
+  readonly connection: RegisteredConnection;
+  readonly parts: ReplyPart[];
+  readonly resolve: (value: Gathered<unknown>) => void;
+  readonly reject: (error: unknown) => void;
+  timer: ClockTimer | undefined;
+  readonly signal: AbortSignal | undefined;
+  onAbort: (() => void) | undefined;
 }
 
 type AppState = 'new' | 'starting' | 'started' | 'stopping' | 'stopped';
@@ -240,6 +290,7 @@ export class App {
   private readonly queryTypes: string[] = [];
   private readonly sharedQueryTypes: string[] = [];
   private readonly pending = new Map<string, PendingCall>();
+  private readonly gathers = new Map<string, PendingGather>();
   private readonly active = new Map<string, ActiveHandler>();
   private readonly inflight = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
@@ -460,6 +511,72 @@ export class App {
     return this.call(RequestKind.QUERY, definition, request, reply as unknown as MessageDefinition, options) as Promise<
       t.InferShape<ReplyShape>
     >;
+  }
+
+  /**
+   * Sends a scatter-gather query (`RequestMode.SCATTER_GATHER`) and collects every target's answer
+   * until the hub's `ReplyEnd`. Partial answers are answers: a gather where some targets failed or
+   * timed out still succeeds, and `Gathered` says what was missing. A failure of the whole request
+   * (no live target, a command type, a subscription type, a hub timeout) rejects with its stable
+   * error. The local guard is the hub's bound for the request plus 1 s; a timeout or an abort after
+   * the request was written sends the hub a `Cancel`.
+   */
+  async gather<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<Gathered<t.InferShape<ReplyShape>>> {
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    const prepared = await this.prepareCall(definition, reply as unknown as MessageDefinition, request, options);
+    const id = randomUUID();
+    const wire = Request.create({
+      id,
+      kind: RequestKind.QUERY,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: prepared.payload,
+      headers: prepared.headers,
+      timeoutMs: prepared.timeoutMs,
+      priority: 0,
+      mode: RequestMode.SCATTER_GATHER,
+    });
+    return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
+      const gather: PendingGather = {
+        id,
+        type: definition.type,
+        reply: reply as unknown as MessageDefinition,
+        connection: prepared.connection,
+        parts: [],
+        resolve: resolve as (value: Gathered<unknown>) => void,
+        reject,
+        timer: undefined,
+        signal: options.signal,
+        onAbort: undefined,
+      };
+      this.gathers.set(id, gather);
+      try {
+        prepared.connection.send(ClientMessage.create({ message: { $case: 'request', request: wire } }));
+      } catch (error) {
+        this.gathers.delete(id);
+        reject(new NeverSentError(messageOf(error)));
+        return;
+      }
+      gather.timer = this.clock.setTimeout(
+        () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
+        prepared.guard,
+      );
+      if (options.signal !== undefined) {
+        const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
+        gather.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        if (options.signal.aborted) {
+          onAbort();
+        }
+      }
+    });
   }
 
   /**
@@ -736,11 +853,17 @@ export class App {
       case 'error':
         this.fail(message.message.error, connection);
         break;
+      case 'part':
+        this.part(message.message.part, connection);
+        break;
+      case 'end':
+        this.end(message.message.end, connection);
+        break;
       case 'cancel':
         this.cancel(message.message.cancel.requestId);
         break;
       default:
-        // Heartbeats, acks, parts, ends, flows and controls belong to later slices.
+        // Heartbeats, acks, flows and controls belong to later slices.
         break;
     }
   }
@@ -889,6 +1012,13 @@ export class App {
   }
 
   private fail(error: WireError, connection: RegisteredConnection): void {
+    const gather = this.gathers.get(error.requestId);
+    if (gather !== undefined && gather.connection === connection) {
+      this.gathers.delete(error.requestId);
+      this.clearGather(gather);
+      gather.reject(errorFromWire(gather.type, error));
+      return;
+    }
     const pending = this.pending.get(error.requestId);
     if (pending === undefined || pending.connection !== connection) {
       return;
@@ -898,7 +1028,68 @@ export class App {
     pending.reject(errorFromWire(pending.type, error));
   }
 
+  /** One target's answer to a gather: kept, in arrival order, until the `ReplyEnd`. */
+  private part(part: ReplyPart, connection: RegisteredConnection): void {
+    const gather = this.gathers.get(part.requestId);
+    if (gather !== undefined && gather.connection === connection) {
+      gather.parts.push(part);
+    }
+  }
+
+  /** The `ReplyEnd` of a gather: every target answered, or the deadline passed. */
+  private end(end: ReplyEnd, connection: RegisteredConnection): void {
+    const gather = this.gathers.get(end.requestId);
+    if (gather === undefined || gather.connection !== connection) {
+      return;
+    }
+    this.gathers.delete(end.requestId);
+    this.clearGather(gather);
+    if (end.error !== undefined) {
+      gather.reject(errorFromWire(gather.type, end.error));
+      return;
+    }
+    gather.resolve(assembleGather(gather, end));
+  }
+
+  private cancelGather(id: string, error: SnodraError): void {
+    const gather = this.gathers.get(id);
+    if (gather === undefined) {
+      return;
+    }
+    this.gathers.delete(id);
+    this.clearGather(gather);
+    try {
+      gather.connection.send(
+        ClientMessage.create({
+          message: { $case: 'cancel', cancel: Cancel.create({ requestId: id, reason: error.message }) },
+        }),
+      );
+    } catch {
+      // The stream is gone; the hub has already forgotten the gather and its targets.
+    }
+    gather.reject(error);
+  }
+
+  private clearGather(gather: PendingGather): void {
+    if (gather.timer !== undefined) {
+      this.clock.clearTimeout(gather.timer);
+      gather.timer = undefined;
+    }
+    if (gather.signal !== undefined && gather.onAbort !== undefined) {
+      gather.signal.removeEventListener('abort', gather.onAbort);
+      gather.onAbort = undefined;
+    }
+  }
+
   private failPending(connection: RegisteredConnection): void {
+    for (const [id, gather] of this.gathers) {
+      if (gather.connection !== connection) {
+        continue;
+      }
+      this.gathers.delete(id);
+      this.clearGather(gather);
+      gather.reject(new OutcomeUnknownError(`the hub stream ended before the gather of '${gather.type}' answered`));
+    }
     for (const [id, pending] of this.pending) {
       if (pending.connection !== connection) {
         continue;
@@ -910,6 +1101,11 @@ export class App {
   }
 
   private rejectAllPending(error: OutcomeUnknownError): void {
+    for (const [id, gather] of this.gathers) {
+      this.gathers.delete(id);
+      this.clearGather(gather);
+      gather.reject(error);
+    }
     for (const [id, pending] of this.pending) {
       this.pending.delete(id);
       this.clearPending(pending);
@@ -947,13 +1143,23 @@ export class App {
     pending.reject(error);
   }
 
-  private async call(
-    kind: RequestKind,
+  /**
+   * Everything a call of any mode shares: the reserved-header refusal, the lifecycle checks, the
+   * wait for an acknowledged stream, the timeout rules, the local guard, the payload and the
+   * headers. A call that never reached the wire fails `NEVER_SENT` before this returns.
+   */
+  private async prepareCall(
     definition: MessageDefinition,
-    value: unknown,
     reply: MessageDefinition,
+    value: unknown,
     options: SendOptions,
-  ): Promise<unknown> {
+  ): Promise<{
+    readonly connection: RegisteredConnection;
+    readonly timeoutMs: number;
+    readonly guard: number;
+    readonly payload: Uint8Array;
+    readonly headers: Record<string, string>;
+  }> {
     // A reserved header is the caller's mistake: refused before anything is sent, never silently
     // overwritten (library-authors/messages.md, Request headers).
     const own = options.headers ?? {};
@@ -991,14 +1197,32 @@ export class App {
     // bounded by the type override or the ack's maximum; a call that sends 0 is bounded by the
     // override or the maximum, because the hub applies its own default to it.
     const guard = guardMs(connection.ack, definition.type, timeoutMs);
+    return {
+      connection,
+      timeoutMs,
+      guard,
+      payload: encodeMessageValue(definition, value),
+      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+    };
+  }
+
+  private async call(
+    kind: RequestKind,
+    definition: MessageDefinition,
+    value: unknown,
+    reply: MessageDefinition,
+    options: SendOptions,
+  ): Promise<unknown> {
+    const prepared = await this.prepareCall(definition, reply, value, options);
+    const { connection, timeoutMs, guard } = prepared;
     const id = randomUUID();
     const request = Request.create({
       id,
       kind,
       type: definition.type,
       routingKey: options.routingKey ?? '',
-      payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+      payload: prepared.payload,
+      headers: prepared.headers,
       timeoutMs,
       priority: 0,
     });
@@ -1150,6 +1374,37 @@ export class App {
     }
     this.stopWaiters.clear();
   }
+}
+
+/**
+ * A gather's result from its parts, in arrival order, and its `ReplyEnd`. `failed` is counted from
+ * the parts, so a part that does not decode counts; `targets` is the end's own count plus the
+ * targets it says timed out (the hub cancels targets still working when `max_results` ends a
+ * gather, and counts them nowhere).
+ */
+function assembleGather(gather: PendingGather, end: ReplyEnd): Gathered<unknown> {
+  const parts: GatherPart<unknown>[] = [];
+  let failed = 0;
+  for (const part of gather.parts) {
+    const service = part.responderService;
+    const instance = part.responderInstance;
+    let value: unknown;
+    let error: Error | undefined;
+    if (part.error !== undefined) {
+      error = errorFromWire(gather.type, part.error);
+    } else {
+      try {
+        value = decodeMessageValue(gather.reply, part.payload);
+      } catch (cause) {
+        error = new Error(`cannot decode the answer of ${service}/${instance}: ${messageOf(cause)}`, { cause });
+      }
+    }
+    if (error !== undefined) {
+      failed += 1;
+    }
+    parts.push({ service, instance, value, error });
+  }
+  return { parts, targets: end.parts + end.timedOut, failed, timedOut: end.timedOut };
 }
 
 /**
