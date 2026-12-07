@@ -17,6 +17,7 @@ import {
   App,
   CancelledError,
   ContractRejected,
+  HandlerBusyError,
   HandlerError,
   InvalidRequestError,
   LostPartsError,
@@ -74,6 +75,10 @@ const CheckStock = message('stock.CheckStock', { shape: t.object({ quantity: t.i
 const Stock = message('stock.Stock', { shape: t.object({ available: t.boolean() }) });
 const Inventory = message('stock.Inventory', { shape: t.object({ item: t.string() }) });
 const InventoryLevel = message('stock.InventoryLevel', {
+  shape: t.object({ item: t.string(), level: t.integer() }),
+});
+const WatchInventory = message('stock.WatchInventory', { shape: t.object({ item: t.string() }) });
+const InventoryStatus = message('stock.InventoryStatus', {
   shape: t.object({ item: t.string(), level: t.integer() }),
 });
 
@@ -1984,5 +1989,209 @@ appTest('a hub stream that ends with a stream open answers OUTCOME_UNKNOWN', asy
   hub.end();
 
   await assert.rejects(first, (error) => error instanceof OutcomeUnknownError);
+  await app.stop();
+});
+
+appTest('a subscription returns the initial result and yields its updates under credit', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+    initialCredit: 2,
+  });
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.mode, RequestMode.SUBSCRIPTION);
+  assert.equal(request.kind, RequestKind.QUERY);
+  assert.equal(request.initialCredit, 2);
+
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+  assert.deepEqual(sub.initial, { item: 'sku-1', level: 1 });
+  // A window of two refills by one, and the initial result counts as consumed.
+  assert.deepEqual(
+    flows(hub).map((flow) => ({ id: flow.requestId, credits: flow.credits })),
+    [{ id: request.id, credits: 1 }],
+  );
+
+  const update = sub.next();
+  await flush();
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+  assert.deepEqual(await update, { done: false, value: { item: 'sku-1', level: 2 } });
+  assert.equal(flows(hub).length, 2);
+
+  const done = sub.next();
+  await flush();
+  hub.send(streamEnd(request.id, 2));
+  assert.deepEqual(await done, { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('breaking out of a subscription cancels it at the hub', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  const seen = [];
+  const reading = (async () => {
+    for await (const update of sub) {
+      seen.push(update);
+      break;
+    }
+  })();
+  await flush();
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+  await reading;
+
+  assert.deepEqual(seen, [{ item: 'sku-1', level: 2 }]);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => ({ id: cancel.requestId, reason: cancel.reason })),
+    [{ id: request.id, reason: 'subscriber cancelled' }],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('cancel() ends a subscription and writes one Cancel', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  sub.cancel();
+  sub.cancel();
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  assert.deepEqual(await sub.next(), { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('an abort after the initial result cancels the subscription and answers CANCELLED', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+    signal: controller.signal,
+  });
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  controller.abort();
+  await assert.rejects(sub.next(), (error) => error instanceof CancelledError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a subscription with no initial result is TIMEOUT and cancels it', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+    timeoutMs: 1000,
+  });
+  await flush();
+  const request = requests(hub)[0];
+
+  clock.advance(1999);
+  await flush();
+  clock.advance(1);
+  await assert.rejects(opening, (error) => error instanceof MessageTimeoutError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a gap in the updates is LOST_PARTS and cancels the subscription', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  const update = sub.next();
+  await flush();
+  hub.send(gatherPart(request.id, 3, { item: 'sku-1', level: 3 }, 'stock-a', 'a1'));
+  await assert.rejects(update, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a subscription the hub ends with an error answers its code', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  const update = sub.next();
+  await flush();
+  hub.send(
+    streamEnd(request.id, 1, { code: ErrorCode.RESOURCE_EXHAUSTED, message: 'subscriber buffer (256) exceeded' }),
+  );
+  await assert.rejects(update, (error) => error instanceof HandlerBusyError);
+  await stopApp(app, hub);
+});
+
+appTest('a subscription the hub ends before its initial result is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  hub.send(streamEnd(requests(hub)[0].id, 0));
+  await assert.rejects(opening, (error) => error instanceof InvalidRequestError);
+  await stopApp(app, hub);
+});
+
+appTest('a hub stream lost after the initial result answers OUTCOME_UNKNOWN', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  hub.send(gatherPart(requests(hub)[0].id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  const update = sub.next();
+  await flush();
+  hub.end();
+  await assert.rejects(update, (error) => error instanceof OutcomeUnknownError);
   await app.stop();
 });

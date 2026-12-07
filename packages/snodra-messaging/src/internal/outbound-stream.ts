@@ -51,10 +51,11 @@ export class OutboundStream {
   }
 
   /**
-   * The next frame, at most `guardMs` away; `'timeout'` when the local guard fired and the caller
-   * must cancel. An abort ends the wait at once.
+   * The next frame, at most `guardMs` away (`undefined`: no idle guard, as a quiet subscription has
+   * none); `'timeout'` when the local guard fired and the caller must cancel. An abort ends the
+   * wait at once.
    */
-  async next(guardMs: number, signal: AbortSignal | undefined): Promise<StreamEvent | 'timeout'> {
+  async next(guardMs: number | undefined, signal: AbortSignal | undefined): Promise<StreamEvent | 'timeout'> {
     const buffered = this.events.shift();
     if (buffered !== undefined) {
       return buffered;
@@ -84,7 +85,9 @@ export class OutboundStream {
         resolve(event);
       };
       this.waiter = wake;
-      timer = this.clock.setTimeout(() => finish('timeout'), guardMs);
+      if (guardMs !== undefined) {
+        timer = this.clock.setTimeout(() => finish('timeout'), guardMs);
+      }
       if (signal !== undefined) {
         onAbort = () => finish({ kind: 'aborted' });
         signal.addEventListener('abort', onAbort, { once: true });

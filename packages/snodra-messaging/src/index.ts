@@ -1,4 +1,11 @@
-export type { CommandHandlerOptions, Gathered, GatherPart, HandlerOptions, SendOptions } from './app.js';
+export type {
+  CommandHandlerOptions,
+  Gathered,
+  GatherPart,
+  HandlerOptions,
+  SendOptions,
+  Subscription,
+} from './app.js';
 export { App } from './app.js';
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';

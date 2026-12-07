@@ -366,6 +366,145 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
   }
 }
 
+/**
+ * An open subscription (`app.subscribe()`): the initial result the hub delivered, then an async
+ * iterator of the updates. Breaking out of the loop, `return()`, `cancel()`, an abort or
+ * `await using` cancels the subscription at the hub when it has not ended.
+ */
+export interface Subscription<Initial, Update> extends AsyncIterableIterator<Update> {
+  /** The initial result, decoded as the initial type. */
+  readonly initial: Initial;
+  /** Cancels the subscription at the hub at once; safe more than once. */
+  cancel(): void;
+}
+
+/**
+ * The updates of one subscription: the hub numbers its parts 1, 2, 3, ... (1 is the initial
+ * result), so a gap is a part the hub dropped. There is no idle timeout after the initial result:
+ * a quiet subscription is not a broken one.
+ */
+class UpdateSubscription<Initial, Update> implements Subscription<Initial, Update> {
+  private finished = false;
+  private received = 1;
+  private onAbort: (() => void) | undefined;
+
+  constructor(
+    readonly initial: Initial,
+    private readonly type: string,
+    private readonly stream: OutboundStream,
+    private readonly decode: (part: ReplyPart) => Update,
+    private readonly signal: AbortSignal | undefined,
+    private readonly close: () => void,
+  ) {
+    if (signal !== undefined) {
+      const onAbort = () => {
+        this.stream.cancel('subscriber cancelled');
+        this.stream.push({ kind: 'aborted' });
+      };
+      this.onAbort = onAbort;
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<Update> {
+    return this;
+  }
+
+  async next(): Promise<IteratorResult<Update>> {
+    if (this.finished) {
+      return { done: true, value: undefined };
+    }
+    try {
+      for (;;) {
+        const event = await this.stream.next(undefined, this.signal);
+        if (event === 'timeout') {
+          // No idle guard exists for a subscription; this is unreachable.
+          throw new MessageTimeoutError(this.type);
+        }
+        switch (event.kind) {
+          case 'aborted':
+            this.stream.cancel('subscriber cancelled');
+            throw new CancelledError('the subscription was cancelled');
+          case 'lost':
+            throw new OutcomeUnknownError(`the hub stream ended before the subscription to '${this.type}' ended`);
+          case 'error':
+            throw errorFromWire(this.type, event.error);
+          case 'part': {
+            const seq = Number(event.part.seq);
+            const expected = this.received + 1;
+            if (seq !== expected) {
+              const reason =
+                seq > expected
+                  ? `subscription ${this.type} lost ${seq - expected} part(s)`
+                  : `subscription ${this.type} part seq ${seq} out of order (expected ${expected})`;
+              this.stream.cancel(reason);
+              throw new LostPartsError(reason);
+            }
+            if (event.part.error !== undefined) {
+              throw errorFromWire(this.type, event.part.error);
+            }
+            let update: Update;
+            try {
+              update = this.decode(event.part);
+            } catch (error) {
+              this.stream.cancel(`subscriber failed: ${messageOf(error)}`);
+              throw error;
+            }
+            this.received = seq;
+            this.stream.consumed();
+            return { done: false, value: update };
+          }
+          case 'end':
+            this.stream.markEnded();
+            if (event.end.error !== undefined) {
+              throw errorFromWire(this.type, event.end.error);
+            }
+            if (event.end.parts > this.received) {
+              throw new LostPartsError(`subscription ${this.type} lost ${event.end.parts - this.received} part(s)`);
+            }
+            return { done: true, value: undefined };
+        }
+      }
+    } catch (error) {
+      this.finish();
+      throw error;
+    }
+  }
+
+  async return(): Promise<IteratorResult<Update>> {
+    this.cancel();
+    return { done: true, value: undefined };
+  }
+
+  async throw(error?: unknown): Promise<IteratorResult<Update>> {
+    this.cancel();
+    throw error;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.cancel();
+  }
+
+  /** Cancels the subscription at the hub when it has not ended; safe more than once. */
+  cancel(): void {
+    if (this.finished) {
+      return;
+    }
+    this.stream.cancel('subscriber cancelled');
+    this.finish();
+  }
+
+  private finish(): void {
+    this.finished = true;
+    if (this.signal !== undefined && this.onAbort !== undefined) {
+      this.signal.removeEventListener('abort', this.onAbort);
+      this.onAbort = undefined;
+    }
+    this.close();
+    this.stream.dispose();
+  }
+}
+
 type AppState = 'new' | 'starting' | 'started' | 'stopping' | 'stopped';
 
 type HandlerPayload<Definition extends MessageDefinitionLike> = t.InferShape<Definition['shape']>;
@@ -740,6 +879,113 @@ export class App {
     return new ReplyStream<t.InferShape<ItemShape>>(definition.type, options.signal, () =>
       this.openStream(definition, item as unknown as MessageDefinition, request, options),
     );
+  }
+
+  /**
+   * A subscription query (`RequestMode.SUBSCRIPTION`): waits for the initial result, then returns
+   * it with an async iterator of the updates. The initial result takes one credit; the library
+   * refills half the window as the caller consumes (the initial part included), and a break,
+   * `cancel()`, `return()` or abort sends the hub a `Cancel`. There is no idle timeout after the
+   * initial result; a lost stream is `OUTCOME_UNKNOWN`, and a gap in the parts is `LOST_PARTS`.
+   */
+  async subscribe<InitialShape extends t.Shape, UpdateShape extends t.Shape>(
+    request: unknown,
+    initial: MessageDefinition<InitialShape>,
+    update: MessageDefinition<UpdateShape>,
+    options: SendOptions = {},
+  ): Promise<Subscription<t.InferShape<InitialShape>, t.InferShape<UpdateShape>>> {
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    const credit = initialCreditOf(options.initialCredit);
+    const prepared = await this.prepareCall(definition, initial as unknown as MessageDefinition, request, options);
+    const id = randomUUID();
+    const wire = Request.create({
+      id,
+      kind: RequestKind.QUERY,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: prepared.payload,
+      headers: prepared.headers,
+      timeoutMs: prepared.timeoutMs,
+      priority: 0,
+      mode: RequestMode.SUBSCRIPTION,
+      initialCredit: credit,
+    });
+    const stream = new OutboundStream(id, definition.type, prepared.connection, this.clock, credit);
+    this.outboundStreams.set(id, stream);
+    const close = (): void => {
+      this.outboundStreams.delete(id);
+    };
+    try {
+      prepared.connection.send(ClientMessage.create({ message: { $case: 'request', request: wire } }));
+    } catch (error) {
+      close();
+      throw new NeverSentError(messageOf(error));
+    }
+    const cleanup = (): void => {
+      close();
+      stream.dispose();
+    };
+    for (;;) {
+      const event = await stream.next(prepared.guard, options.signal);
+      if (event === 'timeout') {
+        stream.cancel('no initial result within the local guard');
+        cleanup();
+        throw new MessageTimeoutError(definition.type);
+      }
+      switch (event.kind) {
+        case 'aborted':
+          stream.cancel('subscriber cancelled');
+          cleanup();
+          throw new CancelledError('the subscription was cancelled');
+        case 'lost':
+          cleanup();
+          throw new OutcomeUnknownError(`the hub stream ended before the subscription to '${definition.type}' opened`);
+        case 'error':
+          cleanup();
+          throw errorFromWire(definition.type, event.error);
+        case 'end':
+          stream.markEnded();
+          cleanup();
+          if (event.end.error !== undefined) {
+            throw errorFromWire(definition.type, event.end.error);
+          }
+          throw new InvalidRequestError(`subscription ${definition.type} ended before its initial result`);
+        case 'part': {
+          if (Number(event.part.seq) !== 1) {
+            const reason = `subscription ${definition.type} part seq ${String(event.part.seq)} out of order (expected 1)`;
+            stream.cancel(reason);
+            cleanup();
+            throw new LostPartsError(reason);
+          }
+          if (event.part.error !== undefined) {
+            stream.cancel('initial result unusable');
+            cleanup();
+            throw errorFromWire(definition.type, event.part.error);
+          }
+          let initialValue: unknown;
+          try {
+            initialValue = decodeMessageValue(initial as unknown as MessageDefinition, event.part.payload);
+          } catch (error) {
+            stream.cancel(`initial result unusable: ${messageOf(error)}`);
+            cleanup();
+            throw error;
+          }
+          stream.consumed();
+          return new UpdateSubscription(
+            initialValue as t.InferShape<InitialShape>,
+            definition.type,
+            stream,
+            (part) =>
+              decodeMessageValue(update as unknown as MessageDefinition, part.payload) as t.InferShape<UpdateShape>,
+            options.signal,
+            close,
+          );
+        }
+      }
+    }
   }
 
   /**
