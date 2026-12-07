@@ -199,16 +199,10 @@ export class HubPool {
     return ranked;
   }
 
-  /** The hubs a request with `key` goes to now, or undefined while none is acknowledged. */
-  connectionFor(key: string): RegisteredConnection | undefined {
-    return this.order(key)[0];
-  }
-
   /** Every acknowledged stream, in target order, without taking a round-robin turn. */
   connections(): readonly RegisteredConnection[] {
     return this.live().map((entry) => entry.connection as RegisteredConnection);
   }
-
   /** The hub ids this instance holds an acknowledged stream to, in target order, without repeats. */
   liveIds(): string[] {
     const ids: string[] = [];

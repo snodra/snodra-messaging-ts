@@ -380,6 +380,29 @@ appTest('a NO_HANDLER answer is tried on the other hubs with the same id', async
   await stopApp(app, hubs);
 });
 
+appTest('a NO_HANDLER walk that reaches the deadline is never sent, not NO_HANDLER', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs, {}, { clock, random: () => 0.5 });
+  await app.start();
+  await flush();
+
+  const order = rank(['hub-a:7000', 'hub-b:7000'], 'order-42');
+  const first = hubs.hub(order[0]);
+  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42', timeoutMs: 1 });
+  const rejected = assert.rejects(
+    call,
+    (error) => error instanceof NeverSentError && /within its deadline/.test(error.message),
+  );
+  await flush();
+  const request = requests(first)[0];
+  clock.advance(10); // past the call's 1 ms deadline, before its 1 s hop guard
+  replyError(first, request.id, ErrorCode.NO_HANDLER);
+  await rejected;
+  assert.equal(requests(hubs.hub(order[1])).length, 0);
+  await stopApp(app, hubs, clock);
+});
+
 appTest('when every hub declines, the last NO_HANDLER is the answer', async () => {
   const hubs = farm();
   const app = newApp('hub-a:7000,hub-b:7000', hubs);

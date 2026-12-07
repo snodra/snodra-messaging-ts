@@ -249,8 +249,6 @@ interface PendingCall {
   readonly timeoutMs: number;
   /** Requests lost before they were written: at most `MAX_UNWRITTEN_MOVES`. */
   moves: number;
-  /** The hubs this call already used: a hub is tried once per call. */
-  readonly tried: Set<RegisteredConnection>;
 }
 
 interface ActiveHandler {
@@ -2261,10 +2259,15 @@ export class App {
     }
     // A unary NO_HANDLER means the request was never delivered: the other live hubs get it in turn,
     // each at most once, with the same id and its full timeout (`L1-HUB-FAILOVER`). When every live
-    // hub declined, the last NO_HANDLER is the answer.
+    // hub declined, the last NO_HANDLER is the answer; a hub still untried at the call's deadline
+    // makes the call never sent instead.
     if (error.code === WireErrorCode.NO_HANDLER) {
       const next = pending.next + 1;
-      if (next < pending.candidates.length && this.clock.now() < pending.deadline) {
+      if (next < pending.candidates.length) {
+        if (this.clock.now() >= pending.deadline) {
+          this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}' within its deadline`));
+          return;
+        }
         pending.next = next;
         this.sendPending(pending);
         return;
@@ -2583,7 +2586,6 @@ export class App {
         deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
         timeoutMs,
         moves: 0,
-        tried: new Set(),
       };
       this.pending.set(id, pending);
       if (options.signal !== undefined) {
@@ -2606,7 +2608,6 @@ export class App {
   private sendPending(pending: PendingCall): void {
     const connection = pending.candidates[pending.next] as RegisteredConnection;
     pending.connection = connection;
-    pending.tried.add(connection);
     try {
       connection.send(ClientMessage.create({ message: { $case: 'request', request: pending.request } }));
     } catch {
