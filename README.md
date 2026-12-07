@@ -370,7 +370,8 @@ fail `NEVER_SENT` saying the app connects to no hub, while a unary call keeps th
 value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs`, `signal` and
 `headers`: extra headers the handler sees, never the names the library sets itself (`authorization`, `traceparent`,
 `tracestate`, `correlationId`, `correlation-id` and both schema-version names, in any letter case — those are refused
-with `InvalidRequestError` before anything is sent).
+with `InvalidRequestError` before anything is sent). `initialCredit` is the stream's or subscription's window; a
+gather, a command and a point query ignore it.
 A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
 5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry. Every
 call is also guarded locally: the hub's own bound for the request plus 1 s, whether or not the call chose a timeout.
