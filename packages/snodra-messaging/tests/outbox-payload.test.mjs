@@ -78,6 +78,12 @@ test('the deepest payload every store keeps is accepted and one deeper is refuse
   );
 });
 
+test('a payload thousands deep is still refused as too deep, never as text that is not JSON', () => {
+  // A parser can give up on a document thousands deep before the depth check runs; the refusal must
+  // still name the depth a caller can act on, not the parser's own limit.
+  assertRefused(nested(20_000), /is 20000 deep \(JSON depth\), deeper than the 100 every store keeps/);
+});
+
 test('a number no double holds is refused, wherever it sits', () => {
   for (const payload of ['{"n":1e400}', '{"n":-1e400}', '{"a":[1,{"b":2e308}]}', '{"n":1E400}']) {
     assertRefused(payload, /which no double holds, so it cannot be an outbox entry/);
