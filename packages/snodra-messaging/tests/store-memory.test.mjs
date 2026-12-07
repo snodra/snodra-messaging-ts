@@ -177,9 +177,39 @@ test('two live transactions writing one record conflict, and another record is u
   await store.rollback(second);
   assert.equal(await store.outbox.pending(), 0);
 
-  // The rollback released the record, so it is free again.
-  await store.outbox.appendNow(entry('shared'));
+  // The rollback released the record, so a later transaction may write it again.
+  await store.transaction(async () => {
+    await store.outbox.append(entry('shared'));
+  });
   assert.deepEqual(ids(await store.outbox.claim('relay', 60_000, 10)), ['shared']);
+});
+
+test('a doomed transaction cannot commit, and neither of its writes lands', async () => {
+  const store = new MemoryStore();
+  const first = await store.begin();
+  const second = await store.begin();
+  await store.outbox.append(entry('shared'), first);
+  await assert.rejects(
+    store.outbox.append(entry('shared'), second),
+    MessageStoreConflictError,
+    'the second transaction met the first one and is doomed',
+  );
+  await store.outbox.append(entry('doomed-only'), second);
+  await assert.rejects(
+    store.commit(second),
+    (error) => error instanceof MessageStoreConflictError && /write conflict/.test(error.message),
+    'all or nothing: the doomed transaction cannot commit what it wrote before the conflict',
+  );
+  assert.equal(await store.outbox.pending(), 0, 'the doomed transaction committed nothing');
+  await store.rollback(first);
+  assert.equal(await store.outbox.pending(), 0, 'and the first transaction was abandoned');
+
+  // Neither record stayed reserved: a later transaction writes both.
+  await store.transaction(async () => {
+    await store.outbox.append(entry('shared'));
+    await store.outbox.append(entry('doomed-only'));
+  });
+  assert.deepEqual(ids(await store.outbox.claim('relay', 60_000, 10)).sort(), ['doomed-only', 'shared']);
 });
 
 test('a commit fails when a record it wrote was appended by another writer meanwhile', async () => {
@@ -287,6 +317,24 @@ test('every committed append wakes a listener once, and an unsubscribe stops it'
   assert.equal(woke, 3, 'the unsubscribe stops the listener');
 });
 
+test('a wake started inside a transaction sees no transaction bound', async () => {
+  const store = new MemoryStore();
+  const bound = [];
+  const unsubscribe = store.outbox.onAppend(() => {
+    bound.push(currentTransaction());
+  });
+  try {
+    await store.transaction(async (tx) => {
+      await store.outbox.appendNow(entry('inside'));
+      assert.equal(currentTransaction(), tx, 'the transaction is bound again once the wake returned');
+    });
+  } finally {
+    unsubscribe();
+  }
+  assert.equal(bound.length, 1, 'the append woke the listener once');
+  assert.equal(bound[0]?.isNone, true, "the listener saw NO_TRANSACTION, not the append's transaction");
+});
+
 test('pending and oldestPending ignore sent and failed entries', async () => {
   const store = new MemoryStore();
   assert.equal(await store.outbox.pending(), 0);
@@ -372,6 +420,17 @@ test('a marker records once, and purge keeps what was recorded after its bound',
   assert.equal(await store.processed.exists(old.id), false);
   assert.equal(await store.processed.exists(first.id), true, 'the recent marker is kept');
   assert.equal(await store.processed.record(old), true, 'a purged id records again');
+});
+
+test('the processed purge keeps a marker recorded exactly at its bound', async () => {
+  const store = new MemoryStore();
+  const atBound = marker('processor:orders.projector:at-bound', { processedAtMs: BASE });
+  const beforeBound = marker('processor:orders.projector:before-bound', { processedAtMs: BASE - 1 });
+  assert.equal(await store.processed.record(atBound), true);
+  assert.equal(await store.processed.record(beforeBound), true);
+  assert.equal(await store.processed.purge(BASE), 1, 'only what was recorded before the bound');
+  assert.equal(await store.processed.exists(atBound.id), true, 'a marker at the bound is kept');
+  assert.equal(await store.processed.exists(beforeBound.id), false);
 });
 
 test('deleteMarkers removes the markers of its processor in its ranges and nothing else', async () => {
