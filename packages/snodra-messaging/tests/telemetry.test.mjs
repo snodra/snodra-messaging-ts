@@ -20,10 +20,12 @@ import {
   InvalidRequestError,
   MessageTimeoutError,
   message,
+  NeverSentError,
   NoHandlerError,
   NoTelemetry,
   OutcomeUnknownError,
   PermissionDeniedError,
+  RegistrationClosedError,
   t,
 } from '../dist/index.js';
 import { buildCredentials, TokenError } from '../dist/internal/credentials.js';
@@ -42,7 +44,9 @@ function track(app, hub, clock) {
 test.afterEach(async () => {
   for (const { app, hub, clock } of resources) {
     const stopping = app.stop();
-    void hub.halfClosed.then(() => hub.end());
+    if (hub !== undefined) {
+      void hub.halfClosed.then(() => hub.end());
+    }
     clock?.advance(10_000);
     try {
       await stopping;
@@ -667,4 +671,84 @@ telemetryTest('an in-process call runs in its own handling context inside the ca
     ],
   );
   await stopApp(app, hub);
+});
+
+// ---- calls that cannot reach a hub ------------------------------------------------------------
+
+telemetryTest('a hubless call records no_handler', async () => {
+  const telemetry = new RecordingTelemetry();
+  const app = track(
+    new App({ service: 'orders-service', instance: 'instance-1', hubEnabled: false }, { telemetry }),
+    undefined,
+    undefined,
+  );
+  await app.start();
+  await assert.rejects(app.send(placeOrder(), OrderReceipt), NoHandlerError);
+  assert.deepEqual(
+    telemetry.calls.map((call) => [call.kind, call.type, call.outcome]),
+    [['command', 'orders.PlaceOrder', 'no_handler']],
+  );
+  await app.stop();
+});
+
+telemetryTest('a call of a stopped or not-started app records unavailable', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const notStarted = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+  await assert.rejects(notStarted.send(placeOrder(), OrderReceipt), RegistrationClosedError);
+  await notStarted.stop();
+
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+  await startApp(app, hub);
+  await stopApp(app, hub);
+  await assert.rejects(app.send(placeOrder(), OrderReceipt), RegistrationClosedError);
+
+  assert.deepEqual(
+    telemetry.calls.map((call) => call.outcome),
+    ['unavailable', 'unavailable'],
+  );
+});
+
+telemetryTest('a call that waits for a live hub records the wait in its duration', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true }, { clock });
+  const starting = app.start();
+  await flush();
+  assert.equal(hub.registers.length, 0);
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  clock.advance(30);
+  hub.releaseRegisters();
+  await starting;
+  await flush();
+  const [request] = requests(hub);
+  replyTo(hub, request.id, { orderId: 'o-1', total: 42 });
+  await sent;
+  assert.deepEqual(telemetry.calls, [{ kind: 'command', type: 'orders.PlaceOrder', outcome: 'ok', seconds: 0.03 }]);
+
+  await stopApp(app, hub);
+});
+
+telemetryTest('a wait for a live hub that runs out records unavailable with its duration', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true }, { clock });
+  void app.start();
+  await flush();
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  clock.advance(5000);
+  await assert.rejects(sent, NeverSentError);
+  assert.deepEqual(telemetry.calls, [
+    { kind: 'command', type: 'orders.PlaceOrder', outcome: 'unavailable', seconds: 5 },
+  ]);
+
+  await app.stop();
 });

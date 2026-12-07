@@ -83,9 +83,12 @@ export interface Handling {
  */
 export interface Telemetry {
   /**
-   * One call through the hubs: from the call to its result, with every retry and every hop
-   * included. `seconds` is how long it took. Not reported for a call answered in-process, a call
-   * whose options refuse, or a call its caller cancelled.
+   * One call through the hubs: from the call to its result, with every retry, every hop and the
+   * wait for a live hub included. `seconds` is how long it took. A call that cannot reach a hub
+   * is reported too — `no_handler` for a hubless app, `unavailable` for a stopped or not-started
+   * one and for a wait that ran out. Not reported for a call answered in-process, a call whose
+   * options refuse (a reserved header, a timeout out of range, an unencodable payload), or a call
+   * its caller cancelled.
    */
   requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void;
 

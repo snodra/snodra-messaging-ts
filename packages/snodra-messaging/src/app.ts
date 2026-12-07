@@ -2516,9 +2516,82 @@ export class App {
   }
 
   /**
-   * Everything a call of any mode shares: the reserved-header refusal, the lifecycle checks, the
-   * wait for an acknowledged stream, the timeout rules, the local guard, the payload and the
-   * headers. A call that never reached the wire fails `NEVER_SENT` before this returns.
+   * The caller's own part of a call, before anything waits: the reserved-header refusal, the
+   * timeout rule, the payload and the headers. A call refused here reports no outcome
+   * (`Telemetry.requestDone`), as the references exclude a refused call; it also never waits for
+   * a hub, so it is the part of a call that stays out of the clock.
+   */
+  private prepareRequest(
+    definition: MessageDefinition,
+    reply: MessageDefinition,
+    value: unknown,
+    options: SendOptions,
+  ): {
+    readonly timeoutMs: number;
+    readonly payload: Uint8Array;
+    readonly headers: Record<string, string>;
+  } {
+    // A reserved header is the caller's mistake: refused before anything is sent, never silently
+    // overwritten (library-authors/messages.md, Request headers).
+    const own = options.headers ?? {};
+    for (const name of Object.keys(own)) {
+      if (RESERVED_HEADERS.has(name.toLowerCase())) {
+        throw new InvalidRequestError(
+          `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
+        );
+      }
+    }
+    const timeoutMs = options.timeoutMs ?? this.settings.requestTimeoutMs ?? 0;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
+      throw new ConfigurationError(
+        `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
+      );
+    }
+    return {
+      timeoutMs,
+      payload: encodeMessageValue(definition, value),
+      headers: this.outgoingHeaders(definition, reply, own),
+    };
+  }
+
+  /**
+   * The hubs a call may use: the lifecycle checks, the hubless refusal, the caller's own
+   * cancellation, and the wait for a hub to acknowledge the registration (at most
+   * `READY_TIMEOUT_MS`). A call that fails here cannot reach a hub, but it is still a call: its
+   * outcome is reported (`no_handler` for a hubless app, `unavailable` for a stopped or
+   * not-started one and for a wait that ran out), with the wait included in its duration.
+   */
+  private async connectionsForCall(
+    type: string,
+    options: SendOptions,
+    mode: 'unary' | 'multi',
+  ): Promise<readonly RegisteredConnection[]> {
+    if (this.state === 'stopped') {
+      throw new RegistrationClosedError('the app was shut down');
+    }
+    if (this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (this.hubless()) {
+      // A gather, a stream and a subscription are the hub's: no hub exists, so the refusal says so.
+      throw mode === 'multi'
+        ? new NeverSentError(`the app connects to no hub (sending ${type})`)
+        : new NoHandlerError(type);
+    }
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
+    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal);
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
+    return candidates;
+  }
+
+  /**
+   * Everything a call of any mode shares: the caller's part (`prepareRequest`), the hubs
+   * (`connectionsForCall`) and the local guard. A call that never reached the wire fails
+   * `NEVER_SENT` before this returns.
    */
   private async prepareCall(
     definition: MessageDefinition,
@@ -2533,53 +2606,17 @@ export class App {
     readonly payload: Uint8Array;
     readonly headers: Record<string, string>;
   }> {
-    // A reserved header is the caller's mistake: refused before anything is sent, never silently
-    // overwritten (library-authors/messages.md, Request headers).
-    const own = options.headers ?? {};
-    for (const name of Object.keys(own)) {
-      if (RESERVED_HEADERS.has(name.toLowerCase())) {
-        throw new InvalidRequestError(
-          `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
-        );
-      }
-    }
-    if (this.state === 'stopped') {
-      throw new RegistrationClosedError('the app was shut down');
-    }
-    if (this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not started');
-    }
-    if (this.hubless()) {
-      // A gather, a stream and a subscription are the hub's: no hub exists, so the refusal says so.
-      throw mode === 'multi'
-        ? new NeverSentError(`the app connects to no hub (sending ${definition.type})`)
-        : new NoHandlerError(definition.type);
-    }
-    if (options.signal?.aborted) {
-      throw new NeverSentError('the request was cancelled before it was sent');
-    }
-    const candidates = await this.connectionsFor(options.routingKey ?? '', definition.type, options.signal);
-    if (options.signal?.aborted) {
-      throw new NeverSentError('the request was cancelled before it was sent');
-    }
+    const prepared = this.prepareRequest(definition, reply, value, options);
+    const candidates = await this.connectionsForCall(definition.type, options, mode);
     const connection = candidates[0] as RegisteredConnection;
-    const timeoutMs = options.timeoutMs ?? this.settings.requestTimeoutMs ?? 0;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
-      throw new ConfigurationError(
-        `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
-      );
-    }
     // The local guard is the hub's own bound for this request plus 1 s (Go `requestTiming`, Rust
     // `request_timing`, Kotlin `HubProtocol.hubDeadlineBoundMs`): a chosen timeout is sent and
     // bounded by the type override or the ack's maximum; a call that sends 0 is bounded by the
     // override or the maximum, because the hub applies its own default to it.
-    const guard = guardMs(connection.ack, definition.type, timeoutMs);
     return {
       candidates,
-      timeoutMs,
-      guard,
-      payload: encodeMessageValue(definition, value),
-      headers: this.outgoingHeaders(definition, reply, own),
+      ...prepared,
+      guard: guardMs(connection.ack, definition.type, prepared.timeoutMs),
     };
   }
 
@@ -2637,26 +2674,31 @@ export class App {
     if (local !== undefined) {
       return this.callLocally(local, kind, definition, value, reply, options);
     }
-    const prepared = await this.prepareCall(definition, reply, value, options);
-    const { candidates, timeoutMs } = prepared;
-    const id = randomUUID();
-    const request = Request.create({
-      id,
-      kind,
-      type: definition.type,
-      routingKey: options.routingKey ?? '',
-      payload: prepared.payload,
-      headers: prepared.headers,
-      timeoutMs,
-      priority: 0,
-    });
-    // One outcome per call, from here to its result with every hop and retry included; a call the
-    // caller cancelled reports nothing (its own cancellation is not an outcome).
+    // The caller's own part first: a refused option (a reserved header, a timeout out of range) or
+    // an unencodable payload reports no outcome, as the references exclude a refused call.
+    const prepared = this.prepareRequest(definition, reply, value, options);
+    const { timeoutMs } = prepared;
+    // One outcome per call, from here to its result: the lifecycle checks, the wait for a live hub
+    // and every hop and retry are inside, so a call that cannot reach a hub is reported too, with
+    // the wait in its duration. A call the caller cancelled reports nothing (its own cancellation
+    // is not an outcome).
     const started = this.clock.now();
     let cancelledByCaller = false;
     let failure: unknown;
     let answered = false;
     try {
+      const candidates = await this.connectionsForCall(definition.type, options, 'unary');
+      const id = randomUUID();
+      const request = Request.create({
+        id,
+        kind,
+        type: definition.type,
+        routingKey: options.routingKey ?? '',
+        payload: prepared.payload,
+        headers: prepared.headers,
+        timeoutMs,
+        priority: 0,
+      });
       const result = await new Promise<unknown>((resolve, reject) => {
         const pending: PendingCall = {
           id,
@@ -2693,6 +2735,12 @@ export class App {
       answered = true;
       return result;
     } catch (error) {
+      // A `NEVER_SENT` refusal with the caller's signal aborted is that cancellation, before the
+      // request was written or while it waited for a hub; the abort listener sets the flag for a
+      // call that was already pending.
+      if (!cancelledByCaller && options.signal?.aborted === true && error instanceof NeverSentError) {
+        cancelledByCaller = true;
+      }
       failure = error;
       throw error;
     } finally {
@@ -3403,6 +3451,10 @@ function outcomeOf(error: unknown): CallOutcome {
     return 'cancelled';
   }
   if (error instanceof NeverSentError || error instanceof OutcomeUnknownError) {
+    return 'unavailable';
+  }
+  // A call of an app that was shut down, or was never started: no hub could be asked (`unavailable`).
+  if (error instanceof RegistrationClosedError) {
     return 'unavailable';
   }
   return 'error';
