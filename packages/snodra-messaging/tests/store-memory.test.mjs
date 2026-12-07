@@ -245,6 +245,17 @@ test("another store's transaction is refused", async () => {
   await first.rollback(tx);
 });
 
+test("a rollback of another store's transaction never fails", async () => {
+  const first = new MemoryStore();
+  const second = new MemoryStore();
+  const tx = await first.begin();
+  await second.rollback(tx);
+  // The foreign rollback abandoned nothing: the owner still commits its write.
+  await first.outbox.append(entry('mine'), tx);
+  await first.commit(tx);
+  assert.deepEqual(ids(await first.outbox.claim('relay', 60_000, 10)), ['mine']);
+});
+
 test('a claim takes (createdAtMs, seq) order, skips another owner, renews its own and expires on the clock', async () => {
   const time = clock();
   const store = new MemoryStore({ clock: time.now });

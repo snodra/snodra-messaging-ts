@@ -199,12 +199,21 @@ class Memory {
     }
   }
 
-  /** Abandons the transaction's writes; never fails. */
+  /** Abandons the transaction's writes; never fails, not even for another store's transaction. */
   rollback(tx: Tx | undefined): void {
     if (tx === undefined) {
       return;
     }
-    const state = this.open(tx);
+    let state: Transaction | undefined;
+    try {
+      state = this.open(tx);
+    } catch (error) {
+      if (!(error instanceof MessageStoreFailedError)) {
+        throw error;
+      }
+      // Another store's transaction: this store has nothing of it to abandon.
+      return;
+    }
     if (state === undefined) {
       return;
     }
