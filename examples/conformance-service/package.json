@@ -1,0 +1,15 @@
+{
+  "name": "conformance-service",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Snodra conformance service for the TypeScript library",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node dist/main.js"
+  }
+}

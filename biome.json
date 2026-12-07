@@ -8,6 +8,10 @@
       "packages/*/src/**/*.ts",
       "packages/*/tests/**/*.mjs",
       "packages/*/tests/**/*.ts",
+      "examples/*/package.json",
+      "examples/*/tsconfig*.json",
+      "examples/*/src/**/*.ts",
+      "examples/*/tests/**/*.mjs",
       "!packages/*/src/hubpb"
     ]
   },
