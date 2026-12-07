@@ -72,6 +72,7 @@ export {
 export { DEFAULT_SEGMENTS, MAX_SEGMENTS, MemoryEventStore } from './eventstore-memory.js';
 export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
+export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
 export type { RetryPolicyOptions } from './retry.js';
@@ -79,5 +80,57 @@ export { RetryPolicy } from './retry.js';
 export type { AppSettings, AppSettingsInput } from './settings.js';
 export { settingsFromEnv } from './settings.js';
 export { t } from './shape.js';
+export type {
+  Association,
+  ControlOperation,
+  DeadLetter,
+  DeadLetterError,
+  DeadLetterReason,
+  DeadLetterStore,
+  DeadLetterSummary,
+  DeadlineDocument,
+  DeadlineStatus,
+  DeadlineStore,
+  DispatchFailure,
+  DispatchKind,
+  ExternalCall,
+  ExternalCallStatus,
+  ExternalCallStore,
+  FailureReason,
+  FailureStore,
+  Locked,
+  MessageStore,
+  OutboxEntry,
+  OutboxStore,
+  Parked,
+  ProcessedEvents,
+  ProcessedStore,
+  ProcessorControlState,
+  ProcessorControlStore,
+  SagaDispatchDocument,
+  SagaDispatchStore,
+  SagaDocument,
+  SagaFailureDocument,
+  SagaMarkerStore,
+  SagaRepository,
+  SagaStores,
+  StoreLifecycle,
+  Transactions,
+  Tx,
+} from './store.js';
+export {
+  currentTransaction,
+  isStoreLifecycle,
+  letterId,
+  MAX_ERROR_MESSAGE_CHARS,
+  MessageStoreConflictError,
+  MessageStoreError,
+  MessageStoreFailedError,
+  MessageStoreInvalidMessageError,
+  MessageStoreUnsupportedError,
+  NO_TRANSACTION,
+  RESET_KIND,
+  runInTransaction,
+} from './store.js';
 export type { CallKind, CallOutcome, Gauges, Handling, Telemetry, TokenResult } from './telemetry.js';
 export { NoTelemetry } from './telemetry.js';

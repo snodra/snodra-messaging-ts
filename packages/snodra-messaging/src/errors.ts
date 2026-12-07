@@ -36,7 +36,11 @@ export type StableCode =
   | 'EVENT_STORE_REJECTED'
   | 'EVENT_STORE_FAILED'
   | 'EVENT_STORE_INVALID'
-  | 'EVENT_STORE_UNSUPPORTED';
+  | 'EVENT_STORE_UNSUPPORTED'
+  | 'STORE_CONFLICT'
+  | 'STORE_INVALID_MESSAGE'
+  | 'STORE_FAILED'
+  | 'STORE_UNSUPPORTED';
 
 /** The base of every error the library raises. */
 export class SnodraError extends Error {
