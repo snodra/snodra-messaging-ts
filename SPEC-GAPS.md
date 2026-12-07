@@ -155,3 +155,40 @@ is settled; where an entry is settled its behaviour is the specification. The co
   requires `is True`, another treats any truthy value as an allow, and all refuse a throwing rule.
 - **Question:** open: should the specification require a boolean result and name the refusal of a throwing rule?
 - **Wire change:** no; a refusal is an `Error` either way.
+
+### SG-11: a subscription's pair document and a checked-in override
+
+- **Specification:** [contracts.md, Subscription responses](https://snodra.damoreira.com/docs/library-authors/contracts/)
+  says a subscription's response schema holds both the initial and the update type under `$defs`, titled
+  `<request type>.Response`, with the version of the initial type, and that an override is looked up by the same title
+  and version. It does not say how a library's public surface declares an override for that pair.
+- **This library:** `packages/snodra-messaging/src/contracts.ts` generates the pair document with
+  `generateSubscriptionSchema` (`packages/snodra-messaging/src/schema.ts`) from the two `message()` definitions. A
+  `message()` override is keyed by the message's own name, so neither the initial nor the update type can carry the
+  pair's override; declaring one on either is refused with `InvalidContractError`, naming the type and the pair's
+  title, before anything connects.
+- **Question:** open: should the public surface offer a pair override (for example an option on
+  `subscriptionHandler`), or is a generated pair the only supported form?
+- **Wire change:** yes, if a pair override can be declared and sent instead of the generated document.
+
+### SG-12: the error a lost part reports
+
+- **Specification:** [protocol.md, Streaming](https://snodra.damoreira.com/docs/library-authors/protocol/) requires a
+  sender to detect a lost part (a gap in `ReplyPart.seq`, or a clean `ReplyEnd` that counts more parts than arrived),
+  cancel the stream and report the loss. It does not name the error or its code.
+- **This library:** `packages/snodra-messaging/src/errors.ts` adds `LostPartsError`, whose stable code is `LOST_PARTS`,
+  with the message `stream <type> lost N part(s)` or `subscription <type> lost N part(s)`; the stream or subscription is
+  cancelled at the hub first, and the parts already read stay read. The released libraries differ (one sentinel error,
+  one `INVALID_REQUEST`, one class of its own), so this code is this library's own and is not on the protocol's list.
+- **Question:** open: should the specification fix one code for a lost part, or leave it a library error?
+- **Wire change:** no; a `Cancel` is written either way.
+
+### SG-13: recognising a subscription's initial request by its `#0` id
+
+- **Specification:** [protocol.md, Subscription](https://snodra.damoreira.com/docs/library-authors/protocol/) says the
+  initial request is the hub's own `<id>#0` and reaches the subscription handler as an ordinary unary request, and that
+  the handler answers any other unary request with `INVALID_REQUEST`. It does not say how a library recognises it.
+- **This library:** `packages/snodra-messaging/src/app.ts` (`refusalFor`) recognises the initial request by the `#0`
+  suffix of `Request.id`, as the Go library does; through a hub no other unary request of the type reaches it.
+- **Question:** open: should a library track the initial requests it sent instead of trusting the id's suffix?
+- **Wire change:** no.
