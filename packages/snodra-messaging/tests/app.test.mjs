@@ -19,6 +19,7 @@ import {
   ContractRejected,
   HandlerError,
   InvalidRequestError,
+  LostPartsError,
   MessageTimeoutError,
   message,
   NeverSentError,
@@ -1755,5 +1756,233 @@ appTest('a hub stream that ends with a gather pending answers OUTCOME_UNKNOWN', 
   hub.end();
 
   await assert.rejects(gathering, (error) => error instanceof OutcomeUnknownError);
+  await app.stop();
+});
+
+function flows(hub) {
+  return hub.received.filter((message) => message.message?.$case === 'flow').map((message) => message.message.flow);
+}
+
+function streamEnd(id, parts, failure) {
+  return ServerMessage.create({
+    message: {
+      $case: 'end',
+      end: ReplyEnd.create({
+        requestId: id,
+        parts,
+        ...(failure === undefined
+          ? {}
+          : { error: WireError.create({ requestId: id, code: failure.code, message: failure.message }) }),
+      }),
+    },
+  });
+}
+
+appTest('a stream sends nothing until its first next, then yields the parts under credit', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 4 });
+  await flush();
+  assert.deepEqual(requests(hub), []);
+
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.mode, RequestMode.STREAMING);
+  assert.equal(request.kind, RequestKind.QUERY);
+  assert.equal(request.initialCredit, 4);
+
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
+
+  const second = items.next();
+  await flush();
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+  assert.deepEqual((await second).value, { item: 'sku-1', level: 2 });
+  // Half of a window of four was read: the hub gets that many credits back.
+  assert.deepEqual(
+    flows(hub).map((flow) => ({ id: flow.requestId, credits: flow.credits })),
+    [{ id: request.id, credits: 2 }],
+  );
+
+  const third = items.next();
+  await flush();
+  hub.send(gatherPart(request.id, 3, { item: 'sku-1', level: 3 }, 'stock-a', 'a1'));
+  assert.deepEqual((await third).value, { item: 'sku-1', level: 3 });
+  const fourth = items.next();
+  await flush();
+  hub.send(gatherPart(request.id, 4, { item: 'sku-1', level: 4 }, 'stock-a', 'a1'));
+  assert.deepEqual((await fourth).value, { item: 'sku-1', level: 4 });
+  assert.equal(flows(hub).length, 2);
+
+  const fifth = items.next();
+  await flush();
+  hub.send(streamEnd(request.id, 4));
+  assert.deepEqual(await fifth, { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('a stream with no chosen credit sends the protocol window of 64', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  assert.equal(requests(hub)[0].initialCredit, 64);
+  hub.send(streamEnd(requests(hub)[0].id, 0));
+  assert.deepEqual(await first, { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('breaking out of a stream cancels it at the hub', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 2 });
+  const seen = [];
+  const reading = (async () => {
+    for await (const item of items) {
+      seen.push(item);
+      break;
+    }
+  })();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  await reading;
+
+  assert.deepEqual(seen, [{ item: 'sku-1', level: 1 }]);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => ({ id: cancel.requestId, reason: cancel.reason })),
+    [{ id: request.id, reason: 'collector cancelled' }],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('an abort after the stream was written sends Cancel and answers CANCELLED', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  controller.abort();
+
+  await assert.rejects(first, (error) => error instanceof CancelledError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('an abort before the first next answers NEVER_SENT and sends nothing', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const controller = new AbortController();
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  controller.abort();
+
+  await assert.rejects(items.next(), (error) => error instanceof NeverSentError);
+  assert.deepEqual(requests(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a gap in a stream is LOST_PARTS and cancels it', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+
+  await assert.rejects(first, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a clean end that counts more parts than arrived is LOST_PARTS', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
+
+  const second = items.next();
+  await flush();
+  hub.send(streamEnd(request.id, 3));
+  await assert.rejects(second, (error) => error instanceof LostPartsError && /lost 2 part/.test(error.message));
+  await stopApp(app, hub);
+});
+
+appTest('a stream with no first part is TIMEOUT and cancels it', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+
+  clock.advance(2999);
+  await flush();
+  clock.advance(1);
+  await assert.rejects(first, (error) => error instanceof MessageTimeoutError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a stream the hub ends with an error answers its code', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(streamEnd(request.id, 0, { code: ErrorCode.TIMEOUT, message: 'idle timeout' }));
+
+  await assert.rejects(first, (error) => error instanceof MessageTimeoutError);
+  await stopApp(app, hub);
+});
+
+appTest('a hub stream that ends with a stream open answers OUTCOME_UNKNOWN', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  hub.end();
+
+  await assert.rejects(first, (error) => error instanceof OutcomeUnknownError);
   await app.stop();
 });

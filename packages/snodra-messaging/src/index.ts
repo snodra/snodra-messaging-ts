@@ -13,6 +13,7 @@ export {
   HandlerError,
   InvalidContractError,
   InvalidRequestError,
+  LostPartsError,
   MessageTimeoutError,
   NeverSentError,
   NoHandlerError,

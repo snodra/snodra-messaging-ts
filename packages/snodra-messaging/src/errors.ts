@@ -31,7 +31,8 @@ export type StableCode =
   | 'REGISTRATION_CLOSED'
   | 'CONFIGURATION'
   | 'CONNECTION_FAILED'
-  | 'INVALID_CONTRACT';
+  | 'INVALID_CONTRACT'
+  | 'LOST_PARTS';
 
 /** The base of every error the library raises. */
 export class SnodraError extends Error {
@@ -240,6 +241,18 @@ export class CancelledError extends SnodraError {
   override readonly code = 'CANCELLED' as const;
   constructor(message = 'cancelled by the hub') {
     super(message, { code: 'CANCELLED' });
+  }
+}
+
+/**
+ * The hub dropped parts of a stream or a subscription: a gap in `ReplyPart.seq`, or a clean
+ * `ReplyEnd` that counts more parts than arrived. The stream is cancelled at the hub and the
+ * parts already read stay read.
+ */
+export class LostPartsError extends SnodraError {
+  override readonly code = 'LOST_PARTS' as const;
+  constructor(message: string) {
+    super(message, { code: 'LOST_PARTS' });
   }
 }
 

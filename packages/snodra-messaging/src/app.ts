@@ -10,6 +10,7 @@ import {
   ContractRejected,
   HandlerError,
   InvalidRequestError,
+  LostPartsError,
   MessageTimeoutError,
   NeverSentError,
   NoHandlerError,
@@ -41,6 +42,7 @@ import { buildCredentials, type CredentialProvider, type TokenHttp } from './int
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
+import { OutboundStream } from './internal/outbound-stream.js';
 import { type ReconnectingConnection, type ReconnectStop, reconnectHub } from './internal/reconnect.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { buildHubTransport, type HubTransport } from './internal/tls.js';
@@ -75,6 +77,9 @@ const LOCAL_GUARD_MARGIN_MS = 1000;
 
 /** The hub's maximum request timeout when its ack names none (a hub always does; defensive). */
 const FALLBACK_MAX_TIMEOUT_MS = 60_000;
+
+/** The credit window of a stream or subscription that chose none (`Request.initial_credit` reads 0 as 64). */
+const DEFAULT_INITIAL_CREDIT = 64;
 
 /** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
@@ -227,6 +232,140 @@ interface PendingGather {
   onAbort: (() => void) | undefined;
 }
 
+/** One opened streaming query: its frame queue, its local guards and how a part decodes. */
+interface StreamHandle {
+  readonly stream: OutboundStream;
+  /** The guard of the wait for the first part: twice the hub's bound plus the margin. */
+  readonly firstGuard: number;
+  /** The guard of the wait for every later part: the hub's bound plus the margin. */
+  readonly guard: number;
+  readonly decode: (part: ReplyPart) => unknown;
+  /** Forgets the stream in the app: nothing more is routed to it. */
+  close(): void;
+}
+
+/**
+ * The async iterable `app.stream()` returns: nothing is sent until the first `next()`, the items
+ * come under the credit this library grants, and leaving the loop (a `break`, `return()`, an abort
+ * or `await using`) cancels the stream at the hub when it has not ended.
+ */
+class ReplyStream<T> implements AsyncIterableIterator<T> {
+  private handle: StreamHandle | undefined;
+  private started = false;
+  private finished = false;
+  private received = 0;
+  private onAbort: (() => void) | undefined;
+
+  constructor(
+    private readonly type: string,
+    private readonly signal: AbortSignal | undefined,
+    private readonly open: () => Promise<StreamHandle>,
+  ) {}
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<T> {
+    return this;
+  }
+
+  async next(): Promise<IteratorResult<T>> {
+    if (this.finished) {
+      return { done: true, value: undefined };
+    }
+    try {
+      if (!this.started) {
+        this.started = true;
+        this.handle = await this.open();
+        if (this.signal !== undefined) {
+          const onAbort = () => this.handle?.stream.cancel('collector cancelled');
+          this.onAbort = onAbort;
+          this.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+      const handle = this.handle as StreamHandle;
+      for (;;) {
+        const event = await handle.stream.next(this.received === 0 ? handle.firstGuard : handle.guard, this.signal);
+        if (event === 'timeout') {
+          handle.stream.cancel('no part within the local guard');
+          throw new MessageTimeoutError(this.type);
+        }
+        switch (event.kind) {
+          case 'aborted':
+            handle.stream.cancel('collector cancelled');
+            throw new CancelledError('the stream was cancelled');
+          case 'lost':
+            throw new OutcomeUnknownError(`the hub stream ended before '${this.type}' ended`);
+          case 'error':
+            throw errorFromWire(this.type, event.error);
+          case 'part': {
+            const seq = Number(event.part.seq);
+            const expected = this.received + 1;
+            if (seq !== expected) {
+              const reason =
+                seq > expected
+                  ? `stream ${this.type} lost ${seq - expected} part(s)`
+                  : `stream ${this.type} part seq ${seq} out of order (expected ${expected})`;
+              handle.stream.cancel(reason);
+              throw new LostPartsError(reason);
+            }
+            if (event.part.error !== undefined) {
+              throw errorFromWire(this.type, event.part.error);
+            }
+            let value: T;
+            try {
+              value = handle.decode(event.part) as T;
+            } catch (error) {
+              handle.stream.cancel(`collector failed: ${messageOf(error)}`);
+              throw error;
+            }
+            this.received = seq;
+            handle.stream.consumed();
+            return { done: false, value };
+          }
+          case 'end':
+            handle.stream.markEnded();
+            if (event.end.error !== undefined) {
+              throw errorFromWire(this.type, event.end.error);
+            }
+            if (event.end.parts > this.received) {
+              throw new LostPartsError(`stream ${this.type} lost ${event.end.parts - this.received} part(s)`);
+            }
+            return { done: true, value: undefined };
+        }
+      }
+    } catch (error) {
+      this.finish();
+      throw error;
+    }
+  }
+
+  async return(): Promise<IteratorResult<T>> {
+    if (this.handle !== undefined && !this.finished) {
+      this.handle.stream.cancel('collector cancelled');
+    }
+    this.finish();
+    return { done: true, value: undefined };
+  }
+
+  async throw(error?: unknown): Promise<IteratorResult<T>> {
+    this.handle?.stream.cancel('collector cancelled');
+    this.finish();
+    throw error;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.return();
+  }
+
+  private finish(): void {
+    this.finished = true;
+    if (this.signal !== undefined && this.onAbort !== undefined) {
+      this.signal.removeEventListener('abort', this.onAbort);
+      this.onAbort = undefined;
+    }
+    this.handle?.close();
+    this.handle?.stream.dispose();
+  }
+}
+
 type AppState = 'new' | 'starting' | 'started' | 'stopping' | 'stopped';
 
 type HandlerPayload<Definition extends MessageDefinitionLike> = t.InferShape<Definition['shape']>;
@@ -291,6 +430,7 @@ export class App {
   private readonly sharedQueryTypes: string[] = [];
   private readonly pending = new Map<string, PendingCall>();
   private readonly gathers = new Map<string, PendingGather>();
+  private readonly outboundStreams = new Map<string, OutboundStream>();
   private readonly active = new Map<string, ActiveHandler>();
   private readonly inflight = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
@@ -577,6 +717,29 @@ export class App {
         }
       }
     });
+  }
+
+  /**
+   * A streaming query (`RequestMode.STREAMING`): an async iterable of the handler's items, decoded
+   * as `item`. Nothing is sent until the first `next()`; the parts come under the credit this
+   * library grants (`initialCredit`, 64 by default, refilled by half the window as the caller
+   * consumes), and a break, `return()` or abort sends the hub a `Cancel`. A gap in the parts'
+   * numbers or a clean `ReplyEnd` that counts more parts than arrived is `LOST_PARTS`; the local
+   * guard waits the hub's bound plus 1 s between parts (twice that for the first), then answers
+   * `TIMEOUT` and cancels.
+   */
+  stream<ItemShape extends t.Shape>(
+    request: unknown,
+    item: MessageDefinition<ItemShape>,
+    options: SendOptions = {},
+  ): AsyncIterableIterator<t.InferShape<ItemShape>> {
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    return new ReplyStream<t.InferShape<ItemShape>>(definition.type, options.signal, () =>
+      this.openStream(definition, item as unknown as MessageDefinition, request, options),
+    );
   }
 
   /**
@@ -1028,27 +1191,41 @@ export class App {
     pending.reject(errorFromWire(pending.type, error));
   }
 
-  /** One target's answer to a gather: kept, in arrival order, until the `ReplyEnd`. */
+  /** One part: a gather target's answer, or an item of a streaming query this instance sent. */
   private part(part: ReplyPart, connection: RegisteredConnection): void {
     const gather = this.gathers.get(part.requestId);
-    if (gather !== undefined && gather.connection === connection) {
-      gather.parts.push(part);
+    if (gather !== undefined) {
+      if (gather.connection === connection) {
+        gather.parts.push(part);
+      }
+      return;
+    }
+    const stream = this.outboundStreams.get(part.requestId);
+    if (stream !== undefined && stream.connection === connection) {
+      stream.push({ kind: 'part', part });
     }
   }
 
-  /** The `ReplyEnd` of a gather: every target answered, or the deadline passed. */
+  /** The `ReplyEnd` of a gather (every target answered, or the deadline passed) or of a stream. */
   private end(end: ReplyEnd, connection: RegisteredConnection): void {
     const gather = this.gathers.get(end.requestId);
-    if (gather === undefined || gather.connection !== connection) {
+    if (gather !== undefined) {
+      if (gather.connection !== connection) {
+        return;
+      }
+      this.gathers.delete(end.requestId);
+      this.clearGather(gather);
+      if (end.error !== undefined) {
+        gather.reject(errorFromWire(gather.type, end.error));
+        return;
+      }
+      gather.resolve(assembleGather(gather, end));
       return;
     }
-    this.gathers.delete(end.requestId);
-    this.clearGather(gather);
-    if (end.error !== undefined) {
-      gather.reject(errorFromWire(gather.type, end.error));
-      return;
+    const stream = this.outboundStreams.get(end.requestId);
+    if (stream !== undefined && stream.connection === connection) {
+      stream.push({ kind: 'end', end });
     }
-    gather.resolve(assembleGather(gather, end));
   }
 
   private cancelGather(id: string, error: SnodraError): void {
@@ -1090,6 +1267,13 @@ export class App {
       this.clearGather(gather);
       gather.reject(new OutcomeUnknownError(`the hub stream ended before the gather of '${gather.type}' answered`));
     }
+    for (const [id, stream] of this.outboundStreams) {
+      if (stream.connection !== connection) {
+        continue;
+      }
+      this.outboundStreams.delete(id);
+      stream.lost();
+    }
     for (const [id, pending] of this.pending) {
       if (pending.connection !== connection) {
         continue;
@@ -1105,6 +1289,10 @@ export class App {
       this.gathers.delete(id);
       this.clearGather(gather);
       gather.reject(error);
+    }
+    for (const [id, stream] of this.outboundStreams) {
+      this.outboundStreams.delete(id);
+      stream.lost();
     }
     for (const [id, pending] of this.pending) {
       this.pending.delete(id);
@@ -1203,6 +1391,51 @@ export class App {
       guard,
       payload: encodeMessageValue(definition, value),
       headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+    };
+  }
+
+  /**
+   * Writes one streaming query and returns its frame queue. The first part is guarded at twice the
+   * hub's bound plus the margin, because the hub bounds a queue wait by the timeout and starts its
+   * idle clock at the forward; every later part at the bound plus the margin.
+   */
+  private async openStream(
+    definition: MessageDefinition,
+    item: MessageDefinition,
+    value: unknown,
+    options: SendOptions,
+  ): Promise<StreamHandle> {
+    const credit = initialCreditOf(options.initialCredit);
+    const prepared = await this.prepareCall(definition, item, value, options);
+    const id = randomUUID();
+    const wire = Request.create({
+      id,
+      kind: RequestKind.QUERY,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: prepared.payload,
+      headers: prepared.headers,
+      timeoutMs: prepared.timeoutMs,
+      priority: 0,
+      mode: RequestMode.STREAMING,
+      initialCredit: credit,
+    });
+    const stream = new OutboundStream(id, definition.type, prepared.connection, this.clock, credit);
+    this.outboundStreams.set(id, stream);
+    try {
+      prepared.connection.send(ClientMessage.create({ message: { $case: 'request', request: wire } }));
+    } catch (error) {
+      this.outboundStreams.delete(id);
+      throw new NeverSentError(messageOf(error));
+    }
+    return {
+      stream,
+      firstGuard: Math.min(prepared.guard + Math.max(prepared.guard - LOCAL_GUARD_MARGIN_MS, 0), 0x7fffffff),
+      guard: prepared.guard,
+      decode: (part) => decodeMessageValue(item, part.payload),
+      close: () => {
+        this.outboundStreams.delete(id);
+      },
     };
   }
 
@@ -1531,6 +1764,17 @@ function guardMs(ack: RegisterAck, type: string, chosen: number): number {
   const limit = override !== undefined && override > 0 ? override : max;
   const bound = chosen > 0 ? Math.min(chosen, limit) : limit;
   return Math.min(bound + LOCAL_GUARD_MARGIN_MS, 0x7fffffff);
+}
+
+/** The credit window a stream or subscription sends: absent or 0 is the protocol's 64. */
+function initialCreditOf(value: number | undefined): number {
+  if (value === undefined || value === 0) {
+    return DEFAULT_INITIAL_CREDIT;
+  }
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new ConfigurationError(`initialCredit must be an integer from 0 to 4294967295, got ${String(value)}`);
+  }
+  return value;
 }
 
 function kindName(kind: number): string {
