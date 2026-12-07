@@ -17,12 +17,13 @@
     "format:check": "biome format .",
     "lint": "biome lint .",
     "typecheck": "npm run build && tsc -p packages/snodra-messaging/tsconfig.test.json",
-    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs"
+    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs tests/support/*.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@types/node": "^24.19.4",
     "protoc": "36.2.0",
+    "testcontainers": "^12.2.2",
     "ts-proto": "2.23.13",
     "typescript": "^7.0.2"
   }

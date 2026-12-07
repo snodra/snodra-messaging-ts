@@ -12,6 +12,7 @@
       "examples/*/tsconfig*.json",
       "examples/*/src/**/*.ts",
       "examples/*/tests/**/*.mjs",
+      "tests/**/*.mjs",
       "!packages/*/src/hubpb"
     ]
   },
