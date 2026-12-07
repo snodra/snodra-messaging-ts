@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { MemoryStore } from '../dist/index.js';
+import { MESSAGE_STORE_CHECKS, runStoreConformance } from '../dist/testing/index.js';
+
+// The message-store conformance kit: its nine ids, its run against the in-memory message store, and
+// its failure naming a broken store and the check that caught it. Every check also gets a store
+// that breaks exactly what it asserts, so a check whose body was gutted cannot stay green.
+
+// The specification's nine level-2 message-store check ids (`L2-STORE-KIT`), in its order: the
+// reference kit's list without `delete_markers_removes_only_the_range`, its first level-3 check. A
+// missing, renamed, reordered or level-3 check fails this test.
+const REFERENCE_CHECKS = [
+  'appended_entry_is_claimed_in_created_seq_order',
+  'outbox_rejects_a_payload_that_is_not_a_json_object',
+  'pending_counts_entries_neither_sent_nor_failed',
+  'rolled_back_transaction_leaves_no_outbox_entry',
+  'rolled_back_handler_leaves_no_processed_marker',
+  'processed_marker_records_once',
+  'concurrent_relays_publish_each_entry_once',
+  'expired_lease_is_reclaimed',
+  'purge_removes_only_sent_before',
+];
+
+/** A port that delegates to `inner` and takes `overrides` in place of what it names. */
+function port(inner, overrides) {
+  return new Proxy(overrides, {
+    get(target, key) {
+      if (key in target) {
+        return target[key];
+      }
+      const value = inner[key];
+      return typeof value === 'function' ? value.bind(inner) : value;
+    },
+  });
+}
+
+/**
+ * An in-memory store with one part replaced, for a negative fixture: `overrides` is an object of
+ * `{ outbox, processed, transaction }`, or a function of the in-memory store returning one.
+ */
+function broken(overrides = {}) {
+  const memory = new MemoryStore();
+  const parts = typeof overrides === 'function' ? overrides(memory) : overrides;
+  return {
+    name: 'broken',
+    transaction: parts.transaction ?? ((body) => memory.transaction(body)),
+    begin: () => memory.begin(),
+    commit: (tx) => memory.commit(tx),
+    rollback: (tx) => memory.rollback(tx),
+    plain: () => memory.plain(),
+    outbox: port(memory.outbox, parts.outbox ?? {}),
+    processed: port(memory.processed, parts.processed ?? {}),
+  };
+}
+
+/** The check with `id`, which the kit exposes. */
+function check(id) {
+  const found = MESSAGE_STORE_CHECKS.find((one) => one.id === id);
+  assert.ok(found, `the kit exposes ${id}`);
+  return found;
+}
+
+/** One store per check that breaks exactly the property that check asserts. */
+const FIXTURES = [
+  {
+    id: 'appended_entry_is_claimed_in_created_seq_order',
+    why: 'claims the newest entries first',
+    store: (memory) => ({
+      outbox: {
+        claim: async (owner, leaseMs, limit) => [...(await memory.outbox.claim(owner, leaseMs, limit))].reverse(),
+      },
+    }),
+    fails: /the oldest two, by \(createdAtMs, seq\)/,
+  },
+  {
+    id: 'outbox_rejects_a_payload_that_is_not_a_json_object',
+    why: 'accepts every payload',
+    store: (memory) => {
+      const valid = new TextEncoder().encode('{}');
+      return {
+        outbox: {
+          append: (entry, tx) => memory.outbox.append({ ...entry, payload: valid }, tx),
+          appendNow: (entry) => memory.outbox.appendNow({ ...entry, payload: valid }),
+        },
+      };
+    },
+    fails: /the store accepted a payload the contract refuses/,
+  },
+  {
+    id: 'pending_counts_entries_neither_sent_nor_failed',
+    why: 'counts no pending entry',
+    store: () => ({ outbox: { pending: async () => 0 } }),
+    fails: /every appended entry is pending/,
+  },
+  {
+    id: 'rolled_back_transaction_leaves_no_outbox_entry',
+    why: 'commits a transaction that was rolled back',
+    store: (memory) => ({
+      transaction: (body) =>
+        memory.transaction(async (tx) => {
+          try {
+            return await body(tx);
+          } catch {
+            return undefined;
+          }
+        }),
+    }),
+    fails: /only the committed entry/,
+  },
+  {
+    id: 'rolled_back_handler_leaves_no_processed_marker',
+    why: 'records a marker outside the handler transaction',
+    store: (memory) => ({
+      processed: { record: (marker) => memory.processed.record(marker, memory.plain()) },
+    }),
+    fails: /the marker rolled back with the handler/,
+  },
+  {
+    id: 'processed_marker_records_once',
+    why: 'calls every record a first one',
+    store: (memory) => ({
+      processed: {
+        record: async (marker, tx) => {
+          await memory.processed.record(marker, tx);
+          return true;
+        },
+      },
+    }),
+    fails: /a recorded id is a duplicate/,
+  },
+  {
+    id: 'concurrent_relays_publish_each_entry_once',
+    why: 'hands every relay the same entries',
+    store: (memory) => {
+      const appended = [];
+      const cursors = new Map();
+      return {
+        outbox: {
+          appendNow: (entry) => {
+            appended.push(entry);
+            return memory.outbox.appendNow(entry);
+          },
+          claim: async (owner, _leaseMs, limit) => {
+            const at = cursors.get(owner) ?? 0;
+            cursors.set(owner, at + limit);
+            return appended.slice(at, at + limit);
+          },
+        },
+      };
+    },
+    fails: /published by both relays/,
+  },
+  {
+    id: 'expired_lease_is_reclaimed',
+    why: 'never expires a lease',
+    store: (memory) => ({
+      outbox: { claim: (owner, _leaseMs, limit) => memory.outbox.claim(owner, 1_000_000, limit) },
+    }),
+    fails: /reclaimed in order after the lease/,
+  },
+  {
+    id: 'purge_removes_only_sent_before',
+    why: 'purges whatever was sent, whenever',
+    store: (memory) => ({
+      outbox: { purge: () => memory.outbox.purge(Number.MAX_SAFE_INTEGER) },
+    }),
+    fails: /only the early sent entry/,
+  },
+];
+
+test('the nine check ids are the specification list, in order, and store-checks.txt holds them', () => {
+  const ids = MESSAGE_STORE_CHECKS.map((one) => one.id);
+  assert.deepEqual(ids, REFERENCE_CHECKS);
+  assert.equal(new Set(ids).size, ids.length, 'each id once');
+  assert.equal(
+    ids.includes('delete_markers_removes_only_the_range'),
+    false,
+    'the first level-3 check is not one of the nine',
+  );
+  assert.ok(ids.includes('purge_removes_only_sent_before'), 'the last level-2 check is one of the nine');
+  const listed = readFileSync(new URL('../src/testing/store-checks.txt', import.meta.url), 'utf8')
+    .trimEnd()
+    .split('\n');
+  assert.deepEqual(listed, REFERENCE_CHECKS, 'store-checks.txt is the same list');
+  for (const one of MESSAGE_STORE_CHECKS) {
+    assert.equal(typeof one.run, 'function', `${one.id} runs`);
+  }
+});
+
+test('the kit runs every check against the in-memory message store', async () => {
+  await runStoreConformance(() => new MemoryStore());
+});
+
+test('a check can be run by itself on a store', async () => {
+  await check('appended_entry_is_claimed_in_created_seq_order').run(new MemoryStore());
+});
+
+test('a store that never expires a lease fails expired_lease_is_reclaimed, naming the check and the store', async () => {
+  await assert.rejects(
+    runStoreConformance(() =>
+      broken((memory) => ({
+        outbox: { claim: (owner, _leaseMs, limit) => memory.outbox.claim(owner, 1_000_000, limit) },
+      })),
+    ),
+    (error) =>
+      /message store conformance check `expired_lease_is_reclaimed` failed on message store `broken`/.test(
+        error.message,
+      ) && /reclaimed in order after the lease/.test(error.message),
+  );
+});
+
+test('a store whose record always returns true fails processed_marker_records_once', async () => {
+  await assert.rejects(
+    runStoreConformance(() =>
+      broken((memory) => ({
+        processed: {
+          record: async (marker, tx) => {
+            await memory.processed.record(marker, tx);
+            return true;
+          },
+        },
+      })),
+    ),
+    (error) =>
+      /message store conformance check `processed_marker_records_once` failed on message store `broken`/.test(
+        error.message,
+      ) && /a recorded id is a duplicate/.test(error.message),
+  );
+});
+
+test('a store that breaks what a check asserts fails that check, never another', async () => {
+  for (const fixture of FIXTURES) {
+    await assert.rejects(
+      check(fixture.id).run(broken(fixture.store)),
+      fixture.fails,
+      `${fixture.id} on a store that ${fixture.why}`,
+    );
+  }
+});
+
+test('the kit refuses a level it does not run', async () => {
+  await assert.rejects(
+    runStoreConformance(() => new MemoryStore(), { level: 3 }),
+    /the message-store kit runs level 2, not 3/,
+  );
+});
+
+test('the package subpath exports the kit, and the core entry point does not', async () => {
+  const testing = await import('snodra-messaging/testing');
+  assert.equal(typeof testing.runStoreConformance, 'function');
+  assert.deepEqual(
+    testing.MESSAGE_STORE_CHECKS.map((one) => one.id),
+    REFERENCE_CHECKS,
+  );
+  // The kit stays off the core entry point: it imports `node:assert/strict`, which a service does not.
+  const core = await import('snodra-messaging');
+  assert.equal('MESSAGE_STORE_CHECKS' in core, false);
+  assert.equal('runStoreConformance' in core, false);
+});

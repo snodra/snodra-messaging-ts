@@ -10,3 +10,4 @@ export {
   type EventStoreKit,
   runEventStoreConformance,
 } from './eventstore.js';
+export { MESSAGE_STORE_CHECKS, runStoreConformance, type StoreCheck } from './store.js';

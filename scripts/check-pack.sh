@@ -83,7 +83,12 @@ npm install "${install_args[@]}" "${tarballs[@]}" >/dev/null
 node --input-type=module -e '
 import assert from "node:assert/strict";
 import { App, message, NoTelemetry, settingsFromEnv, t } from "snodra-messaging";
-import { EVENT_STORE_CHECKS, runEventStoreConformance } from "snodra-messaging/testing";
+import {
+  EVENT_STORE_CHECKS,
+  MESSAGE_STORE_CHECKS,
+  runEventStoreConformance,
+  runStoreConformance,
+} from "snodra-messaging/testing";
 import { Observability, observability, SCOPE_NAME } from "snodra-messaging-observability";
 
 const Ping = message("pkg.Ping", { shape: t.object({ id: t.string() }) });
@@ -95,4 +100,6 @@ assert.equal(SCOPE_NAME, "snodra");
 assert.ok(observability() instanceof Observability);
 assert.equal(EVENT_STORE_CHECKS.length, 9);
 assert.equal(typeof runEventStoreConformance, "function");
+assert.equal(MESSAGE_STORE_CHECKS.length, 9);
+assert.equal(typeof runStoreConformance, "function");
 '
