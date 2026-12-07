@@ -1036,8 +1036,9 @@ type HandlerPayload<Definition extends MessageDefinitionLike> = t.InferShape<Def
  *
  * The histogram is read on a `Clock` timer so a test drives it without real time, and it is
  * disabled on `stop`: no timer and no histogram outlives the app. The threshold is the smallest
- * heartbeat interval among the live hubs (the default when none is connected yet), so a hub that
- * asks for a fast heartbeat is judged by its own cadence.
+ * heartbeat interval among the live hubs, and the protocol's default when none is connected. It
+ * runs for every app with a hub, and for a hubless app that consumes events: a hubless service
+ * with neither a heartbeat nor a consumer has nothing for a block to starve, so it does not watch.
  */
 class EventLoopWatch {
   private readonly clock: Clock;
@@ -1988,6 +1989,9 @@ export class App {
       this.telemetry.observeGauges(() => this.gauges());
       this.startRelay();
       this.startBackground();
+      // A hubless service still consumes events, so a handler that blocks its loop is still
+      // reported: with no hub the threshold is the protocol's default heartbeat interval.
+      this.startDelayWatch();
       return;
     }
     const input: RegisterInput = {
@@ -2095,10 +2099,6 @@ export class App {
       return;
     }
     const prefix = this.settings.subscriptionPrefix ?? this.settings.service;
-    const backoff = {
-      ...DEFAULT_EVENT_BACKOFF,
-      ...(this.random === undefined ? {} : { random: this.random }),
-    };
     for (const processor of this.events.processors()) {
       const consumer = new EventConsumer({
         processor,
@@ -2108,7 +2108,7 @@ export class App {
         events: eventStore,
         registry: this.events,
         maxAttempts: this.settings.consumerMaxAttempts,
-        backoff,
+        backoff: DEFAULT_EVENT_BACKOFF,
         clock: this.clock,
         telemetry: this.telemetry,
         decode: decodeMessageValue,
@@ -2163,6 +2163,9 @@ export class App {
 
   /** Starts the event-loop watch of the hubs' heartbeat cadence, once the pool runs. */
   private startDelayWatch(): void {
+    if (this.hubless() && this.consumers.length === 0) {
+      return;
+    }
     const watch = new EventLoopWatch(this.clock, () => this.heartbeatIntervalMs());
     this.delayWatch = watch;
     watch.start();

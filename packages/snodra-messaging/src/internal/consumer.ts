@@ -18,8 +18,9 @@
  *   writes (an event they publish included) commit together, and the record is acknowledged only
  *   after the commit. An existing marker makes the delivery a duplicate: the handlers are skipped
  *   and the record is acknowledged.
- * - **A failing handler** is retried with the level-1 jittered backoff up to `maxAttempts`; a record
- *   that exhausts them is logged, counted `failed` and acknowledged (level 2 has no dead letters).
+ * - **A failing handler** is retried up to `maxAttempts`, one fixed second apart as every released
+ *   consumer waits; a record that exhausts them is logged, counted `failed` and acknowledged (level
+ *   2 has no dead letters, SG-23).
  *
  * A record is never acknowledged before its handling committed: a crash in between leaves the
  * record to the next subscription of the same name, whose marker skips what was handled already. A
@@ -51,7 +52,7 @@ import {
 import type { MessageDefinition } from '../message.js';
 import type { MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
-import { jitterMs, nextBackoff } from './backoff.js';
+import { nextBackoff } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type EventRegistry, processorMarker, processorSubscription, type RegisteredEvent } from './event-registry.js';
 import { runInEventHandler } from './scope.js';
@@ -69,21 +70,31 @@ export const RECORD_DRAIN_MS = 5000;
 /** How long a `stop` waits for a subscription's `close` before it goes on. */
 export const CLOSE_TIMEOUT_MS = 5000;
 
-/** The wait between two attempts of one record, and between two subscriptions of a failed one. */
+/** The most (type, version) pairs the consumer remembers as skipped, as every reference caps it. */
+export const MAX_SKIPPED_VERSIONS = 1024;
+
+/** The waits of the consumer: one record's retry, and the schedule of a failed subscription. */
 export interface BackoffSettings {
-  /** The first wait: the record's first retry, and the first re-subscribe. */
+  /**
+   * The wait between two attempts of one record: a fixed 1 s, the wait Kotlin, Python, Go and Rust
+   * all use (SG-23).
+   */
+  readonly attemptMs: number;
+  /** The first wait after a failed subscription, and the floor after a reset. */
   readonly minMs: number;
-  /** The longest wait, reached by doubling. */
+  /** The longest re-subscribe wait, reached by doubling. */
   readonly maxMs: number;
   /** A subscription that delivered a record or lived this long starts its re-subscribe wait over. */
   readonly stableMs: number;
-  /** A uniform value in [0, 1) for the jitter; `Math.random` when absent. */
-  readonly random?: () => number;
 }
 
 // TODO(spec-gap): SG-23
-/** The consumer's timings unless an app passes its own: the references' 1 s, doubling to 30 s. */
+/**
+ * The consumer's timings unless an app passes its own: a fixed 1 s between two attempts, and the
+ * re-subscribe schedule of 1 s doubling to 30 s, reset after a record or 30 s of life.
+ */
 export const DEFAULT_EVENT_BACKOFF: BackoffSettings = Object.freeze({
+  attemptMs: 1000,
   minMs: 1000,
   maxMs: 30_000,
   stableMs: 30_000,
@@ -147,6 +158,8 @@ export class EventConsumer {
   private stopPromise: Promise<void> | undefined;
   /** The (type, version) pairs already reported as skipped, so one publisher is named once. */
   private readonly skippedVersions = new Set<string>();
+  /** The table reached its cap: the "too many distinct skipped versions" sentence was reported. */
+  private skippedVersionsFull = false;
 
   constructor(deps: EventConsumerDeps) {
     if (!Number.isInteger(deps.maxAttempts) || deps.maxAttempts < 1) {
@@ -188,7 +201,13 @@ export class EventConsumer {
     if (this.stopController.signal.aborted) {
       return;
     }
-    void this.run();
+    // The read loop handles every failure it expects; anything else (a foreign store that resolves
+    // no subscription, a Clock seam that throws) must be reported and end the consumer instead of
+    // becoming an unhandled rejection that crashes the process.
+    void this.run().catch((error: unknown) => {
+      warn(`the event processor ${this.processor} stopped with an unexpected error`, detail(error));
+      this.stopController.abort();
+    });
   }
 
   /**
@@ -436,7 +455,6 @@ export class EventConsumer {
     const context = this.contextOf(delivery, eventId);
     const userId = delivery.headers[EVENT_HEADERS.userId] ?? '';
     const marker = markerOf(this.processor, this.source, delivery, type, eventId, this.clock.now());
-    let wait = this.backoff.minMs;
     for (let attempt = 1; ; attempt += 1) {
       const startedAt = performance.now();
       let duplicate = false;
@@ -457,13 +475,15 @@ export class EventConsumer {
           return;
         }
         warn(
-          `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${wait} ms`,
+          `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${this.backoff.attemptMs} ms`,
           detail(error),
         );
-        if (!(await this.sleep(jitterMs(wait, this.backoff.maxMs, this.unit())))) {
+        // One fixed second between two attempts, as every released consumer waits (SG-23): the
+        // retries run in place on the read loop, so a doubling wait would stall the segment longer
+        // than any other library's.
+        if (!(await this.sleep(this.backoff.attemptMs))) {
           return;
         }
-        wait = nextBackoff(wait, this.backoff.minMs, this.backoff.maxMs);
         continue;
       } finally {
         this.telemetry.eventHandled(this.processor, type, (performance.now() - startedAt) / 1000);
@@ -496,6 +516,9 @@ export class EventConsumer {
         }
       });
     } catch (error) {
+      // The add-ons must rethrow the body's error unchanged: a SQL or MongoDB transaction wrapper
+      // that wraps it in its own type turns every duplicate into maxAttempts retries and a `failed`
+      // count (Tasks 13 and 14 pin `duplicate` and one stage-1 attempt, not only the ack).
       if (error instanceof Duplicate) {
         return true;
       }
@@ -518,6 +541,15 @@ export class EventConsumer {
   private skipVersion(delivery: Delivery, type: string, eventId: string, version: number, consumes: number): void {
     const key = `${type}:${version}`;
     if (this.skippedVersions.has(key)) {
+      return;
+    }
+    if (this.skippedVersions.size >= MAX_SKIPPED_VERSIONS) {
+      // A publisher (or a reset reading a wide range) can name any uint32: the table stops growing
+      // here, and the references' sentence is reported once.
+      if (!this.skippedVersionsFull) {
+        this.skippedVersionsFull = true;
+        warn('too many distinct skipped event versions; further first skips are not reported');
+      }
       return;
     }
     this.skippedVersions.add(key);
@@ -550,6 +582,11 @@ export class EventConsumer {
   }
 
   private async closeSubscription(subscription: EventStoreSubscription): Promise<void> {
+    if (typeof subscription !== 'object' || subscription === null) {
+      // A foreign store's subscribe resolved no subscription; there is nothing to close.
+      warn(`the event processor ${this.processor} was handed no subscription to close`);
+      return;
+    }
     if (this.closedSubscriptions.has(subscription)) {
       return;
     }
@@ -588,11 +625,6 @@ export class EventConsumer {
       this.stopController.signal.addEventListener('abort', onStop, { once: true });
       timer = this.clock.setTimeout(() => finish(true), ms);
     });
-  }
-
-  /** A uniform value in [0, 1) for the jitter. */
-  private unit(): number {
-    return (this.backoff.random ?? Math.random)();
   }
 }
 

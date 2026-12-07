@@ -331,11 +331,17 @@ is settled; where an entry is settled its behaviour is the specification. The co
   says a failing event handler is retried, that a record that cannot be handled is logged and acknowledged, and that a
   failed subscription is joined again after a backoff; it fixes neither the number of attempts nor the wait between
   them, nor the re-subscribe schedule.
+- **The released libraries:** every one invokes a record's handlers at most five times, **one fixed second apart**:
+  Kotlin `EventConsumer.kt:104` (`backOffMs = 1000L`) used unchanged at `:495-496`; Python `_consumer.py:566` with
+  `_timings.py:77,175` (`event_handler_backoff=1.0`); Go `consumer.go:452` with `events.go:97-98`
+  (`consumerTries: 5`, `consumerBackoff: time.Second`); Rust `events/consumer.rs:670-674` with `app.rs:1091`
+  (`backoff: Duration::from_secs(1)`). A failed subscription is joined again on 1 s doubling to 30 s, reset after a
+  record or 30 s of life (Kotlin `Resubscribe.kt:74-80`, unjittered).
 - **This library:** `packages/snodra-messaging/src/settings.ts` defaults `consumerMaxAttempts` to 5
-  (`SNODRA_CONSUMER_MAX_ATTEMPTS`). `packages/snodra-messaging/src/internal/consumer.ts` waits between two attempts
-  with the level-1 jittered backoff (`internal/backoff.ts`), 1 s doubling to 30 s, and joins a failed subscription
-  again on the same schedule, starting it over after a subscription delivered a record or lived 30 s. Level 2 has no
-  dead letters: a record that exhausts its attempts is counted `failed` and acknowledged.
+  (`SNODRA_CONSUMER_MAX_ATTEMPTS`). `packages/snodra-messaging/src/internal/consumer.ts` waits a fixed
+  `attemptMs` of 1000 between two attempts of one record (`DEFAULT_EVENT_BACKOFF`), matching the four references, and
+  joins a failed subscription again on their 1 s→30 s schedule with the same reset rule. Level 2 has no dead letters: a
+  record that exhausts its attempts is counted `failed` and acknowledged.
 - **Question:** open: should the specification fix the attempts and the waits, so a deployment behaves the same in
   every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.

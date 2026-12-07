@@ -45,7 +45,7 @@ function event(type, payload, options = {}) {
   };
 }
 
-function newApp({ clock = fakeClock(0), settings = {}, telemetry, store, eventStore, random = () => 0.5 } = {}) {
+function newApp({ clock = fakeClock(0), settings = {}, telemetry, store, eventStore } = {}) {
   const memory = store ?? new MemoryStore({ clock: () => clock.now() });
   const events = eventStore ?? new MemoryEventStore();
   const app = new App(
@@ -60,7 +60,6 @@ function newApp({ clock = fakeClock(0), settings = {}, telemetry, store, eventSt
       clock,
       store: memory,
       eventStore: events,
-      random,
       ...(telemetry === undefined ? {} : { telemetry }),
     },
   );
@@ -86,9 +85,9 @@ async function waitFor(done, what, ms = 3000) {
 
 /** A message store that records the order of its transactions and the markers it records. */
 class OrderedStore extends MemoryStore {
-  constructor(options = {}) {
+  constructor(options = {}, order = []) {
     super(options);
-    this.order = [];
+    this.order = order;
     this.markers = [];
     const inner = this.processed;
     this.processed = {
@@ -143,7 +142,7 @@ function watchingEventStore(inner, state) {
 consumerTest('a delivery runs the handlers and records the marker, and the ack waits for the commit', async () => {
   const clock = fakeClock(0);
   const state = { acks: [], order: [] };
-  const store = new OrderedStore({ clock: () => clock.now() });
+  const store = new OrderedStore({ clock: () => clock.now() }, state.order);
   const eventStore = watchingEventStore(new MemoryEventStore(), state);
   const { app } = newApp({ clock, store, eventStore });
   let seen;
@@ -156,8 +155,8 @@ consumerTest('a delivery runs the handlers and records the marker, and the ack w
     await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 2 }, { id, key: 'o-1' }));
     await waitFor(() => state.order.includes('ack'), 'the record to be acknowledged');
 
-    assert.deepEqual(store.order, ['begin', 'record', 'commit']);
-    assert.deepEqual(state.order, ['ack']);
+    // One interleaved log: the ack comes after the marker's transaction committed, never before.
+    assert.deepEqual(state.order, ['begin', 'record', 'commit', 'ack']);
     assert.deepEqual(seen.payload, { orderId: 'o-1', quantity: 2 });
     assert.equal(seen.context.caller, undefined);
     assert.equal(seen.context.correlationId, `correlation-${id}`);
@@ -282,7 +281,9 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
   const store = new MemoryStore({ clock: () => clock.now() });
-  const { app, eventStore } = newApp({ clock, store, telemetry });
+  const state = { acks: [] };
+  const eventStore = watchingEventStore(new MemoryEventStore(), state);
+  const { app } = newApp({ clock, store, telemetry, eventStore });
   let calls = 0;
   app.eventHandler(OrderPlaced, () => {
     calls += 1;
@@ -312,12 +313,14 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
     );
     assert.equal(await store.processed.exists(`processor:default:${first}`), false);
     assert.equal(await store.processed.exists(`processor:default:${second}`), false);
+    // Both were acknowledged: a payload no handler can read never redelivers.
+    assert.equal(state.acks.length, 2);
   } finally {
     await app.stop();
   }
 });
 
-consumerTest('a failing handler is retried with the jittered backoff and then acknowledged as failed', async () => {
+consumerTest('a failing handler is retried once a second, not sooner, and then acknowledged as failed', async () => {
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
   const { app, eventStore } = newApp({ clock, telemetry, settings: { consumerMaxAttempts: 3 } });
@@ -331,10 +334,17 @@ consumerTest('a failing handler is retried with the jittered backoff and then ac
     await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }));
     await waitFor(() => calls === 1, 'the first attempt');
 
-    // random() is 0.5: the first wait is 1 s, the second 2 s, each jittered by the same unit.
-    clock.advance(1000);
+    // The wait is a fixed second, as every released consumer waits: 999 ms is not enough.
+    clock.advance(999);
+    await flush();
+    assert.equal(calls, 1);
+    clock.advance(1);
     await waitFor(() => calls === 2, 'the second attempt');
-    clock.advance(2000);
+
+    clock.advance(999);
+    await flush();
+    assert.equal(calls, 2);
+    clock.advance(1);
     await waitFor(() => telemetry.consumed.length === 1, 'the record to be given up');
 
     assert.equal(calls, 3);
@@ -439,17 +449,25 @@ consumerTest('a failing subscription is joined again after a doubling backoff', 
   const eventStore = flakyEventStore(clock, 2);
   const { app } = newApp({ clock, eventStore });
   app.eventHandler(OrderPlaced, () => {});
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${ms} ms`)).length;
   try {
     await app.start();
     await waitFor(() => eventStore.subscribes.length === 1, 'the first subscription');
-    await waitFor(() => clock.pendingTimers() > 0, 'the first backoff');
+    // The warning names the wait it is about to take; the sleep is armed in the same tick.
+    await waitFor(() => announced(1000) === 1, 'the first backoff');
     clock.advance(1000);
     await waitFor(() => eventStore.subscribes.length === 2, 'the second subscription');
-    await waitFor(() => clock.pendingTimers() > 0, 'the second backoff');
+    await waitFor(() => announced(2000) === 1, 'the doubled backoff');
     clock.advance(2000);
     await waitFor(() => eventStore.subscribes.length === 3, 'the third subscription');
     assert.deepEqual(eventStore.subscribes, [0, 1000, 3000]);
   } finally {
+    process.emitWarning = original;
     await app.stop();
   }
 });
@@ -796,18 +814,172 @@ consumerTest('a subscription that delivered a record starts its re-subscribe wai
   app.eventHandler(OrderPlaced, () => {
     calls += 1;
   });
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${ms} ms`)).length;
   try {
     await app.start();
     await waitFor(() => subscribes.length === 1, 'the first subscription');
-    await waitFor(() => clock.pendingTimers() > 0, 'the first backoff');
+    await waitFor(() => announced(1000) === 1, 'the first backoff');
     clock.advance(1000);
     await waitFor(() => calls === 1, 'the delivered record');
-    await waitFor(() => clock.pendingTimers() > 0, 'the second backoff');
+    await waitFor(() => announced(1000) === 2, 'the reset backoff');
     clock.advance(1000);
     await waitFor(() => subscribes.length === 3, 'the third subscription');
     // The second subscription delivered a record, so the wait went back to 1 s, not 2 s.
     assert.deepEqual(subscribes, [0, 1000, 2000]);
   } finally {
+    process.emitWarning = original;
     await app.stop();
   }
+});
+
+consumerTest('a record without a type header is counted failed and acknowledged', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const state = { acks: [] };
+  const eventStore = watchingEventStore(new MemoryEventStore(), state);
+  const { app } = newApp({ clock, telemetry, eventStore });
+  let calls = 0;
+  app.eventHandler(OrderPlaced, () => {
+    calls += 1;
+  });
+  try {
+    await app.start();
+    await eventStore.publish(
+      event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { headers: { [EVENT_HEADERS.type]: undefined } }),
+    );
+    await waitFor(() => telemetry.consumed.length === 1, 'the typeless record to fail');
+
+    assert.equal(calls, 0);
+    assert.equal(telemetry.handled.length, 0);
+    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'other', outcome: 'failed' }]);
+    assert.equal(state.acks.length, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest('the subscription is <prefix>.<processor> on the events source', async () => {
+  const clock = fakeClock(0);
+  const specs = [];
+  const eventStore = {
+    name: 'capture',
+    capabilities: new Set(),
+    supports: () => false,
+    publish: async () => {},
+    admin: () => {
+      throw new Error('no admin');
+    },
+    compare: () => 0,
+    async subscribe(spec) {
+      specs.push({ ...spec });
+      return {
+        next: () => new Promise(() => {}),
+        ack: async () => {},
+        redeliver: async () => {},
+        pause: () => {},
+        resume: () => {},
+        segments: () => [],
+        takeError: () => undefined,
+        close: async () => {},
+      };
+    },
+  };
+
+  const prefixed = newApp({ clock, eventStore, settings: { subscriptionPrefix: 'orders' } });
+  prefixed.app.eventHandler(OrderPlaced, () => {});
+  prefixed.app.eventHandler(OrderPlaced, () => {}, { processor: 'billing' });
+  try {
+    await prefixed.app.start();
+    await waitFor(() => specs.length === 2, 'both processors to subscribe');
+    assert.deepEqual(specs.map((spec) => spec.name).sort(), ['orders.billing', 'orders.default']);
+    for (const spec of specs) {
+      assert.equal(spec.source, 'snodra.events');
+    }
+  } finally {
+    await prefixed.app.stop();
+  }
+
+  specs.length = 0;
+  const unprefixed = newApp({ clock, eventStore });
+  unprefixed.app.eventHandler(OrderPlaced, () => {});
+  try {
+    await unprefixed.app.start();
+    await waitFor(() => specs.length === 1, 'the default processor to subscribe');
+    // Without SNODRA_EVENTS_SUBSCRIPTION_PREFIX the prefix is the service name.
+    assert.equal(specs[0].name, 'orders-service.default');
+    assert.equal(specs[0].source, 'snodra.events');
+  } finally {
+    await unprefixed.app.stop();
+  }
+});
+
+consumerTest('the skipped-version table stops at 1024 and reports it once', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const { app, eventStore } = newApp({ clock, telemetry });
+  app.eventHandler(OrderPlaced, () => {});
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  try {
+    await app.start();
+    for (let version = 2; version <= 1026; version += 1) {
+      await eventStore.publish(event(OrderPlaced.type, { orderId: `o-${version}`, quantity: 1 }, { version }));
+    }
+    await waitFor(() => telemetry.consumed.length === 1025, 'every skipped record', 10_000);
+
+    const skips = warnings.filter((entry) => /skips the records of orders\.OrderPlaced/.test(entry.warning));
+    const full = warnings.filter((entry) => /too many distinct skipped event versions/.test(entry.warning));
+    assert.equal(skips.length, 1024);
+    assert.equal(full.length, 1);
+    assert.equal(
+      telemetry.consumed.every((record) => record.outcome === 'skipped'),
+      true,
+    );
+  } finally {
+    process.emitWarning = original;
+    await app.stop();
+  }
+});
+
+consumerTest('a store that resolves no subscription is reported, not an unhandled rejection', async () => {
+  const clock = fakeClock(0);
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  const eventStore = {
+    name: 'broken',
+    capabilities: new Set(),
+    supports: () => false,
+    publish: async () => {},
+    admin: () => {
+      throw new Error('no admin');
+    },
+    compare: () => 0,
+    async subscribe() {
+      return undefined;
+    },
+  };
+  const { app } = newApp({ clock, eventStore });
+  app.eventHandler(OrderPlaced, () => {});
+  try {
+    await app.start();
+    await waitFor(
+      () => warnings.some((entry) => /was handed no subscription to close/.test(entry.warning)),
+      'the missing subscription to be reported',
+    );
+  } finally {
+    process.emitWarning = original;
+    await app.stop();
+  }
+  assert.equal(clock.pendingTimers(), 0);
 });
