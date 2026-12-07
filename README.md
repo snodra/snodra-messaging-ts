@@ -340,13 +340,20 @@ is the hub's bound plus 1 s; a timeout or an abort after the write sends the hub
 items under the credit it grants: `initialCredit` (64 when absent) before the first `Flow`, then half the window after
 that many parts were consumed. A break, `return()`, an abort or `await using` sends the hub a `Cancel`. The local guard
 waits the hub's bound plus 1 s between parts (twice that for the first), then answers `TIMEOUT` and cancels. A gap in
-the parts' numbers, or a clean `ReplyEnd` that counts more parts than arrived, is `LOST_PARTS` and cancels the stream.
-A `ReplyEnd` with an error answers its code; a lost hub stream is `OUTCOME_UNKNOWN`.
+the parts' numbers is `LOST_PARTS` and cancels the stream; a clean `ReplyEnd` that counts more parts than arrived is
+`LOST_PARTS` too, but it writes no `Cancel` (the hub already ended the stream, as the Go and Python libraries and the
+conformance contract's short-end check do). A `ReplyEnd` with an error answers its code; a lost hub stream is
+`OUTCOME_UNKNOWN`.
 
 `app.subscribe` sends `RequestMode.SUBSCRIPTION` and waits for the initial result (`ReplyPart.seq` 1) before it
 returns `{ initial, ... }`; the updates follow as an async iterator (a quiet subscription has no idle timeout). The
 initial part takes one credit, and the library refills half the window as the caller consumes (the initial part
 included). Breaking out, `sub.cancel()`, an abort or `await using` cancels the subscription at the hub.
+
+`maxResults` (`Request.max_results`; absent or 0 means no limit) ends a gather after that many successful parts, a
+stream after that many items, or a subscription after that many updates (the initial result does not count). The hub
+then ends the request and cancels the targets or the handler still working; `Gathered.targets` counts the parts it
+ended with.
 
 On the serving side, `streamHandler(request, item, handler)` runs an async generator: each yielded item is one
 `ReplyPart` numbered 1, 2, 3, ..., written only under the caller's credit, and one `ReplyEnd` follows. A handler that
@@ -370,8 +377,8 @@ fail `NEVER_SENT` saying the app connects to no hub, while a unary call keeps th
 value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs`, `signal` and
 `headers`: extra headers the handler sees, never the names the library sets itself (`authorization`, `traceparent`,
 `tracestate`, `correlationId`, `correlation-id` and both schema-version names, in any letter case — those are refused
-with `InvalidRequestError` before anything is sent). `initialCredit` is the stream's or subscription's window; a
-gather, a command and a point query ignore it.
+with `InvalidRequestError` before anything is sent). `initialCredit` is the stream's or subscription's window, and
+`maxResults` bounds a gather, a stream or a subscription; a command and a point query ignore both.
 A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
 5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry. Every
 call is also guarded locally: the hub's own bound for the request plus 1 s, whether or not the call chose a timeout.

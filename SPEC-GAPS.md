@@ -166,9 +166,11 @@ is settled; where an entry is settled its behaviour is the specification. The co
   `generateSubscriptionSchema` (`packages/snodra-messaging/src/schema.ts`) from the two `message()` definitions. A
   `message()` override is keyed by the message's own name, so neither the initial nor the update type can carry the
   pair's override; declaring one on either is refused with `InvalidContractError`, naming the type and the pair's
-  title, before anything connects.
-- **Question:** open: should the public surface offer a pair override (for example an option on
-  `subscriptionHandler`), or is a generated pair the only supported form?
+  title, before anything connects. A released library does offer a whole-document override for the pair (Kotlin
+  `MessageContracts.kt:130-140`, keyed by the `<request type>.Response` title), so this refusal is a limitation of the
+  TypeScript surface, not of the protocol.
+- **Question:** open: should the TypeScript surface offer a pair override (for example an option on
+  `subscriptionHandler`), as Kotlin does, or is a generated pair the only supported form here?
 - **Wire change:** yes, if a pair override can be declared and sent instead of the generated document.
 
 ### SG-12: the error a lost part reports

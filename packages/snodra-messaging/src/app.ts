@@ -145,6 +145,12 @@ export interface SendOptions {
    * a command and a point query ignore it.
    */
   readonly initialCredit?: number;
+  /**
+   * `Request.max_results` for a gather, a stream or a subscription: the hub ends the request after
+   * that many successful parts (a subscription's initial result does not count). `0` or absent
+   * means no limit. A command and a point query ignore it.
+   */
+  readonly maxResults?: number;
 }
 
 /**
@@ -318,7 +324,10 @@ type HeldUpdate =
 class ServedSubscription {
   private seq = 0;
   private admitted = false;
-  private ended = false;
+  /** Nothing more may be written: refused, cancelled, its stream gone, or its end was written. */
+  private over = false;
+  /** An end waits in `held` for the admission; no update and no second end is accepted meanwhile. */
+  private endQueued = false;
   private held: HeldUpdate[] = [];
   query: unknown;
 
@@ -334,7 +343,7 @@ class ServedSubscription {
 
   /** One update for this target; false when it is over or its match rejects it. Held until admitted. */
   offer(match: SubscriptionMatch | undefined, payload: Uint8Array): boolean {
-    if (this.ended || !this.matches(match)) {
+    if (this.over || this.endQueued || !this.matches(match)) {
       return false;
     }
     if (!this.admitted) {
@@ -344,9 +353,13 @@ class ServedSubscription {
     return this.part(payload);
   }
 
-  /** The admission succeeded: what was held goes out first, in order. */
+  /**
+   * The admission succeeded: what was held goes out first, in order. An end queued before the
+   * admission is written here, after the updates held before it (Go `writeLocked`/`admit`, Rust's
+   * pump queueing `Outgoing::End`).
+   */
   admit(): void {
-    if (this.ended) {
+    if (this.over) {
       return;
     }
     this.admitted = true;
@@ -354,42 +367,53 @@ class ServedSubscription {
     this.held = [];
     for (const entry of held) {
       if ('end' in entry) {
-        this.end(entry.end);
+        this.endQueued = false;
+        this.writeEnd(entry.end);
         return;
       }
       if (this.matches(entry.match)) {
         this.part(entry.payload);
+      }
+      if (this.over) {
+        return;
       }
     }
   }
 
   /** The admission failed: the refusal is the one `ReplyEnd`, and what was held is dropped. */
   refuse(error: WireError): void {
-    if (this.ended) {
+    if (this.over) {
       return;
     }
-    this.ended = true;
+    this.over = true;
+    this.endQueued = false;
     this.held = [];
     this.writeEnd(error);
   }
 
-  /** Ends the subscription with a clean `ReplyEnd` (the emitter completed) or a failure. */
+  /**
+   * Ends the subscription with a clean `ReplyEnd` (the emitter completed) or a failure. Before the
+   * admission the end is queued, not written, and the subscription stays open to no more updates;
+   * `admit` writes it. After the admission it is the one terminal message.
+   */
   end(error?: WireError): boolean {
-    if (this.ended) {
+    if (this.over || this.endQueued) {
       return false;
     }
-    this.ended = true;
     if (!this.admitted) {
+      this.endQueued = true;
       this.held.push({ end: error });
       return true;
     }
+    this.over = true;
     this.held = [];
     return this.writeEnd(error);
   }
 
   /** The hub cancelled it, or its stream is gone: nothing more is written, whatever is held. */
   cancel(): void {
-    this.ended = true;
+    this.over = true;
+    this.endQueued = false;
     this.held = [];
   }
 
@@ -405,7 +429,7 @@ class ServedSubscription {
   }
 
   private part(payload: Uint8Array): boolean {
-    if (this.ended) {
+    if (this.over) {
       return false;
     }
     this.seq += 1;
@@ -417,12 +441,15 @@ class ServedSubscription {
       );
       return true;
     } catch {
-      this.ended = true;
+      this.over = true;
       return false;
     }
   }
 
   private writeEnd(error: WireError | undefined): boolean {
+    this.over = true;
+    this.endQueued = false;
+    this.held = [];
     try {
       this.connection.send(
         ClientMessage.create({
@@ -499,14 +526,14 @@ class ServedSubscriptions {
   }
 
   /** Ends every open subscription of `type` its match accepts with the failure `error`. */
-  failMatching(type: string, match: SubscriptionMatch | undefined, error: WireError): number {
+  failMatching(type: string, match: SubscriptionMatch | undefined, error: unknown): number {
     let ended = 0;
     for (const subscription of [...this.byId.values()]) {
       if (subscription.type !== type || !matchesSubscription(subscription, match)) {
         continue;
       }
       this.byId.delete(subscription.id);
-      subscription.end(error);
+      subscription.end(subscriptionFailure(subscription.id, error));
       ended += 1;
     }
     return ended;
@@ -569,6 +596,20 @@ function matchesSubscription(subscription: ServedSubscription, match: Subscripti
   } catch {
     return false;
   }
+}
+
+/**
+ * The `Error` a subscription's `fail` ends one target with: always `HANDLER_ERROR` (the protocol's
+ * code for an emitter's failure), with the target's id, its message on one line and, when the
+ * failure was a `HANDLER_ERROR`, its details.
+ */
+function subscriptionFailure(id: string, error: unknown): WireError {
+  const failure = errorToWire(id, error);
+  if (failure.code !== WireErrorCode.HANDLER_ERROR) {
+    failure.code = WireErrorCode.HANDLER_ERROR;
+    failure.details = new Uint8Array();
+  }
+  return failure;
 }
 
 /**
@@ -716,8 +757,11 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
               throw errorFromWire(this.type, event.end.error);
             }
             if (event.end.parts > this.received) {
+              // The stream ended cleanly short of the parts it counts: a loss the seq check could
+              // not see. The hub already ended it, so no Cancel is written (as Go and Python).
               throw new LostPartsError(`stream ${this.type} lost ${event.end.parts - this.received} part(s)`);
             }
+            this.finish();
             return { done: true, value: undefined };
         }
       }
@@ -850,8 +894,10 @@ class UpdateSubscription<Initial, Update> implements Subscription<Initial, Updat
               throw errorFromWire(this.type, event.end.error);
             }
             if (event.end.parts > this.received) {
+              // A clean end short of the parts it counts: a loss, and no Cancel (the hub ended it).
               throw new LostPartsError(`subscription ${this.type} lost ${event.end.parts - this.received} part(s)`);
             }
+            this.finish();
             return { done: true, value: undefined };
         }
       }
@@ -1148,14 +1194,7 @@ export class App {
       (update) => encodeMessageValue(types.update as unknown as MessageDefinition, update),
       (type, match, payload) => this.subscriptions.offer(type, match, payload),
       (type, match) => this.subscriptions.endMatching(type, match),
-      (type, match, error) => {
-        const failure = errorToWire('', error);
-        if (failure.code !== WireErrorCode.HANDLER_ERROR) {
-          failure.code = WireErrorCode.HANDLER_ERROR;
-          failure.details = new Uint8Array();
-        }
-        return this.subscriptions.failMatching(type, match, failure);
-      },
+      (type, match, error) => this.subscriptions.failMatching(type, match, error),
     );
     return updates as unknown as Updates<HandlerPayload<RequestDefinition>, HandlerPayload<UpdateDefinition>>;
   }
@@ -1284,6 +1323,7 @@ export class App {
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
     }
+    const maxResults = maxResultsOf(options.maxResults);
     const prepared = await this.prepareCall(
       definition,
       reply as unknown as MessageDefinition,
@@ -1302,6 +1342,7 @@ export class App {
       timeoutMs: prepared.timeoutMs,
       priority: 0,
       mode: RequestMode.SCATTER_GATHER,
+      maxResults,
     });
     return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
       const gather: PendingGather = {
@@ -1344,9 +1385,10 @@ export class App {
    * as `item`. Nothing is sent until the first `next()`; the parts come under the credit this
    * library grants (`initialCredit`, 64 by default, refilled by half the window as the caller
    * consumes), and a break, `return()` or abort sends the hub a `Cancel`. A gap in the parts'
-   * numbers or a clean `ReplyEnd` that counts more parts than arrived is `LOST_PARTS`; the local
-   * guard waits the hub's bound plus 1 s between parts (twice that for the first), then answers
-   * `TIMEOUT` and cancels.
+   * numbers cancels the stream and is `LOST_PARTS`; a clean `ReplyEnd` that counts more parts than
+   * arrived is `LOST_PARTS` too but writes no `Cancel` (the hub already ended it). The local guard
+   * waits the hub's bound plus 1 s between parts (twice that for the first), then answers `TIMEOUT`
+   * and cancels.
    */
   stream<ItemShape extends t.Shape>(
     request: unknown,
@@ -1380,6 +1422,7 @@ export class App {
       throw new TypeError('the request must be a value built by its message definition');
     }
     const credit = initialCreditOf(options.initialCredit);
+    const maxResults = maxResultsOf(options.maxResults);
     const prepared = await this.prepareCall(
       definition,
       initial as unknown as MessageDefinition,
@@ -1399,6 +1442,7 @@ export class App {
       priority: 0,
       mode: RequestMode.SUBSCRIPTION,
       initialCredit: credit,
+      maxResults,
     });
     const stream = new OutboundStream(id, definition.type, prepared.connection, this.clock, credit);
     this.outboundStreams.set(id, stream);
@@ -2180,12 +2224,28 @@ export class App {
     }
   }
 
+  /**
+   * A hub `Error` for a request this instance sent: a gather rejects, a unary call rejects, and a
+   * streaming query or subscription fails at once with the hub's code (it is answered before any
+   * part when the hub refuses the request as a whole). Routing it through the outbound stream keeps
+   * the one frame order: parts already queued are read first.
+   */
   private fail(error: WireError, connection: RegisteredConnection): void {
     const gather = this.gathers.get(error.requestId);
-    if (gather !== undefined && gather.connection === connection) {
+    if (gather !== undefined) {
+      if (gather.connection !== connection) {
+        return;
+      }
       this.gathers.delete(error.requestId);
       this.clearGather(gather);
       gather.reject(errorFromWire(gather.type, error));
+      return;
+    }
+    const stream = this.outboundStreams.get(error.requestId);
+    if (stream !== undefined) {
+      if (stream.connection === connection) {
+        stream.push({ kind: 'error', error });
+      }
       return;
     }
     const pending = this.pending.get(error.requestId);
@@ -2427,6 +2487,7 @@ export class App {
     options: SendOptions,
   ): Promise<StreamHandle> {
     const credit = initialCreditOf(options.initialCredit);
+    const maxResults = maxResultsOf(options.maxResults);
     const prepared = await this.prepareCall(definition, item, value, options, 'multi');
     const id = randomUUID();
     const wire = Request.create({
@@ -2440,6 +2501,7 @@ export class App {
       priority: 0,
       mode: RequestMode.STREAMING,
       initialCredit: credit,
+      maxResults,
     });
     const stream = new OutboundStream(id, definition.type, prepared.connection, this.clock, credit);
     this.outboundStreams.set(id, stream);
@@ -2848,6 +2910,17 @@ function initialCreditOf(value: number | undefined): number {
   }
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     throw new ConfigurationError(`initialCredit must be an integer from 0 to 4294967295, got ${String(value)}`);
+  }
+  return value;
+}
+
+/** `Request.max_results`: absent or 0 means no limit; a gather, stream or subscription may choose one. */
+function maxResultsOf(value: number | undefined): number {
+  if (value === undefined) {
+    return 0;
+  }
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new ConfigurationError(`maxResults must be an integer from 0 to 4294967295, got ${String(value)}`);
   }
   return value;
 }

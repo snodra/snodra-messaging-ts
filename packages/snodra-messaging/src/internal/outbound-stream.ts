@@ -145,11 +145,23 @@ export class OutboundStream {
     return true;
   }
 
-  /** Drops the queue; the caller is done with it. */
+  /**
+   * Drops the queue and settles a pending `next()`: the caller is done with the stream, so a read
+   * that is still waiting must not hang (Go's `Close` settles a pending `Next` the same way). The
+   * waiter sees `aborted` and answers `CANCELLED`; a later `next()` on the iterator is already
+   * `done` and never reaches this stream again.
+   */
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
     this.disposed = true;
     this.events.length = 0;
-    this.waiter?.();
+    const waiter = this.waiter;
     this.waiter = undefined;
+    if (waiter !== undefined) {
+      this.events.push({ kind: 'aborted' });
+      waiter();
+    }
   }
 }

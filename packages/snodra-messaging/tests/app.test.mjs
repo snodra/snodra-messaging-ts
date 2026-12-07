@@ -18,6 +18,7 @@ import {
 import {
   App,
   CancelledError,
+  ConfigurationError,
   ContractRejected,
   HandlerBusyError,
   HandlerError,
@@ -2608,6 +2609,7 @@ appTest('updates.fail ends the subscription with HANDLER_ERROR', async () => {
 
   const end = ends(hub)[0];
   assert.equal(end.parts, 1);
+  assert.equal(end.error.requestId, 'w#1');
   assert.equal(end.error.code, ErrorCode.HANDLER_ERROR);
   assert.equal(end.error.message, 'emitter failed');
   await stopApp(app, hub);
@@ -2736,5 +2738,382 @@ appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async ()
     cancels(hub).map((cancel) => cancel.requestId),
     [request.id],
   );
+  await stopApp(app, hub);
+});
+
+// ---- Fix round: hub Error, queued ends, finished readers, pending cancels ---------------------
+
+function hubError(id, code, message) {
+  return ServerMessage.create({
+    message: { $case: 'error', error: WireError.create({ requestId: id, code, message }) },
+  });
+}
+
+async function settledOrHang(promise) {
+  return Promise.race([
+    promise.then(
+      (value) => ({ settled: value }),
+      (error) => ({ settled: error }),
+    ),
+    new Promise((resolve) => setTimeout(() => resolve('HUNG'), 50)),
+  ]);
+}
+
+appTest('a hub Error for a stream fails it at once with NO_HANDLER', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(hubError(request.id, ErrorCode.NO_HANDLER, 'no handler'));
+
+  await assert.rejects(first, (error) => error instanceof NoHandlerError && error.code === 'NO_HANDLER');
+  // The hub answered: no local guard fired and no Cancel was written.
+  clock.advance(5000);
+  await flush();
+  assert.deepEqual(cancels(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a hub Error for a stream fails it at once with INVALID_REQUEST', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(hubError(request.id, ErrorCode.INVALID_REQUEST, 'not a streaming type'));
+
+  await assert.rejects(first, (error) => error instanceof InvalidRequestError && error.code === 'INVALID_REQUEST');
+  clock.advance(5000);
+  await flush();
+  assert.deepEqual(cancels(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a hub Error for a subscription fails it at once, before or after the initial result', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const firstRequest = requests(hub)[0];
+  hub.send(hubError(firstRequest.id, ErrorCode.INVALID_REQUEST, 'not a subscription type'));
+  await assert.rejects(opening, (error) => error instanceof InvalidRequestError);
+
+  const opening2 = app.subscribe(WatchInventory({ item: 'sku-2' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[1];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-2', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening2;
+  const pending = sub.next();
+  await flush();
+  hub.send(hubError(request.id, ErrorCode.CANCELLED, 'max subscription duration'));
+  await assert.rejects(pending, (error) => error instanceof CancelledError);
+  await stopApp(app, hub);
+});
+
+appTest('a subscription end queued before admission is written once admitted', async () => {
+  const gate = deferred();
+  const hub = scriptedHub();
+  const app = newApp(
+    hub,
+    {},
+    {
+      identity: async () => {
+        await gate.promise;
+        return { subject: 'user-1', roles: [], claims: {} };
+      },
+    },
+  );
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1', { authorization: 'Bearer a.b.c' }));
+  await flush();
+  assert.equal(updates.emit(undefined, { item: 'sku-1', level: 2 }), 1);
+  assert.equal(updates.complete(undefined), 1);
+  await flush();
+  assert.deepEqual(parts(hub), []);
+  assert.deepEqual(ends(hub), []);
+
+  gate.resolve();
+  await flush();
+  assert.deepEqual(
+    parts(hub).map((part) => Number(part.seq)),
+    [1],
+  );
+  assert.deepEqual(
+    ends(hub).map((end) => ({ id: end.requestId, parts: end.parts })),
+    [{ id: 'w#1', parts: 1 }],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a clean stream end finishes the reader: the map is empty and a second next is done', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
+  hub.send(streamEnd(request.id, 1));
+  assert.deepEqual(await items.next(), { done: true, value: undefined });
+
+  assert.equal(app.outboundStreams.size, 0);
+  const second = await settledOrHang(items.next());
+  assert.deepEqual(second, { settled: { done: true, value: undefined } });
+  await stopApp(app, hub);
+});
+
+appTest('a clean subscription end finishes the reader: the map is empty and a second next is done', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+  hub.send(streamEnd(request.id, 1));
+  assert.deepEqual(await sub.next(), { done: true, value: undefined });
+
+  assert.equal(app.outboundStreams.size, 0);
+  const second = await settledOrHang(sub.next());
+  assert.deepEqual(second, { settled: { done: true, value: undefined } });
+  await stopApp(app, hub);
+});
+
+appTest('a short clean end fails the reader without a Cancel and finishes it', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const first = items.next();
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
+  hub.send(streamEnd(request.id, 2));
+  await assert.rejects(items.next(), (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+
+  assert.deepEqual(cancels(hub), []);
+  assert.equal(app.outboundStreams.size, 0);
+  assert.deepEqual(await items.next(), { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('returning a stream while a next is pending settles that next', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const pending = items.next();
+  await flush();
+  const returning = items.return();
+
+  await assert.rejects(pending, (error) => error instanceof CancelledError);
+  assert.deepEqual(await returning, { done: true, value: undefined });
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [requests(hub)[0].id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('cancelling a subscription while a next is pending settles that next', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+  const pending = sub.next();
+  await flush();
+  sub.cancel();
+
+  await assert.rejects(pending, (error) => error instanceof CancelledError);
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a serving stream with initial_credit 0 sends the protocol window of 64 parts', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+    for (let level = 1; level <= 65; level += 1) {
+      yield { item: query.item, level };
+    }
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 0));
+  await flush();
+  assert.equal(parts(hub).length, 64);
+  assert.deepEqual(ends(hub), []);
+
+  hub.send(flow('s#1', 1));
+  await flush();
+  assert.equal(parts(hub).length, 65);
+  assert.equal(ends(hub)[0].parts, 65);
+  await stopApp(app, hub);
+});
+
+appTest('a quiet subscription has no idle timeout after the initial result', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+    timeoutMs: 1000,
+  });
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
+  const sub = await opening;
+
+  const pending = sub.next();
+  // Past the unary guard a subscription's initial result would use, and below the heartbeat
+  // eviction threshold: no update guard may fire, and the heartbeat echo keeps the stream alive.
+  clock.advance(5000);
+  await flush();
+  assert.deepEqual(ends(hub), []);
+  assert.deepEqual(cancels(hub), []);
+
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+  assert.deepEqual(await pending, { done: false, value: { item: 'sku-1', level: 2 } });
+  hub.send(streamEnd(request.id, 2));
+  assert.deepEqual(await sub.next(), { done: true, value: undefined });
+  await stopApp(app, hub);
+});
+
+appTest('served subscriptions end after the empty Register ack, not before', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, {}, { clock });
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+    item: query.item,
+    level: 1,
+  }));
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+
+  hub.holdRegisters();
+  const stopping = app.stop();
+  void hub.halfClosed.then(() => hub.end());
+  await flush();
+  // The empty Register is unanswered: the served subscription has not ended yet.
+  assert.deepEqual(ends(hub), []);
+  assert.equal(hub.registers.length, 1);
+
+  clock.advance(1000);
+  await flush();
+  assert.equal(ends(hub)[0].requestId, 'w#1');
+  assert.equal(hub.registers.length, 1); // the held Register was never accepted
+  await stopping;
+  hub.releaseRegisters();
+});
+
+appTest('a streaming handler holds its permit until the stream ends', async () => {
+  const gate = deferred();
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+    yield { item: query.item, level: 1 };
+    await gate.promise;
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 2));
+  await flush();
+  assert.equal(parts(hub).length, 1);
+  // The handler is still running: its one permit has not gone back.
+  assert.deepEqual(permits(hub), []);
+
+  gate.resolve();
+  await flush();
+  assert.equal(ends(hub)[0].parts, 1);
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('maxResults is sent on a gather, a stream and a subscription', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 });
+  await flush();
+  assert.equal(requests(hub)[0].maxResults, 2);
+  hub.send(gatherEnd(requests(hub)[0].id, 2));
+  await gathering;
+
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 1 });
+  const first = items.next();
+  await flush();
+  assert.equal(requests(hub)[1].maxResults, 1);
+  hub.send(streamEnd(requests(hub)[1].id, 0));
+  await first;
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+    maxResults: 3,
+  });
+  await flush();
+  assert.equal(requests(hub)[2].maxResults, 3);
+  hub.send(hubError(requests(hub)[2].id, ErrorCode.INVALID_REQUEST, 'stop'));
+  await assert.rejects(opening, (error) => error instanceof InvalidRequestError);
+  await stopApp(app, hub);
+});
+
+appTest('a maxResults outside the uint32 range is refused before anything is sent', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  await assert.rejects(
+    app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: -1 }),
+    (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
+  );
+  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 ** 32 });
+  await assert.rejects(
+    items.next(),
+    (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
+  );
+  await assert.rejects(
+    app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, { maxResults: 1.5 }),
+    (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
+  );
+  assert.deepEqual(requests(hub), []);
   await stopApp(app, hub);
 });
