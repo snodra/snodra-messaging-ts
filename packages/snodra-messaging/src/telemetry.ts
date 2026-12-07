@@ -126,21 +126,21 @@ export interface Telemetry {
  * Subclass it to implement only some methods: the ones left out do nothing.
  */
 export class NoTelemetry implements Telemetry {
-  requestDone(): void {}
+  requestDone(_kind: CallKind, _type: string, _outcome: CallOutcome, _seconds: number): void {}
 
-  tokenFetched(): void {}
+  tokenFetched(_result: TokenResult): void {}
 
   certificateRotated(): void {}
 
   credentialsRefreshSent(): void {}
 
-  observeGauges(): void {}
+  observeGauges(_read: () => Gauges): void {}
 
   async handle<Result>(_handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
     return run();
   }
 
-  inject(): void {}
+  inject(_headers: Record<string, string>): void {}
 }
 
 /** @internal The default telemetry of an app: the one instance every app without its own shares. */
