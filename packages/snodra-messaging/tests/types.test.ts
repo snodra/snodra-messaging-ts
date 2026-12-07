@@ -1,4 +1,13 @@
-import { App, HandlerError, message, NoHandlerError, settingsFromEnv, t } from '../src/index.js';
+import {
+  App,
+  type Gathered,
+  HandlerError,
+  message,
+  NoHandlerError,
+  type Subscription,
+  settingsFromEnv,
+  t,
+} from '../src/index.js';
 
 const PlaceOrder = message('orders.PlaceOrder', {
   version: 2,
@@ -160,3 +169,46 @@ void code;
 void failureCode;
 void checkedReply;
 void refusedReply;
+
+const ListOrders = message('orders.ListOrders', { shape: t.object({ customerId: t.string() }) });
+const OrderLine = message('orders.OrderLine', {
+  shape: t.object({ orderId: t.string(), total: t.integer() }),
+});
+const WatchOrder = message('orders.WatchOrder', { shape: t.object({ orderId: t.string() }) });
+const OrderStatus = message('orders.OrderStatus', {
+  shape: t.object({ orderId: t.string(), status: t.enum(['placed', 'shipped']) }),
+});
+
+app.streamHandler(ListOrders, OrderLine, async function* (query, ctx) {
+  const customerId: string = query.customerId;
+  const signal: AbortSignal = ctx.signal;
+  void customerId;
+  void signal;
+  yield OrderLine({ orderId: 'o-1', total: 1 });
+});
+
+const lines: AsyncIterableIterator<{ orderId: string; total: number }> = app.stream(
+  ListOrders({ customerId: 'c-1' }),
+  OrderLine,
+);
+const gathered: Promise<Gathered<{ orderId: string; total: number }>> = app.gather(
+  ListOrders({ customerId: 'c-1' }),
+  OrderLine,
+);
+const subscription: Promise<
+  Subscription<{ orderId: string; status: 'placed' | 'shipped' }, { orderId: string; status: 'placed' | 'shipped' }>
+> = app.subscribe(WatchOrder({ orderId: 'o-1' }), OrderStatus, OrderStatus);
+
+const updates = app.subscriptionHandler(WatchOrder, { initial: OrderStatus, update: OrderStatus }, async (query) =>
+  OrderStatus({ orderId: query.orderId, status: 'placed' }),
+);
+updates.emit((query) => query.orderId === 'o-1', OrderStatus({ orderId: 'o-1', status: 'shipped' }));
+updates.complete((query) => query.orderId === 'o-1');
+updates.fail(undefined, new Error('the emitter failed'));
+// @ts-expect-error the update is the declared update type
+updates.emit(undefined, { orderId: 'o-1', status: 'lost' });
+
+void lines;
+void gathered;
+void subscription;
+void updates;

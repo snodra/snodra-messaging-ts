@@ -3,7 +3,9 @@ import test from 'node:test';
 import { status } from '@grpc/grpc-js';
 import {
   Cancel,
+  ContractKind,
   ErrorCode,
+  Flow,
   Reply,
   ReplyEnd,
   ReplyPart,
@@ -315,7 +317,7 @@ appTest('a streaming request to a unary handler is INVALID_REQUEST', async () =>
   hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.STREAMING));
   await flush();
 
-  const error = replies(hub)[0].result.error;
+  const error = ends(hub)[0].error;
   assert.equal(error.code, ErrorCode.INVALID_REQUEST);
   assert.equal(error.message, 'orders.GetOrder is not a streaming query handler (it answers mode UNARY)');
   assert.equal(called, 0);
@@ -1178,7 +1180,7 @@ appTest('a subscription for a type the instance does not serve is INVALID_REQUES
   hub.send(incoming('orders.Unknown', { value: 1 }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
   await flush();
 
-  const error = replies(hub)[0].result.error;
+  const error = ends(hub)[0].error;
   assert.equal(error.code, ErrorCode.INVALID_REQUEST);
   assert.equal(error.message, 'no subscription handler for orders.Unknown on this instance');
   await stopApp(app, hub);
@@ -1197,7 +1199,7 @@ appTest('a subscription request to a unary query handler is INVALID_REQUEST', as
   hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
   await flush();
 
-  const error = replies(hub)[0].result.error;
+  const error = ends(hub)[0].error;
   assert.equal(error.code, ErrorCode.INVALID_REQUEST);
   assert.equal(error.message, 'orders.GetOrder is not a subscription query handler (it answers mode UNARY)');
   assert.equal(called, 0);
@@ -1250,7 +1252,7 @@ appTest('a subscription request takes no permit', async () => {
   hub.send(incoming('orders.GetOrder', { orderId: 'o-1' }, RequestKind.QUERY, 's-1', {}, RequestMode.SUBSCRIPTION));
   await flush();
 
-  assert.equal(replies(hub)[0].result.error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(ends(hub)[0].error.code, ErrorCode.INVALID_REQUEST);
   // A subscription target is passive at the hub: it spent no permit, so none is given back.
   assert.deepEqual(permits(hub), []);
   await stopApp(app, hub);
@@ -2194,4 +2196,505 @@ appTest('a hub stream lost after the initial result answers OUTCOME_UNKNOWN', as
   hub.end();
   await assert.rejects(update, (error) => error instanceof OutcomeUnknownError);
   await app.stop();
+});
+
+// ---- Serving streaming and subscription handlers -------------------------------------------
+
+const ListStock = message('stock.ListStock', { shape: t.object({ item: t.string() }) });
+
+function incomingStream(type, payload, id, credit, headers = {}) {
+  return ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: Request.create({
+        id,
+        kind: RequestKind.QUERY,
+        type,
+        payload: encoder.encode(JSON.stringify(payload)),
+        headers,
+        mode: RequestMode.STREAMING,
+        initialCredit: credit,
+      }),
+    },
+  });
+}
+
+function incomingSubscription(type, payload, id, headers = {}) {
+  return ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: Request.create({
+        id,
+        kind: RequestKind.QUERY,
+        type,
+        payload: encoder.encode(JSON.stringify(payload)),
+        headers,
+        mode: RequestMode.SUBSCRIPTION,
+      }),
+    },
+  });
+}
+
+function flow(id, credits) {
+  return ServerMessage.create({ message: { $case: 'flow', flow: Flow.create({ requestId: id, credits }) } });
+}
+
+function hubCancel(id, reason) {
+  return ServerMessage.create({ message: { $case: 'cancel', cancel: Cancel.create({ requestId: id, reason }) } });
+}
+
+appTest('a streaming handler registers its type and serves items under the caller credit', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const seen = [];
+  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+    seen.push({ query, signal: ctx.signal, correlationId: ctx.correlationId });
+    for (let level = 1; level <= 3; level += 1) {
+      yield { item: query.item, level };
+    }
+  });
+
+  await startApp(app, hub);
+  assert.deepEqual(hub.registers[0].queryTypes, ['stock.ListStock']);
+  assert.deepEqual(hub.registers[0].subscriptionQueryTypes, []);
+  const contract = hub.registers[0].contracts[0];
+  assert.equal(contract.kind, ContractKind.CONTRACT_KIND_QUERY);
+  assert.equal(contract.subscription, false);
+  assert.equal(contract.responseVersion, 1);
+
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 2, { correlationId: 'c-1' }));
+  await flush();
+  assert.deepEqual(
+    parts(hub).map((part) => ({
+      id: part.requestId,
+      seq: Number(part.seq),
+      value: JSON.parse(decoder.decode(part.payload)),
+    })),
+    [
+      { id: 's#1', seq: 1, value: { item: 'sku-1', level: 1 } },
+      { id: 's#1', seq: 2, value: { item: 'sku-1', level: 2 } },
+    ],
+  );
+  assert.deepEqual(ends(hub), []);
+  assert.equal(seen[0].query.item, 'sku-1');
+  assert.equal(seen[0].correlationId, 'c-1');
+
+  hub.send(flow('s#1', 1));
+  await flush();
+  assert.deepEqual(
+    parts(hub).map((part) => Number(part.seq)),
+    [1, 2, 3],
+  );
+  assert.equal(ends(hub)[0].requestId, 's#1');
+  assert.equal(ends(hub)[0].parts, 3);
+  assert.equal(ends(hub)[0].error, undefined);
+  await stopApp(app, hub);
+});
+
+appTest('a streaming handler that throws ends the stream with its stable code', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+    yield { item: query.item, level: 1 };
+    throw new HandlerError('stock lookup failed', { details: { item: query.item } });
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 4));
+  await flush();
+
+  const end = ends(hub)[0];
+  assert.equal(end.parts, 1);
+  assert.equal(end.error.code, ErrorCode.HANDLER_ERROR);
+  assert.equal(end.error.message, 'stock lookup failed');
+  assert.deepEqual(JSON.parse(decoder.decode(end.error.details)), { item: 'sku-1' });
+  await stopApp(app, hub);
+});
+
+appTest('a streaming handler that runs out of credit ends TIMEOUT and aborts it', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  const app = newApp(hub, { streamCreditTimeoutMs: 50 }, { clock });
+  let aborted = false;
+  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+    ctx.signal.addEventListener('abort', () => {
+      aborted = true;
+    });
+    yield { item: query.item, level: 1 };
+    yield { item: query.item, level: 2 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 1));
+  await flush();
+  assert.equal(parts(hub).length, 1);
+
+  clock.advance(50);
+  await flush();
+  assert.equal(aborted, true);
+  const end = ends(hub)[0];
+  assert.equal(end.parts, 1);
+  assert.equal(end.error.code, ErrorCode.TIMEOUT);
+  assert.equal(end.error.message, 'no credit within 50 ms');
+  await stopApp(app, hub);
+});
+
+appTest('a hub Cancel stops a streaming handler and writes no ReplyEnd', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let aborted = false;
+  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+    ctx.signal.addEventListener('abort', () => {
+      aborted = true;
+    });
+    yield { item: query.item, level: 1 };
+    await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+    yield { item: query.item, level: 2 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 4));
+  await flush();
+  assert.equal(parts(hub).length, 1);
+
+  hub.send(hubCancel('s#1', 'caller stopped'));
+  await flush();
+  assert.equal(aborted, true);
+  assert.deepEqual(ends(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a unary request to a streaming handler is INVALID_REQUEST naming the mode', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.streamHandler(ListStock, InventoryLevel, async function* () {
+    called += 1;
+    yield { item: 'sku-1', level: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('stock.ListStock', { item: 'sku-1' }, RequestKind.QUERY, 'q-1'));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'stock.ListStock is a streaming query: send it with app.stream (mode STREAMING)');
+  assert.equal(called, 0);
+  await stopApp(app, hub);
+});
+
+appTest('a streaming request to a command handler is NO_HANDLER in a ReplyEnd', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(
+    incomingStream('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }, 's#1', 4),
+  );
+  await flush();
+
+  assert.deepEqual(replies(hub), []);
+  const error = ends(hub)[0].error;
+  assert.equal(error.code, ErrorCode.NO_HANDLER);
+  assert.equal(error.message, 'no handler for type orders.PlaceOrder');
+  await stopApp(app, hub);
+});
+
+appTest('a finished streaming request returns its permit', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxConcurrentHandlers: 1 });
+  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+    yield { item: query.item, level: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingStream('stock.ListStock', { item: 'sku-1' }, 's#1', 4));
+  await flush();
+
+  assert.equal(ends(hub)[0].parts, 1);
+  assert.deepEqual(
+    permits(hub).map((permit) => permit.count),
+    [1],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a subscription handler registers the type and answers the initial request', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+    item: query.item,
+    level: 1,
+  }));
+
+  await startApp(app, hub);
+  assert.deepEqual(hub.registers[0].queryTypes, ['stock.WatchInventory']);
+  assert.deepEqual(hub.registers[0].subscriptionQueryTypes, ['stock.WatchInventory']);
+  const contract = hub.registers[0].contracts[0];
+  assert.equal(contract.kind, ContractKind.CONTRACT_KIND_QUERY);
+  assert.equal(contract.subscription, true);
+  assert.equal(contract.responseVersion, 1);
+  const response = JSON.parse(decoder.decode(contract.responseSchema));
+  assert.equal(response.title, 'stock.WatchInventory.Response');
+  assert.deepEqual(Object.keys(response.$defs), ['initial', 'update']);
+
+  hub.send(incoming('stock.WatchInventory', { item: 'sku-1' }, RequestKind.QUERY, 'w#0'));
+  await flush();
+  assert.deepEqual(JSON.parse(decoder.decode(replies(hub)[0].result.payload)), { item: 'sku-1', level: 1 });
+  await stopApp(app, hub);
+});
+
+appTest('a subscription target gets the updates its match accepts and ends cleanly', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+
+  assert.equal(
+    updates.emit((query) => query.item === 'sku-1', { item: 'sku-1', level: 2 }),
+    1,
+  );
+  assert.equal(
+    updates.emit((query) => query.item === 'other', { item: 'other', level: 3 }),
+    0,
+  );
+  assert.equal(updates.emit(undefined, { item: 'sku-1', level: 4 }), 1);
+  await flush();
+  assert.deepEqual(
+    parts(hub).map((part) => ({
+      id: part.requestId,
+      seq: Number(part.seq),
+      value: JSON.parse(decoder.decode(part.payload)),
+    })),
+    [
+      { id: 'w#1', seq: 1, value: { item: 'sku-1', level: 2 } },
+      { id: 'w#1', seq: 2, value: { item: 'sku-1', level: 4 } },
+    ],
+  );
+
+  assert.equal(updates.complete(undefined), 1);
+  await flush();
+  const end = ends(hub)[0];
+  assert.equal(end.requestId, 'w#1');
+  assert.equal(end.parts, 2);
+  assert.equal(end.error, undefined);
+  await stopApp(app, hub);
+});
+
+appTest('an update emitted before a subscription is admitted is held, then written', async () => {
+  const gate = deferred();
+  const hub = scriptedHub();
+  const app = newApp(
+    hub,
+    {},
+    {
+      identity: async () => {
+        await gate.promise;
+        return { subject: 'user-1', roles: [], claims: {} };
+      },
+    },
+  );
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1', { authorization: 'Bearer a.b.c' }));
+  await flush();
+  assert.equal(updates.emit(undefined, { item: 'sku-1', level: 2 }), 1);
+  await flush();
+  assert.deepEqual(parts(hub), []);
+
+  gate.resolve();
+  await flush();
+  assert.deepEqual(
+    parts(hub).map((part) => Number(part.seq)),
+    [1],
+  );
+  await stopApp(app, hub);
+});
+
+appTest('a hub Cancel removes a subscription target and nothing more is emitted', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+  updates.emit(undefined, { item: 'sku-1', level: 2 });
+  hub.send(hubCancel('w#1', 'subscriber stopped'));
+  await flush();
+  assert.equal(updates.emit(undefined, { item: 'sku-1', level: 3 }), 0);
+
+  assert.deepEqual(
+    parts(hub).map((part) => Number(part.seq)),
+    [1],
+  );
+  assert.deepEqual(ends(hub), []);
+  await stopApp(app, hub);
+});
+
+appTest('a subscription limit refuses the next target with RESOURCE_EXHAUSTED', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub, { maxSubscriptions: 1 });
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+    item: query.item,
+    level: 1,
+  }));
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-2' }, 'w#2'));
+  await flush();
+
+  const end = ends(hub)[0];
+  assert.equal(end.requestId, 'w#2');
+  assert.equal(end.parts, 0);
+  assert.equal(end.error.code, ErrorCode.RESOURCE_EXHAUSTED);
+  assert.equal(end.error.message, 'subscription limit (1) reached');
+  await stopApp(app, hub);
+});
+
+appTest('a duplicate subscription id is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+    item: query.item,
+    level: 1,
+  }));
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-2' }, 'w#1'));
+  await flush();
+
+  const end = ends(hub)[0];
+  assert.equal(end.error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(end.error.message, 'subscription w#1 is already open');
+  await stopApp(app, hub);
+});
+
+appTest('updates.fail ends the subscription with HANDLER_ERROR', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+  updates.emit(undefined, { item: 'sku-1', level: 2 });
+  assert.equal(updates.fail(undefined, new HandlerError('emitter failed', { code: 'UNAUTHENTICATED' })), 1);
+  await flush();
+
+  const end = ends(hub)[0];
+  assert.equal(end.parts, 1);
+  assert.equal(end.error.code, ErrorCode.HANDLER_ERROR);
+  assert.equal(end.error.message, 'emitter failed');
+  await stopApp(app, hub);
+});
+
+appTest('a subscription request to a stream handler is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+    yield { item: query.item, level: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.ListStock', { item: 'sku-1' }, 'w#1'));
+  await flush();
+
+  const error = ends(hub)[0].error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'stock.ListStock is not a subscription query handler (it answers mode STREAMING)');
+  await stopApp(app, hub);
+});
+
+appTest('a subscription request to a command handler is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('orders.PlaceOrder', { orderId: 'o-1' }, 'w#1'));
+  await flush();
+
+  const error = ends(hub)[0].error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(error.message, 'no subscription handler for orders.PlaceOrder on this instance');
+  await stopApp(app, hub);
+});
+
+appTest('a unary request that is not #0 to a subscription handler is INVALID_REQUEST', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  let called = 0;
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => {
+    called += 1;
+    return { item: query.item, level: 1 };
+  });
+
+  await startApp(app, hub);
+  hub.send(incoming('stock.WatchInventory', { item: 'sku-1' }, RequestKind.QUERY, 'w-1'));
+  await flush();
+
+  const error = replies(hub)[0].result.error;
+  assert.equal(error.code, ErrorCode.INVALID_REQUEST);
+  assert.equal(
+    error.message,
+    'stock.WatchInventory is a subscription query: send it with app.subscribe (mode SUBSCRIPTION)',
+  );
+  assert.equal(called, 0);
+  await stopApp(app, hub);
+});
+
+appTest('stop ends the served subscriptions before the half-close', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+  updates.emit(undefined, { item: 'sku-1', level: 2 });
+  await flush();
+
+  let atHalfClose;
+  const stopping = app.stop();
+  void hub.halfClosed.then(() => {
+    atHalfClose = hub.received.map((message) => message.message?.$case);
+    hub.end();
+  });
+  await stopping;
+
+  assert.equal(ends(hub)[0].requestId, 'w#1');
+  assert.ok(atHalfClose.indexOf('end') >= 0);
+  assert.deepEqual(
+    hub.received.filter((message) => message.message?.$case === 'cancel'),
+    [],
+  );
 });

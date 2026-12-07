@@ -5,7 +5,9 @@ import {
   type MessageContract as WireMessageContract,
 } from './hubpb/hub.js';
 import type { MessageDefinitionLike } from './message.js';
-import { checkSchemaDocument } from './schema.js';
+import { checkSchemaDocument, generateSubscriptionSchema } from './schema.js';
+
+const encoder = new TextEncoder();
 
 /**
  * The contract of one command or query type an app handles, as its `Register` declares it to a
@@ -19,7 +21,7 @@ export interface MessageContract {
   readonly kind: 'command' | 'query';
   /** True when the type is in `Register.shared_query_types`. */
   readonly shared: boolean;
-  /** True when the type is in `Register.subscription_query_types` (no subscription handlers yet). */
+  /** True when the type is in `Register.subscription_query_types`. */
   readonly subscription: boolean;
   /** The version of the request type. */
   readonly payloadVersion: number;
@@ -55,10 +57,13 @@ export interface Contracts {
 
 /** @internal One registered handler as the contract builder sees it. */
 export interface DeclaredHandler {
-  readonly kind: 'command' | 'query';
+  readonly kind: 'command' | 'query' | 'stream' | 'subscription';
   readonly shared: boolean;
   readonly request: MessageDefinitionLike;
+  /** The reply, the stream item, or the subscription's initial type. */
   readonly reply: MessageDefinitionLike;
+  /** The subscription's update type; absent for every other kind. */
+  readonly update?: MessageDefinitionLike;
 }
 
 /** @internal The two repeated fields every `Register` with types carries. */
@@ -95,29 +100,31 @@ export function declareContracts(handlers: readonly DeclaredHandler[]): Declared
   for (const handler of sorted) {
     const type = handler.request.type;
     checkDocument(type, 'payload', handler.request);
-    checkDocument(type, 'response', handler.reply);
-    const shared = handler.kind === 'query' && handler.shared;
-    const schemaOverride = handler.request.schemaOverride || handler.reply.schemaOverride;
+    const response = responseDocument(handler);
+    const kind = handler.kind === 'command' ? 'command' : 'query';
+    const shared = kind === 'query' && handler.shared;
+    const subscription = handler.kind === 'subscription';
+    const schemaOverride = handler.request.schemaOverride || response.override;
     contracts.push({
       type,
-      kind: handler.kind === 'command' ? ContractKind.CONTRACT_KIND_COMMAND : ContractKind.CONTRACT_KIND_QUERY,
+      kind: kind === 'command' ? ContractKind.CONTRACT_KIND_COMMAND : ContractKind.CONTRACT_KIND_QUERY,
       shared,
-      subscription: false,
+      subscription,
       payloadVersion: handler.request.version,
-      responseVersion: handler.reply.version,
+      responseVersion: response.version,
       payloadSchema: new Uint8Array(handler.request.schemaBytes),
-      responseSchema: new Uint8Array(handler.reply.schemaBytes),
+      responseSchema: new Uint8Array(response.schemaBytes),
       schemaOverride,
     });
     messages.push({
       type,
-      kind: handler.kind,
+      kind,
       shared,
-      subscription: false,
+      subscription,
       payloadVersion: handler.request.version,
-      responseVersion: handler.reply.version,
+      responseVersion: response.version,
       payloadSchema: new Uint8Array(handler.request.schemaBytes),
-      responseSchema: new Uint8Array(handler.reply.schemaBytes),
+      responseSchema: new Uint8Array(response.schemaBytes),
       schemaOverride,
     });
   }
@@ -125,6 +132,46 @@ export function declareContracts(handlers: readonly DeclaredHandler[]): Declared
     declared: { contracts, eventContracts: [] },
     view: { messages, events: [] },
   };
+}
+
+/** The response a contract carries: the reply/item document, or the subscription's pair. */
+function responseDocument(handler: DeclaredHandler): {
+  readonly version: number;
+  readonly schemaBytes: Uint8Array;
+  readonly override: boolean;
+} {
+  const type = handler.request.type;
+  if (handler.kind !== 'subscription') {
+    checkDocument(type, 'response', handler.reply);
+    return {
+      version: handler.reply.version,
+      schemaBytes: handler.reply.schemaBytes,
+      override: handler.reply.schemaOverride,
+    };
+  }
+  const update = handler.update;
+  if (update === undefined) {
+    throw new InvalidContractError(`The subscription '${type}' declares no update type`);
+  }
+  if (handler.reply.schemaOverride || update.schemaOverride) {
+    throw new InvalidContractError(
+      `The subscription '${type}' declares a checked-in schema for its initial or update type: its response is the pair titled '${type}.Response', which neither type can override`,
+    );
+  }
+  if (!Number.isInteger(handler.reply.version) || handler.reply.version < 1 || handler.reply.version > 0xffffffff) {
+    throw new InvalidContractError(
+      `The initial type of '${type}' has version ${String(handler.reply.version)}: a message version is a positive 32-bit integer`,
+    );
+  }
+  try {
+    const schema = generateSubscriptionSchema(handler.reply.shape, update.shape, `${type}.Response`);
+    return { version: handler.reply.version, schemaBytes: encoder.encode(schema), override: false };
+  } catch (error) {
+    throw new InvalidContractError(
+      `The response of the subscription '${type}' cannot be described: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 /** The hub's checks for one document, before any connection; the document is not reformatted. */

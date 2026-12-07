@@ -37,6 +37,27 @@ export function generateSchema(shape: t.Shape, title: string): string {
   return text;
 }
 
+/**
+ * The canonical JSON Schema of a subscription's response: both the initial and the update type,
+ * nested under `$defs` as their non-nullable value forms, titled `<request type>.Response`
+ * (`library-authors/contracts.md`, "Subscription responses"). Its version is the initial type's,
+ * which the contract carries; the title is always the pair's.
+ */
+export function generateSubscriptionSchema(initial: t.Shape, update: t.Shape, title: string): string {
+  const document: Record<string, Json> = {
+    $schema: SCHEMA_DIALECT,
+    title,
+    type: 'object',
+    $defs: {
+      initial: bodyOf(unwrap(initial).base, title, 'initial', new Set()),
+      update: bodyOf(unwrap(update).base, title, 'update', new Set()),
+    },
+  };
+  const text = canonicalJson(document);
+  checkSchemaDocument(title, encoder.encode(text), text);
+  return text;
+}
+
 /** The comparison form of a JSON value: object keys sorted by code point, no whitespace. */
 export function canonicalJson(value: Json): string {
   if (value === null) return 'null';

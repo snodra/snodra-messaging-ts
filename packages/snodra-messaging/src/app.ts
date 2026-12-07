@@ -26,8 +26,8 @@ import {
   ClientMessage,
   HubClient,
   type RegisterAck,
-  type ReplyEnd,
-  type ReplyPart,
+  ReplyEnd,
+  ReplyPart,
   Request,
   RequestKind,
   RequestMode,
@@ -39,6 +39,7 @@ import {
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
 import type { RegisteredConnection, RegisterRejection } from './internal/connection.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
+import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
@@ -193,12 +194,22 @@ interface InternalAppOptions {
   readonly jwksHttp?: JwksHttp;
 }
 
+type HandlerKind = 'command' | 'query' | 'stream' | 'subscription';
+
 interface HandlerEntry {
-  readonly kind: 'command' | 'query';
+  readonly kind: HandlerKind;
   readonly shared: boolean;
   readonly request: MessageDefinition;
+  /** The reply, the stream item, or the subscription's initial type. */
   readonly reply: MessageDefinition;
+  /** The subscription's update type; undefined for every other kind. */
+  readonly update: MessageDefinition | undefined;
+  /** A unary or initial handler. */
   readonly handler: (payload: unknown, context: HandlerContext) => unknown;
+  /** A streaming handler: an async iterable or iterator of the items. */
+  readonly stream:
+    | ((payload: unknown, context: HandlerContext) => AsyncIterable<unknown> | AsyncIterator<unknown>)
+    | undefined;
   readonly guards: readonly Guard[];
 }
 
@@ -217,6 +228,385 @@ interface PendingCall {
 interface ActiveHandler {
   readonly requestId: string;
   readonly controller: AbortController;
+}
+
+type Admission =
+  | {
+      readonly ok: true;
+      readonly entry: HandlerEntry;
+      readonly caller: Caller | undefined;
+      readonly authorization: string | undefined;
+    }
+  | { readonly ok: false; readonly refusal: Refusal };
+
+/**
+ * One streaming request this instance serves: its parts numbered from 1 under the caller's credit,
+ * and its one `ReplyEnd`. Nothing is written after the hub cancelled it or its stream is gone.
+ */
+class ServedStream {
+  private seq = 0;
+  private ended = false;
+
+  constructor(
+    readonly id: string,
+    readonly connection: RegisteredConnection,
+    readonly credit: StreamCredit,
+  ) {}
+
+  /** Writes one part; false when the stream is over (a `Cancel`, or its hub stream is gone). */
+  part(payload: Uint8Array): boolean {
+    if (this.ended) {
+      return false;
+    }
+    this.seq += 1;
+    try {
+      this.connection.send(
+        ClientMessage.create({
+          message: { $case: 'part', part: ReplyPart.create({ requestId: this.id, seq: BigInt(this.seq), payload }) },
+        }),
+      );
+    } catch {
+      this.ended = true;
+      return false;
+    }
+    return true;
+  }
+
+  /** Writes the one `ReplyEnd`, with `error` when the handler failed; false when it was over. */
+  end(error?: WireError): boolean {
+    if (this.ended) {
+      return false;
+    }
+    this.ended = true;
+    try {
+      this.connection.send(
+        ClientMessage.create({
+          message: {
+            $case: 'end',
+            end: ReplyEnd.create({ requestId: this.id, parts: this.seq, ...(error === undefined ? {} : { error }) }),
+          },
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The hub cancelled the stream (or its stream is gone): nothing more is written. */
+  cancel(): void {
+    this.ended = true;
+  }
+}
+
+type SubscriptionMatch = (query: unknown) => boolean;
+
+type HeldUpdate =
+  | { readonly match: SubscriptionMatch | undefined; readonly payload: Uint8Array }
+  | { readonly end: WireError | undefined };
+
+/**
+ * One subscription target (`<id>#n`) this instance serves: its arrival stream, the query it
+ * matches (decoded when the request was read, so an emitter never waits for it), the `seq` of its
+ * next part, and what it got until its admission was decided.
+ *
+ * A target is registered when the request is read, before its admission: the hub writes `<id>#n`
+ * before the subscription's initial request `<id>#0` to the same instance, so an update emitted
+ * after the initial result was read is never lost. An update emitted before the admission is held,
+ * then written first (or dropped when it is refused, the hub cancelled it, or its match rejects it).
+ */
+class ServedSubscription {
+  private seq = 0;
+  private admitted = false;
+  private ended = false;
+  private held: HeldUpdate[] = [];
+  query: unknown;
+
+  constructor(
+    readonly id: string,
+    readonly type: string,
+    readonly connection: RegisteredConnection,
+    query: unknown,
+    readonly decoded: boolean,
+  ) {
+    this.query = query;
+  }
+
+  /** One update for this target; false when it is over or its match rejects it. Held until admitted. */
+  offer(match: SubscriptionMatch | undefined, payload: Uint8Array): boolean {
+    if (this.ended || !this.matches(match)) {
+      return false;
+    }
+    if (!this.admitted) {
+      this.held.push({ match, payload });
+      return true;
+    }
+    return this.part(payload);
+  }
+
+  /** The admission succeeded: what was held goes out first, in order. */
+  admit(): void {
+    if (this.ended) {
+      return;
+    }
+    this.admitted = true;
+    const held = this.held;
+    this.held = [];
+    for (const entry of held) {
+      if ('end' in entry) {
+        this.end(entry.end);
+        return;
+      }
+      if (this.matches(entry.match)) {
+        this.part(entry.payload);
+      }
+    }
+  }
+
+  /** The admission failed: the refusal is the one `ReplyEnd`, and what was held is dropped. */
+  refuse(error: WireError): void {
+    if (this.ended) {
+      return;
+    }
+    this.ended = true;
+    this.held = [];
+    this.writeEnd(error);
+  }
+
+  /** Ends the subscription with a clean `ReplyEnd` (the emitter completed) or a failure. */
+  end(error?: WireError): boolean {
+    if (this.ended) {
+      return false;
+    }
+    this.ended = true;
+    if (!this.admitted) {
+      this.held.push({ end: error });
+      return true;
+    }
+    this.held = [];
+    return this.writeEnd(error);
+  }
+
+  /** The hub cancelled it, or its stream is gone: nothing more is written, whatever is held. */
+  cancel(): void {
+    this.ended = true;
+    this.held = [];
+  }
+
+  private matches(match: SubscriptionMatch | undefined): boolean {
+    if (match === undefined) {
+      return true;
+    }
+    try {
+      return Boolean(match(this.query));
+    } catch {
+      return false;
+    }
+  }
+
+  private part(payload: Uint8Array): boolean {
+    if (this.ended) {
+      return false;
+    }
+    this.seq += 1;
+    try {
+      this.connection.send(
+        ClientMessage.create({
+          message: { $case: 'part', part: ReplyPart.create({ requestId: this.id, seq: BigInt(this.seq), payload }) },
+        }),
+      );
+      return true;
+    } catch {
+      this.ended = true;
+      return false;
+    }
+  }
+
+  private writeEnd(error: WireError | undefined): boolean {
+    try {
+      this.connection.send(
+        ClientMessage.create({
+          message: {
+            $case: 'end',
+            end: ReplyEnd.create({ requestId: this.id, parts: this.seq, ...(error === undefined ? {} : { error }) }),
+          },
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** The subscriptions one instance serves, over every hub stream, up to the instance's limit. */
+class ServedSubscriptions {
+  private readonly byId = new Map<string, ServedSubscription>();
+
+  constructor(private readonly max: number) {}
+
+  get size(): number {
+    return this.byId.size;
+  }
+
+  /** Registers a target when its request is read: the duplicate id and the limit are decided here. */
+  register(
+    id: string,
+    type: string,
+    connection: RegisteredConnection,
+    query: unknown,
+    decoded: boolean,
+  ): { readonly subscription: ServedSubscription } | { readonly refusal: Refusal } {
+    if (this.byId.has(id)) {
+      return { refusal: { code: WireErrorCode.INVALID_REQUEST, message: `subscription ${id} is already open` } };
+    }
+    if (this.byId.size >= this.max) {
+      return {
+        refusal: {
+          code: WireErrorCode.RESOURCE_EXHAUSTED,
+          message: `subscription limit (${this.max}) reached`,
+        },
+      };
+    }
+    const subscription = new ServedSubscription(id, type, connection, query, decoded);
+    this.byId.set(id, subscription);
+    return { subscription };
+  }
+
+  /** One update for every open subscription of `type` its match accepts; the number it reached. */
+  offer(type: string, match: SubscriptionMatch | undefined, payload: Uint8Array): number {
+    let reached = 0;
+    for (const subscription of [...this.byId.values()]) {
+      if (subscription.type === type && subscription.offer(match, payload)) {
+        reached += 1;
+      }
+    }
+    return reached;
+  }
+
+  /** Ends every open subscription of `type` its match accepts with a clean `ReplyEnd`. */
+  endMatching(type: string, match: SubscriptionMatch | undefined): number {
+    let ended = 0;
+    for (const subscription of [...this.byId.values()]) {
+      if (subscription.type !== type || !matchesSubscription(subscription, match)) {
+        continue;
+      }
+      this.byId.delete(subscription.id);
+      subscription.end();
+      ended += 1;
+    }
+    return ended;
+  }
+
+  /** Ends every open subscription of `type` its match accepts with the failure `error`. */
+  failMatching(type: string, match: SubscriptionMatch | undefined, error: WireError): number {
+    let ended = 0;
+    for (const subscription of [...this.byId.values()]) {
+      if (subscription.type !== type || !matchesSubscription(subscription, match)) {
+        continue;
+      }
+      this.byId.delete(subscription.id);
+      subscription.end(error);
+      ended += 1;
+    }
+    return ended;
+  }
+
+  /** Ends a target with the refusal its admission decided; false when it was dropped meanwhile. */
+  refuse(id: string, error: WireError): boolean {
+    const subscription = this.byId.get(id);
+    if (subscription === undefined) {
+      return false;
+    }
+    this.byId.delete(id);
+    subscription.refuse(error);
+    return true;
+  }
+
+  /** The hub cancelled a target: nothing more is written for it. False when there is none. */
+  cancel(id: string): boolean {
+    const subscription = this.byId.get(id);
+    if (subscription === undefined) {
+      return false;
+    }
+    this.byId.delete(id);
+    subscription.cancel();
+    return true;
+  }
+
+  /** The stream a target arrived on is gone (the hub forgot it with the session): drop them all. */
+  streamLost(connection: RegisteredConnection): number {
+    let dropped = 0;
+    for (const subscription of [...this.byId.values()]) {
+      if (subscription.connection !== connection) {
+        continue;
+      }
+      this.byId.delete(subscription.id);
+      subscription.cancel();
+      dropped += 1;
+    }
+    return dropped;
+  }
+
+  /** Completes every subscription cleanly (the shutdown) before the stream half-closes. */
+  endAll(): number {
+    const all = [...this.byId.values()];
+    this.byId.clear();
+    for (const subscription of all) {
+      subscription.end();
+    }
+    return all.length;
+  }
+}
+
+/** True when a subscription's query passes `match`; a throwing match accepts none. */
+function matchesSubscription(subscription: ServedSubscription, match: SubscriptionMatch | undefined): boolean {
+  if (match === undefined) {
+    return true;
+  }
+  try {
+    return Boolean(match(subscription.query));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The handle a subscription handler returns (`app.subscriptionHandler()`): `emit` pushes one update
+ * to every served subscription of its type whose query the match accepts, `complete` ends them with
+ * a clean `ReplyEnd`, and `fail` ends them with a failure (always `HANDLER_ERROR`). Each returns how
+ * many subscriptions it reached. A match that throws skips that subscription.
+ */
+export interface Updates<Query, Update> {
+  /** Pushes one update; the value is encoded as the handler's update type, which a bad value refuses. */
+  emit(match: ((query: Query) => boolean) | undefined, update: Update): number;
+  /** Ends every matching subscription with a clean `ReplyEnd`. */
+  complete(match?: (query: Query) => boolean): number;
+  /** Ends every matching subscription with `HANDLER_ERROR` and the error's message. */
+  fail(match: ((query: Query) => boolean) | undefined, error: unknown): number;
+}
+
+class SubscriptionUpdates implements Updates<unknown, unknown> {
+  constructor(
+    private readonly type: string,
+    private readonly encodeUpdate: (update: unknown) => Uint8Array,
+    private readonly offerUpdate: (type: string, match: SubscriptionMatch | undefined, payload: Uint8Array) => number,
+    private readonly completeAll: (type: string, match: SubscriptionMatch | undefined) => number,
+    private readonly failAll: (type: string, match: SubscriptionMatch | undefined, error: unknown) => number,
+  ) {}
+
+  emit(match: SubscriptionMatch | undefined, update: unknown): number {
+    const payload = this.encodeUpdate(update);
+    return this.offerUpdate(this.type, match, payload);
+  }
+
+  complete(match?: SubscriptionMatch): number {
+    return this.completeAll(this.type, match);
+  }
+
+  fail(match: SubscriptionMatch | undefined, error: unknown): number {
+    return this.failAll(this.type, match, error);
+  }
 }
 
 interface PendingGather {
@@ -567,9 +957,12 @@ export class App {
   private readonly commandTypes: string[] = [];
   private readonly queryTypes: string[] = [];
   private readonly sharedQueryTypes: string[] = [];
+  private readonly subscriptionQueryTypes: string[] = [];
   private readonly pending = new Map<string, PendingCall>();
   private readonly gathers = new Map<string, PendingGather>();
   private readonly outboundStreams = new Map<string, OutboundStream>();
+  private readonly servedStreams = new Map<string, ServedStream>();
+  private readonly subscriptions: ServedSubscriptions;
   private readonly active = new Map<string, ActiveHandler>();
   private readonly inflight = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
@@ -594,6 +987,7 @@ export class App {
     this.random = options.random;
     this.clientVersion = clientVersionOf(options.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
+    this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions);
     // The credential's files are checked here, before anything dials: a configured secret that is
     // not there is a deployment error, not a stream of failed fetches.
     this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, options.tokenHttp);
@@ -683,6 +1077,87 @@ export class App {
       options.shared === true,
       guardsOf(options.guard),
     );
+  }
+
+  /**
+   * Registers the handler of a streaming query type: an async generator (or iterator) whose items
+   * are written as the request's `ReplyPart`s, numbered 1, 2, 3, ..., under the caller's credit,
+   * then one `ReplyEnd`. The request holds its handler slot and its permit until the stream ends.
+   * A unary request of the type is answered `INVALID_REQUEST` naming the mode to use.
+   */
+  streamHandler<RequestDefinition extends MessageDefinitionLike, ItemDefinition extends MessageDefinitionLike>(
+    request: RequestDefinition,
+    item: ItemDefinition,
+    handler: (
+      payload: HandlerPayload<RequestDefinition>,
+      context: HandlerContext,
+    ) => AsyncIterable<unknown> | AsyncIterator<unknown>,
+    options: HandlerOptions = {},
+  ): void {
+    this.register(
+      'stream',
+      request as unknown as MessageDefinition,
+      item as unknown as MessageDefinition,
+      () => undefined,
+      options.shared === true,
+      guardsOf(options.guard),
+      {
+        stream: handler as unknown as (
+          payload: unknown,
+          context: HandlerContext,
+        ) => AsyncIterable<unknown> | AsyncIterator<unknown>,
+      },
+    );
+  }
+
+  /**
+   * Registers the handler of a subscription query type: `handler` answers the initial result
+   * (`<id>#0`, an ordinary unary request) and the returned `Updates` pushes the updates to every
+   * subscription this instance serves. The type is declared in `Register.subscription_query_types`
+   * on every `Register`, so the hub serves it in mode `SUBSCRIPTION` only. A subscription takes no
+   * permit and no handler slot; it ends with a clean `ReplyEnd` when `complete` runs, when the hub
+   * cancels it, or at the shutdown, which completes every one before the half-close.
+   */
+  subscriptionHandler<
+    RequestDefinition extends MessageDefinitionLike,
+    InitialDefinition extends MessageDefinitionLike,
+    UpdateDefinition extends MessageDefinitionLike,
+  >(
+    request: RequestDefinition,
+    types: { readonly initial: InitialDefinition; readonly update: UpdateDefinition },
+    handler: (
+      payload: HandlerPayload<RequestDefinition>,
+      context: HandlerContext,
+    ) => HandlerPayload<InitialDefinition> | Promise<HandlerPayload<InitialDefinition>>,
+    options: HandlerOptions = {},
+  ): Updates<HandlerPayload<RequestDefinition>, HandlerPayload<UpdateDefinition>> {
+    if (types === null || typeof types !== 'object' || types.initial === undefined || types.update === undefined) {
+      throw new TypeError('a subscription handler needs its initial and update message definitions');
+    }
+    this.register(
+      'subscription',
+      request as unknown as MessageDefinition,
+      types.initial as unknown as MessageDefinition,
+      handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
+      options.shared === true,
+      guardsOf(options.guard),
+      { update: types.update as unknown as MessageDefinition },
+    );
+    const updates = new SubscriptionUpdates(
+      request.type,
+      (update) => encodeMessageValue(types.update as unknown as MessageDefinition, update),
+      (type, match, payload) => this.subscriptions.offer(type, match, payload),
+      (type, match) => this.subscriptions.endMatching(type, match),
+      (type, match, error) => {
+        const failure = errorToWire('', error);
+        if (failure.code !== WireErrorCode.HANDLER_ERROR) {
+          failure.code = WireErrorCode.HANDLER_ERROR;
+          failure.details = new Uint8Array();
+        }
+        return this.subscriptions.failMatching(type, match, failure);
+      },
+    );
+    return updates as unknown as Updates<HandlerPayload<RequestDefinition>, HandlerPayload<UpdateDefinition>>;
   }
 
   /**
@@ -1110,17 +1585,22 @@ export class App {
         shared: entry.shared,
         request: entry.request,
         reply: entry.reply,
+        ...(entry.update === undefined ? {} : { update: entry.update }),
       })),
     );
   }
 
   private register(
-    kind: 'command' | 'query',
+    kind: HandlerKind,
     request: MessageDefinition,
     reply: MessageDefinition,
     handler: (payload: unknown, context: HandlerContext) => unknown,
     shared: boolean,
     guards: readonly Guard[],
+    extra: {
+      readonly update?: MessageDefinition;
+      readonly stream?: (payload: unknown, context: HandlerContext) => AsyncIterable<unknown> | AsyncIterator<unknown>;
+    } = {},
   ): void {
     if (this.state !== 'new') {
       throw new RegistrationClosedError();
@@ -1128,16 +1608,31 @@ export class App {
     if (!isDefinition(request) || !isDefinition(reply)) {
       throw new TypeError('a handler needs two message definitions: the request and the reply');
     }
+    if (extra.update !== undefined && !isDefinition(extra.update)) {
+      throw new TypeError('a subscription handler needs its update message definition');
+    }
     if (this.handlers.has(request.type)) {
       throw new TypeError(`a handler for ${request.type} is already registered`);
     }
-    this.handlers.set(request.type, { kind, shared, request, reply, handler, guards });
+    this.handlers.set(request.type, {
+      kind,
+      shared,
+      request,
+      reply,
+      update: extra.update,
+      handler,
+      stream: extra.stream,
+      guards,
+    });
     if (kind === 'command') {
       this.commandTypes.push(request.type);
     } else if (shared) {
       this.sharedQueryTypes.push(request.type);
     } else {
       this.queryTypes.push(request.type);
+    }
+    if (kind === 'subscription') {
+      this.subscriptionQueryTypes.push(request.type);
     }
   }
 
@@ -1179,6 +1674,7 @@ export class App {
         commandTypes: [...this.commandTypes].sort(),
         queryTypes: [...this.queryTypes].sort(),
         sharedQueryTypes: [...this.sharedQueryTypes].sort(),
+        subscriptionQueryTypes: [...this.subscriptionQueryTypes].sort(),
         initialPermits: this.settings.maxConcurrentHandlers,
         clientVersion: this.clientVersion,
         contracts: declared.declared.contracts,
@@ -1268,48 +1764,143 @@ export class App {
       case 'end':
         this.end(message.message.end, connection);
         break;
+      case 'flow':
+        this.servedStreams.get(message.message.flow.requestId)?.credit.add(message.message.flow.credits);
+        break;
       case 'cancel':
         this.cancel(message.message.cancel.requestId);
         break;
       default:
-        // Heartbeats, acks, flows and controls belong to later slices.
+        // Heartbeats, acks and controls belong to later slices.
         break;
     }
   }
 
-  private async serve(request: Request, connection: RegisteredConnection): Promise<void> {
+  /** Serves one forwarded request in the mode its handler serves: unary, streaming or subscription. */
+  private serve(request: Request, connection: RegisteredConnection): Promise<void> {
+    if (request.mode === RequestMode.STREAMING) {
+      return this.serveStream(request, connection);
+    }
+    if (request.mode === RequestMode.SUBSCRIPTION) {
+      this.serveSubscription(request, connection);
+      return Promise.resolve();
+    }
+    return this.serveUnary(request, connection);
+  }
+
+  /**
+   * Registers a subscription target synchronously, when its request is read (before the token
+   * check, so the limit and an id already open are decided first), then decides its admission off
+   * the read loop. The decoded query is kept for the emitters' matches even before the admission;
+   * a query that does not decode simply matches nothing, and the admission answers the refusal.
+   */
+  private serveSubscription(request: Request, connection: RegisteredConnection): void {
+    const entry = this.handlers.get(request.type);
+    let query: unknown;
+    let decoded = false;
+    if (entry !== undefined && entry.kind === 'subscription') {
+      try {
+        query = decodeMessageValue(entry.request, request.payload);
+        decoded = true;
+      } catch {
+        // The admission decodes again and answers INVALID_REQUEST.
+      }
+    }
+    const registered = this.subscriptions.register(request.id, request.type, connection, query, decoded);
+    if ('refusal' in registered) {
+      this.sendEnd(connection, request.id, registered.refusal.code, registered.refusal.message);
+      return;
+    }
+    void this.admitSubscription(registered.subscription, request);
+  }
+
+  private async admitSubscription(subscription: ServedSubscription, request: Request): Promise<void> {
+    const admission = await this.lookupAdmission(request);
+    if (!admission.ok) {
+      this.subscriptions.refuse(
+        subscription.id,
+        WireError.create({
+          requestId: subscription.id,
+          code: admission.refusal.code,
+          message: admission.refusal.message,
+        }),
+      );
+      return;
+    }
+    const entry = admission.entry;
+    let payload = subscription.query;
+    if (!subscription.decoded) {
+      try {
+        payload = decodeMessageValue(entry.request, request.payload);
+      } catch (error) {
+        this.subscriptions.refuse(
+          subscription.id,
+          WireError.create({
+            requestId: subscription.id,
+            code: WireErrorCode.INVALID_REQUEST,
+            message: messageOf(error),
+          }),
+        );
+        return;
+      }
+    }
+    if (!allowsGuards(entry.guards, admission.caller, payload)) {
+      this.subscriptions.refuse(
+        subscription.id,
+        WireError.create({
+          requestId: subscription.id,
+          code: WireErrorCode.PERMISSION_DENIED,
+          message: 'access denied',
+        }),
+      );
+      return;
+    }
+    subscription.query = payload;
+    subscription.admit();
+  }
+
+  /**
+   * The admission every mode shares: the forwarded token first (a token that fails is
+   * `UNAUTHENTICATED`, never `NO_HANDLER`, for a type this instance does not serve too), then the
+   * lookup and the mode/kind table, then the anonymous refusal of a guarded handler before its
+   * payload is decoded (library-authors/messages.md, Forwarded identity; L1-IDENTITY).
+   */
+  private async lookupAdmission(request: Request): Promise<Admission> {
+    const authorization = request.headers.authorization;
+    let caller: Caller | undefined;
+    try {
+      caller = await this.identities.resolve(authorization);
+    } catch (error) {
+      return { ok: false, refusal: { code: WireErrorCode.UNAUTHENTICATED, message: messageOf(error) } };
+    }
+    const entry = this.handlers.get(request.type);
+    if (entry === undefined) {
+      return { ok: false, refusal: unservedRefusal(request) };
+    }
+    const refusal = refusalFor(entry, request);
+    if (refusal !== undefined) {
+      return { ok: false, refusal };
+    }
+    if (entry.guards.length > 0 && caller === undefined) {
+      return {
+        ok: false,
+        refusal: { code: WireErrorCode.UNAUTHENTICATED, message: 'handler requires authentication' },
+      };
+    }
+    return { ok: true, entry, caller, authorization };
+  }
+
+  private async serveUnary(request: Request, connection: RegisteredConnection): Promise<void> {
     // The hub spent one of this stream's permits on a non-subscription request; its grant goes back
     // whatever the outcome, refused or answered (protocol.md, Flow control: L1-PERMITS).
     const counted = request.mode !== RequestMode.SUBSCRIPTION;
     try {
-      // The forwarded token is checked before the handler is looked up, for every handler and for
-      // a type this instance does not serve: a token that fails is UNAUTHENTICATED, never
-      // NO_HANDLER (library-authors/messages.md, Forwarded identity).
-      const authorization = request.headers.authorization;
-      let caller: Caller | undefined;
-      try {
-        caller = await this.identities.resolve(authorization);
-      } catch (error) {
-        this.replyError(connection, request.id, WireErrorCode.UNAUTHENTICATED, messageOf(error));
+      const admission = await this.lookupAdmission(request);
+      if (!admission.ok) {
+        this.replyError(connection, request.id, admission.refusal.code, admission.refusal.message);
         return;
       }
-      const entry = this.handlers.get(request.type);
-      if (entry === undefined) {
-        const unserved = unservedRefusal(request);
-        this.replyError(connection, request.id, unserved.code, unserved.message);
-        return;
-      }
-      const refusal = refusalFor(entry, request);
-      if (refusal !== undefined) {
-        this.replyError(connection, request.id, refusal.code, refusal.message);
-        return;
-      }
-      // Before the payload is decoded: an anonymous caller cannot probe its shape, whatever the
-      // guard's rule would decide (library-authors/messages.md, Forwarded identity; L1-IDENTITY).
-      if (entry.guards.length > 0 && caller === undefined) {
-        this.replyError(connection, request.id, WireErrorCode.UNAUTHENTICATED, 'handler requires authentication');
-        return;
-      }
+      const { entry, caller, authorization } = admission;
       const controller = new AbortController();
       this.active.set(request.id, { requestId: request.id, controller });
       // The local capacity, announced as `Register.initial_permits`: no more handlers run at once,
@@ -1373,6 +1964,153 @@ export class App {
     }
   }
 
+  /**
+   * Serves a streaming request: the handler's items as numbered `ReplyPart`s under the caller's
+   * credit, then one `ReplyEnd` (with the handler's failure when it threw). A refusal before the
+   * handler ran is that one `ReplyEnd` and no part. A hub `Cancel` ends it with nothing more
+   * written; the permit goes back when the handler returns.
+   */
+  private async serveStream(request: Request, connection: RegisteredConnection): Promise<void> {
+    try {
+      const admission = await this.lookupAdmission(request);
+      if (!admission.ok) {
+        this.sendEnd(connection, request.id, admission.refusal.code, admission.refusal.message);
+        return;
+      }
+      const { entry, caller, authorization } = admission;
+      const controller = new AbortController();
+      this.active.set(request.id, { requestId: request.id, controller });
+      const credit = new StreamCredit(request.initialCredit === 0 ? DEFAULT_INITIAL_CREDIT : request.initialCredit);
+      const served = new ServedStream(request.id, connection, credit);
+      this.servedStreams.set(request.id, served);
+      try {
+        await this.slots.acquire();
+        try {
+          if (controller.signal.aborted) {
+            return;
+          }
+          let payload: unknown;
+          try {
+            payload = decodeMessageValue(entry.request, request.payload);
+          } catch (error) {
+            this.sendEnd(connection, request.id, WireErrorCode.INVALID_REQUEST, messageOf(error));
+            return;
+          }
+          if (!allowsGuards(entry.guards, caller, payload)) {
+            this.sendEnd(connection, request.id, WireErrorCode.PERMISSION_DENIED, 'access denied');
+            return;
+          }
+          const context: HandlerContext = {
+            signal: controller.signal,
+            correlationId: correlationOf(request),
+            caller,
+            headers: { ...request.headers },
+          };
+          const stream = entry.stream;
+          if (stream === undefined) {
+            this.sendEnd(
+              connection,
+              request.id,
+              WireErrorCode.INVALID_REQUEST,
+              `${request.type} is not a streaming query handler`,
+            );
+            return;
+          }
+          let iterable: AsyncIterable<unknown> | AsyncIterator<unknown>;
+          try {
+            iterable = await runInHandlerContext(context, authorization, () => stream(payload, context));
+          } catch (error) {
+            if (!controller.signal.aborted) {
+              served.end(errorToWire(request.id, error));
+            }
+            return;
+          }
+          await this.pumpStream(served, iterable, entry.reply, controller);
+        } finally {
+          this.slots.release();
+        }
+      } finally {
+        this.active.delete(request.id);
+        this.servedStreams.delete(request.id);
+      }
+    } finally {
+      connection.permits.finished();
+    }
+  }
+
+  /** Pulls one item at a time from a streaming handler, writing it once the caller's credit allows. */
+  private async pumpStream(
+    served: ServedStream,
+    iterable: AsyncIterable<unknown> | AsyncIterator<unknown>,
+    item: MessageDefinition,
+    controller: AbortController,
+  ): Promise<void> {
+    const iterator = asAsyncIterator(iterable);
+    let failure: unknown;
+    try {
+      for (;;) {
+        let next: IteratorResult<unknown>;
+        try {
+          next = await iterator.next();
+        } catch (error) {
+          failure = error;
+          break;
+        }
+        if (next.done === true) {
+          break;
+        }
+        if (controller.signal.aborted) {
+          await closeIterator(iterator);
+          return;
+        }
+        let bytes: Uint8Array;
+        try {
+          bytes = encodeMessageValue(item, next.value);
+        } catch (error) {
+          failure = new HandlerError(messageOf(error), { cause: error });
+          break;
+        }
+        const outcome = await served.credit.take(controller.signal, this.settings.streamCreditTimeoutMs, this.clock);
+        if (outcome === 'closed') {
+          await closeIterator(iterator);
+          return;
+        }
+        if (outcome === 'timeout') {
+          const message = `no credit within ${this.settings.streamCreditTimeoutMs} ms`;
+          served.end(WireError.create({ requestId: served.id, code: WireErrorCode.TIMEOUT, message }));
+          controller.abort();
+          await closeIterator(iterator);
+          return;
+        }
+        if (!served.part(bytes)) {
+          await closeIterator(iterator);
+          return;
+        }
+      }
+    } finally {
+      if (failure !== undefined || controller.signal.aborted) {
+        await closeIterator(iterator);
+      }
+    }
+    if (controller.signal.aborted) {
+      return;
+    }
+    served.end(failure === undefined ? undefined : errorToWire(served.id, failure));
+  }
+
+  /** The one `ReplyEnd` of a streaming request refused before its handler produced anything. */
+  private sendEnd(connection: RegisteredConnection, requestId: string, code: WireErrorCode, message: string): void {
+    const end = ReplyEnd.create({
+      requestId,
+      error: WireError.create({ requestId, code, message }),
+    });
+    try {
+      connection.send(ClientMessage.create({ message: { $case: 'end', end } }));
+    } catch {
+      // The stream the request arrived on is gone; the hub has already forgotten the request.
+    }
+  }
+
   private replyError(connection: RegisteredConnection, requestId: string, code: WireErrorCode, message: string): void {
     this.sendReply(connection, requestId, {
       $case: 'error',
@@ -1394,6 +2132,12 @@ export class App {
   }
 
   private cancel(requestId: string): void {
+    // A streaming request writes nothing more once the hub cancelled it; a unary one is aborted
+    // through its signal and answers nothing; a subscription target is removed.
+    this.servedStreams.get(requestId)?.cancel();
+    if (this.subscriptions.cancel(requestId)) {
+      return;
+    }
     const active = this.active.get(requestId);
     if (active !== undefined) {
       active.controller.abort();
@@ -1520,6 +2264,17 @@ export class App {
       this.outboundStreams.delete(id);
       stream.lost();
     }
+    // A streaming request served here held its permit for a stream the hub has forgotten: cancel
+    // it and its handler, so neither waits for credit that will never come.
+    for (const [id, served] of this.servedStreams) {
+      if (served.connection !== connection) {
+        continue;
+      }
+      this.servedStreams.delete(id);
+      served.cancel();
+      this.active.get(id)?.controller.abort();
+    }
+    this.subscriptions.streamLost(connection);
     for (const [id, pending] of this.pending) {
       if (pending.connection !== connection) {
         continue;
@@ -1803,6 +2558,9 @@ export class App {
       // itself stopped.
       failure = error;
     }
+    // The served subscriptions end first, with their `ReplyEnd` written before the half-close, so
+    // their subscribers hear at once rather than after a slow handler (protocol.md, Shutting down).
+    this.subscriptions.endAll();
     try {
       await this.waitForHandlers();
       for (const active of this.active.values()) {
@@ -1958,24 +2716,41 @@ function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined 
     case RequestMode.SCATTER_GATHER:
       break;
     case RequestMode.STREAMING:
-      if (entry.kind === 'command') {
-        return { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+      switch (entry.kind) {
+        case 'stream':
+          return undefined;
+        case 'command':
+          return { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+        case 'query':
+          return {
+            code: WireErrorCode.INVALID_REQUEST,
+            message: `${request.type} is not a streaming query handler (it answers mode UNARY)`,
+          };
+        case 'subscription':
+          return {
+            code: WireErrorCode.INVALID_REQUEST,
+            message: `${request.type} is not a streaming query handler (it answers mode SUBSCRIPTION)`,
+          };
       }
-      return {
-        code: WireErrorCode.INVALID_REQUEST,
-        message: `${request.type} is not a streaming query handler (it answers mode UNARY)`,
-      };
+      return undefined;
     case RequestMode.SUBSCRIPTION:
-      if (entry.kind === 'command') {
-        return {
-          code: WireErrorCode.INVALID_REQUEST,
-          message: `no subscription handler for ${request.type} on this instance`,
-        };
+      switch (entry.kind) {
+        case 'subscription':
+          return undefined;
+        case 'command':
+        case 'query':
+        case 'stream':
+          return {
+            code: WireErrorCode.INVALID_REQUEST,
+            message:
+              entry.kind === 'query'
+                ? `${request.type} is not a subscription query handler (it answers mode UNARY)`
+                : entry.kind === 'stream'
+                  ? `${request.type} is not a subscription query handler (it answers mode STREAMING)`
+                  : `no subscription handler for ${request.type} on this instance`,
+          };
       }
-      return {
-        code: WireErrorCode.INVALID_REQUEST,
-        message: `${request.type} is not a subscription query handler (it answers mode UNARY)`,
-      };
+      return undefined;
   }
   switch (request.kind) {
     case RequestKind.COMMAND:
@@ -1983,9 +2758,25 @@ function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined 
         ? undefined
         : { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
     case RequestKind.QUERY:
-      return entry.kind === 'query'
-        ? undefined
-        : { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+      switch (entry.kind) {
+        case 'query':
+          return undefined;
+        case 'command':
+          return { code: WireErrorCode.NO_HANDLER, message: noHandlerText(request.type) };
+        case 'stream':
+          return {
+            code: WireErrorCode.INVALID_REQUEST,
+            message: `${request.type} is a streaming query: send it with app.stream (mode STREAMING)`,
+          };
+        case 'subscription':
+          return request.id.endsWith('#0')
+            ? undefined
+            : {
+                code: WireErrorCode.INVALID_REQUEST,
+                message: `${request.type} is a subscription query: send it with app.subscribe (mode SUBSCRIPTION)`,
+              };
+      }
+      return undefined;
     default:
       return {
         code: WireErrorCode.INVALID_REQUEST,
@@ -2010,6 +2801,24 @@ function guardMs(ack: RegisterAck, type: string, chosen: number): number {
   const limit = override !== undefined && override > 0 ? override : max;
   const bound = chosen > 0 ? Math.min(chosen, limit) : limit;
   return Math.min(bound + LOCAL_GUARD_MARGIN_MS, 0x7fffffff);
+}
+
+/** A streaming handler's value as its iterator: an async iterable or an iterator it already is. */
+function asAsyncIterator(value: AsyncIterable<unknown> | AsyncIterator<unknown>): AsyncIterator<unknown> {
+  const iterable = value as AsyncIterable<unknown>;
+  if (typeof iterable[Symbol.asyncIterator] === 'function') {
+    return iterable[Symbol.asyncIterator]();
+  }
+  return value as AsyncIterator<unknown>;
+}
+
+/** Closes a streaming handler's iterator, so its `finally` runs; a failure there is dropped. */
+async function closeIterator(iterator: AsyncIterator<unknown>): Promise<void> {
+  try {
+    await iterator.return?.();
+  } catch {
+    // The handler's own cleanup failed after the stream was over; nothing can be answered.
+  }
 }
 
 /** The credit window a stream or subscription sends: absent or 0 is the protocol's 64. */

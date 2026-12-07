@@ -301,3 +301,71 @@ appTest('a missing, extra, oversized or versionless schema is refused before the
     assert.equal(hub.received.length, 0, what);
   }
 });
+
+const WatchOrder = message('fixtures.WatchOrder', { shape: t.object({ orderId: t.string() }) });
+
+appTest('a streaming query declares its item type as the response', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.streamHandler(GetOrder, Order, async function* () {
+    yield { orderId: 'o-1', total: 1 };
+  });
+
+  await app.start();
+  await flush();
+  const contract = hub.registers[0].contracts[0];
+  assert.equal(contract.type, 'fixtures.GetOrder');
+  assert.equal(contract.kind, ContractKind.CONTRACT_KIND_QUERY);
+  assert.equal(contract.subscription, false);
+  assert.equal(contract.responseVersion, Order.version);
+  assert.deepEqual(contract.responseSchema, Order.schemaBytes);
+  assert.deepEqual(hub.registers[0].queryTypes, ['fixtures.GetOrder']);
+  assert.deepEqual(hub.registers[0].subscriptionQueryTypes, []);
+  await stopApp(app, hub);
+});
+
+appTest('a subscription declares the pair document and the subscription flag', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.subscriptionHandler(WatchOrder, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
+
+  await app.start();
+  await flush();
+  const register = hub.registers[0];
+  assert.deepEqual(register.queryTypes, ['fixtures.WatchOrder']);
+  assert.deepEqual(register.subscriptionQueryTypes, ['fixtures.WatchOrder']);
+  const contract = register.contracts[0];
+  assert.equal(contract.kind, ContractKind.CONTRACT_KIND_QUERY);
+  assert.equal(contract.subscription, true);
+  assert.equal(contract.responseVersion, Order.version);
+  const response = JSON.parse(decoder.decode(contract.responseSchema));
+  assert.equal(response.$schema, 'https://json-schema.org/draft/2020-12/schema');
+  assert.equal(response.title, 'fixtures.WatchOrder.Response');
+  assert.equal(response.type, 'object');
+  assert.deepEqual(Object.keys(response.$defs), ['initial', 'update']);
+  assert.deepEqual(response.$defs.initial, {
+    type: 'object',
+    properties: { orderId: { type: 'string' }, total: { type: 'integer' } },
+    required: ['orderId', 'total'],
+  });
+  assert.deepEqual(response.$defs.update, response.$defs.initial);
+  assert.equal(contract.schemaOverride, false);
+  await stopApp(app, hub);
+});
+
+appTest('a subscription whose initial or update type carries a checked-in schema is refused', () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  const Checked = message('fixtures.CheckedInitial', {
+    shape: t.object({ orderId: t.string() }),
+    schema: '{"title":"fixtures.CheckedInitial","type":"object"}',
+  });
+  app.subscriptionHandler(WatchOrder, { initial: Checked, update: Order }, () => ({ orderId: 'o-1' }));
+
+  assert.throws(
+    () => app.contracts(),
+    (error) =>
+      error instanceof InvalidContractError &&
+      /fixtures\.WatchOrder.*pair titled 'fixtures\.WatchOrder\.Response'/.test(error.message),
+  );
+});

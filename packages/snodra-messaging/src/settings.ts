@@ -16,6 +16,12 @@ export const DEFAULT_RECONNECT_BACKOFF_MAX_MS = 5000;
 /** `SNODRA_SERVER_STATUS_INTERVAL_MS` when it is not set. */
 export const DEFAULT_STATUS_INTERVAL_MS = 5000;
 
+/** How long a streaming handler waits for the caller's credit (`SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`). */
+export const DEFAULT_STREAM_CREDIT_TIMEOUT_MS = 600_000;
+
+/** The subscriptions one instance serves at once (`SNODRA_SERVER_MAX_SUBSCRIPTIONS`). */
+export const DEFAULT_MAX_SUBSCRIPTIONS = 1024;
+
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
 
@@ -54,6 +60,17 @@ export interface AppSettings {
    * 5000 by default). Read and validated now; status reporting lands in a later slice.
    */
   readonly statusIntervalMs?: number;
+  /**
+   * How long a streaming handler waits for the caller's credit
+   * (`SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, 600000 by default). After it the stream ends with
+   * `TIMEOUT` `no credit within <ms> ms`, so a hub that forgot the stream cannot hold the handler.
+   */
+  readonly streamCreditTimeoutMs?: number;
+  /**
+   * How many subscriptions this instance serves at once (`SNODRA_SERVER_MAX_SUBSCRIPTIONS`, 1024 by
+   * default): one more is answered `ReplyEnd{RESOURCE_EXHAUSTED "subscription limit (n) reached"}`.
+   */
+  readonly maxSubscriptions?: number;
   /**
    * A static pre-shared token (`SNODRA_SERVER_TOKEN`), sent in `Register.credentials.token` on
    * every stream. A blank value is no token.
@@ -135,6 +152,8 @@ export interface ResolvedSettings {
   readonly reconnectBackoffMaxMs: number;
   readonly requestTimeoutMs: number | undefined;
   readonly statusIntervalMs: number;
+  readonly streamCreditTimeoutMs: number;
+  readonly maxSubscriptions: number;
   readonly token: string | undefined;
   readonly tokenFile: string | undefined;
   readonly oauth2: OAuth2Settings | undefined;
@@ -299,6 +318,18 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     1,
     TIMER_MAX,
   );
+  const streamCreditTimeoutMs = checkedInt(
+    'streamCreditTimeoutMs (SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS)',
+    input.streamCreditTimeoutMs ?? DEFAULT_STREAM_CREDIT_TIMEOUT_MS,
+    1,
+    TIMER_MAX,
+  );
+  const maxSubscriptions = checkedInt(
+    'maxSubscriptions (SNODRA_SERVER_MAX_SUBSCRIPTIONS)',
+    input.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
+    1,
+    UINT32_MAX,
+  );
 
   const token = input.token?.trim() || undefined;
   const tokenFile = input.tokenFile?.trim() || undefined;
@@ -386,6 +417,8 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     reconnectBackoffMaxMs,
     requestTimeoutMs,
     statusIntervalMs,
+    streamCreditTimeoutMs,
+    maxSubscriptions,
     token,
     tokenFile,
     oauth2,
@@ -471,6 +504,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const backoffMax = read(env, 'SNODRA_RECONNECT_BACKOFF_MAX_MS');
   const requestTimeout = read(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS');
   const statusInterval = read(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS');
+  const streamCreditTimeout = read(env, 'SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS');
+  const maxSubscriptions = read(env, 'SNODRA_SERVER_MAX_SUBSCRIPTIONS');
   const tls = read(env, 'SNODRA_SERVER_TLS');
   const forwardJwt = read(env, 'SNODRA_FORWARD_JWT');
 
@@ -499,6 +534,14 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
       statusInterval === undefined
         ? DEFAULT_STATUS_INTERVAL_MS
         : envUint('SNODRA_SERVER_STATUS_INTERVAL_MS', statusInterval, 1, TIMER_MAX),
+    streamCreditTimeoutMs:
+      streamCreditTimeout === undefined
+        ? DEFAULT_STREAM_CREDIT_TIMEOUT_MS
+        : envUint('SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS', streamCreditTimeout, 1, TIMER_MAX),
+    maxSubscriptions:
+      maxSubscriptions === undefined
+        ? DEFAULT_MAX_SUBSCRIPTIONS
+        : envUint('SNODRA_SERVER_MAX_SUBSCRIPTIONS', maxSubscriptions, 1, UINT32_MAX),
     token: read(env, 'SNODRA_SERVER_TOKEN'),
     tokenFile: read(env, 'SNODRA_SERVER_TOKEN_FILE'),
     oauth2TokenUrl: read(env, 'SNODRA_SERVER_OAUTH2_TOKEN_URI'),
@@ -529,6 +572,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     reconnectBackoffMaxMs: resolved.reconnectBackoffMaxMs,
     requestTimeoutMs: resolved.requestTimeoutMs,
     statusIntervalMs: resolved.statusIntervalMs,
+    streamCreditTimeoutMs: resolved.streamCreditTimeoutMs,
+    maxSubscriptions: resolved.maxSubscriptions,
     token: resolved.token,
     tokenFile: resolved.tokenFile,
     oauth2TokenUrl: resolved.oauth2?.tokenUrl,
