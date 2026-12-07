@@ -44,6 +44,9 @@ contract. The packages are not published to npm yet, so no version is claimed.
 
 - An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging` and the
   OpenTelemetry add-on under `packages/snodra-messaging-observability`.
+- A runnable events example (`examples/events-service`): an orders service whose command appends an event to the
+  outbox, whose relay publishes it to the in-memory event store, and whose `projections` processor fills the read model
+  a query answers. It runs without a hub and its tests drive it over the scripted hub.
 - A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
