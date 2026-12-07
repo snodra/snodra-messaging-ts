@@ -242,6 +242,7 @@ test("another store's transaction is refused", async () => {
     second.outbox.append(entry('foreign'), tx),
     (error) => error instanceof MessageStoreFailedError && /another store's transaction/.test(error.message),
   );
+  await assert.rejects(second.commit(tx), MessageStoreFailedError, 'a commit still refuses it');
   await first.rollback(tx);
 });
 
