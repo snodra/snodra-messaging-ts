@@ -137,16 +137,14 @@ jobs:
           mkdir -p "$SNODRA_CONFORMANCE_REPORT_DIR"
           SNODRA_CONFORMANCE_REPORT="$SNODRA_CONFORMANCE_REPORT_DIR/level-1.json" \
             scripts/conformance.sh --report json
-          # Exit 0 is not enough: a check the runner skipped does not fail it. L1-RETRY is the one
-          # known gap (the library has no send retry policy, so conformance.View.retry is false);
-          # any other skip, and any failure, fails this job.
-          jq -e '.passed == true
-                 and ([.checks[] | select(.status == "FAIL")] | length == 0)
-                 and ([.checks[] | select(.status == "SKIPPED") | .id] == ["L1-RETRY"])' \
+          # Exit 0 is not enough: a check the runner skipped does not fail it. Every level-1 check
+          # must run and pass, and the runner must claim the level (`complete`, `level_reached`):
+          # L1-RETRY is exercised now that the library has a retry policy.
+          jq -e '.passed == true and .complete == true and .level_reached == 1' \
             "$SNODRA_CONFORMANCE_REPORT_DIR/level-1.json" >/dev/null \
             || { jq -r '.checks[] | select(.status != "PASS") | .id + " " + .status + " " + .detail' \
                    "$SNODRA_CONFORMANCE_REPORT_DIR/level-1.json"; \
-                 echo "a level-1 check failed, or one was skipped beyond the known L1-RETRY gap"; exit 1; }
+                 echo "a level-1 check failed or was skipped: level 1 not reached"; exit 1; }
 
       - name: Level 1, the two-hub check against two real hubs
         run: |
