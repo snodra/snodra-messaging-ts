@@ -1,4 +1,5 @@
 export type {
+  AppOptions,
   CommandHandlerOptions,
   Gathered,
   GatherPart,

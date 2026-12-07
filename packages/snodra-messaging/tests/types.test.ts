@@ -1,5 +1,6 @@
 import {
   App,
+  type AppOptions,
   type Gathered,
   HandlerError,
   message,
@@ -212,3 +213,8 @@ void lines;
 void gathered;
 void subscription;
 void updates;
+
+// The app's public options are reachable from the package root, and a telemetry of its own is one.
+const options: AppOptions = { telemetry: undefined };
+const configured: AppOptions = options;
+export const configuredApp = new App(settingsFromEnv(), configured);
