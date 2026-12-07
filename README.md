@@ -407,7 +407,9 @@ call is also guarded locally: the hub's own bound for the request plus 1 s, whet
 repeats). The app opens one `Hub.Connect` stream per hub, all with the identical `Register` (only
 `Register.initial_permits` differs), and knows each hub by its `RegisterAck.hub_id` — or its target as `host:port` for
 an empty id. A target that answers an id another target keeps is closed and parked, out of the routing, the permit
-split and the status, and connected again once no kept target owns that id.
+split and the status, and connected again once no kept target owns that id. An address that leaves a `dns:///` answer
+leaves the routing at once, gets the empty `Register` and is closed after that ack: calls already written to it are
+failed `OUTCOME_UNKNOWN` rather than awaited (a graceful drain waits for them; this slice does not).
 
 Routing follows the protocol's "Several hubs": an unkeyed request goes round-robin over the acknowledged hubs (a
 reconnecting hub is skipped), and a request with a `routingKey` goes to the live hub with the highest
