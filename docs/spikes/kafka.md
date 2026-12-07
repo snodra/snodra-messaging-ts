@@ -14,8 +14,9 @@ it cannot do, and the calls the add-on will use. Run on 2026-12-07 on macOS x86_
 | Install size | 35 MB for the package (10.8 MB of it the native module), 42 MB with its dependencies |
 | Verdict | **Go** |
 
-The release publishes per-ABI binaries for Node 18, 20, 22, 23, 24 and 26 on Linux (glibc and musl,
-x64 and arm64), macOS (x64 and arm64) and Windows x64. Node 26 is covered: the asset
+The release publishes per-ABI binaries for Node 18, 20, 21, 22, 23, 24 and 26 (ABIs 108, 115, 120,
+127, 131, 137 and 147; there is no Node 25 build) on Linux (glibc and musl, x64, arm64 and s390x),
+macOS (x64 and arm64) and Windows x64. Node 26 is covered: the asset
 `confluent-kafka-javascript-v1.11.1-node-v147-linux-glibc-x64.tar.gz` exists and the binary installs
 and runs. The fallback to KafkaJS is not needed.
 

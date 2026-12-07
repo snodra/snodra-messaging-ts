@@ -15,7 +15,7 @@ Desktop 29.10.1), against
 | Node 24 | Pure JavaScript, exercised on 24.21.0 |
 | Node 26 | Pure JavaScript, exercised on 26.14.0 |
 | Install size | 2.4 MB for the package, 2.7 MB with its dependencies |
-| Verdict | **Go with a named fallback**: the consumer's subscribe properties need a small patch or a vendored copy |
+| Verdict | **Go**: one property (`snodra-member`) needs a one-line patch that this spike did not apply; `super-stream` needs none |
 
 ## The calls the add-on will use
 
@@ -39,6 +39,8 @@ const consumer = await client.declareConsumer(
     // message.offset is a bigint; message.content the payload
     await consumer.storeOffset(message.offset + 1n); // the stored value is the next offset
   },
+  // the public third argument; the implementation reads only `.superStream`
+  { superStream } as unknown as SuperStreamConsumer,
 );
 await client.queryOffset({ reference: consumerRef, stream: partition });
 ```
@@ -47,6 +49,8 @@ await client.queryOffset({ reference: consumerRef, stream: partition });
 |---|---|
 | Publish with a confirm | `publisher.send(content, { messageProperties, applicationProperties, messageAnnotations })` plus `publisher.on('publish_confirm', (err, publishingIds) => …)` |
 | Single active consumer with the consumer name | `declareConsumer({ singleActive: true, consumerRef })` |
+| The super-stream property | `declareConsumer(params, handle, { superStream } as unknown as SuperStreamConsumer)` — the third argument, read for `.superStream` only |
+| The member property (`snodra-member`) | not settable in 1.1.0; a one-line `properties` merge in `declareConsumerOnConnection` (Task 15) |
 | Answer the consumer update with a stored offset | `declareConsumer({ consumerUpdateListener })` returning `Offset.offset(stored)` |
 | Store and read the offset | `consumer.storeOffset(next)` / `client.queryOffset({ reference, stream })` |
 | Members of a subscription | `GET /api/stream/consumers/{vhost}` on the management API, filtered by the consumers' `properties` |
@@ -72,32 +76,39 @@ await client.queryOffset({ reference: consumerRef, stream: partition });
 
 ## What could not be done
 
-- **`declareConsumer` cannot set `snodra-member` or `super-stream`.** It builds the subscribe
-  properties itself from `singleActive`, `consumerRef`, the filter and `consumerTag`; there is no
-  parameter for another property. The management API then shows only
-  `{ name, single-active-consumer }` for such a consumer.
+- **`declareConsumer` cannot set `snodra-member`.** It builds the subscribe properties itself from
+  `singleActive`, `consumerRef`, the filter and `consumerTag`; there is no parameter for another
+  property. The management API then shows only `{ name, single-active-consumer }` for such a consumer.
+- **`super-stream` is not a parameter either, but it needs no patch.** `declareConsumer(params, handle,
+  superStreamConsumer)` uses exactly one field of its public third argument,
+  `superStreamConsumer?.superStream`, and does not dereference it otherwise. Passing `undefined` and a
+  duck-typed `{ superStream } as unknown as SuperStreamConsumer` sets the property today, through the
+  published signature. It was read from the implementation, not exercised at the broker.
 - **`declareSuperStreamConsumer` cannot do what the wire rules need.** It sets `super-stream` on each
   partition consumer but has no `singleActive` and no `consumerUpdateListener`, so it cannot run a
   single active consumer group with a stored-offset answer.
 - **`client.subscribe` can send the properties but cannot consume.** It forwards an untyped
   `properties` record into the subscribe frame — the management API then shows
   `{"snodra-member":"…","super-stream":"…"}` — but it returns only the subscribe response and no
-  consumer, so deliveries on that subscription have no handler.
+  consumer, so deliveries on that subscription have no handler. That frame is the only one this spike
+  ever saw carrying `snodra-member`.
 
-So the add-on has to own the subscribe frame of each partition consumer. Two ways:
+So one property is left: `snodra-member`. The add-on needs a one-line merge in
+`declareConsumerOnConnection` (add `properties?: Record<string, string>` to `DeclareConsumerParams` and
+spread it into the object that function builds). **That patch was neither written nor run in this
+spike**: no consumer was declared whose subscribe frame carried `snodra-member`, and the broker was
+never asked to confirm it. Task 15 owns writing it, proving it against the broker, and saying how the
+packed tarball ships it (a vendored copy inside the add-on package, not a `patch-package` postinstall,
+which a consumer's `--ignore-scripts` install would drop).
 
-1. **Patch the client** (recommended, small): add `properties?: Record<string, string>` to
-   `DeclareConsumerParams` and merge it into the properties built in `declareConsumerOnConnection`
-   (about five lines), and pass the super stream name for a per-partition consumer. Vendor the patched
-   copy or keep a patch file in the add-on's package; it is one function and is worth proposing
-   upstream.
-2. **Write the frames** (the fallback Q7 names): deep-import `SubscribeRequest` and the connection
-   class (the package has no `exports` map, so a deep import resolves) and implement delivery, credit
-   and the consumer update in the add-on. This is several hundred lines, not a few.
+Writing the frames stays the fallback if the patch is refused: it means deep-importing
+`SubscribeRequest` and the connection class (the package has no `exports` map) and re-implementing
+delivery, credit and the consumer update, which is several hundred lines.
 
 ## Verdict
 
-**Go with the patch.** Everything the add-on needs exists in the client except two subscribe
-properties, and the gap is confined to one function. Writing the consumer protocol from scratch is the
-fallback only if the patch is refused; the add-on should then be the last level-2 task, as the design
-already puts it.
+**Go, with a one-line patch still to be proved.** Everything the add-on needs exists in the client: the
+publish confirm, the single active consumer, the consumer-update answer with a stored offset,
+`storeOffset`/`queryOffset`, the management API, and `super-stream` through the third argument of
+`declareConsumer`. The one gap is the `snodra-member` property, confined to one function. The add-on
+stays the last level-2 task, as the design already puts it.

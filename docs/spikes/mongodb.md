@@ -24,13 +24,15 @@ The driver declares `engines: node >= 20.19`, so both supported Node versions ar
   visible. The store's `transaction()`, `begin()`, `commit()` and `rollback()` map onto the session's
   `startTransaction`, `commitTransaction` and `abortTransaction`.
 - **Atomic claim.** `findOneAndUpdate` with
-  `{ sent_at: null, failed_at: null, $or: [{ owner: null }, { lease_until: { $lt: now } }] }`,
-  `{ $set: { owner, lease_until } }` and `{ sort: { created_at: 1, seq: 1 }, returnDocument: 'after' }`
-  gives two workers different documents in `(created_at, seq)` order.
+  `{ sentAt: null, failedAt: null, $or: [{ owner: null }, { leaseUntil: { $lt: now } }] }`,
+  `{ $set: { owner, leaseUntil } }` and `{ sort: { createdAt: 1, seq: 1 }, returnDocument: 'after' }`
+  gives two workers different documents in `(createdAt, seq)` order. The field names are the
+  published layout's camelCase ones (`createdAt`, `sentAt`, `failedAt`, `owner`, `leaseUntil`, `seq`);
+  a claim built from SQL's `created_at`/`sent_at` matches nothing.
 - **Unique index.** A second insert of an existing `_id` fails with code 11000 (`isDupKey`), which is
   the processed-marker conflict the store reports as "already recorded".
-- **TTL index.** `createIndex({ processed_at: 1 }, { expireAfterSeconds })` is accepted; the server
-  expires the documents itself.
+- **TTL index.** `createIndex({ processedAt: 1 }, { expireAfterSeconds })` on `processed_events` is
+  accepted; the server expires the documents itself.
 - **Payload.** The outbox payload is stored as a BSON object (the layout's one object field) and reads
   back equal.
 - **Null and absent.** `{ owner: null }` matches both a document whose field is `null` and one that
@@ -44,7 +46,12 @@ The driver declares `engines: node >= 20.19`, so both supported Node versions ar
   `attempts` is `int`; the driver promotes both to a JavaScript `number` on read unless the client is
   opened with `promoteValues: false`, and it writes a `number` as a `double` unless the value is
   wrapped. The store wraps counters in `Int32` and `seq` in `Long`, and opens its client with
-  `promoteValues: false` so a read hands back the stored type.
+  `promoteValues: false` so a read hands back the stored type. With that option on, every `Int32` and
+  `Long` the store reads is normalised at its boundary (`attempts`, `seq`, a saga `version`).
+- **Re-encode the payload without a JavaScript `number` in the path.** The outbox payload is the one
+  BSON object, and a `Long` above 2^53 that is passed through a `number` on the way out publishes a
+  rounded payload that still passes `checkOutboxPayload` — the silent corruption SG-1 exists to
+  prevent. The relay re-encodes from the stored BSON (relaxed EJSON), where a `Long` keeps its digits.
 - **Create every index before the first transaction.** A collection created inside a transaction is
   refused by the server; `initSchema()` creates the collections and their indexes first, as the layout
   requires.

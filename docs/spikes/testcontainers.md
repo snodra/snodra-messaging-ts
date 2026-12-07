@@ -19,30 +19,37 @@ and the helper the repository keeps, `tests/support/containers.mjs`, with its te
   machine.
 - A log wait strategy (`Wait.forLogMessage(/…/, times)`) resolves only once the line appears the given
   number of times, which is what PostgreSQL and RabbitMQ need.
-- `getMappedPort` gives a host port for an exposed container port; two containers of the same image
-  get different host ports, so two runs coexist.
-- `stop()` removes the container; nothing of the test's own is left behind. The one container that
-  stays is Testcontainers' reaper (`testcontainers-ryuk-<session>`), which exits by itself when the
-  session ends.
+- `getMappedPort` gives a host port for an exposed container port; in a scratch run two containers of
+  the same image got different host ports, so two runs coexist. The committed test covers one container
+  at a time.
+- `stop()` removes the container and its volumes; nothing of the test's own is left behind. The one
+  container that stays is Testcontainers' reaper (`testcontainers-ryuk-<session>`), which exits by
+  itself when the session ends.
+- A start whose wait fails leaves the container running: 12.2.2's `GenericContainer.start` has no
+  cleanup path and returns no handle. The helper closes that gap by naming its container
+  `snodra-ts-<uuid>` and removing that exact name when the start throws (pinned by a test with a log
+  line that never appears).
 - Docker Desktop on this machine needs no `DOCKER_HOST`; the default socket is used.
 
 ## What the helper adds
 
 `tests/support/containers.mjs` exports:
 
-- `startContainer({ image, ports, waitFor, env, command })` → `{ id, host, port(name), stop() }`. The
-  image must carry a digest, as the other libraries pin theirs; `ports` names the container ports;
-  `waitFor` is `{ log, times }`, `{ healthcheck: true }`, `{ http: path, port }` or absent (every
-  exposed port listens); `stop()` is idempotent.
+- `startContainer({ image, ports, waitFor, env, command, startupTimeoutMs })` →
+  `{ id, name, host, port(name), stop() }`. The image must carry a digest, as the other libraries pin
+  theirs; `ports` names the container ports; `waitFor` is `{ log, times }`, `{ healthcheck: true }`,
+  `{ http: path, port }` or absent (every exposed port listens); `startupTimeoutMs` is 180 000 by
+  default; `stop()` is idempotent.
 - `freePort()`, a port nothing listens on, for the rare case a container cannot map itself.
 - `skipOrFail(t)`, which skips the test when no Docker daemon is reachable and throws when `CI` is set,
   so a runner without Docker fails instead of silently skipping. It returns `true` when the test should
   go on.
 
-`tests/support/containers.test.mjs` pins all of it, including both paths of `skipOrFail` through an
-injected "Docker available" flag, so the decision is tested without Docker; the container test itself
-skips locally and fails in CI. `tests/support/README.md` records the package, the API used and the rule
-that a run removes only what it started.
+`tests/support/containers.test.mjs` pins the single-container path (start, log wait, mapped port,
+stop), the removal of a container whose wait fails, the digest refusal, and both paths of `skipOrFail`
+through an injected "Docker available" flag, so the decision is tested without Docker; the two
+container tests skip locally and fail in CI. `tests/support/README.md` records the package, the API
+used and the rule that a run removes only what it started.
 
 ## What could not be done
 
