@@ -132,5 +132,6 @@ export {
   RESET_KIND,
   runInTransaction,
 } from './store.js';
+export { MemoryStore } from './store-memory.js';
 export type { CallKind, CallOutcome, Gauges, Handling, Telemetry, TokenResult } from './telemetry.js';
 export { NoTelemetry } from './telemetry.js';
