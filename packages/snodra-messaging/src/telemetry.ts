@@ -1,0 +1,147 @@
+/**
+ * Where the library reports what it does: one call's outcome, the access token fetches, the
+ * client certificate rotations, the credentials refreshes, the gauges, the handling of a request
+ * and the trace context of the requests it sends. The default is `NoTelemetry`, which reports
+ * nothing.
+ *
+ * The names and outcomes are the released libraries': an instrument or a label added here is
+ * added to every library in the same phase (`library-authors/messages.md`, "Trace context"; the
+ * observability package implements this interface on OpenTelemetry). Every label value comes from
+ * a bounded set (a kind, a registered type, an outcome), never an id.
+ *
+ * Every method runs on a hot path of the library: an implementation must return quickly and never
+ * throw. A method that throws is not retried and its exception reaches the caller of the library
+ * method that reported it, so an implementation that can fail should catch its own failures.
+ */
+
+/** The kind of a call: a command or a query (`Request.kind`). */
+export type CallKind = 'command' | 'query';
+
+/**
+ * How one call through the hubs ended, the `outcome` label of `requestDone`:
+ *
+ * - `ok`: the reply arrived and decoded;
+ * - `no_handler`: no instance took the request (`NO_HANDLER`);
+ * - `timeout`: the hub's `TIMEOUT` for the request, or the call's own deadline;
+ * - `handler_disconnected`: the instance handling it went away (`HANDLER_DISCONNECTED`);
+ * - `resource_exhausted`: the instance had no room for it (`RESOURCE_EXHAUSTED`);
+ * - `handler_error`: the handler failed, or answered with an error of its own;
+ * - `denied`: `UNAUTHENTICATED` or `PERMISSION_DENIED`;
+ * - `invalid_request`: `INVALID_REQUEST`, including an answer that does not decode;
+ * - `cancelled`: the hub cancelled the request (`CANCELLED`);
+ * - `unavailable`: no hub took the request, or its stream broke before the answer
+ *   (`NEVER_SENT`, `OUTCOME_UNKNOWN`);
+ * - `error`: anything else.
+ *
+ * A call its caller cancelled, a call whose options refuse and a call answered in-process report
+ * nothing (`requestDone`).
+ */
+export type CallOutcome =
+  | 'ok'
+  | 'no_handler'
+  | 'timeout'
+  | 'handler_disconnected'
+  | 'resource_exhausted'
+  | 'handler_error'
+  | 'denied'
+  | 'invalid_request'
+  | 'cancelled'
+  | 'unavailable'
+  | 'error';
+
+/**
+ * How one access token fetch by client credentials ended, the `result` label of `tokenFetched`:
+ * `ok`; `http_error` for a non-success answer without an OAuth2 error body; `oauth_error` for an
+ * OAuth2 error body; `io_error` when the exchange did not complete or the client secret could not
+ * be read; `bad_response` for a success answer that is no usable token response.
+ */
+export type TokenResult = 'ok' | 'http_error' | 'oauth_error' | 'io_error' | 'bad_response';
+
+/** The gauges of an app at one moment, read from memory only. */
+export interface Gauges {
+  /** Incoming requests from the hubs being handled or waiting for a handler permit. */
+  readonly handlersInFlight: number;
+  /** Hubs with an acknowledged stream. */
+  readonly connectedHubs: number;
+}
+
+/** Describes a request a handler is about to handle. */
+export interface Handling {
+  /** The message type, for example `orders.PlaceOrder`. */
+  readonly type: string;
+  /** `command` or `query`. */
+  readonly kind: CallKind;
+  /** The request's incoming `traceparent` header when it is a valid W3C one, else undefined. */
+  readonly traceparent: string | undefined;
+  /** The request's incoming `tracestate` header, only with a valid `traceparent`. */
+  readonly tracestate: string | undefined;
+}
+
+/**
+ * Where the library reports what it does, for metrics and traces. See the module comment for the
+ * rules an implementation must keep; subclass `NoTelemetry` to implement only some methods.
+ */
+export interface Telemetry {
+  /**
+   * One call through the hubs: from the call to its result, with every retry and every hop
+   * included. `seconds` is how long it took. Not reported for a call answered in-process, a call
+   * whose options refuse, or a call its caller cancelled.
+   */
+  requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void;
+
+  /** One access token fetch by client credentials, by result (`TokenResult`). */
+  tokenFetched(result: TokenResult): void;
+
+  /** A client certificate pair presented to a hub after another one before it. */
+  certificateRotated(): void;
+
+  /** A credentials refresh frame written to a hub stream. */
+  credentialsRefreshSent(): void;
+
+  /**
+   * Called once by `App.start`, under no library lock: `read` returns the app's gauges as they are
+   * now, from memory. Call it whenever the gauges are collected; it stays valid until the app is
+   * shut down. It must not call `App.stop`.
+   */
+  observeGauges(read: () => Gauges): void;
+
+  /**
+   * Runs one handler's work with the request's span active: `handling` describes the request, and
+   * the requests the handler sends carry the span's trace context to `inject`. The returned
+   * promise settles as `run` does; an error that escapes `run` is recorded before it is rethrown.
+   */
+  handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result>;
+
+  /**
+   * Injects the trace context of the current span into headers about to be sent: it may set
+   * `traceparent` and `tracestate`. The library takes back only a `traceparent` that is a valid
+   * W3C one, with its `tracestate`; every other key, and an invalid `traceparent`, is ignored.
+   */
+  inject(headers: Record<string, string>): void;
+}
+
+/**
+ * The default `Telemetry`: reports nothing, allocates nothing and reads no clock.
+ *
+ * Subclass it to implement only some methods: the ones left out do nothing.
+ */
+export class NoTelemetry implements Telemetry {
+  requestDone(): void {}
+
+  tokenFetched(): void {}
+
+  certificateRotated(): void {}
+
+  credentialsRefreshSent(): void {}
+
+  observeGauges(): void {}
+
+  async handle<Result>(_handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
+    return run();
+  }
+
+  inject(): void {}
+}
+
+/** @internal The default telemetry of an app: the one instance every app without its own shares. */
+export const noTelemetry: NoTelemetry = new NoTelemetry();

@@ -40,3 +40,5 @@ export { message } from './message.js';
 export type { AppSettings, AppSettingsInput } from './settings.js';
 export { settingsFromEnv } from './settings.js';
 export { t } from './shape.js';
+export type { CallKind, CallOutcome, Gauges, Handling, Telemetry, TokenResult } from './telemetry.js';
+export { NoTelemetry } from './telemetry.js';
