@@ -180,18 +180,17 @@ appTest('unkeyed requests go round-robin over the acknowledged hubs', async () =
 });
 
 appTest('a keyed request goes to the rendezvous winner on every call', async () => {
-  const hubs = farm();
+  // The published vectors: hub-2 wins 'order-42' over hub-1, so hub-b must take every call.
+  const hubs = farm({ hubId: (target) => (target === 'hub-a:7000' ? 'hub-1' : 'hub-2') });
   const app = newApp('hub-a:7000,hub-b:7000', hubs);
   await app.start();
   await flush();
 
-  const winner = rank(['hub-a:7000', 'hub-b:7000'], 'order-42')[0];
   for (let i = 0; i < 3; i += 1) {
     await ask(app, hubs, placeOrder(), { routingKey: 'order-42' });
   }
-  assert.equal(requests(hubs.hub(winner)).length, 3);
-  const other = winner === 'hub-a:7000' ? 'hub-b:7000' : 'hub-a:7000';
-  assert.equal(requests(hubs.hub(other)).length, 0);
+  assert.equal(requests(hubs.hub('hub-b:7000')).length, 3);
+  assert.equal(requests(hubs.hub('hub-a:7000')).length, 0);
   await stopApp(app, hubs);
 });
 
