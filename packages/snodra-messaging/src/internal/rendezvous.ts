@@ -46,9 +46,25 @@ export function score(hubId: string, key: string): bigint {
   return fmix64(fnv1a64(hubId, key));
 }
 
+/** Lexicographic byte order of two UTF-8 strings (the protocol compares hub ids as bytes). */
+function compareBytes(left: string, right: string): number {
+  const a = encoder.encode(left);
+  const b = encoder.encode(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const x = a[index] as number;
+    const y = b[index] as number;
+    if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+
 /**
  * Hub ids from the preferred to the least preferred for `key`: descending score, equal scores by
- * the smaller id compared as bytes (ASCII, so JavaScript's code-unit order is the byte order).
+ * the smaller id compared as bytes (the protocol's rule; hub ids are ASCII, but the comparison is
+ * byte-wise so a non-ASCII id cannot disagree with the references).
  */
 export function rank(hubIds: readonly string[], key: string): string[] {
   return [...hubIds].sort((left, right) => {
@@ -57,6 +73,6 @@ export function rank(hubIds: readonly string[], key: string): string[] {
     if (leftScore !== rightScore) {
       return leftScore > rightScore ? -1 : 1;
     }
-    return left < right ? -1 : left > right ? 1 : 0;
+    return compareBytes(left, right);
   });
 }
