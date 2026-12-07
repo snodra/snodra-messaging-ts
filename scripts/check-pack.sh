@@ -12,6 +12,11 @@
 #   scripts/check-pack.sh                  # online (the default, and what CI runs)
 #   scripts/check-pack.sh --offline        # the local npm cache only
 #   CHECK_PACK_OFFLINE=1 scripts/check-pack.sh
+#
+# `snodra-messaging-kafka` is a native module: its install script fetches a prebuilt librdkafka
+# binary with node-pre-gyp, and the scratch install runs with `--ignore-scripts`, so a tarball
+# installed there would load a module without its binary. Its tarball is therefore checked by its
+# contents only; the scratch project installs and imports the two pure-JavaScript packages.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,7 +46,7 @@ done
 npm --prefix "$root" run build >/dev/null
 
 tarballs=()
-for package in snodra-messaging snodra-messaging-observability; do
+for package in snodra-messaging snodra-messaging-observability snodra-messaging-kafka; do
   directory="$root/packages/$package"
   version="$(node -p "require('$directory/package.json').version")"
   tarball="$work/$package-$version.tgz"
@@ -68,7 +73,10 @@ for package in snodra-messaging snodra-messaging-observability; do
     echo "$package-$version.tgz ships its sources" >&2
     exit 1
   fi
-  tarballs+=("$tarball")
+  # The native Kafka add-on's contents are checked, but it is not installed: see the note above.
+  if [ "$package" != snodra-messaging-kafka ]; then
+    tarballs+=("$tarball")
+  fi
 done
 
 mkdir "$work/consumer"

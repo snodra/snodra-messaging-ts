@@ -75,6 +75,24 @@ test('startContainer starts, waits for a log line, maps a port and stops', async
   await container.stop();
 });
 
+test('startContainer binds a port to the exact host port asked for', async (t) => {
+  if (!skipOrFail(t)) return;
+  const hostPort = await freePort();
+  const container = await startContainer({
+    image: ALPINE,
+    // A broker that advertises a listener has to know its port before it starts, so the helper can
+    // bind a container port to one exact host port instead of a random one.
+    ports: { shell: { container: 80, host: hostPort } },
+    waitFor: { log: 'listening' },
+    command: ['sh', '-c', 'echo listening && sleep 60'],
+  });
+  try {
+    assert.equal(container.port('shell'), hostPort);
+  } finally {
+    await container.stop();
+  }
+});
+
 test('startContainer removes its own container when the wait fails', async (t) => {
   if (!skipOrFail(t)) return;
   const error = await startContainer({

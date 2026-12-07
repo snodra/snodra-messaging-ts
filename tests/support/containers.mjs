@@ -50,6 +50,9 @@ export function freePort() {
  * exposed port listens); `env`, `command` and `startupTimeoutMs` are passed to the container. The
  * image must carry a digest. The container gets a unique name of this helper's own, and a start that
  * fails removes that exact name before the error is rethrown. `stop()` is idempotent.
+ *
+ * A port value may be `{ container, host }` to bind the container's port to that exact host port: a
+ * broker that advertises a listener has to know the port before it starts, so Kafka needs this.
  */
 export async function startContainer({ image, ports = {}, waitFor, env = {}, command, startupTimeoutMs } = {}) {
   if (typeof image !== 'string' || !DIGEST.test(image)) {
@@ -58,6 +61,7 @@ export async function startContainer({ image, ports = {}, waitFor, env = {}, com
   const named = Array.isArray(ports) ? Object.fromEntries(ports.map((port) => [String(port), port])) : ports;
   const containerPorts = Object.values(named);
   if (containerPorts.length === 0) throw new Error('at least one port is required');
+  const containerPort = (port) => (typeof port === 'object' ? port.container : port);
 
   const name = `snodra-ts-${randomUUID()}`;
   let container = new GenericContainer(image)
@@ -83,7 +87,7 @@ export async function startContainer({ image, ports = {}, waitFor, env = {}, com
     port(portName) {
       const port = named[portName];
       if (port === undefined) throw new Error(`no port named ${portName}`);
-      return started.getMappedPort(port);
+      return started.getMappedPort(containerPort(port));
     },
     async stop() {
       if (stopped) return;
@@ -109,7 +113,10 @@ async function removeByName(name) {
 function waitStrategy(waitFor, containerPorts) {
   if (!waitFor) return Wait.forListeningPorts();
   if (waitFor.log !== undefined) return Wait.forLogMessage(waitFor.log, waitFor.times ?? 1);
-  if (waitFor.http !== undefined) return Wait.forHttp(waitFor.http, waitFor.port ?? containerPorts[0]);
+  if (waitFor.http !== undefined) {
+    const first = containerPorts[0];
+    return Wait.forHttp(waitFor.http, waitFor.port ?? (typeof first === 'object' ? first.container : first));
+  }
   if (waitFor.healthcheck) return Wait.forHealthCheck();
   return Wait.forListeningPorts();
 }

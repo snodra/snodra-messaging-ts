@@ -34,7 +34,8 @@ test('the store passes the kit', async (t) => {
 - `startContainer({ image, ports, waitFor, env, command, startupTimeoutMs })` returns
   `{ id, name, host, port(name), stop() }`. The image must carry a digest (`repo@sha256:…`), as the
   other libraries pin theirs. `ports` names the container ports, `port(name)` gives the host port the
-  daemon mapped. `stop()` is idempotent.
+  daemon mapped. A port value may be `{ container, host }` to bind the container's port to that exact
+  host port, for a broker that advertises a listener before it starts (Kafka). `stop()` is idempotent.
 - `host` is the daemon's host: `localhost` for a local daemon, the remote one behind
   `DOCKER_HOST=tcp://…`.
 - `waitFor` is `{ log, times }`, `{ healthcheck: true }`, `{ http: path, port }`, or absent, which

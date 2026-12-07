@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p packages/snodra-messaging && tsc -p packages/snodra-messaging-observability && tsc -p examples/conformance-service && tsc -p examples/events-service",
+    "build": "tsc -p packages/snodra-messaging && tsc -p packages/snodra-messaging-observability && tsc -p packages/snodra-messaging-kafka && tsc -p examples/conformance-service && tsc -p examples/events-service",
     "check": "biome check .",
     "format": "biome format --write .",
     "format:check": "biome format .",
