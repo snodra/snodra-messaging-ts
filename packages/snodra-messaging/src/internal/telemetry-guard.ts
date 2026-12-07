@@ -1,6 +1,7 @@
 import {
   type CallKind,
   type CallOutcome,
+  type EventConsumeOutcome,
   type Gauges,
   type Handling,
   noTelemetry,
@@ -48,6 +49,7 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry {
   };
 
   return {
+    countsOutbox: telemetry.countsOutbox === true,
     requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void {
       guard('requestDone', () => telemetry.requestDone(kind, type, outcome, seconds), undefined);
     },
@@ -65,6 +67,15 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry {
     },
     inject(headers: Record<string, string>): void {
       guard('inject', () => telemetry.inject(headers), undefined);
+    },
+    outboxPublished(outcome: 'ok' | 'failed'): void {
+      guard('outboxPublished', () => telemetry.outboxPublished(outcome), undefined);
+    },
+    eventConsumed(processor: string, type: string, outcome: EventConsumeOutcome): void {
+      guard('eventConsumed', () => telemetry.eventConsumed(processor, type, outcome), undefined);
+    },
+    eventHandled(processor: string, type: string, seconds: number): void {
+      guard('eventHandled', () => telemetry.eventHandled(processor, type, seconds), undefined);
     },
     async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
       // The handler's work, started at most once and always awaited here: the implementation's

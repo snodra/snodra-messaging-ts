@@ -17,6 +17,10 @@ export class RecordingTelemetry extends NoTelemetry {
     this.readGauges = undefined;
     this.injectWith = undefined;
     this.handlingActive = 0;
+    this.outbox = [];
+    this.consumed = [];
+    this.handled = [];
+    this.countsOutbox = false;
   }
 
   requestDone(kind, type, outcome, seconds) {
@@ -54,6 +58,18 @@ export class RecordingTelemetry extends NoTelemetry {
     if (this.injectWith !== undefined) {
       this.injectWith(headers);
     }
+  }
+
+  outboxPublished(outcome) {
+    this.outbox.push(outcome);
+  }
+
+  eventConsumed(processor, type, outcome) {
+    this.consumed.push({ processor, type, outcome });
+  }
+
+  eventHandled(processor, type, seconds) {
+    this.handled.push({ processor, type, seconds });
   }
 
   /** The gauges as the app reports them now (after `observeGauges`). */

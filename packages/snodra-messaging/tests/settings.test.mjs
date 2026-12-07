@@ -74,6 +74,14 @@ test('reads every variable this slice knows', () => {
       issuer: 'https://issuer.example/',
       rolesClaim: 'realm_access.roles',
       forwardJwt: false,
+      eventsSource: 'snodra.events',
+      subscriptionPrefix: undefined,
+      outboxEnabled: true,
+      outboxPollIntervalMs: 200,
+      outboxBatchSize: 100,
+      outboxMaxAttempts: 10,
+      outboxLeaseMs: 120_000,
+      storeInitSchema: true,
     },
   );
 });

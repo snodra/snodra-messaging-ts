@@ -1,0 +1,398 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  App,
+  ConfigurationError,
+  MemoryEventStore,
+  MemoryStore,
+  MessageStoreInvalidMessageError,
+  message,
+  NeverSentError,
+  settingsFromEnv,
+  t,
+} from '../dist/index.js';
+import { outgoingEvent } from '../dist/internal/event-build.js';
+import { runInEventHandler, runInHandlerContext } from '../dist/internal/scope.js';
+import { headerVersion, malformed, parseVersion } from '../dist/internal/versions.js';
+import { fakeClock } from './fake-clock.mjs';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+const eventsTest = (name, fn) => test(name, { timeout: 10_000 }, fn);
+
+const OrderPlaced = message('orders.OrderPlaced', {
+  shape: t.object({ orderId: t.string(), quantity: t.integer() }),
+});
+const OrderShipped = message('orders.OrderShipped', {
+  version: 2,
+  shape: t.object({ orderId: t.string() }),
+});
+const Listing = message('orders.Listing', { shape: t.array(t.string()) });
+const Deep = message('orders.Deep', { shape: t.object({ data: t.anyJson() }) });
+
+function placed(orderId = 'o-1') {
+  return OrderPlaced({ orderId, quantity: 2 });
+}
+
+/** A stand-in event store that records what the relay publishes and never subscribes. */
+class RecordingEventStore {
+  constructor() {
+    this.name = 'recording';
+    this.capabilities = new Set();
+    this.published = [];
+  }
+
+  supports() {
+    return false;
+  }
+
+  async publish(event) {
+    this.published.push(event);
+  }
+
+  async subscribe() {
+    throw new Error('the recording event store does not subscribe');
+  }
+
+  admin() {
+    throw new Error('the recording event store has no admin');
+  }
+
+  compare() {
+    return 0;
+  }
+}
+
+function newApp({ clock = fakeClock(Date.parse('2026-12-07T10:00:00.000Z')), settings = {}, telemetry } = {}) {
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new RecordingEventStore();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: '', ...settings },
+    { clock, store, eventStore, ...(telemetry === undefined ? {} : { telemetry }) },
+  );
+  return { app, store, eventStore, clock };
+}
+
+async function entries(store, limit = 100) {
+  return store.outbox.claim('test-reader', 60_000, limit);
+}
+
+async function flush() {
+  for (let index = 0; index < 4; index += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function nextDelivery(subscription) {
+  for (;;) {
+    const event = await subscription.next();
+    if (event.kind === 'delivery') {
+      return event;
+    }
+  }
+}
+
+function context(overrides = {}) {
+  return {
+    signal: new AbortController().signal,
+    correlationId: 'correlation-1',
+    caller: undefined,
+    headers: {},
+    ...overrides,
+  };
+}
+
+eventsTest(
+  'a published event carries the seven headers, its creation time and an explicit schema version',
+  async () => {
+    const clock = fakeClock(Date.parse('2026-12-07T10:00:00.000Z'));
+    const { app, store } = newApp({ clock });
+
+    await app.publish(placed(), { key: 'o-1' });
+
+    const [entry] = await entries(store);
+    assert.ok(entry);
+    const event = outgoingEvent(entry, 'snodra.events', 'orders-service');
+    assert.equal(event.type, 'orders.OrderPlaced');
+    assert.match(event.id, UUID);
+    assert.equal(event.headers.type, 'orders.OrderPlaced');
+    assert.equal(event.headers.id, entry.id);
+    assert.equal(event.headers.timestamp, '2026-12-07T10:00:00.000Z');
+    assert.equal(event.headers.source, 'orders-service');
+    assert.match(event.headers.correlationId, UUID);
+    assert.equal(event.headers.userId, '');
+    assert.equal(event.headers.traceparent, undefined);
+    assert.equal(event.headers['snodra-schema-version'], '1');
+    assert.equal(event.key, 'o-1');
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(event.payload)), { orderId: 'o-1', quantity: 2 });
+    // The entry keeps only what the relay does not add from itself.
+    assert.deepEqual(Object.keys(entry.headers).sort(), ['correlationId', 'snodra-schema-version', 'userId']);
+  },
+);
+
+eventsTest('a version 2 event names its version, always explicitly', async () => {
+  const { app, store } = newApp();
+
+  await app.publish(OrderShipped({ orderId: 'o-1' }));
+
+  const [entry] = await entries(store);
+  assert.ok(entry);
+  assert.equal(entry.headers['snodra-schema-version'], '2');
+});
+
+eventsTest('a publish outside any handling gets a fresh correlationId, never empty', async () => {
+  const { app, store } = newApp();
+
+  await app.publish(placed('o-1'));
+  await app.publish(placed('o-2'));
+
+  const claimed = await entries(store);
+  assert.equal(claimed.length, 2);
+  const [first, second] = claimed;
+  assert.ok(first && second);
+  assert.match(first.headers.correlationId, UUID);
+  assert.match(second.headers.correlationId, UUID);
+  assert.notEqual(first.headers.correlationId, second.headers.correlationId);
+});
+
+eventsTest('inside a handler the event carries the handled correlation id and traceparent', async () => {
+  const { app, store } = newApp();
+  const handled = context({ correlationId: 'correlation-7', headers: { traceparent: TRACEPARENT } });
+
+  await runInHandlerContext(handled, undefined, () => app.publish(placed()));
+
+  const [entry] = await entries(store);
+  assert.ok(entry);
+  assert.equal(entry.headers.correlationId, 'correlation-7');
+  assert.equal(entry.headers.traceparent, TRACEPARENT);
+  assert.equal(entry.headers.userId, '');
+});
+
+eventsTest('userId is the verified caller subject, and a token never becomes a header', async () => {
+  const { app, store } = newApp();
+  const handled = context({
+    correlationId: 'correlation-8',
+    caller: { subject: 'user-1', roles: ['orders'], claims: { sub: 'user-1' } },
+    headers: { traceparent: TRACEPARENT },
+  });
+
+  await runInHandlerContext(handled, 'Bearer a-secret-token', () => app.publish(placed()));
+
+  const [entry] = await entries(store);
+  assert.ok(entry);
+  assert.equal(entry.headers.userId, 'user-1');
+  assert.equal(Object.hasOwn(entry.headers, 'authorization'), false);
+});
+
+eventsTest('inside an event handler the event carries the handled event userId', async () => {
+  const { app, store } = newApp();
+  const handled = context({
+    correlationId: 'correlation-9',
+    headers: { type: 'orders.Placed', id: 'event-1', correlationId: 'correlation-9', userId: 'user-2' },
+  });
+
+  await runInEventHandler(handled, 'user-2', () => app.publish(placed()));
+
+  const [entry] = await entries(store);
+  assert.ok(entry);
+  assert.equal(entry.headers.userId, 'user-2');
+  assert.equal(entry.headers.correlationId, 'correlation-9');
+});
+
+eventsTest('a userId header a caller supplied to a request never becomes an event header', async () => {
+  const { app, store } = newApp();
+  const handled = context({ caller: undefined, headers: { userId: 'spoofed' } });
+
+  await runInHandlerContext(handled, undefined, () => app.publish(placed()));
+
+  const [entry] = await entries(store);
+  assert.ok(entry);
+  assert.equal(entry.headers.userId, '');
+});
+
+eventsTest('publish inside store.transaction() joins it, and a rollback leaves no entry', async () => {
+  const { app, store } = newApp();
+
+  await store.transaction(async () => {
+    await app.publish(placed('o-1'));
+  });
+  assert.equal(await store.outbox.pending(), 1);
+
+  await assert.rejects(
+    store.transaction(async () => {
+      await app.publish(placed('o-2'));
+      throw new Error('the handler failed');
+    }),
+    /the handler failed/,
+  );
+  assert.equal(await store.outbox.pending(), 1);
+});
+
+eventsTest('a handler that appends and then throws leaves no entry and no marker', async () => {
+  const { app, store } = newApp();
+  const marker = {
+    id: 'processor:default:event-1',
+    type: 'orders.OrderPlaced',
+    processedAtMs: 1,
+    processor: 'default',
+    source: 'snodra.events',
+    segment: '0',
+    position: '0',
+  };
+
+  await assert.rejects(
+    runInHandlerContext(context(), undefined, () =>
+      store.transaction(async () => {
+        await app.publish(placed());
+        await store.processed.record(marker);
+        throw new Error('the handler failed');
+      }),
+    ),
+    /the handler failed/,
+  );
+
+  assert.equal(await store.outbox.pending(), 0);
+  assert.equal(await store.processed.exists(marker.id), false);
+});
+
+eventsTest('a publish whose signal is aborted rejects before appending', async () => {
+  const { app, store } = newApp();
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(app.publish(placed(), { signal: controller.signal }), NeverSentError);
+  assert.equal(await store.outbox.pending(), 0);
+});
+
+eventsTest('a value not built by a message definition is refused', async () => {
+  const { app, store } = newApp();
+
+  await assert.rejects(app.publish({ orderId: 'o-1', quantity: 2 }), ConfigurationError);
+  assert.equal(await store.outbox.pending(), 0);
+});
+
+eventsTest('a payload that is not a JSON object, or is too deep, is refused before the store sees it', async () => {
+  const { app, store } = newApp();
+
+  await assert.rejects(app.publish(Listing(['a'])), MessageStoreInvalidMessageError);
+  let deep = 1;
+  for (let level = 0; level < 101; level += 1) {
+    deep = { nested: deep };
+  }
+  await assert.rejects(app.publish(Deep({ data: deep })), MessageStoreInvalidMessageError);
+  assert.equal(await store.outbox.pending(), 0);
+});
+
+eventsTest('publishing without a store or an event store names the missing add-on', async () => {
+  const clock = fakeClock(0);
+  const withoutStore = new App({ service: 'orders-service', address: '' }, { clock });
+  await assert.rejects(withoutStore.publish(placed()), /message store/);
+
+  const withoutEventStore = new App(
+    { service: 'orders-service', address: '' },
+    { clock, store: new MemoryStore({ clock: () => clock.now() }) },
+  );
+  await assert.rejects(withoutEventStore.publish(placed()), /event store/);
+});
+
+eventsTest('the relay publishes a committed entry to the event store', async () => {
+  const clock = fakeClock(Date.parse('2026-12-07T10:00:00.000Z'));
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: '', outboxPollIntervalMs: 60_000 },
+    { clock, store, eventStore },
+  );
+  const subscription = await eventStore.subscribe({ name: 'orders.projector', source: 'snodra.events' });
+  try {
+    await app.start();
+    await app.publish(placed(), { key: 'o-1' });
+
+    const delivery = await nextDelivery(subscription);
+    assert.equal(delivery.key, 'o-1');
+    assert.equal(delivery.headers.type, 'orders.OrderPlaced');
+    assert.equal(delivery.headers.source, 'orders-service');
+    assert.equal(delivery.headers['snodra-schema-version'], '1');
+    assert.equal(delivery.headers.timestamp, '2026-12-07T10:00:00.000Z');
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(delivery.payload)), { orderId: 'o-1', quantity: 2 });
+    assert.equal(await store.outbox.pending(), 0);
+  } finally {
+    await app.stop();
+    await subscription.close();
+  }
+});
+
+eventsTest('SNODRA_OUTBOX_ENABLED=false starts no relay', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new RecordingEventStore();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: '', outboxEnabled: false },
+    { clock, store, eventStore },
+  );
+  try {
+    await app.start();
+    await app.publish(placed());
+    await flush();
+    assert.equal(await store.outbox.pending(), 1);
+    assert.equal(eventStore.published.length, 0);
+  } finally {
+    await app.stop();
+  }
+});
+
+eventsTest('the outbox settings have their documented defaults and refuse a lease no longer than a send', () => {
+  const defaults = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
+  assert.equal(defaults.eventsSource, 'snodra.events');
+  assert.equal(defaults.subscriptionPrefix, undefined);
+  assert.equal(defaults.outboxEnabled, true);
+  assert.equal(defaults.outboxPollIntervalMs, 200);
+  assert.equal(defaults.outboxBatchSize, 100);
+  assert.equal(defaults.outboxMaxAttempts, 10);
+  assert.equal(defaults.outboxLeaseMs, 120_000);
+  assert.equal(defaults.storeInitSchema, true);
+
+  const configured = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'orders-service',
+    SNODRA_EVENTS_SOURCE: 'orders.events',
+    SNODRA_EVENTS_SUBSCRIPTION_PREFIX: 'orders',
+    SNODRA_OUTBOX_ENABLED: 'false',
+    SNODRA_OUTBOX_POLL_INTERVAL_MS: '50',
+    SNODRA_OUTBOX_BATCH_SIZE: '7',
+    SNODRA_OUTBOX_MAX_ATTEMPTS: '3',
+    SNODRA_OUTBOX_LEASE_MS: '90000',
+    SNODRA_STORE_INIT_SCHEMA: 'false',
+  });
+  assert.equal(configured.eventsSource, 'orders.events');
+  assert.equal(configured.subscriptionPrefix, 'orders');
+  assert.equal(configured.outboxEnabled, false);
+  assert.equal(configured.outboxPollIntervalMs, 50);
+  assert.equal(configured.outboxBatchSize, 7);
+  assert.equal(configured.outboxMaxAttempts, 3);
+  assert.equal(configured.outboxLeaseMs, 90_000);
+  assert.equal(configured.storeInitSchema, false);
+
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_OUTBOX_LEASE_MS: '45000' }),
+    ConfigurationError,
+  );
+  assert.throws(() => new App({ service: 'orders-service', eventsSource: '   ' }), ConfigurationError);
+});
+
+eventsTest('the version header grammar is one parser for requests and events', () => {
+  assert.equal(parseVersion('1'), 1);
+  assert.equal(parseVersion('4294967295'), 4294967295);
+  assert.equal(parseVersion('4294967296'), undefined);
+  assert.equal(parseVersion('0'), undefined);
+  assert.equal(parseVersion('01'), undefined);
+  assert.equal(parseVersion(' 1'), undefined);
+  assert.equal(parseVersion('1.0'), undefined);
+  assert.equal(parseVersion('-1'), undefined);
+  assert.equal(parseVersion('1e3'), undefined);
+
+  assert.equal(headerVersion({}), 1);
+  assert.equal(headerVersion({ 'snodra-schema-version': '3' }), 3);
+  assert.equal(headerVersion({ 'snodra-schema-version': 'x' }), undefined);
+  assert.match(malformed({ 'snodra-schema-version': 'x' }), /is not a version \(a positive integer up to 4294967295\)/);
+});

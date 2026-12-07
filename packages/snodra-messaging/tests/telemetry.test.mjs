@@ -378,12 +378,30 @@ telemetryTest('the gauges are registered at start and read from memory', async (
   await startApp(app, hub);
 
   assert.equal(typeof telemetry.readGauges, 'function');
-  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 0, connectedHubs: 1 });
+  assert.deepEqual(telemetry.gauges(), {
+    handlersInFlight: 0,
+    connectedHubs: 1,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  });
 
   hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
   await flush();
-  assert.deepEqual(inFlight, { handlersInFlight: 1, connectedHubs: 1 });
-  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 0, connectedHubs: 1 });
+  assert.deepEqual(inFlight, {
+    handlersInFlight: 1,
+    connectedHubs: 1,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  });
+  assert.deepEqual(telemetry.gauges(), {
+    handlersInFlight: 0,
+    connectedHubs: 1,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  });
 
   await stopApp(app, hub);
 });
@@ -874,11 +892,23 @@ telemetryTest('a request waiting for a handler permit is counted in flight', asy
   await flush();
   // One handler runs and the second waits for the instance's single slot: both are in flight.
   assert.equal(started, 1);
-  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 2, connectedHubs: 1 });
+  assert.deepEqual(telemetry.gauges(), {
+    handlersInFlight: 2,
+    connectedHubs: 1,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  });
   release.resolve();
   await flush();
   assert.equal(started, 2);
-  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 0, connectedHubs: 1 });
+  assert.deepEqual(telemetry.gauges(), {
+    handlersInFlight: 0,
+    connectedHubs: 1,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  });
 
   await stopApp(app, hub);
 });

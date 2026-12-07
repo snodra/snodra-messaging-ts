@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ConfigurationError } from './errors.js';
+import { OUTBOX_SEND_TIMEOUT_MS } from './internal/outbox.js';
 import { RetryPolicy, type RetryPolicyOptions, retryPolicyOf } from './retry.js';
 
 /** The hub a service dials when `SNODRA_SERVER_ADDRESS` is not set. */
@@ -22,6 +23,22 @@ export const DEFAULT_STREAM_CREDIT_TIMEOUT_MS = 600_000;
 
 /** The subscriptions one instance serves at once (`SNODRA_SERVER_MAX_SUBSCRIPTIONS`). */
 export const DEFAULT_MAX_SUBSCRIPTIONS = 1024;
+
+/** The source a service's events go to unless `SNODRA_EVENTS_SOURCE` names another. */
+export const DEFAULT_EVENTS_SOURCE = 'snodra.events';
+
+// TODO(spec-gap): SG-20
+/** The longest wait between two outbox claims unless `SNODRA_OUTBOX_POLL_INTERVAL_MS` says otherwise. */
+export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 200;
+
+/** The most outbox entries one claim returns unless `SNODRA_OUTBOX_BATCH_SIZE` says otherwise. */
+export const DEFAULT_OUTBOX_BATCH_SIZE = 100;
+
+/** The sends of one outbox entry in all unless `SNODRA_OUTBOX_MAX_ATTEMPTS` says otherwise. */
+export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 10;
+
+/** How long a claimed outbox batch stays the relay's unless `SNODRA_OUTBOX_LEASE_MS` says otherwise. */
+export const DEFAULT_OUTBOX_LEASE_MS = 120_000;
 
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
@@ -139,6 +156,31 @@ export interface AppSettings {
    * on (`SNODRA_FORWARD_JWT`, true by default), so a downstream handler acts for the same user.
    */
   readonly forwardJwt?: boolean;
+  /** The event store's source a service's events go to (`SNODRA_EVENTS_SOURCE`, `snodra.events`). */
+  readonly eventsSource?: string;
+  /**
+   * The prefix of every processor's subscription name, `<prefix>.<processor>`
+   * (`SNODRA_EVENTS_SUBSCRIPTION_PREFIX`); the service name when absent.
+   */
+  readonly subscriptionPrefix?: string;
+  /** Run this instance's outbox relay (`SNODRA_OUTBOX_ENABLED`, true by default). */
+  readonly outboxEnabled?: boolean;
+  /** The longest wait between two outbox claims (`SNODRA_OUTBOX_POLL_INTERVAL_MS`, 200). */
+  readonly outboxPollIntervalMs?: number;
+  /** The most outbox entries one claim returns (`SNODRA_OUTBOX_BATCH_SIZE`, 100). */
+  readonly outboxBatchSize?: number;
+  /** The sends of one outbox entry in all before it is given up (`SNODRA_OUTBOX_MAX_ATTEMPTS`, 10). */
+  readonly outboxMaxAttempts?: number;
+  /**
+   * How long a claimed outbox batch stays this instance's (`SNODRA_OUTBOX_LEASE_MS`, 120000); it
+   * must be longer than the 45 s send timeout.
+   */
+  readonly outboxLeaseMs?: number;
+  /**
+   * Prepare the message store's schema at start (`SNODRA_STORE_INIT_SCHEMA`, true by default); off
+   * checks it instead.
+   */
+  readonly storeInitSchema?: boolean;
 }
 
 /** The OAuth2 client-credentials grant after defaults and validation. */
@@ -185,6 +227,14 @@ export interface ResolvedSettings {
   readonly issuer: string | undefined;
   readonly rolesClaim: string;
   readonly forwardJwt: boolean;
+  readonly eventsSource: string;
+  readonly subscriptionPrefix: string | undefined;
+  readonly outboxEnabled: boolean;
+  readonly outboxPollIntervalMs: number;
+  readonly outboxBatchSize: number;
+  readonly outboxMaxAttempts: number;
+  readonly outboxLeaseMs: number;
+  readonly storeInitSchema: boolean;
 }
 
 /**
@@ -468,6 +518,58 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     );
   }
 
+  const eventsSource = input.eventsSource?.trim();
+  if (input.eventsSource !== undefined && (eventsSource === undefined || eventsSource === '')) {
+    throw new ConfigurationError('eventsSource (SNODRA_EVENTS_SOURCE) must not be empty');
+  }
+  const subscriptionPrefix = input.subscriptionPrefix?.trim();
+  if (input.subscriptionPrefix !== undefined && (subscriptionPrefix === undefined || subscriptionPrefix === '')) {
+    throw new ConfigurationError(
+      'subscriptionPrefix (SNODRA_EVENTS_SUBSCRIPTION_PREFIX) must be a text that is not blank, or absent',
+    );
+  }
+  const outboxEnabled = input.outboxEnabled ?? true;
+  if (typeof outboxEnabled !== 'boolean') {
+    throw new ConfigurationError(
+      `outboxEnabled (SNODRA_OUTBOX_ENABLED) must be true or false, got ${String(input.outboxEnabled)}`,
+    );
+  }
+  const outboxPollIntervalMs = checkedInt(
+    'outboxPollIntervalMs (SNODRA_OUTBOX_POLL_INTERVAL_MS)',
+    input.outboxPollIntervalMs ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS,
+    1,
+    TIMER_MAX,
+  );
+  const outboxBatchSize = checkedInt(
+    'outboxBatchSize (SNODRA_OUTBOX_BATCH_SIZE)',
+    input.outboxBatchSize ?? DEFAULT_OUTBOX_BATCH_SIZE,
+    1,
+    UINT32_MAX,
+  );
+  const outboxMaxAttempts = checkedInt(
+    'outboxMaxAttempts (SNODRA_OUTBOX_MAX_ATTEMPTS)',
+    input.outboxMaxAttempts ?? DEFAULT_OUTBOX_MAX_ATTEMPTS,
+    1,
+    UINT32_MAX,
+  );
+  const outboxLeaseMs = checkedInt(
+    'outboxLeaseMs (SNODRA_OUTBOX_LEASE_MS)',
+    input.outboxLeaseMs ?? DEFAULT_OUTBOX_LEASE_MS,
+    1,
+    TIMER_MAX,
+  );
+  if (outboxLeaseMs <= OUTBOX_SEND_TIMEOUT_MS) {
+    throw new ConfigurationError(
+      `outboxLeaseMs (SNODRA_OUTBOX_LEASE_MS) must be longer than a send (${OUTBOX_SEND_TIMEOUT_MS / 1000} s), got ${outboxLeaseMs} ms`,
+    );
+  }
+  const storeInitSchema = input.storeInitSchema ?? true;
+  if (typeof storeInitSchema !== 'boolean') {
+    throw new ConfigurationError(
+      `storeInitSchema (SNODRA_STORE_INIT_SCHEMA) must be true or false, got ${String(input.storeInitSchema)}`,
+    );
+  }
+
   return {
     service,
     instance: instance === undefined ? randomUUID() : instance,
@@ -496,6 +598,14 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     issuer,
     rolesClaim,
     forwardJwt,
+    eventsSource: eventsSource ?? DEFAULT_EVENTS_SOURCE,
+    subscriptionPrefix,
+    outboxEnabled,
+    outboxPollIntervalMs,
+    outboxBatchSize,
+    outboxMaxAttempts,
+    outboxLeaseMs,
+    storeInitSchema,
   };
 }
 
@@ -579,6 +689,14 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const maxSubscriptions = read(env, 'SNODRA_SERVER_MAX_SUBSCRIPTIONS');
   const tls = read(env, 'SNODRA_SERVER_TLS');
   const forwardJwt = read(env, 'SNODRA_FORWARD_JWT');
+  const eventsSource = read(env, 'SNODRA_EVENTS_SOURCE');
+  const subscriptionPrefix = read(env, 'SNODRA_EVENTS_SUBSCRIPTION_PREFIX');
+  const outboxEnabled = read(env, 'SNODRA_OUTBOX_ENABLED');
+  const outboxPollInterval = read(env, 'SNODRA_OUTBOX_POLL_INTERVAL_MS');
+  const outboxBatchSize = read(env, 'SNODRA_OUTBOX_BATCH_SIZE');
+  const outboxMaxAttempts = read(env, 'SNODRA_OUTBOX_MAX_ATTEMPTS');
+  const outboxLease = read(env, 'SNODRA_OUTBOX_LEASE_MS');
+  const storeInitSchema = read(env, 'SNODRA_STORE_INIT_SCHEMA');
 
   // The policy's variables are checked even while retry is off, as the references do; retry
   // itself is opt-in, so an absent or false SNODRA_SERVER_RETRY_ENABLED is no policy at all.
@@ -653,6 +771,26 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     issuer: read(env, 'SNODRA_ISSUER'),
     rolesClaim: read(env, 'SNODRA_SECURITY_ROLES_CLAIM'),
     forwardJwt: forwardJwt === undefined ? true : envFlag('SNODRA_FORWARD_JWT', forwardJwt),
+    eventsSource,
+    subscriptionPrefix,
+    outboxEnabled: outboxEnabled === undefined ? true : envFlag('SNODRA_OUTBOX_ENABLED', outboxEnabled),
+    outboxPollIntervalMs:
+      outboxPollInterval === undefined
+        ? DEFAULT_OUTBOX_POLL_INTERVAL_MS
+        : envUint('SNODRA_OUTBOX_POLL_INTERVAL_MS', outboxPollInterval, 1, TIMER_MAX),
+    outboxBatchSize:
+      outboxBatchSize === undefined
+        ? DEFAULT_OUTBOX_BATCH_SIZE
+        : envUint('SNODRA_OUTBOX_BATCH_SIZE', outboxBatchSize, 1, UINT32_MAX),
+    outboxMaxAttempts:
+      outboxMaxAttempts === undefined
+        ? DEFAULT_OUTBOX_MAX_ATTEMPTS
+        : envUint('SNODRA_OUTBOX_MAX_ATTEMPTS', outboxMaxAttempts, 1, UINT32_MAX),
+    outboxLeaseMs:
+      outboxLease === undefined
+        ? DEFAULT_OUTBOX_LEASE_MS
+        : envUint('SNODRA_OUTBOX_LEASE_MS', outboxLease, 1, TIMER_MAX),
+    storeInitSchema: storeInitSchema === undefined ? true : envFlag('SNODRA_STORE_INIT_SCHEMA', storeInitSchema),
   };
 
   const resolved = resolveSettings(input);
@@ -687,5 +825,13 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     issuer: resolved.issuer,
     rolesClaim: resolved.rolesClaim,
     forwardJwt: resolved.forwardJwt,
+    eventsSource: resolved.eventsSource,
+    subscriptionPrefix: resolved.subscriptionPrefix,
+    outboxEnabled: resolved.outboxEnabled,
+    outboxPollIntervalMs: resolved.outboxPollIntervalMs,
+    outboxBatchSize: resolved.outboxBatchSize,
+    outboxMaxAttempts: resolved.outboxMaxAttempts,
+    outboxLeaseMs: resolved.outboxLeaseMs,
+    storeInitSchema: resolved.storeInitSchema,
   };
 }

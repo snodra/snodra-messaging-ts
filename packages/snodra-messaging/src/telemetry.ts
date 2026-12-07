@@ -57,12 +57,26 @@ export type CallOutcome =
  */
 export type TokenResult = 'ok' | 'http_error' | 'oauth_error' | 'io_error' | 'bad_response';
 
+/**
+ * How one consumed event ended, the `outcome` label of `eventConsumed`: `handled` when its handlers
+ * ran, `duplicate` when its processed-event marker was recorded already, `skipped` when no handler
+ * of its type (or of its version) is registered, and `failed` when its handlers failed every
+ * attempt or its payload was refused. `parked` arrives with the level-3 dead letters.
+ */
+export type EventConsumeOutcome = 'handled' | 'duplicate' | 'skipped' | 'failed';
+
 /** The gauges of an app at one moment, read from memory only. */
 export interface Gauges {
   /** Incoming requests from the hubs being handled or waiting for a handler permit. */
   readonly handlersInFlight: number;
   /** Hubs with an acknowledged stream. */
   readonly connectedHubs: number;
+  /** Whether the outbox relay has counted the outbox (only for a telemetry whose `countsOutbox` is true). */
+  readonly outboxCounted: boolean;
+  /** The outbox entries neither sent nor given up, as the relay last counted them. */
+  readonly outboxPending: number;
+  /** The age in seconds of the oldest pending entry now; 0 when none. */
+  readonly outboxOldestAgeSeconds: number;
 }
 
 /** Describes a request a handler is about to handle. */
@@ -121,6 +135,24 @@ export interface Telemetry {
    * W3C one, with its `tracestate`; every other key, and an invalid `traceparent`, is ignored.
    */
   inject(headers: Record<string, string>): void;
+
+  /** One send of an outbox entry to the event store, by outcome: `ok` or `failed`. */
+  outboxPublished(outcome: 'ok' | 'failed'): void;
+
+  /**
+   * One consumed event, once per record: its processor, its type and the outcome (`handled`,
+   * `duplicate`, `skipped` or `failed`).
+   */
+  eventConsumed(processor: string, type: string, outcome: EventConsumeOutcome): void;
+
+  /** The stage-1 handlers of one consumed event, and how long they took in seconds. */
+  eventHandled(processor: string, type: string, seconds: number): void;
+
+  /**
+   * Whether the app should count the outbox for the `outboxPending` and `outboxOldestAgeSeconds`
+   * gauges. Read once, when the relay starts; `false` or absent means the relay never counts.
+   */
+  readonly countsOutbox?: boolean;
 }
 
 /**
@@ -130,6 +162,9 @@ export interface Telemetry {
  * Subclass it to implement only some methods: the ones left out do nothing.
  */
 export class NoTelemetry implements Telemetry {
+  /** The default counts nothing: the outbox gauges are off unless an implementation asks for them. */
+  readonly countsOutbox = false;
+
   requestDone(_kind: CallKind, _type: string, _outcome: CallOutcome, _seconds: number): void {}
 
   tokenFetched(_result: TokenResult): void {}
@@ -145,6 +180,12 @@ export class NoTelemetry implements Telemetry {
   }
 
   inject(_headers: Record<string, string>): void {}
+
+  outboxPublished(_outcome: 'ok' | 'failed'): void {}
+
+  eventConsumed(_processor: string, _type: string, _outcome: EventConsumeOutcome): void {}
+
+  eventHandled(_processor: string, _type: string, _seconds: number): void {}
 }
 
 /** @internal The default telemetry of an app: the one instance every app without its own shares. */

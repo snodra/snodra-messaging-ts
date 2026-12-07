@@ -35,6 +35,7 @@ export {
   SnodraError,
   UnauthenticatedError,
 } from './errors.js';
+export type { EventHandlerOptions, PublishOptions } from './events.js';
 export type {
   Assigned,
   Capability,
@@ -133,5 +134,13 @@ export {
   runInTransaction,
 } from './store.js';
 export { MemoryStore } from './store-memory.js';
-export type { CallKind, CallOutcome, Gauges, Handling, Telemetry, TokenResult } from './telemetry.js';
+export type {
+  CallKind,
+  CallOutcome,
+  EventConsumeOutcome,
+  Gauges,
+  Handling,
+  Telemetry,
+  TokenResult,
+} from './telemetry.js';
 export { NoTelemetry } from './telemetry.js';

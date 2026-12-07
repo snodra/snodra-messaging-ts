@@ -18,6 +18,8 @@ import {
   type Delivery,
   type DispatchFailure,
   type DispatchKind,
+  type EventConsumeOutcome,
+  type EventHandlerOptions,
   type EventStore,
   type EventStoreAdmin,
   type EventStoreSubscription,
@@ -27,12 +29,15 @@ import {
   type FailureReason,
   type FailureStore,
   type Gathered,
+  type Gauges,
   HandlerError,
   isStoreLifecycle,
   type Locked,
   letterId,
   MAX_ERROR_MESSAGE_CHARS,
   MAX_PAYLOAD_DEPTH,
+  MemoryEventStore,
+  MemoryStore,
   type MessageStore,
   MessageStoreConflictError,
   type MessageStoreError,
@@ -42,6 +47,7 @@ import {
   message,
   NO_TRANSACTION,
   NoHandlerError,
+  NoTelemetry,
   type OutboxEntry,
   type OutboxStore,
   type OutgoingEvent,
@@ -51,6 +57,7 @@ import {
   type ProcessedStore,
   type ProcessorControlState,
   type ProcessorControlStore,
+  type PublishOptions,
   RESET_KIND,
   type ReplayRange,
   type ResetTarget,
@@ -69,6 +76,7 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   settingsFromEnv,
+  type Telemetry,
   type Transactions,
   type Tx,
   t,
@@ -288,6 +296,42 @@ void updates;
 const options: AppOptions = { telemetry: undefined };
 const configured: AppOptions = options;
 export const configuredApp = new App(settingsFromEnv(), configured);
+
+// ---- the events surface: registering a handler, publishing, and the event telemetry ----
+
+const withStores: AppOptions = { store: new MemoryStore(), eventStore: new MemoryEventStore() };
+const eventOptions: EventHandlerOptions = { processor: 'billing' };
+app.eventHandler(
+  PlaceOrder,
+  (event, context) => {
+    const orderId: string = event.orderId;
+    const correlationId: string = context.correlationId;
+    void orderId;
+    void correlationId;
+  },
+  eventOptions,
+);
+const publishOptions: PublishOptions = { key: 'order-1', signal: new AbortController().signal };
+const publishing: Promise<void> = app.publish(PlaceOrder(minimal), publishOptions);
+const consumeOutcome: EventConsumeOutcome = 'handled';
+const gauges: Gauges = {
+  handlersInFlight: 0,
+  connectedHubs: 0,
+  outboxCounted: false,
+  outboxPending: 0,
+  outboxOldestAgeSeconds: 0,
+};
+const telemetry: Telemetry = new NoTelemetry();
+telemetry.outboxPublished('ok');
+telemetry.eventConsumed('default', 'orders.OrderPlaced', consumeOutcome);
+telemetry.eventHandled('default', 'orders.OrderPlaced', 0.1);
+const countsOutbox: boolean | undefined = telemetry.countsOutbox;
+// @ts-expect-error a processor name is a string, never a number
+app.eventHandler(PlaceOrder, () => undefined, { processor: 1 });
+void withStores;
+void publishing;
+void gauges;
+void countsOutbox;
 
 // ---- the message-store ports: a stub implements every port, as a third-party add-on must ----
 

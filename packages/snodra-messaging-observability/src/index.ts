@@ -201,13 +201,22 @@ export class Observability extends NoTelemetry {
   /** The app's gauges now; a read that throws reads zeros, as a collection must not fail. */
   private gauges(): Gauges {
     const read = this.read;
+    // The outbox gauges stay zero here until the relay's instruments are added; the app reports
+    // them, and this package reads whatever it is given.
+    const none: Gauges = {
+      handlersInFlight: 0,
+      connectedHubs: 0,
+      outboxCounted: false,
+      outboxPending: 0,
+      outboxOldestAgeSeconds: 0,
+    };
     if (read === undefined) {
-      return { handlersInFlight: 0, connectedHubs: 0 };
+      return none;
     }
     try {
       return read();
     } catch {
-      return { handlersInFlight: 0, connectedHubs: 0 };
+      return none;
     }
   }
 }

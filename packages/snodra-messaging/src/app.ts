@@ -26,6 +26,8 @@ import {
   type SnodraError,
   UnauthenticatedError,
 } from './errors.js';
+import type { EventHandlerOptions, PublishOptions } from './events.js';
+import type { EventStore } from './eventstore.js';
 import type { Guard } from './guards.js';
 import {
   Cancel,
@@ -47,15 +49,19 @@ import type { RegisteredConnection, RegisterInput, RegisterRejection } from './i
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
+import { outboxEntry } from './internal/event-build.js';
+import { EventRegistry } from './internal/event-registry.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { OutboundStream } from './internal/outbound-stream.js';
+import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
 import type { HubStream } from './internal/transport.js';
+import { PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEADER } from './internal/versions.js';
 import {
   decodeMessageValue,
   definitionOfValue,
@@ -73,6 +79,7 @@ import {
 } from './retry.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
+import type { MessageStore } from './store.js';
 import {
   type CallKind,
   type CallOutcome,
@@ -110,12 +117,6 @@ const DEFAULT_INITIAL_CREDIT = 64;
 
 /** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
-
-/** The request header that names the payload version the sender speaks. */
-const PAYLOAD_VERSION_HEADER = 'snodra-schema-version';
-
-/** The request header that names the response version the sender expects. */
-const RESPONSE_VERSION_HEADER = 'snodra-response-schema-version';
 
 /**
  * The request header names the library sets itself, in lower case: a caller may not give them
@@ -223,6 +224,17 @@ export interface AppOptions {
    * OpenTelemetry.
    */
   readonly telemetry?: Telemetry;
+  /**
+   * The message store the service's own database provides (`MemoryStore` runs the in-memory one,
+   * not durable). An event handler needs it; publishing needs it; a service of commands, queries
+   * and subscriptions alone needs none.
+   */
+  readonly store?: MessageStore;
+  /**
+   * The event store a service's events go to (`MemoryEventStore` runs the in-memory one, not
+   * durable). Publishing and consuming need it.
+   */
+  readonly eventStore?: EventStore;
 }
 
 /** @internal The seams a test supplies instead of a real hub and the real clock. */
@@ -1049,6 +1061,8 @@ export class App {
   private readonly settings: ResolvedSettings;
   private readonly clock: Clock;
   private readonly telemetry: Telemetry;
+  private readonly store: MessageStore | undefined;
+  private readonly eventStore: EventStore | undefined;
   private readonly random: (() => number) | undefined;
   private readonly dial: (target: string) => HubStream;
   private readonly resolve: ((name: string, port: number) => Promise<readonly string[]>) | undefined;
@@ -1062,6 +1076,7 @@ export class App {
   private readonly slots: Slots;
 
   private readonly handlers = new Map<string, HandlerEntry>();
+  private readonly events = new EventRegistry();
   private readonly commandTypes: string[] = [];
   private readonly queryTypes: string[] = [];
   private readonly sharedQueryTypes: string[] = [];
@@ -1076,6 +1091,10 @@ export class App {
   private readonly stopWaiters = new Set<() => void>();
 
   private pool: HubPool | undefined;
+  private relay: OutboxRelay | undefined;
+  private relayStop: AbortController | undefined;
+  private relayTask: Promise<void> | undefined;
+  private outboxSeq = 0;
   private state: AppState = 'new';
   private startPromise: Promise<void> | undefined;
   private stopPromise: Promise<void> | undefined;
@@ -1092,6 +1111,8 @@ export class App {
     // A telemetry implementation that throws must not fail a call, a handler or a send: every
     // method is isolated, and the first failure is warned about once (`guardedTelemetry`).
     this.telemetry = guardedTelemetry(options.telemetry ?? noTelemetry);
+    this.store = options.store;
+    this.eventStore = options.eventStore;
     const seams = options as InternalAppOptions;
     this.random = seams.random;
     this.resolve = seams.resolve;
@@ -1275,6 +1296,27 @@ export class App {
   }
 
   /**
+   * Registers the handler of one event type in one processor. The handler receives the decoded
+   * event and the level-1 `HandlerContext`, filled from the delivered event: its correlation id
+   * and headers, no caller (an event carries a `userId`, never a token), and a signal aborted at
+   * shutdown. Registration is closed once `start()` is called.
+   */
+  eventHandler<Shape extends t.Shape>(
+    definition: MessageDefinition<Shape>,
+    handler: (payload: t.InferShape<Shape>, context: HandlerContext) => unknown,
+    options: EventHandlerOptions = {},
+  ): void {
+    if (this.state !== 'new') {
+      throw new RegistrationClosedError();
+    }
+    this.events.add(
+      definition as unknown as MessageDefinition,
+      handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
+      options,
+    );
+  }
+
+  /**
    * Opens the connection and starts serving. It returns at once; the stream registers and
    * reconnects on its own. A second call returns the same promise; a call after `stop()` fails.
    */
@@ -1379,6 +1421,53 @@ export class App {
     return this.call(RequestKind.QUERY, definition, request, reply as unknown as MessageDefinition, options) as Promise<
       t.InferShape<ReplyShape>
     >;
+  }
+
+  /**
+   * Builds an event and appends it to the service's outbox, in the transaction bound to the current
+   * context (a handler's, a `store.transaction()`'s) or its own when none is bound, so a handler's
+   * publish commits with its rows or not at all. Every instance's relay publishes it to the event
+   * store afterwards, at least once.
+   *
+   * The type is the definition's, the id a fresh UUID, the key `options.key`, the timestamp its
+   * creation time, and the headers of `library-authors/messages.md` (Event headers): `type`, `id`,
+   * `correlationId`, `timestamp`, `source`, `userId`, `traceparent` when the work that publishes
+   * carries one, and `snodra-schema-version`. An event published while handling another message
+   * carries that message's correlation id and trace context; outside any handling the correlation
+   * id is a fresh UUID and there is no trace context.
+   *
+   * Publishing needs the message store and the event store: without either it fails with
+   * `ConfigurationError` naming the missing add-on. A value not built by its `message()` definition
+   * is refused too, because the event type cannot be recovered from it.
+   */
+  async publish(value: unknown, options: PublishOptions = {}): Promise<void> {
+    if (this.store === undefined) {
+      throw new ConfigurationError(
+        'publishing an event needs a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)',
+      );
+    }
+    if (this.eventStore === undefined) {
+      throw new ConfigurationError(
+        'publishing an event needs an event store: pass eventStore in AppOptions (MemoryEventStore runs the in-memory one, not durable: tests and local runs)',
+      );
+    }
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the event was cancelled before it was published');
+    }
+    const definition = definitionOfValue(value);
+    if (definition === undefined) {
+      throw new ConfigurationError(
+        'publish needs a value built by its message definition (message(...)): the event type cannot be recovered from it',
+      );
+    }
+    this.outboxSeq += 1;
+    const entry = outboxEntry(definition, value, {
+      ...(options.key === undefined ? {} : { key: options.key }),
+      seq: this.outboxSeq,
+      createdAtMs: this.clock.now(),
+      telemetry: this.telemetry,
+    });
+    await this.store.outbox.append(entry);
   }
 
   /**
@@ -1727,6 +1816,7 @@ export class App {
         reply: entry.reply,
         ...(entry.update === undefined ? {} : { update: entry.update }),
       })),
+      this.events.consumers().map((consumer) => ({ definition: consumer.definition, label: consumer.label })),
     );
   }
 
@@ -1777,6 +1867,7 @@ export class App {
   }
 
   private async doStart(): Promise<void> {
+    this.events.close();
     // A guarded handler without a JWKS could only ever refuse its callers, or act on claims
     // nobody verified: that is a deployment error, named at startup (library-authors/messages.md,
     // Forwarded identity; Kotlin `RequiresAuthenticationGuard`, Rust `app.rs`, Go `identity.go`,
@@ -1798,6 +1889,7 @@ export class App {
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
+      this.startRelay();
       return;
     }
     const input: RegisterInput = {
@@ -1840,6 +1932,7 @@ export class App {
     // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
     this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
+    this.startRelay();
   }
 
   /** True when this app opens no stream: the hub is turned off or no address was configured. */
@@ -1849,7 +1942,52 @@ export class App {
 
   /** The gauges of this app now, read from memory: what `observeGauges` reads at each collection. */
   private gauges(): Gauges {
-    return { handlersInFlight: this.active.size, connectedHubs: this.pool?.liveIds().length ?? 0 };
+    const count = this.relay?.outboxCount;
+    const oldest = count?.oldestMs;
+    return {
+      handlersInFlight: this.active.size,
+      connectedHubs: this.pool?.liveIds().length ?? 0,
+      outboxCounted: count !== undefined,
+      outboxPending: count?.pending ?? 0,
+      outboxOldestAgeSeconds: oldest === undefined ? 0 : Math.max(0, this.clock.now() - oldest) / 1000,
+    };
+  }
+
+  /** Starts the outbox relay, when both stores are there and the setting is on. */
+  private startRelay(): void {
+    const store = this.store;
+    const eventStore = this.eventStore;
+    if (store === undefined || eventStore === undefined || !this.settings.outboxEnabled) {
+      return;
+    }
+    const relay = new OutboxRelay(
+      store.outbox,
+      eventStore,
+      {
+        source: this.settings.eventsSource,
+        service: this.settings.service,
+        pollIntervalMs: this.settings.outboxPollIntervalMs,
+        batchSize: this.settings.outboxBatchSize,
+        maxAttempts: this.settings.outboxMaxAttempts,
+        leaseMs: this.settings.outboxLeaseMs,
+      },
+      { clock: this.clock, telemetry: this.telemetry },
+    );
+    this.relay = relay;
+    this.relayStop = new AbortController();
+    this.relayTask = relay.run(this.relayStop.signal);
+  }
+
+  /** Stops the outbox relay: an in-flight send is abandoned, its entry stays pending. */
+  private async stopRelay(): Promise<void> {
+    const task = this.relayTask;
+    this.relayStop?.abort();
+    this.relay = undefined;
+    this.relayStop = undefined;
+    this.relayTask = undefined;
+    if (task !== undefined) {
+      await task;
+    }
   }
 
   /**
@@ -3239,6 +3377,11 @@ export class App {
     }
     try {
       await pool?.shutdown();
+    } catch (error) {
+      failure ??= error;
+    }
+    try {
+      await this.stopRelay();
     } catch (error) {
       failure ??= error;
     } finally {

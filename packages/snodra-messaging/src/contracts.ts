@@ -5,7 +5,7 @@ import {
   type MessageContract as WireMessageContract,
 } from './hubpb/hub.js';
 import type { MessageDefinitionLike } from './message.js';
-import { checkSchemaDocument, generateSubscriptionSchema } from './schema.js';
+import { canonicalJson, checkSchemaDocument, generateSubscriptionSchema, type Json } from './schema.js';
 
 const encoder = new TextEncoder();
 
@@ -35,7 +35,7 @@ export interface MessageContract {
   readonly schemaOverride: boolean;
 }
 
-/** The contract of one event type an app consumes; no event handlers exist yet. */
+/** The contract of one event type an app consumes, in a processor. */
 export interface EventContract {
   /** The wire type name of the event. */
   readonly type: string;
@@ -53,6 +53,13 @@ export interface Contracts {
   readonly messages: readonly MessageContract[];
   /** The event types it consumes. */
   readonly events: readonly EventContract[];
+}
+
+/** @internal One registered event handler as the contract builder sees it. */
+export interface DeclaredEvent {
+  readonly definition: MessageDefinitionLike;
+  /** Names the handler in the errors about its contract. */
+  readonly label: string;
 }
 
 /** @internal One registered handler as the contract builder sees it. */
@@ -90,11 +97,14 @@ export interface Declared {
  * so a definition that did not come from `message()` cannot smuggle in a missing, oversized or
  * malformed document; a version below 1 is refused too. Nothing is reformatted.
  *
- * There are no event handlers in this slice, so `event_contracts` is empty.
+ * `event_contracts` carries one contract per event type the app consumes, sorted by type: the
+ * version and the schema of the event type. Two handlers of one event type that disagree on the
+ * version or on the schema are refused here, naming both.
  *
- * @throws InvalidContractError naming the type when a version or a schema breaks the hub's rules.
+ * @throws InvalidContractError naming the type when a version or a schema breaks the hub's rules,
+ * and naming both handlers when two of one event type disagree.
  */
-export function declareContracts(handlers: readonly DeclaredHandler[]): Declared {
+export function declareContracts(handlers: readonly DeclaredHandler[], events: readonly DeclaredEvent[]): Declared {
   const sorted = [...handlers].sort((left, right) => compare(left.request.type, right.request.type));
   const contracts: WireMessageContract[] = [];
   const messages: MessageContract[] = [];
@@ -129,10 +139,76 @@ export function declareContracts(handlers: readonly DeclaredHandler[]): Declared
       schemaOverride,
     });
   }
+  const eventContracts = declareEvents(events);
   return {
-    declared: { contracts, eventContracts: [] },
-    view: { messages, events: [] },
+    declared: { contracts, eventContracts: eventContracts.wire },
+    view: { messages, events: eventContracts.view },
   };
+}
+
+/** The event contracts, one per consumed type, sorted by type. */
+function declareEvents(events: readonly DeclaredEvent[]): {
+  readonly wire: WireEventContract[];
+  readonly view: EventContract[];
+} {
+  const byType = new Map<string, DeclaredEvent[]>();
+  for (const event of events) {
+    const type = event.definition.type;
+    const group = byType.get(type);
+    if (group === undefined) {
+      byType.set(type, [event]);
+    } else {
+      group.push(event);
+    }
+  }
+  const wire: WireEventContract[] = [];
+  const view: EventContract[] = [];
+  for (const type of [...byType.keys()].sort(compare)) {
+    const group = byType.get(type) as DeclaredEvent[];
+    const first = group[0] as DeclaredEvent;
+    checkDocument(type, 'payload', first.definition);
+    let schemaOverride = first.definition.schemaOverride;
+    for (const other of group.slice(1)) {
+      checkDocument(type, 'payload', other.definition);
+      if (other.definition.version !== first.definition.version) {
+        throw new InvalidContractError(
+          `The event type '${type}' is handled by ${first.label} (version ${first.definition.version}) and ${other.label} (version ${other.definition.version}) with different versions: every handler of one event type must declare the same version and schema`,
+        );
+      }
+      if (!sameSchema(first.definition.schema, other.definition.schema)) {
+        throw new InvalidContractError(
+          `The event type '${type}' is handled by ${first.label} (version ${first.definition.version}) and ${other.label} (version ${other.definition.version}) with different schemas: every handler of one event type must declare the same version and schema`,
+        );
+      }
+      schemaOverride = schemaOverride || other.definition.schemaOverride;
+    }
+    const contract: EventContract = {
+      type,
+      version: first.definition.version,
+      schema: new Uint8Array(first.definition.schemaBytes),
+      schemaOverride,
+    };
+    wire.push({
+      type,
+      payloadVersion: contract.version,
+      payloadSchema: new Uint8Array(first.definition.schemaBytes),
+      schemaOverride,
+    });
+    view.push(contract);
+  }
+  return { wire, view };
+}
+
+/** Two documents as the hub compares them: by their canonical form. */
+function sameSchema(left: string, right: string): boolean {
+  if (left === right) {
+    return true;
+  }
+  try {
+    return canonicalJson(JSON.parse(left) as Json) === canonicalJson(JSON.parse(right) as Json);
+  } catch {
+    return false;
+  }
 }
 
 /** One document as the contract checks it: its version, its text and its wire bytes. */

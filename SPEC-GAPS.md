@@ -275,3 +275,50 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should the next parity phase widen the policy to a gather and to a stream or subscription before
   its first part (each attempt a fresh id, the budget shared, the idle timeout sent whole), or keep unary-only?
 - **Wire change:** no.
+
+### SG-19: the longest one publish to the event store may take
+
+- **Specification:** [writing-a-library.md, Relay](https://snodra.damoreira.com/docs/library-authors/writing-a-library/)
+  says the relay hands each pending entry to the event store and marks it sent once the store accepted it; it does not
+  bound how long one publish may take, so a store that never answers would hold the relay's batch, and its lease,
+  forever.
+- **This library:** `packages/snodra-messaging/src/internal/outbox.ts` counts a publish still unanswered after
+  `OUTBOX_SEND_TIMEOUT_MS` (45 s) as one failed attempt: the batch ends, the attempt is recorded and the entry is
+  retried at the next claim. `outboxLeaseMs` must be longer than it, and `resolveSettings` refuses a lease at or below
+  it.
+- **Question:** open: should the specification fix a bound for one publish, and the lease's relation to it?
+- **Wire change:** no.
+
+### SG-20: the outbox relay's defaults
+
+- **Specification:** [writing-a-library.md, Relay](https://snodra.damoreira.com/docs/library-authors/writing-a-library/)
+  describes what the relay does but fixes no poll interval, batch size, attempt count or lease; each library chooses
+  its own.
+- **This library:** `packages/snodra-messaging/src/settings.ts` defaults `outboxPollIntervalMs` to 200,
+  `outboxBatchSize` to 100, `outboxMaxAttempts` to 10 and `outboxLeaseMs` to 120000, the level-2 API proposal's table;
+  the variables are `SNODRA_OUTBOX_*`.
+- **Question:** open: should the specification fix the defaults, so a deployment that sets only the add-on's settings
+  behaves the same in every language?
+- **Wire change:** no.
+
+### SG-21: one event version across processors
+
+- **Specification:** [contracts.md, Event contracts](https://snodra.damoreira.com/docs/library-authors/contracts/) says
+  "two handlers of one event type that disagree on the version or on the schema are a registration error", without
+  saying whether the rule spans processors.
+- **This library:** `packages/snodra-messaging/src/internal/event-registry.ts` refuses a handler whose version differs
+  from any handler of its type already registered, in any processor, naming both; `contracts.ts` refuses at start two
+  handlers whose schemas differ. One event type therefore carries one `EventContract` whatever processors consume it.
+- **Question:** open: is the rule per processor (a processor consumes one version) or per service (one contract per
+  type)? This library reads it as the service's.
+- **Wire change:** no.
+
+### SG-22: a present but empty correlationId header
+
+- **Specification:** [messages.md, Event headers](https://snodra.damoreira.com/docs/library-authors/messages/) says the
+  correlation id is the handled message's, "a new UUID when there is none"; it does not say whether a present but empty
+  `correlationId` header counts as none.
+- **This library:** `packages/snodra-messaging/src/internal/event-build.ts` treats an empty handled correlation id as
+  none and writes a fresh UUID, so a published event never carries an empty `correlationId`.
+- **Question:** open: should a blank `correlationId` header be carried on, refused, or replaced?
+- **Wire change:** no.
