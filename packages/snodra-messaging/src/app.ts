@@ -1074,10 +1074,21 @@ export class App {
     this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions);
     // The credential's files are checked here, before anything dials: a configured secret that is
     // not there is a deployment error, not a stream of failed fetches.
-    this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, seams.tokenHttp);
+    this.credentials = buildCredentials(
+      this.settings,
+      this.clock,
+      this.random ?? Math.random,
+      seams.tokenHttp,
+      (result) => this.telemetry.tokenFetched(result),
+    );
     // The TLS material is checked here too: a client certificate that cannot be used is a
     // deployment error before any dial.
-    this.transport = buildHubTransport(this.settings, () => this.clock.now(), seams.tlsSeams);
+    this.transport = buildHubTransport(
+      this.settings,
+      () => this.clock.now(),
+      seams.tlsSeams,
+      () => this.telemetry.certificateRotated(),
+    );
     const verifier =
       seams.identity ??
       (this.settings.jwksUrl === undefined || this.settings.issuer === undefined
@@ -1840,6 +1851,7 @@ export class App {
     // refresh at the ack for exactly that window).
     if (connection.refreshCredentials(this.credentials.latest())) {
       this.refreshesSent += 1;
+      this.telemetry.credentialsRefreshSent();
     }
   }
 
@@ -1851,6 +1863,7 @@ export class App {
     for (const connection of this.pool.connections()) {
       if (connection.refreshCredentials(this.credentials.latest())) {
         this.refreshesSent += 1;
+        this.telemetry.credentialsRefreshSent();
       }
     }
   }

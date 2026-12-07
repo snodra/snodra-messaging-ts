@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { status } from '@grpc/grpc-js';
+import { fileURLToPath } from 'node:url';
+import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
 import { ErrorCode, Reply, Request, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
 import {
   App,
@@ -14,6 +18,8 @@ import {
   PermissionDeniedError,
   t,
 } from '../dist/index.js';
+import { buildCredentials, TokenError } from '../dist/internal/credentials.js';
+import { resolveSettings } from '../dist/settings.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -402,6 +408,150 @@ telemetryTest('an invalid traceparent from inject is ignored', async () => {
   assert.equal(request.headers.tracestate, undefined);
   replyTo(hub, request.id, { orderId: 'o-1', total: 42 });
   await sent;
+
+  await stopApp(app, hub);
+});
+
+// ---- credentials -----------------------------------------------------------------------------
+
+const credentialSettings = resolveSettings({
+  service: 'orders-service',
+  instance: 'instance-1',
+  address: 'static://hub:7000',
+  oauth2TokenUrl: 'https://idp.test/token',
+  oauth2ClientSecret: 's3cret',
+});
+
+function tokenResponse(value) {
+  return { status: 200, body: JSON.stringify({ access_token: value, token_type: 'Bearer', expires_in: 100 }) };
+}
+
+test('a token fetch is reported by its result', async () => {
+  const clock = fakeClock(0);
+  const answers = [
+    tokenResponse('jwt-1'),
+    { status: 401, body: JSON.stringify({ error: 'invalid_client', error_description: 'bad secret' }) },
+    { status: 500, body: '<html>down</html>' },
+    { status: 200, body: 'not json' },
+    { status: 200, body: JSON.stringify({ token_type: 'Bearer' }) },
+    new Error('the endpoint is unreachable'),
+    tokenResponse('jwt-2'),
+  ];
+  const results = [];
+  const provider = buildCredentials(
+    credentialSettings,
+    clock,
+    () => 0.5,
+    async () => {
+      const next = answers.shift();
+      if (next instanceof Error) {
+        throw next;
+      }
+      return next;
+    },
+    (result) => results.push(result),
+  );
+
+  await provider.forRegister();
+  for (const expected of ['oauth_error', 'http_error', 'bad_response', 'bad_response', 'io_error']) {
+    clock.advance(200_000);
+    await assert.rejects(provider.forRegister(), TokenError, expected);
+  }
+  clock.advance(200_000);
+  await provider.forRegister();
+  provider.close();
+
+  assert.deepEqual(results, ['ok', 'oauth_error', 'http_error', 'bad_response', 'bad_response', 'io_error', 'ok']);
+});
+
+telemetryTest('the app reports the token it fetched at start', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(
+    hub,
+    telemetry,
+    { oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' },
+    { tokenHttp: async () => tokenResponse('jwt-1') },
+  );
+  await startApp(app, hub);
+  assert.deepEqual(telemetry.tokens, ['ok']);
+  await stopApp(app, hub);
+});
+
+telemetryTest('a renewed client certificate is a rotation', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'snodra-telemetry-'));
+  const liveCert = join(directory, 'client.pem');
+  const liveKey = join(directory, 'client.key');
+  const fixtures = fileURLToPath(new URL('./fixtures/tls/', import.meta.url));
+  copyFileSync(join(fixtures, 'client-cert.pem'), liveCert);
+  copyFileSync(join(fixtures, 'client-key.pem'), liveKey);
+  const presented = [];
+  const seams = {
+    createSsl: (_ca, _key, cert) => {
+      presented.push(cert?.toString() ?? '');
+      return grpcCredentials.createInsecure();
+    },
+    createInsecure: () => grpcCredentials.createInsecure(),
+  };
+  const telemetry = new RecordingTelemetry();
+  const app = new App(
+    {
+      service: 'orders-service',
+      instance: 'instance-1',
+      address: '127.0.0.1:1',
+      tls: true,
+      clientCert: liveCert,
+      clientKey: liveKey,
+      reconnectBackoffMinMs: 1,
+      reconnectBackoffMaxMs: 1,
+    },
+    { tlsSeams: seams, telemetry },
+  );
+  const secondPem = readFileSync(join(fixtures, 'client-cert-2.pem'), 'utf8');
+  const waitFor = async (predicate) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      if (predicate()) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('the condition was not reached');
+  };
+  try {
+    await app.start();
+    await waitFor(() => presented.length > 0);
+    assert.equal(telemetry.rotations, 0);
+    copyFileSync(join(fixtures, 'client-cert-2.pem'), liveCert);
+    copyFileSync(join(fixtures, 'client-key-2.pem'), liveKey);
+    await waitFor(() => presented.includes(secondPem));
+    assert.equal(telemetry.rotations, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+telemetryTest('a credentials refresh written to a stream is reported', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub({ heartbeatIntervalMs: 1_000_000 });
+  const telemetry = new RecordingTelemetry();
+  const answers = [tokenResponse('jwt-1'), tokenResponse('jwt-2')];
+  const app = newApp(
+    hub,
+    telemetry,
+    { oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' },
+    {
+      clock,
+      tokenHttp: async () => answers.shift(),
+    },
+  );
+  await startApp(app, hub);
+  assert.deepEqual(telemetry.tokens, ['ok']);
+  assert.equal(telemetry.refreshes, 0);
+
+  clock.advance(80_000);
+  await flush();
+  assert.deepEqual(telemetry.tokens, ['ok', 'ok']);
+  assert.equal(telemetry.refreshes, 1);
 
   await stopApp(app, hub);
 });

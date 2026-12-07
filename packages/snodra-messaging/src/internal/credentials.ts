@@ -5,6 +5,7 @@ import { rootCertificates } from 'node:tls';
 import { ConfigurationError } from '../errors.js';
 import { Credentials } from '../hubpb/hub.js';
 import type { OAuth2Settings, ResolvedSettings } from '../settings.js';
+import type { TokenResult } from '../telemetry.js';
 import { jitterMs } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 
@@ -66,9 +67,13 @@ interface IssuedToken {
 
 /** No access token could be had; the message is short and names no credential. */
 export class TokenError extends Error {
-  constructor(message: string) {
-    super(message);
+  /** The fetch's result label (`Telemetry.tokenFetched`); `io_error` for an exchange that did not complete. */
+  readonly result: TokenResult;
+
+  constructor(message: string, result: TokenResult = 'io_error', options?: ErrorOptions) {
+    super(message, options);
     this.name = 'TokenError';
+    this.result = result;
   }
 }
 
@@ -267,11 +272,13 @@ class TokenProvider {
   private readonly source: TokenSource;
   private readonly clock: Clock;
   private readonly random: () => number;
+  private readonly onFetched: ((result: TokenResult) => void) | undefined;
 
-  constructor(source: TokenSource, clock: Clock, random: () => number) {
+  constructor(source: TokenSource, clock: Clock, random: () => number, onFetched?: (result: TokenResult) => void) {
     this.source = source;
     this.clock = clock;
     this.random = random;
+    this.onFetched = onFetched;
   }
 
   get published(): IssuedToken | undefined {
@@ -331,10 +338,12 @@ class TokenProvider {
       const token = this.publish(fetched);
       this.retryMs = TOKEN_RETRY_MIN_MS;
       this.schedule();
+      this.onFetched?.('ok');
       return token;
     } catch (error) {
       this.fetches += 1;
       this.lastError = error instanceof Error ? error.message : String(error);
+      this.onFetched?.(error instanceof TokenError ? error.result : 'io_error');
       throw error;
     }
   }
@@ -343,7 +352,7 @@ class TokenProvider {
     const now = this.clock.now();
     const lifetime = Math.min(fetched.expiresAt - now, MAX_TOKEN_LIFETIME_MS);
     if (lifetime <= 0) {
-      throw new TokenError('the access token from the token endpoint has already expired');
+      throw new TokenError('the access token from the token endpoint has already expired', 'bad_response');
     }
     const token: IssuedToken = {
       value: fetched.value,
@@ -429,6 +438,9 @@ export interface TokenHttpResponse {
   readonly body: string;
 }
 
+/** The token endpoint answered more than the most that is read: a response, not a failed exchange. */
+class TokenAnswerTooLarge extends Error {}
+
 /** One POST to the token endpoint; the seam a test replaces so no test uses the network. */
 export type TokenHttp = (request: {
   readonly url: string;
@@ -470,7 +482,7 @@ const nodeTokenHttp: TokenHttp = (request) =>
         response.on('data', (chunk: Buffer) => {
           size += chunk.length;
           if (size > MAX_TOKEN_RESPONSE) {
-            call.destroy(new Error(`the answer is over ${MAX_TOKEN_RESPONSE} bytes`));
+            call.destroy(new TokenAnswerTooLarge(`the answer is over ${MAX_TOKEN_RESPONSE} bytes`));
             return;
           }
           chunks.push(chunk);
@@ -528,7 +540,9 @@ class OAuth2Source implements TokenSource {
         ca: this.ca,
       });
     } catch (error) {
-      throw new TokenError(mask(`the token endpoint cannot be reached: ${describe(error)}`, hidden));
+      // An answer over the bound is a response, not a failed exchange.
+      const result: TokenResult = error instanceof TokenAnswerTooLarge ? 'bad_response' : 'io_error';
+      throw new TokenError(mask(`the token endpoint cannot be reached: ${describe(error)}`, hidden), result);
     }
     return this.read(response, hidden);
   }
@@ -564,25 +578,27 @@ class OAuth2Source implements TokenSource {
       const code = typeof object?.error === 'string' ? object.error : '';
       const description = typeof object?.error_description === 'string' ? object.error_description : '';
       const text = code === '' ? `HTTP ${response.status}` : description === '' ? code : `${code}: ${description}`;
-      throw new TokenError(mask(`the token endpoint refused (HTTP ${response.status}): ${text}`, hidden));
+      // An OAuth2 error body is the endpoint refusing the client; another status is an HTTP failure.
+      const result: TokenResult = code === '' ? 'http_error' : 'oauth_error';
+      throw new TokenError(mask(`the token endpoint refused (HTTP ${response.status}): ${text}`, hidden), result);
     }
     if (object === undefined) {
-      throw new TokenError('the token endpoint answered something that is not a JSON object');
+      throw new TokenError('the token endpoint answered something that is not a JSON object', 'bad_response');
     }
     const value = object.access_token;
     if (typeof value !== 'string' || value.trim() === '') {
-      throw new TokenError('the token endpoint answered without an access_token');
+      throw new TokenError('the token endpoint answered without an access_token', 'bad_response');
     }
     const type = object.token_type;
     if (type !== undefined && type !== null && !(typeof type === 'string' && type.toLowerCase() === 'bearer')) {
-      throw new TokenError('the token endpoint answered a token_type that is not Bearer');
+      throw new TokenError('the token endpoint answered a token_type that is not Bearer', 'bad_response');
     }
     const expiresIn = object.expires_in;
     let lifetimeMs = DEFAULT_TOKEN_LIFETIME_MS;
     if (expiresIn !== undefined && expiresIn !== null) {
       const seconds = typeof expiresIn === 'string' ? Number(expiresIn.trim()) : expiresIn;
       if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
-        throw new TokenError('the token endpoint answered an expires_in that is not a positive number');
+        throw new TokenError('the token endpoint answered an expires_in that is not a positive number', 'bad_response');
       }
       lifetimeMs = Math.min(seconds * 1000, MAX_TOKEN_LIFETIME_MS);
     }
@@ -645,12 +661,14 @@ function readCa(path: string): Buffer {
  * The credential of an app's connections, its files checked now (a configured secret that is not
  * there is a deployment error, better at startup than as a stream of failed fetches). A client
  * certificate means no credential is sent: the hub reads the identity from the certificate.
+ * `onTokenFetched` hears the result of every access token fetch (`Telemetry.tokenFetched`).
  */
 export function buildCredentials(
   settings: ResolvedSettings,
   clock: Clock,
   random: () => number,
   http: TokenHttp = nodeTokenHttp,
+  onTokenFetched?: (result: TokenResult) => void,
 ): CredentialProvider {
   if (settings.clientCert !== undefined) {
     return new NoCredentials();
@@ -677,7 +695,7 @@ export function buildCredentials(
     }
     const ca = grant.caFile === undefined ? undefined : readCa(grant.caFile);
     const source = new OAuth2Source(grant, clock, http, ca, secret);
-    return new JwtCredentials(new TokenProvider(source, clock, random));
+    return new JwtCredentials(new TokenProvider(source, clock, random, onTokenFetched));
   }
   if (settings.tokenFile !== undefined || settings.token !== undefined) {
     return new StaticCredentials(settings.token, settings.tokenFile);

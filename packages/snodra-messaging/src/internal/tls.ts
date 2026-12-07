@@ -221,10 +221,12 @@ class TlsTransport implements HubTransport {
     | undefined;
   private presented = false;
   private rotationCount = 0;
+  private readonly onRotated: (() => void) | undefined;
 
-  constructor(settings: ResolvedSettings, now: () => number, seams: TlsSeams) {
+  constructor(settings: ResolvedSettings, now: () => number, seams: TlsSeams, onRotated?: () => void) {
     this.now = now;
     this.seams = seams;
+    this.onRotated = onRotated;
     this.service = settings.service;
     this.serverName = settings.tlsServerName;
     this.caPath = settings.tlsCa;
@@ -256,6 +258,7 @@ class TlsTransport implements HubTransport {
     if (read !== undefined) {
       if (this.presented && read.info.fingerprint !== this.current?.info.fingerprint) {
         this.rotationCount += 1;
+        this.onRotated?.();
       }
       this.current = read;
       this.presented = true;
@@ -292,12 +295,17 @@ class TlsTransport implements HubTransport {
 
 /**
  * The transport of the app: plain text unless TLS is configured, with the CA and the client
- * certificate read per connection. `seams` lets a test assert what `createSsl` receives.
+ * certificate read per connection. `seams` lets a test assert what `createSsl` receives;
+ * `onRotated` hears every renewed client certificate presented after another one
+ * (`Telemetry.certificateRotated`).
  */
 export function buildHubTransport(
   settings: ResolvedSettings,
   now: () => number,
-  seams: TlsSeams = GRPC_SEAMS,
+  seams: TlsSeams | undefined = GRPC_SEAMS,
+  onRotated?: () => void,
 ): HubTransport {
-  return settings.tls ? new TlsTransport(settings, now, seams) : new InsecureTransport(seams);
+  return settings.tls
+    ? new TlsTransport(settings, now, seams ?? GRPC_SEAMS, onRotated)
+    : new InsecureTransport(seams ?? GRPC_SEAMS);
 }
