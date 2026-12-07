@@ -240,7 +240,14 @@ export class Sends {
     const controller = new AbortController();
     const opId = randomUUID();
     const operation: Operation = {
-      promise: this.run(m, controller.signal),
+      // The answer to conformance.Send is written before the call starts: the probe and the reply
+      // share the stream, and a scripted hub may break it the moment the probe arrives (L1-RETRY's
+      // stream break). A macrotask keeps the order whatever the microtask chain of the send is.
+      promise: new Promise((resolve) => {
+        setImmediate(() => {
+          resolve(this.run(m, controller.signal));
+        });
+      }),
       done: false,
       controller,
     };
