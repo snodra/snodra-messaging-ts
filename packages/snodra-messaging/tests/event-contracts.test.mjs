@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { App, ConfigurationError, InvalidContractError, message, RegistrationClosedError, t } from '../dist/index.js';
+import { EventRegistry } from '../dist/internal/event-registry.js';
 import { scriptedHub } from './scripted-hub.mjs';
 
 const contractsTest = (name, fn) => test(name, { timeout: 5000 }, fn);
@@ -193,4 +194,14 @@ contractsTest('a service that only publishes declares no event contract', async 
   } finally {
     await stopApp(app, hub);
   }
+});
+
+contractsTest('the registry lists default first, then the other processors by name', () => {
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, function zetaHandler() {}, { processor: 'zeta' });
+  registry.add(OrderPlaced, function alphaHandler() {}, { processor: 'alpha' });
+  registry.add(OrderPlaced, function defaultHandler() {});
+  assert.deepEqual(registry.processors(), ['default', 'alpha', 'zeta']);
+  assert.deepEqual(registry.types('default'), ['orders.OrderPlaced']);
+  assert.equal(registry.version('alpha', 'orders.OrderPlaced'), 1);
 });

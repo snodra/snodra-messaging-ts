@@ -69,6 +69,24 @@ function newRelay({ clock, publish, telemetry = new NoTelemetry(), settings = {}
   return { store, relay };
 }
 
+/** The store's outbox with some methods replaced, for a store that misbehaves in one way. */
+function wrappedOutbox(store, overrides = {}) {
+  const outbox = store.outbox;
+  return {
+    append: (value, tx) => outbox.append(value, tx),
+    appendNow: (value) => outbox.appendNow(value),
+    claim: (owner, leaseMs, limit) => outbox.claim(owner, leaseMs, limit),
+    markSent: (ids) => outbox.markSent(ids),
+    markAttemptFailed: (id, error) => outbox.markAttemptFailed(id, error),
+    markFailed: (id, error) => outbox.markFailed(id, error),
+    purge: (sentBeforeMs) => outbox.purge(sentBeforeMs),
+    pending: () => outbox.pending(),
+    oldestPending: () => outbox.oldestPending(),
+    onAppend: (wake) => outbox.onAppend(wake),
+    ...overrides,
+  };
+}
+
 async function flush() {
   for (let index = 0; index < 6; index += 1) {
     await new Promise((resolve) => setImmediate(resolve));
@@ -187,20 +205,11 @@ outboxTest('publish then mark: a crash between them leaves the entry pending and
   const published = [];
   const store = new MemoryStore({ clock: () => clock.now() });
   const publish = async (event) => published.push(event.id);
-  const broken = {
-    append: (value, tx) => store.outbox.append(value, tx),
-    appendNow: (value) => store.outbox.appendNow(value),
-    claim: (owner, leaseMs, limit) => store.outbox.claim(owner, leaseMs, limit),
+  const broken = wrappedOutbox(store, {
     markSent: async () => {
       throw new Error('the process crashed before the mark');
     },
-    markAttemptFailed: (id, error) => store.outbox.markAttemptFailed(id, error),
-    markFailed: (id, error) => store.outbox.markFailed(id, error),
-    purge: (sentBeforeMs) => store.outbox.purge(sentBeforeMs),
-    pending: () => store.outbox.pending(),
-    oldestPending: () => store.outbox.oldestPending(),
-    onAppend: (wake) => store.outbox.onAppend(wake),
-  };
+  });
   const first = new OutboxRelay(broken, stubEventStore(publish), SETTINGS, { clock, telemetry: new NoTelemetry() });
   const second = new OutboxRelay(store.outbox, stubEventStore(publish), SETTINGS, {
     clock,
@@ -270,6 +279,97 @@ outboxTest('a hanging publish does not stop the relay for good', async () => {
     controller.abort();
     await running;
   }
+});
+
+outboxTest('a send abandoned by stop counts one failed attempt and marks nothing', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const { store, relay } = newRelay({
+    clock,
+    telemetry,
+    publish: () => new Promise(() => {}),
+  });
+  await store.outbox.appendNow(entry(1));
+  const controller = new AbortController();
+  const running = relay.run(controller.signal);
+  await flush();
+  controller.abort();
+  await running;
+  // The abandoned poll's continuation reports the attempt; nothing is marked.
+  await flush();
+  assert.deepEqual(telemetry.outbox, ['failed']);
+  assert.equal(await store.outbox.pending(), 1);
+  // After the lease, the entry is still untouched: no attempt was recorded and nothing was sent.
+  clock.advance(SETTINGS.leaseMs + 1);
+  const [claimed] = await store.outbox.claim('reader', 60_000, 10);
+  assert.ok(claimed);
+  assert.equal(claimed.attempts, 0);
+});
+
+outboxTest('every failing poll is warned, so a later failure is not hidden', async () => {
+  const clock = fakeClock(0);
+  const warnings = [];
+  const store = new MemoryStore({ clock: () => clock.now() });
+  let failures = 12;
+  const outbox = wrappedOutbox(store, {
+    claim: async () => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error(`the store is down (${12 - failures})`);
+      }
+      return [];
+    },
+  });
+  const relay = new OutboxRelay(
+    outbox,
+    stubEventStore(async () => {}),
+    SETTINGS,
+    {
+      clock,
+      telemetry: new NoTelemetry(),
+      warn: (message, error) => warnings.push({ message, error }),
+    },
+  );
+  const controller = new AbortController();
+  const running = relay.run(controller.signal);
+  try {
+    for (let poll = 0; poll < 12; poll += 1) {
+      await flush();
+      clock.advance(SETTINGS.pollIntervalMs);
+    }
+    await flush();
+    assert.equal(warnings.length, 12);
+    assert.equal(warnings[0].message, 'an outbox relay poll failed; it is retried at the next poll');
+    assert.match(warnings[0].error.message, /the store is down \(1\)/);
+    assert.match(warnings[11].error.message, /the store is down \(12\)/);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+outboxTest('a store whose unsubscribe throws does not fail the shutdown', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const outbox = wrappedOutbox(store, {
+    onAppend: () => () => {
+      throw new Error('the unsubscribe failed');
+    },
+  });
+  const relay = new OutboxRelay(
+    outbox,
+    stubEventStore(async () => {}),
+    SETTINGS,
+    {
+      clock,
+      telemetry: new NoTelemetry(),
+    },
+  );
+  const controller = new AbortController();
+  const running = relay.run(controller.signal);
+  await flush();
+  controller.abort();
+  await assert.doesNotReject(running);
 });
 
 outboxTest('a committed append wakes the relay at once', async () => {

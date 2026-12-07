@@ -74,6 +74,12 @@ export interface OutboxRelayDeps {
   readonly countIntervalMs?: number;
   /** This relay's claim id; a fresh UUID by default. */
   readonly owner?: string;
+  /**
+   * Where a failing poll is reported; `process.emitWarning` with the `SNODRA_OUTBOX` code by
+   * default. Every failing poll calls it once (the references warn on each), so a later failure is
+   * never hidden by an earlier one.
+   */
+  readonly warn?: (message: string, error: unknown) => void;
 }
 
 /** The outbox as the relay last counted it, for the gauges. */
@@ -103,10 +109,10 @@ export class OutboxRelay {
   private readonly countIntervalMs: number;
   private readonly counts: boolean;
   private readonly ownerId: string;
+  private readonly report: (message: string, error: unknown) => void;
   private readonly stopping = new AbortController();
   private wakeWaiter: (() => void) | undefined;
   private count: OutboxCount | undefined;
-  private warned = false;
   private nextCount = 0;
 
   /**
@@ -145,6 +151,12 @@ export class OutboxRelay {
     this.countIntervalMs = countIntervalMs;
     this.counts = deps.telemetry.countsOutbox === true;
     this.ownerId = deps.owner ?? randomUUID();
+    this.report =
+      deps.warn ??
+      ((message, error) => {
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        process.emitWarning(message, { code: 'SNODRA_OUTBOX', detail });
+      });
   }
 
   /** This relay's claim id. */
@@ -162,7 +174,8 @@ export class OutboxRelay {
 
   /**
    * Polls until `signal` aborts; a committed append wakes it, and a full batch is followed by the
-   * next poll at once. A poll that throws is retried at the next poll.
+   * next poll at once. A poll that throws is reported (one warning per failing poll, as the
+   * references warn on each) and retried at the next poll.
    */
   async run(signal: AbortSignal): Promise<void> {
     if (signal.aborted) {
@@ -191,15 +204,18 @@ export class OutboxRelay {
           }
           sent = outcome;
         } catch (error) {
-          this.warnOnce('an outbox relay poll failed; it is retried at the next poll', error);
+          // Every failing poll is reported once, as the references warn on each: a later failure is
+          // never hidden by an earlier one.
+          this.report('an outbox relay poll failed; it is retried at the next poll', error);
           sent = 0;
         }
         if (this.counts && !signal.aborted && this.clock.now() >= this.nextCount) {
           this.nextCount = this.clock.now() + this.countIntervalMs;
           try {
             await this.countPending();
-          } catch (error) {
-            this.warnOnce('counting the pending outbox entries failed; the last count is kept', error);
+          } catch {
+            // The references log a failed count at debug level and keep the last one; this library
+            // has no debug channel, so it stays silent rather than warning every count interval.
           }
         }
         if (signal.aborted) {
@@ -211,9 +227,13 @@ export class OutboxRelay {
         await this.waitForWake(signal);
       }
     } finally {
-      unsubscribe();
-      // A send still waiting on the event store is abandoned: nothing is marked, so the entry stays
-      // pending and is published again.
+      try {
+        unsubscribe();
+      } catch {
+        // A third-party store whose unsubscribe throws must not fail the shutdown.
+      }
+      // A send still waiting on the event store is abandoned: it counts as one failed attempt, and
+      // nothing is marked, so the entry stays pending and is published again.
       this.stopping.abort();
     }
   }
@@ -240,6 +260,8 @@ export class OutboxRelay {
         await this.send(event);
       } catch (error) {
         if (error instanceof RelayStopped) {
+          // The shutdown abandoned the attempt: it counts as one failed send, and nothing is marked.
+          this.telemetry.outboxPublished('failed');
           return sent;
         }
         failure = error;
@@ -349,16 +371,6 @@ export class OutboxRelay {
     const pending = await this.outbox.pending();
     const oldestMs = await this.outbox.oldestPending();
     this.count = { pending, oldestMs };
-  }
-
-  /** Warns about a relay-level trouble once; a repeating one must not flood the log. */
-  private warnOnce(message: string, error: unknown): void {
-    if (this.warned) {
-      return;
-    }
-    this.warned = true;
-    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    process.emitWarning(message, { code: 'SNODRA_OUTBOX', detail });
   }
 }
 

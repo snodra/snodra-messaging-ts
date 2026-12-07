@@ -229,7 +229,7 @@ eventsTest('publish inside store.transaction() joins it, and a rollback leaves n
   assert.equal(await store.outbox.pending(), 1);
 });
 
-eventsTest('a handler that appends and then throws leaves no entry and no marker', async () => {
+eventsTest('a transaction that appends and records a marker, then throws, leaves neither', async () => {
   const { app, store } = newApp();
   const marker = {
     id: 'processor:default:event-1',
@@ -327,10 +327,8 @@ eventsTest('SNODRA_OUTBOX_ENABLED=false starts no relay', async () => {
   const clock = fakeClock(0);
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new RecordingEventStore();
-  const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: '', outboxEnabled: false },
-    { clock, store, eventStore },
-  );
+  const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_OUTBOX_ENABLED: 'false' });
+  const app = new App({ ...settings, address: '' }, { clock, store, eventStore });
   try {
     await app.start();
     await app.publish(placed());
