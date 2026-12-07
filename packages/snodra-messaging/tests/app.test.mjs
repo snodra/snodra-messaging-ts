@@ -3117,3 +3117,37 @@ appTest('a maxResults outside the uint32 range is refused before anything is sen
   assert.deepEqual(requests(hub), []);
   await stopApp(app, hub);
 });
+
+appTest('a queued subscription end is replaced by the admission refusal', async () => {
+  const gate = deferred();
+  const hub = scriptedHub();
+  const app = newApp(
+    hub,
+    {},
+    {
+      identity: async () => {
+        await gate.promise;
+        throw new Error('bad token');
+      },
+    },
+  );
+  const updates = app.subscriptionHandler(
+    WatchInventory,
+    { initial: InventoryStatus, update: InventoryStatus },
+    (query) => ({ item: query.item, level: 1 }),
+  );
+
+  await startApp(app, hub);
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1', { authorization: 'Bearer a.b.c' }));
+  await flush();
+  assert.equal(updates.complete(undefined), 1);
+  gate.resolve();
+  await flush();
+
+  const end = ends(hub)[0];
+  assert.equal(end.requestId, 'w#1');
+  assert.equal(end.parts, 0);
+  assert.equal(end.error.code, ErrorCode.UNAUTHENTICATED);
+  assert.equal(end.error.message, 'bad token');
+  await stopApp(app, hub);
+});

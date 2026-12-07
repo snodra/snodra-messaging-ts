@@ -539,13 +539,13 @@ class ServedSubscriptions {
     return ended;
   }
 
-  /** Ends a target with the refusal its admission decided; false when it was dropped meanwhile. */
-  refuse(id: string, error: WireError): boolean {
-    const subscription = this.byId.get(id);
-    if (subscription === undefined) {
-      return false;
-    }
-    this.byId.delete(id);
+  /**
+   * Ends a target with the refusal its admission decided. The subscription object is passed, not
+   * looked up by id: an end queued before the admission removes it from the map, and the admission
+   * still has to answer (a refusal wins over the queued clean end; a cancelled target is silent).
+   */
+  refuse(subscription: ServedSubscription, error: WireError): boolean {
+    this.byId.delete(subscription.id);
     subscription.refuse(error);
     return true;
   }
@@ -1878,7 +1878,7 @@ export class App {
     const admission = await this.lookupAdmission(request);
     if (!admission.ok) {
       this.subscriptions.refuse(
-        subscription.id,
+        subscription,
         WireError.create({
           requestId: subscription.id,
           code: admission.refusal.code,
@@ -1894,7 +1894,7 @@ export class App {
         payload = decodeMessageValue(entry.request, request.payload);
       } catch (error) {
         this.subscriptions.refuse(
-          subscription.id,
+          subscription,
           WireError.create({
             requestId: subscription.id,
             code: WireErrorCode.INVALID_REQUEST,
@@ -1906,7 +1906,7 @@ export class App {
     }
     if (!allowsGuards(entry.guards, admission.caller, payload)) {
       this.subscriptions.refuse(
-        subscription.id,
+        subscription,
         WireError.create({
           requestId: subscription.id,
           code: WireErrorCode.PERMISSION_DENIED,
