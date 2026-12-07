@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
+import { outcomeOf } from '../dist/app.js';
 import {
   ErrorCode,
   Reply,
@@ -20,6 +21,7 @@ import {
   CancelledError,
   HandlerBusyError,
   HandlerDisconnectedError,
+  HandlerError,
   InvalidRequestError,
   MessageTimeoutError,
   message,
@@ -29,7 +31,9 @@ import {
   OutcomeUnknownError,
   PermissionDeniedError,
   RegistrationClosedError,
+  RemoteHandlerError,
   t,
+  UnauthenticatedError,
 } from '../dist/index.js';
 import { buildCredentials, TokenAnswerTooLarge, TokenError } from '../dist/internal/credentials.js';
 import { resolveSettings } from '../dist/settings.js';
@@ -1030,4 +1034,78 @@ telemetryTest('a local request sent by a handler is injected too, inside its han
   assert.deepEqual(telemetry.calls, []);
 
   await stopApp(app, hub);
+});
+
+// ---- a pre-aborted call reports nothing, whatever the app's state ------------------------------
+
+telemetryTest('a pre-aborted call of a hubless, stopped or not-started app reports nothing', async () => {
+  const telemetry = new RecordingTelemetry();
+  const aborted = () => {
+    const controller = new AbortController();
+    controller.abort();
+    return controller.signal;
+  };
+
+  const hubless = track(
+    new App({ service: 'orders-service', instance: 'instance-1', hubEnabled: false }, { telemetry }),
+    undefined,
+    undefined,
+  );
+  await hubless.start();
+  await assert.rejects(hubless.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await hubless.stop();
+
+  const hub = scriptedHub();
+  const notStarted = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+  await assert.rejects(notStarted.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await notStarted.stop();
+
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+  await startApp(app, hub);
+  await stopApp(app, hub);
+  await assert.rejects(app.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+
+  assert.deepEqual(telemetry.calls, []);
+});
+
+telemetryTest('a stop during the hub wait is unavailable', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true }, { clock });
+  void app.start();
+  await flush();
+
+  const sent = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  const stopping = app.stop();
+  await assert.rejects(sent, NeverSentError);
+  await stopping;
+  assert.deepEqual(
+    telemetry.calls.map((call) => call.outcome),
+    ['unavailable'],
+  );
+});
+
+test('every error maps to its outcome label', () => {
+  const cases = [
+    [new NoHandlerError('orders.PlaceOrder'), 'no_handler'],
+    [new MessageTimeoutError('orders.PlaceOrder'), 'timeout'],
+    [new HandlerDisconnectedError('orders.PlaceOrder'), 'handler_disconnected'],
+    [new HandlerBusyError('orders.PlaceOrder'), 'resource_exhausted'],
+    [new HandlerError('failed'), 'handler_error'],
+    [new RemoteHandlerError('orders.PlaceOrder', 'failed'), 'handler_error'],
+    [new UnauthenticatedError('no'), 'denied'],
+    [new PermissionDeniedError('no'), 'denied'],
+    [new InvalidRequestError('bad'), 'invalid_request'],
+    [new CancelledError('cancelled'), 'cancelled'],
+    [new NeverSentError('no hub'), 'unavailable'],
+    [new OutcomeUnknownError('lost'), 'unavailable'],
+    [new RegistrationClosedError('stopped'), 'unavailable'],
+    [new TypeError('a bug'), 'error'],
+  ];
+  for (const [error, outcome] of cases) {
+    assert.equal(outcomeOf(error), outcome, String(error));
+  }
 });

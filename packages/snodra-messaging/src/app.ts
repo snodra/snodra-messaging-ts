@@ -2550,6 +2550,11 @@ export class App {
         `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
       );
     }
+    // The caller cancelled it before anything was built: refused before the payload is encoded and
+    // before the trace context is injected, and never reported (`requestDone`).
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
     return {
       timeoutMs,
       payload: encodeMessageValue(definition, value),
@@ -2558,8 +2563,8 @@ export class App {
   }
 
   /**
-   * The hubs a call may use: the lifecycle checks, the hubless refusal, the caller's own
-   * cancellation, and the wait for a hub to acknowledge the registration (at most
+   * The hubs a call may use: the caller's own cancellation (which reports nothing), the lifecycle
+   * checks, the hubless refusal, and the wait for a hub to acknowledge the registration (at most
    * `READY_TIMEOUT_MS`). A call that fails here cannot reach a hub, but it is still a call: its
    * outcome is reported (`no_handler` for a hubless app, `unavailable` for a stopped or
    * not-started one and for a wait that ran out), with the wait included in its duration.
@@ -2569,6 +2574,11 @@ export class App {
     options: SendOptions,
     mode: 'unary' | 'multi',
   ): Promise<readonly RegisteredConnection[]> {
+    // The caller's own cancellation first, whatever the app's state: it reports nothing, so a
+    // pre-aborted call of a stopped, never-started or hubless app is not `unavailable`/`no_handler`.
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
     if (this.state === 'stopped') {
       throw new RegistrationClosedError('the app was shut down');
     }
@@ -2580,9 +2590,6 @@ export class App {
       throw mode === 'multi'
         ? new NeverSentError(`the app connects to no hub (sending ${type})`)
         : new NoHandlerError(type);
-    }
-    if (options.signal?.aborted) {
-      throw new NeverSentError('the request was cancelled before it was sent');
     }
     const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal);
     if (options.signal?.aborted) {
@@ -3427,8 +3434,11 @@ function handlingOf(request: Request): Handling {
  * names for the errors it answered with, `unavailable` for a call no hub took or whose stream
  * broke before the answer, and `error` for anything else. A call its caller cancelled is not an
  * outcome: the caller records nothing for it, before this is asked.
+ *
+ * @internal Exported for the tests that pin the whole mapping; the package's entry point does not
+ * export it.
  */
-function outcomeOf(error: unknown): CallOutcome {
+export function outcomeOf(error: unknown): CallOutcome {
   if (error instanceof NoHandlerError) {
     return 'no_handler';
   }
