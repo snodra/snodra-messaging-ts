@@ -1,6 +1,8 @@
 # Snodra Messaging for TypeScript
 
-> Work in progress. This repository is not published, it claims no feature level, and its public API is not fixed.
+> Level 1 (core) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
+> checked by the conformance runner on every push. The packages are not published to npm yet and the public API is
+> not fixed; levels 2–4 are not implemented.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -12,6 +14,31 @@ subscriptions (`gather`, `stream`, `subscribe`), the requests it answers in-proc
 interface with its no-op default, `settingsFromEnv()`, and the stable error classes. Everything else is internal. The
 workspace also holds the add-on that implements the telemetry interface on OpenTelemetry,
 `packages/snodra-messaging-observability`, the npm name `snodra-messaging-observability`.
+
+## Feature level
+
+This library claims **level 1 (core)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
+The [conformance runner](https://github.com/snodra/snodra-conformance) `v0.6.0`, against `snodra/snodra-server:0.8.1`,
+reports **39 passed, 0 failed, 0 skipped: level 1 reached**, and the CI `conformance` job runs that check on every push
+and fails on any failure or skip. Level 1 is the highest level this library claims.
+
+What level 1 covers here:
+
+- **The hub connection:** the handshake and its `RegisterAck`, the heartbeat and silent-hub detection, reconnects with
+  jittered backoff, one stream per hub, duplicate-address parking, round-robin and rendezvous routing, the `NO_HANDLER`
+  failover walk, permits and `InstanceStatus`.
+- **Handlers and every query mode:** commands and point queries, scatter-gather, streaming queries and subscriptions,
+  the requests the instance answers in-process, and the caller a handler receives.
+- **Identity and credentials:** forwarded tokens verified against a JWKS with the handler guards, a static token or
+  token file, an OAuth2 JWT with its renewal, and TLS or mutual TLS with a client certificate.
+- **Several hubs and message contracts:** the routing and failover above across one or several hubs, the contract of
+  every handled type, both schema-version headers, and the refusal of a version the instance does not serve.
+- **The opt-in send retry policy and telemetry:** retries as the protocol's "Never sent or outcome unknown" defines
+  them, and the telemetry interface with `snodra-messaging-observability` implementing it on OpenTelemetry.
+
+Not implemented: **levels 2–4** — events and the event store, the message store, processors and dead letters, sagas
+and deadlines, the outbox and external calls — and the add-on kits that prove them; this library declares no event
+contract. The packages are not published to npm yet, so no version is claimed.
 
 ## What is in this repository
 

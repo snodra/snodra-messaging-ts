@@ -1,6 +1,8 @@
 # snodra-messaging
 
-> Work in progress. This package is not published, it claims no feature level, and its public API is not fixed.
+> Work in progress. This package is not published to npm yet, and its public API is not fixed. It claims feature
+> level 1 (core) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/);
+> levels 2–4 are not implemented.
 
 The Snodra messaging library for services that talk to a Snodra hub, for TypeScript on Node.js: commands, queries
 (point, scatter-gather, streaming and subscriptions), handlers with guards and a verified caller, several hubs with
