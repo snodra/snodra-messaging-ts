@@ -142,8 +142,9 @@ appTest('a point query of a type the instance serves is answered in-process', as
 
 appTest('a shared query of a type the instance serves is answered in-process too', async () => {
   // D-29 rule 2: without a hub the instance's own handler answers a shared query, as the Go
-  // `localHandler` does (G/local.go:24-41: `h.cfg.shared && !a.cfg.withoutHubs` is the only case it
-  // leaves to a hub) and Python's `LocalCalls.handler` (P/_local.py:46-51).
+  // `localHandler` does (snodra-messaging-go/local.go:21-43: `h.cfg.shared && !a.cfg.withoutHubs`
+  // at :39 is the only case it leaves to a hub) and Python's `LocalCalls.handler`
+  // (snodra-messaging-python/.../_local.py:44-52, the shared check at :51).
   const app = hubless();
   let ran = 0;
   app.queryHandler(
@@ -289,8 +290,8 @@ appTest('a hubless app opens no stream and its local handlers still answer', asy
 // ---- with a hub: D-29 rule 3 ------------------------------------------------
 
 appTest('with a hub, an own non-shared command is answered in-process', async () => {
-  // Go: `localHandler` returns the command handler when the flag is off (G/local.go:24-41); Python:
-  // `LocalCalls.handler` returns it unless the type is shared (P/_local.py:46-51).
+  // Go: `localHandler` returns the command handler when the flag is off (local.go:21-43); Python:
+  // `LocalCalls.handler` returns it unless the type is shared (_local.py:44-52).
   const { app, hub } = withHub();
   let ran = 0;
   app.commandHandler(PlaceOrder, OrderReceipt, () => {
@@ -321,8 +322,8 @@ appTest('with a hub, an own non-shared point query is answered in-process', asyn
 });
 
 appTest('with a hub, a shared query goes through the hub even when the instance serves it', async () => {
-  // Go: `h.cfg.shared && !a.cfg.withoutHubs` leaves it to the hub (G/local.go:34-36); Python:
-  // `handler.shared and not (pool is not None and pool.hubless)` (P/_local.py:47-48).
+  // Go: `h.cfg.shared && !a.cfg.withoutHubs` leaves it to the hub (local.go:39); Python:
+  // `handler.shared and not (pool is not None and pool.hubless)` (_local.py:51).
   const { app, hub } = withHub();
   let ran = 0;
   app.queryHandler(
