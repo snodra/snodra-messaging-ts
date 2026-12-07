@@ -195,6 +195,58 @@ appTest('a keyed request goes to the rendezvous winner on every call', async () 
   await stopApp(app, hubs);
 });
 
+appTest('a request the hub routes before its ack is served on the stream that acknowledged it', async () => {
+  const made = new Map();
+  const dial = (target) => {
+    const hub = scriptedHub({ hubId: target });
+    hub.holdRegisters();
+    made.set(target, hub);
+    return hub.client;
+  };
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'hub-a:7000,hub-b:7000' },
+    { dial },
+  );
+  let served = 0;
+  app.commandHandler(PlaceOrder, OrderReceipt, () => {
+    served += 1;
+    return receipt();
+  });
+  await app.start();
+  await flush();
+
+  const a = made.get('hub-a:7000');
+  const b = made.get('hub-b:7000');
+  a.send(
+    ServerMessage.create({
+      message: {
+        $case: 'request',
+        request: {
+          id: 'early-1',
+          kind: RequestKind.COMMAND,
+          type: 'orders.PlaceOrder',
+          payload: encoder.encode(JSON.stringify({ orderId: 'o-1', quantity: 1 })),
+          headers: {},
+        },
+      },
+    }),
+  );
+  await flush();
+  assert.equal(served, 0); // no acknowledged stream yet
+  a.releaseRegisters();
+  b.releaseRegisters();
+  await flush();
+  assert.equal(served, 1);
+  const reply = a.received.find((entry) => entry.message?.$case === 'reply');
+  assert.equal(reply?.message.reply.requestId, 'early-1');
+  const stopping = app.stop();
+  for (const hub of made.values()) {
+    void hub.halfClosed.then(() => hub.end());
+  }
+  await flush();
+  await stopping;
+});
+
 appTest('a target that answers a hub id another target keeps is closed and parked', async () => {
   const hubs = farm({ hubId: () => 'hub-x' });
   const app = newApp('hub-a:7000,hub-b:7000', hubs);

@@ -76,6 +76,8 @@ interface Entry {
   firstAttemptOver: boolean;
   /** The refusal of the attempts since the last ack; cleared by an ack. */
   refusal: RegisterRejection | undefined;
+  /** Messages read before the ack; served once the hub has an acknowledged stream. */
+  readonly pending: ServerMessage[];
 }
 
 /**
@@ -288,6 +290,7 @@ export class HubPool {
       connection: undefined,
       firstAttemptOver: false,
       refusal: undefined,
+      pending: [],
     };
     this.entries.push(entry);
     return entry;
@@ -306,7 +309,11 @@ export class HubPool {
         const connection = entry.connection;
         if (connection !== undefined) {
           this.options.onMessage(message, connection);
+          return;
         }
+        // The protocol lets a hub route a request before the ack (L1-EARLY-REQUESTS): hold it
+        // until the ack names the stream it arrived on.
+        entry.pending.push(message);
       },
       onConnect: (connection) => this.connected(entry, connection),
       onEnd: () => this.ended(entry),
@@ -347,6 +354,7 @@ export class HubPool {
       entry.hubId = undefined;
       entry.connection = undefined;
       entry.refusal = undefined;
+      entry.pending.length = 0;
       entry.loop.abort();
       this.changed();
       return;
@@ -358,6 +366,10 @@ export class HubPool {
     this.settleReady(connection);
     this.reviveParked();
     this.options.onConnect(connection, entry.target);
+    // Serve what the hub routed before its ack, in arrival order, on the stream it named.
+    for (const message of entry.pending.splice(0)) {
+      this.options.onMessage(message, connection);
+    }
     this.changed();
   }
 
