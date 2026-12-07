@@ -902,6 +902,30 @@ appTest('a readiness wait answers NEVER_SENT, not TIMEOUT', async () => {
   await app.stop();
 });
 
+appTest('a chosen timeout bounds the wait for an acknowledged hub', async () => {
+  const clock = fakeClock(0);
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const app = newApp(hub, {}, { clock });
+  await app.start();
+  await flush();
+
+  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1200 });
+  await flush();
+  clock.advance(1199);
+  clock.advance(1);
+
+  await assert.rejects(
+    sent,
+    (error) =>
+      error instanceof NeverSentError &&
+      error.code === 'NEVER_SENT' &&
+      error.message === "no hub took 'orders.PlaceOrder' within 1200 ms",
+  );
+  assert.equal(requests(hub).length, 0);
+  await app.stop();
+});
+
 appTest('an abort before the write answers NEVER_SENT', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);

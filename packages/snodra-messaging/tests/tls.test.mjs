@@ -82,6 +82,27 @@ test('a renewed client certificate is presented at the next connection and count
   assert.equal(transport.rotations(), 1);
 });
 
+test('renewed() reports a changed pair once, before the next connection reads it', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'snodra-tls-renewed-'));
+  const liveCert = join(directory, 'client.pem');
+  const liveKey = join(directory, 'client.key');
+  copyFileSync(cert, liveCert);
+  copyFileSync(key, liveKey);
+  const transport = buildHubTransport(settings({ clientCert: liveCert, clientKey: liveKey }), () => Date.now());
+  transport.channelCredentials();
+  assert.equal(transport.renewed(), false);
+
+  copyFileSync(cert2, liveCert);
+  copyFileSync(key2, liveKey);
+  assert.equal(transport.renewed(), true);
+  assert.equal(transport.rotations(), 1);
+  assert.equal(transport.certificate()?.fingerprint, fingerprintOf(cert2));
+  // The connection that follows presents the pair renewed() already read: no second rotation.
+  transport.channelCredentials();
+  assert.equal(transport.rotations(), 1);
+  assert.equal(transport.renewed(), false);
+});
+
 test('an unusable client certificate is a ConfigurationError naming the file', () => {
   assert.throws(
     () => buildHubTransport(settings({ clientCert: join(fixtures, 'missing.pem'), clientKey: key }), () => 0),

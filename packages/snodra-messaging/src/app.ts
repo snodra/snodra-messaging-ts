@@ -1892,6 +1892,14 @@ export class App {
         this.telemetry.credentialsRefreshSent();
       }
     }
+    // A renewed client certificate is presented before the old one's notAfter: the live streams
+    // are closed and reconnect with the pair the files hold now (`L1-MTLS`). The transport reads
+    // the files again here; a pair caught half way keeps the last good one.
+    if (this.transport.renewed()) {
+      for (const connection of this.pool.connections()) {
+        void connection.close().catch(() => undefined);
+      }
+    }
   }
 
   private streamEnded(connection: RegisteredConnection): void {
@@ -2607,7 +2615,7 @@ export class App {
         ? new NeverSentError(`the app connects to no hub (sending ${type})`)
         : new NoHandlerError(type);
     }
-    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal);
+    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal, options.timeoutMs);
     if (options.signal?.aborted) {
       throw new NeverSentError('the request was cancelled before it was sent');
     }
@@ -3023,16 +3031,24 @@ export class App {
     key: string,
     type: string,
     signal: AbortSignal | undefined,
+    chosenTimeoutMs: number | undefined,
   ): Promise<readonly RegisteredConnection[]> {
     const pool = this.pool;
     if (pool === undefined) {
       throw new NoHandlerError(type);
     }
+    // The caller's own timeout bounds the wait for a hub that acknowledged the registration: a
+    // call that chose 2 s must not wait 5 s for a stream the hub never acknowledged
+    // (L1-NEVER-SENT, and the service's inner send of conformance.Send).
+    const readyTimeoutMs =
+      chosenTimeoutMs !== undefined && chosenTimeoutMs > 0
+        ? Math.min(READY_TIMEOUT_MS, chosenTimeoutMs)
+        : READY_TIMEOUT_MS;
     let timer: ClockTimer | undefined;
     let onAbort: (() => void) | undefined;
     try {
       const timedOut = new Promise<'timeout'>((resolve) => {
-        timer = this.clock.setTimeout(() => resolve('timeout'), READY_TIMEOUT_MS);
+        timer = this.clock.setTimeout(() => resolve('timeout'), readyTimeoutMs);
       });
       const aborted = new Promise<'aborted'>((resolve) => {
         if (signal === undefined) {
@@ -3055,7 +3071,7 @@ export class App {
         ]);
         live.cancel();
         if (result === 'timeout') {
-          throw new NeverSentError(`no hub took '${type}' within ${READY_TIMEOUT_MS} ms`);
+          throw new NeverSentError(`no hub took '${type}' within ${readyTimeoutMs} ms`);
         }
         if (result === 'aborted') {
           throw new NeverSentError('the request was cancelled before it was sent');

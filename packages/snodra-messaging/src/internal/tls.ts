@@ -52,6 +52,13 @@ export interface HubTransport {
   channelOptions(): Partial<ClientOptions> | undefined;
   /** The client certificate last read (the files' at build before the first connection). */
   certificate(): ClientCertificateInfo | undefined;
+  /**
+   * Reads the pair again and reports whether the files now hold another certificate than the one
+   * last read: the app then rolls its live streams over, so a renewed pair is presented before the
+   * old one's `notAfter` (`L1-MTLS`). A pair caught half way keeps the last good one and reports
+   * false.
+   */
+  renewed(): boolean;
   /** How many renewed client certificates were presented since the app was built. */
   rotations(): number;
 }
@@ -202,6 +209,10 @@ class InsecureTransport implements HubTransport {
     return undefined;
   }
 
+  renewed(): boolean {
+    return false;
+  }
+
   rotations(): number {
     return 0;
   }
@@ -272,6 +283,25 @@ class TlsTransport implements HubTransport {
 
   certificate(): ClientCertificateInfo | undefined {
     return this.current?.info;
+  }
+
+  renewed(): boolean {
+    const read = this.readNow();
+    if (read === undefined) {
+      return false;
+    }
+    const previous = this.current;
+    this.current = read;
+    if (!this.presented) {
+      // The first connection has not presented a pair yet: this is not a rotation.
+      return false;
+    }
+    if (previous !== undefined && read.info.fingerprint === previous.info.fingerprint) {
+      return false;
+    }
+    this.rotationCount += 1;
+    this.onRotated?.();
+    return true;
   }
 
   rotations(): number {

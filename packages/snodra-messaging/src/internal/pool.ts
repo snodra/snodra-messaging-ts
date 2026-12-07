@@ -319,10 +319,13 @@ export class HubPool {
           this.options.onMessage(message, connection);
           return;
         }
-        // The protocol lets a hub route a request before the ack (L1-EARLY-REQUESTS): hold it
-        // until the ack names the stream it arrived on.
+        // A message the handshake kept for after the ack (a Heartbeat echo, say): hold it until
+        // the ack names the stream it arrived on.
         entry.pending.push(message);
       },
+      // A request the hub routed before the ack is served at once on the stream it arrived on
+      // (L1-EARLY-REQUESTS), through the provisional connection the handshake made.
+      onPreAck: (message, connection) => this.options.onMessage(message, connection),
       onConnect: (connection) => this.connected(entry, connection),
       onEnd: () => this.ended(entry),
       onTick: this.options.onTick,

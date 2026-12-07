@@ -54,6 +54,8 @@ export interface ReconnectOptions {
   readonly presentsCertificate?: boolean;
   /** The consumer seam, as for `connectRegister`: every message of the current attempt. */
   readonly onMessage?: (message: ServerMessage) => void;
+  /** A request, `Cancel` or `Flow` before the ack, served at once (as `connectRegister`). */
+  readonly onPreAck?: (message: ServerMessage, connection: RegisteredConnection) => void;
   /**
    * Called once per acknowledged attempt when its stream ends, with how it ended. A failure before
    * the ack never reaches the reader, so it is not reported here; the handshake error carries that
@@ -323,6 +325,7 @@ class ReconnectLoop implements ReconnectingConnection {
           clock: this.clock,
           input: presented === undefined ? this.input : { ...this.input, credentials: presented },
           onMessage: this.options.onMessage,
+          ...(this.options.onPreAck === undefined ? {} : { onPreAck: this.options.onPreAck }),
           onEnd: this.options.onEnd,
           onDeregisterTimeout: this.options.onDeregisterTimeout,
           ...(this.options.onTick === undefined ? {} : { onTick: this.options.onTick }),
@@ -380,10 +383,12 @@ class ReconnectLoop implements ReconnectingConnection {
       }
       const refusal = refusalOf(end);
       if (refusal !== undefined) {
-        // A stream the hub refused after its ack is a refusal too, retried at the cap.
+        // A stream the hub refused after its ack is a refusal too, retried at the cap. The token to
+        // retire is the one the hub was told last: a renewal on the live stream replaced the
+        // Register's, and retiring only that one would hand the refused session's token out again.
         this.noteRejection(refusal);
         if (refusal.code === status.UNAUTHENTICATED) {
-          this.credentials?.invalidate(presented);
+          this.credentials?.invalidate(connection.credentials ?? presented);
         }
         failures += 1;
         backoff = await this.waitBeforeRetry(this.backoffMaxMs, failures);

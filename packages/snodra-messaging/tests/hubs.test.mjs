@@ -210,7 +210,7 @@ appTest('a keyed request goes to the rendezvous winner on every call', async () 
   await stopApp(app, hubs);
 });
 
-appTest('a request the hub routes before its ack is served on the stream that acknowledged it', async () => {
+appTest('a request the hub routes before its ack is served before the ack', async () => {
   const made = new Map();
   const dial = (target) => {
     const hub = scriptedHub({ hubId: target });
@@ -247,13 +247,14 @@ appTest('a request the hub routes before its ack is served on the stream that ac
     }),
   );
   await flush();
-  assert.equal(served, 0); // no acknowledged stream yet
+  // L1-EARLY-REQUESTS: served on the stream it arrived on, before any ack.
+  assert.equal(served, 1);
+  const reply = a.received.find((entry) => entry.message?.$case === 'reply');
+  assert.equal(reply?.message.reply.requestId, 'early-1');
   a.releaseRegisters();
   b.releaseRegisters();
   await flush();
   assert.equal(served, 1);
-  const reply = a.received.find((entry) => entry.message?.$case === 'reply');
-  assert.equal(reply?.message.reply.requestId, 'early-1');
   const stopping = app.stop();
   for (const hub of made.values()) {
     void hub.halfClosed.then(() => hub.end());

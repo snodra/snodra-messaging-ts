@@ -6,7 +6,7 @@ import {
   Heartbeat,
   type MessageContract,
   Register,
-  type RegisterAck,
+  RegisterAck,
   type ServerMessage,
 } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
@@ -49,6 +49,13 @@ export interface ConnectRegisterOptions {
    * the ack first. This is the consumer seam of the connection; no handler or routing lives here.
    */
   readonly onMessage?: (message: ServerMessage) => void;
+  /**
+   * A request, `Cancel` or `Flow` the hub wrote before the `RegisterAck` (L1-EARLY-REQUESTS): it is
+   * served at once on the stream it arrived on, through a provisional connection whose ack carries
+   * the protocol's defaults (the `Register`'s permits are real). The same permits ledger is the
+   * acknowledged connection's, so a permit returned before the ack is not returned twice.
+   */
+  readonly onPreAck?: (message: ServerMessage, connection: RegisteredConnection) => void;
   /** Called once when the stream's reader stops, with how the stream ended: the reconnect end hook. */
   readonly onEnd?: (end: HubStreamEnd) => void;
   /**
@@ -303,12 +310,22 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     throw handshakeFailure(await duplex.ended);
   }
 
+  // One permits ledger for the whole stream: a request served before the ack returns its permit
+  // through the same ledger the acknowledged connection uses.
+  const permits = new StreamPermits(options.input.initialPermits ?? 0, options.clock, (message) =>
+    duplex.send(message),
+  );
+  const provisional = preAckConnection(duplex, permits, options.input.credentials);
   let handshake: AckWait;
   try {
-    handshake = await firstAck(duplex, options.clock);
+    handshake = await firstAck(duplex, options.clock, (message) => {
+      options.onPreAck?.(message, provisional);
+    });
   } catch (error) {
     // A timeout or a broken Clock seam leaves a stream open that nothing will use; an ended stream
-    // ignores close(). The typed error is not rewritten.
+    // ignores close(). The typed error is not rewritten. A request served before the failure keeps
+    // its handler running, but its reply can no longer be written.
+    permits.stop();
     duplex.close();
     throw error;
   }
@@ -362,9 +379,6 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
       contracts: [],
       eventContracts: [],
     });
-  const permits = new StreamPermits(options.input.initialPermits ?? 0, options.clock, (message) =>
-    duplex.send(message),
-  );
   let deregistered: Promise<void> | undefined;
   let closed: Promise<void> | undefined;
   let shutdown: Promise<void> | undefined;
@@ -514,11 +528,57 @@ async function waitForStreamEnd(duplex: HubDuplex, clock: Clock): Promise<void> 
 
 interface AckWait {
   readonly ack: RegisterAck;
-  /** Messages received before the ack, oldest first; the routing slice serves them first. */
+  /** Messages received before the ack that are not served early, oldest first. */
   readonly preAck: ServerMessage[];
 }
 
-async function firstAck(duplex: HubDuplex, clock: Clock): Promise<AckWait> {
+/**
+ * The connection a request served before the `RegisterAck` writes its reply on: the stream's real
+ * permits ledger, the protocol's default ack values (the reply and the permit do not read them), and
+ * no heartbeat or reader of its own. The acknowledged connection replaces it for every later
+ * message; both write on the same duplex.
+ */
+function preAckConnection(
+  duplex: HubDuplex,
+  permits: StreamPermits,
+  credentials: Credentials | undefined,
+): RegisteredConnection {
+  const reader: StreamReader = {
+    ended: duplex.ended,
+    waitForAck: () => Promise.resolve(),
+    stop: () => duplex.close(),
+  };
+  const heartbeat: HeartbeatMonitor = {
+    stopped: Promise.resolve({ kind: 'stopped' } as const),
+    intervalMs: 3000,
+    timeoutMs: 10_000,
+    noteServerMessage: () => {},
+    noteHeartbeatSent: () => {},
+    stop: () => {},
+  };
+  return {
+    ack: RegisterAck.create({
+      hubId: '',
+      heartbeatIntervalMs: 3000,
+      heartbeatTimeoutMs: 10_000,
+      defaultTimeoutMs: 5000,
+      maxTimeoutMs: 60_000,
+      typeTimeoutsMs: {},
+    }),
+    reader,
+    heartbeat,
+    permits,
+    credentials,
+    refreshCredentials: () => false,
+    send: (message) => duplex.send(message),
+    deregister: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+    abort: () => permits.stop(),
+  };
+}
+
+async function firstAck(duplex: HubDuplex, clock: Clock, onPreAck: (message: ServerMessage) => void): Promise<AckWait> {
   const preAck: ServerMessage[] = [];
   const iterator = duplex[Symbol.asyncIterator]();
   let timer: ClockTimer | undefined;
@@ -535,9 +595,18 @@ async function firstAck(duplex: HubDuplex, clock: Clock): Promise<AckWait> {
       if (message.message?.$case === 'registerAck') {
         return { ack: message.message.registerAck, preAck };
       }
-      // A request (or any other message) before the ack: keep it, in order, for the routing slice;
-      // the handshake only completes on an actual RegisterAck, never on the first message.
-      preAck.push(message);
+      // A request, a Cancel or a Flow before the ack is served at once, on the stream it arrived on
+      // (L1-EARLY-REQUESTS). Any other message (a Heartbeat echo, say) waits for the reader; the
+      // handshake only completes on an actual RegisterAck, never on the first message.
+      switch (message.message?.$case) {
+        case 'request':
+        case 'cancel':
+        case 'flow':
+          onPreAck(message);
+          break;
+        default:
+          preAck.push(message);
+      }
     }
   } finally {
     if (timer !== undefined) {

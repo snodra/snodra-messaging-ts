@@ -248,6 +248,41 @@ appTest('an access token is renewed before it expires and sent as a credentials 
   await stopApp(app, farm.hubs[0]);
 });
 
+appTest('an UNAUTHENTICATED close after a live renewal fetches a token after the close', async () => {
+  const clock = fakeClock(0);
+  const farm = hubFarm({ heartbeatIntervalMs: 1_000_000 });
+  const { http, calls } = tokenHttp([
+    tokenResponse('jwt-1', 100),
+    tokenResponse('jwt-2', 100),
+    tokenResponse('jwt-3', 100),
+  ]);
+  const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+    tokenHttp: http,
+  });
+
+  await app.start();
+  await flush();
+  assert.equal(jwtOf(farm.hubs[0].registers[0]), 'jwt-1');
+
+  // The token in force is renewed on the live stream: the Register's jwt-1 is replaced by jwt-2.
+  clock.advance(80_000);
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(credentialsSent(farm.hubs[0])[0].kind.jwt, 'jwt-2');
+
+  // The hub refuses the session. The token to retire is the one it was told last (jwt-2), not the
+  // Register's (jwt-1): the next Register must carry a token fetched after the close.
+  farm.hubs[0].drop(status.UNAUTHENTICATED, 'credentials expired');
+  await flush();
+  clock.advance(4500);
+  await flush();
+  assert.equal(farm.hubs.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(jwtOf(farm.hubs[1].registers[0]), 'jwt-3');
+
+  await stopApp(app, farm.hubs[1]);
+});
+
 appTest('a failed renewal keeps the token and is retried after a second', async () => {
   const clock = fakeClock(0);
   const farm = hubFarm({ heartbeatIntervalMs: 1_000_000 });

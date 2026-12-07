@@ -128,7 +128,7 @@ test('starts the heartbeat from the ack one interval later, and abort clears it'
   assert.deepEqual(await connection.reader.ended, { kind: 'local-close' });
 });
 
-test('delivers a request that arrived before the ack before the live messages', { timeout: 5000 }, async () => {
+test('serves a request that arrived before the ack before the live messages', { timeout: 5000 }, async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub();
   const request = ServerMessage.create({
@@ -143,27 +143,29 @@ test('delivers a request that arrived before the ack before the live messages', 
     },
   });
   hub.send(request); // delivered before the Register is answered
-  const seen = [];
+  const early = [];
+  const live = [];
 
   const connection = await connectRegister({
     dial: () => hub.client,
     clock,
     input: suppliedRegister(),
-    onMessage: (message) => seen.push(message),
+    onPreAck: (message, connection) => {
+      assert.ok(connection.permits); // the provisional connection carries the stream's permits
+      early.push(message);
+    },
+    onMessage: (message) => live.push(message),
   });
 
-  // The protocol lets the hub route a request before the ack (L1-EARLY-REQUESTS); the reader drains
-  // it to the consumer first, in order, so the routing slice serves it before anything live.
-  assert.deepEqual(
-    seen.filter((message) => message.message?.$case === 'request'),
-    [request],
-  );
-  assert.equal(seen[0], request); // the pre-ack request reaches the consumer before the live stream
+  // The protocol lets the hub route a request before the ack (L1-EARLY-REQUESTS): it is served at
+  // once, through the provisional connection, not held for the reader.
+  assert.deepEqual(early, [request]);
+  assert.equal(early[0], request);
   assert.deepEqual(connection.ack, hub.acks[0]);
   assert.equal(hub.acks.length, 1);
   assert.equal(hub.registers.length, 1);
 
-  const live = ServerMessage.create({
+  const later = ServerMessage.create({
     message: {
       $case: 'request',
       request: Request.create({
@@ -174,11 +176,11 @@ test('delivers a request that arrived before the ack before the live messages', 
       }),
     },
   });
-  hub.send(live);
+  hub.send(later);
   await flush();
   assert.deepEqual(
-    seen.filter((message) => message.message?.$case === 'request').map((message) => message.message.request.id),
-    ['r-1', 'r-2'],
+    live.filter((message) => message.message?.$case === 'request').map((message) => message.message.request.id),
+    ['r-2'],
   );
 
   connection.abort();
