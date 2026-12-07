@@ -5,8 +5,9 @@ export type {
   HandlerOptions,
   SendOptions,
   Subscription,
+  Updates,
 } from './app.js';
-export { App, Updates } from './app.js';
+export { App } from './app.js';
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';
 export type { Contracts, EventContract, MessageContract } from './contracts.js';
