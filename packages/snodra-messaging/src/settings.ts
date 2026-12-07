@@ -45,6 +45,12 @@ export interface AppSettings {
   readonly address?: string;
   /** Connect to the hubs (`SNODRA_SERVER_ENABLED`, true by default). Off opens no stream. */
   readonly hubEnabled?: boolean;
+  /**
+   * Send every command and query through a hub even when this instance handles its type
+   * (`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB`, false by default). It needs a hub: on together with
+   * `hubEnabled: false` it is refused when the app is built.
+   */
+  readonly alwaysRouteThroughHub?: boolean;
   /** Handlers run at once (`SNODRA_MAX_CONCURRENT_HANDLERS`, 256 by default): `initial_permits`. */
   readonly maxConcurrentHandlers?: number;
   /** The first reconnect wait (`SNODRA_RECONNECT_BACKOFF_MIN_MS`, 500 by default). */
@@ -151,6 +157,7 @@ export interface ResolvedSettings {
   /** The one `dns:///name:port` target, resolved again every 30 s. */
   readonly dnsTarget: string | undefined;
   readonly hubEnabled: boolean;
+  readonly alwaysRouteThroughHub: boolean;
   readonly maxConcurrentHandlers: number;
   readonly reconnectBackoffMinMs: number;
   readonly reconnectBackoffMaxMs: number;
@@ -299,11 +306,25 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   const hubless = input.address !== undefined && address === '';
   const resolvedAddress = hubless ? '' : address === undefined || address === '' ? DEFAULT_HUB_ADDRESS : address;
   const addresses = hubless ? { targets: [] as string[], dns: undefined } : hubAddresses(resolvedAddress);
+  const hasHub = addresses.targets.length > 0 || addresses.dns !== undefined;
 
   const hubEnabled = input.hubEnabled ?? true;
   if (typeof hubEnabled !== 'boolean') {
     throw new ConfigurationError(
       `hubEnabled (SNODRA_SERVER_ENABLED) must be true or false, got ${String(input.hubEnabled)}`,
+    );
+  }
+  const alwaysRouteThroughHub = input.alwaysRouteThroughHub ?? false;
+  if (typeof alwaysRouteThroughHub !== 'boolean') {
+    throw new ConfigurationError(
+      `alwaysRouteThroughHub (SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB) must be true or false, got ${String(input.alwaysRouteThroughHub)}`,
+    );
+  }
+  // The owner's D-29 rule: routing every request through a hub needs a hub, whatever named the
+  // setting (the app's field or the environment).
+  if (alwaysRouteThroughHub && (!hubEnabled || !hasHub)) {
+    throw new ConfigurationError(
+      'alwaysRouteThroughHub (SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB) sends every request through a hub, but this app connects to no hub (hubEnabled false, SNODRA_SERVER_ENABLED=false, or no SNODRA_SERVER_ADDRESS): turn one of them off',
     );
   }
 
@@ -436,6 +457,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     hubs: addresses.targets,
     dnsTarget: addresses.dns,
     hubEnabled,
+    alwaysRouteThroughHub,
     maxConcurrentHandlers,
     reconnectBackoffMinMs,
     reconnectBackoffMaxMs,
@@ -523,6 +545,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   }
   const address = read(env, 'SNODRA_SERVER_ADDRESS');
   const enabled = read(env, 'SNODRA_SERVER_ENABLED');
+  const alwaysRoute = read(env, 'SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB');
   const maxConcurrent = read(env, 'SNODRA_MAX_CONCURRENT_HANDLERS');
   const backoffMin = read(env, 'SNODRA_RECONNECT_BACKOFF_MIN_MS');
   const backoffMax = read(env, 'SNODRA_RECONNECT_BACKOFF_MAX_MS');
@@ -538,6 +561,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     instance: read(env, 'SNODRA_INSTANCE_ID'),
     address: address ?? DEFAULT_HUB_ADDRESS,
     hubEnabled: enabled === undefined ? true : envFlag('SNODRA_SERVER_ENABLED', enabled),
+    alwaysRouteThroughHub:
+      alwaysRoute === undefined ? false : envFlag('SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB', alwaysRoute),
     maxConcurrentHandlers:
       maxConcurrent === undefined
         ? DEFAULT_MAX_CONCURRENT_HANDLERS
@@ -591,6 +616,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     instance: resolved.instance,
     address: resolved.address,
     hubEnabled: resolved.hubEnabled,
+    alwaysRouteThroughHub: resolved.alwaysRouteThroughHub,
     maxConcurrentHandlers: resolved.maxConcurrentHandlers,
     reconnectBackoffMinMs: resolved.reconnectBackoffMinMs,
     reconnectBackoffMaxMs: resolved.reconnectBackoffMaxMs,

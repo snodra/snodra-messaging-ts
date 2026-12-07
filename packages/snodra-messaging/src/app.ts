@@ -2536,6 +2536,17 @@ export class App {
     reply: MessageDefinition,
     options: SendOptions,
   ): Promise<unknown> {
+    const local = this.localEntry(kind, definition.type);
+    if (local !== undefined) {
+      return this.callLocally(local, kind, definition, value, reply, options);
+    }
+    if (this.hubless()) {
+      const served = this.handlers.get(definition.type);
+      // A shared query type is spread over every owner by a hub: without one it cannot be answered.
+      if (kind === RequestKind.QUERY && served !== undefined && served.shared) {
+        throw new NeverSentError(`the app connects to no hub (sending ${definition.type})`);
+      }
+    }
     const prepared = await this.prepareCall(definition, reply, value, options);
     const { candidates, timeoutMs } = prepared;
     const id = randomUUID();
@@ -2632,6 +2643,140 @@ export class App {
     this.pending.delete(pending.id);
     this.clearPending(pending);
     pending.reject(error);
+  }
+
+  /**
+   * The request a call of this instance answers itself, in-process, without a hub: a command of a
+   * type it has a command handler for, or a point query of a type it has a query, streaming or
+   * subscription handler for (`protocol.md`, "Requests a service answers itself"; D-29). It is
+   * undefined with `alwaysRouteThroughHub`, with a hub, for a shared query type (a hub spreads it
+   * over every owner) and for a kind the type is not served in.
+   */
+  private localEntry(kind: RequestKind, type: string): HandlerEntry | undefined {
+    if (this.settings.alwaysRouteThroughHub || !this.hubless()) {
+      return undefined;
+    }
+    const entry = this.handlers.get(type);
+    if (entry === undefined) {
+      return undefined;
+    }
+    if (kind === RequestKind.COMMAND) {
+      return entry.kind === 'command' ? entry : undefined;
+    }
+    // A point query: a command handler is NO_HANDLER (no local entry), while a streaming or
+    // subscription handler is returned so the mode table answers INVALID_REQUEST.
+    if (entry.kind === 'command' || entry.shared) {
+      return undefined;
+    }
+    return entry;
+  }
+
+  /**
+   * Answers a call in-process, as a forwarded request of the same type would be: the same checks
+   * (the mode table, the decoding, the guards, the error mapping), the caller the hub path would
+   * carry, and the headers a request through the hub would carry. Nothing goes on the wire: no
+   * permit, no routing key, no timeout of the library's own and no retry.
+   */
+  private async callLocally(
+    entry: HandlerEntry,
+    kind: RequestKind,
+    definition: MessageDefinition,
+    value: unknown,
+    reply: MessageDefinition,
+    options: SendOptions,
+  ): Promise<unknown> {
+    const own = options.headers ?? {};
+    for (const name of Object.keys(own)) {
+      if (RESERVED_HEADERS.has(name.toLowerCase())) {
+        throw new InvalidRequestError(
+          `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
+        );
+      }
+    }
+    if (this.state === 'stopped') {
+      throw new RegistrationClosedError('the app was shut down');
+    }
+    if (this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (options.timeoutMs !== undefined) {
+      const timeoutMs = options.timeoutMs;
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
+        throw new ConfigurationError(
+          `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
+        );
+      }
+    }
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
+    const id = randomUUID();
+    const request = Request.create({
+      id,
+      kind,
+      type: definition.type,
+      routingKey: options.routingKey ?? '',
+      payload: encodeMessageValue(definition, value),
+      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+      timeoutMs: options.timeoutMs ?? 0,
+      priority: 0,
+    });
+    const refusal = refusalFor(entry, request);
+    if (refusal !== undefined) {
+      throw errorFromWire(
+        definition.type,
+        WireError.create({ requestId: id, code: refusal.code, message: refusal.message }),
+      );
+    }
+    let payload: unknown;
+    try {
+      payload = decodeMessageValue(entry.request, request.payload);
+    } catch (error) {
+      throw errorFromWire(
+        definition.type,
+        WireError.create({ requestId: id, code: WireErrorCode.INVALID_REQUEST, message: messageOf(error) }),
+      );
+    }
+    // The caller the hub path would carry: the request being handled has one when `forwardJwt` is
+    // on (its token goes on with the requests the handler sends), else anonymous.
+    const parent = currentHandlerContext();
+    const caller = this.settings.forwardJwt ? parent?.caller : undefined;
+    const authorization = this.settings.forwardJwt ? currentAuthorization() : undefined;
+    if (entry.guards.length > 0 && caller === undefined) {
+      throw errorFromWire(
+        definition.type,
+        WireError.create({
+          requestId: id,
+          code: WireErrorCode.UNAUTHENTICATED,
+          message: 'handler requires authentication',
+        }),
+      );
+    }
+    if (!allowsGuards(entry.guards, caller, payload)) {
+      throw errorFromWire(
+        definition.type,
+        WireError.create({ requestId: id, code: WireErrorCode.PERMISSION_DENIED, message: 'access denied' }),
+      );
+    }
+    const context: HandlerContext = {
+      signal: options.signal ?? new AbortController().signal,
+      correlationId: correlationOf(request),
+      caller,
+      headers: { ...request.headers },
+    };
+    let result: unknown;
+    try {
+      result = await runInHandlerContext(context, authorization, () => entry.handler(payload, context));
+    } catch (error) {
+      throw errorFromWire(definition.type, errorToWire(id, error));
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeMessageValue(entry.reply, result);
+    } catch (error) {
+      throw errorFromWire(definition.type, errorToWire(id, new HandlerError(messageOf(error), { cause: error })));
+    }
+    return decodeMessageValue(reply, bytes);
   }
 
   /**

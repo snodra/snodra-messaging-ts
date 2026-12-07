@@ -48,6 +48,7 @@ test('reads every variable this slice knows', () => {
       instance: 'instance-1',
       address: 'static://hub.example:7000',
       hubEnabled: false,
+      alwaysRouteThroughHub: false,
       maxConcurrentHandlers: 8,
       reconnectBackoffMinMs: 100,
       reconnectBackoffMaxMs: 2000,
@@ -125,6 +126,7 @@ test('accepts a list of hubs and one dns target, and refuses a bad address', () 
     SNODRA_SERVER_ADDRESS: 'one:7000, static://two:7001,[::1]:7002',
   });
   assert.equal(listed.address, 'one:7000, static://two:7001,[::1]:7002');
+  assert.equal(listed.alwaysRouteThroughHub, false);
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000,other:7000' }),
     (error) => error instanceof ConfigurationError && /dns:\/\/\/ target beside/.test(error.message),
@@ -144,6 +146,34 @@ test('accepts a list of hubs and one dns target, and refuses a bad address', () 
   assert.equal(
     settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000' }).address,
     'dns:///hub:7000',
+  );
+});
+
+test('reads the always-route-through-hub flag and refuses it without a hub', () => {
+  const routed = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'svc',
+    SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB: 'true',
+  });
+  assert.equal(routed.alwaysRouteThroughHub, true);
+  assert.throws(
+    () =>
+      settingsFromEnv({
+        SNODRA_SERVICE_NAME: 'svc',
+        SNODRA_SERVER_ENABLED: 'false',
+        SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB: 'true',
+      }),
+    (error) =>
+      error instanceof ConfigurationError &&
+      /SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB/.test(error.message) &&
+      /SNODRA_SERVER_ENABLED/.test(error.message),
+  );
+  assert.throws(
+    () =>
+      settingsFromEnv({
+        SNODRA_SERVICE_NAME: 'svc',
+        SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB: 'sometimes',
+      }),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB/.test(error.message),
   );
 });
 
