@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MemoryEventStore, settingsFromEnv } from 'snodra-messaging';
+import { MemoryEventStore, NoTelemetry, settingsFromEnv } from 'snodra-messaging';
 import { RequestKind, ServerMessage } from '../../../packages/snodra-messaging/dist/hubpb/hub.js';
+import { fakeClock } from '../../../packages/snodra-messaging/tests/fake-clock.mjs';
 import { scriptedHub } from '../../../packages/snodra-messaging/tests/scripted-hub.mjs';
 import { build, GetOrder, Order, OrderAccepted, OrderPlaced, PlaceOrder, PROCESSOR, SERVICE } from '../dist/service.js';
 
@@ -31,6 +32,34 @@ function hublessSettings() {
   });
 }
 
+/** A telemetry that records the consumed outcomes, so the marker's effect is stated directly. */
+class Consumed extends NoTelemetry {
+  constructor() {
+    super();
+    this.events = [];
+  }
+
+  eventConsumed(processor, type, outcome) {
+    this.events.push({ processor, type, outcome });
+  }
+}
+
+/** The subscription with every method delegated and `ack` recorded; a Proxy so nothing drifts. */
+function observing(subscription, state) {
+  return new Proxy(subscription, {
+    get(target, property) {
+      if (property === 'ack') {
+        return async (segment, position) => {
+          state.acks.push({ segment, position });
+          return target.ack(segment, position);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 /** An event store that publishes the first event twice: the same record, with a tampered payload. */
 function redelivering(inner, state) {
   return {
@@ -48,20 +77,7 @@ function redelivering(inner, state) {
     },
     async subscribe(spec) {
       state.subscriptions.push(spec.name);
-      const subscription = await inner.subscribe(spec);
-      return {
-        next: () => subscription.next(),
-        ack: async (segment, position) => {
-          state.acks.push({ segment, position });
-          return subscription.ack(segment, position);
-        },
-        redeliver: (segment, position) => subscription.redeliver(segment, position),
-        pause: () => subscription.pause(),
-        resume: () => subscription.resume(),
-        segments: () => subscription.segments(),
-        takeError: () => subscription.takeError(),
-        close: () => subscription.close(),
-      };
+      return observing(await inner.subscribe(spec), state);
     },
     admin: (spec) => inner.admin(spec),
     compare: (a, b) => inner.compare(a, b),
@@ -119,15 +135,11 @@ serviceTest('the service starts hubless from the environment, publishes, project
   } finally {
     await app.stop();
   }
-  // The relay, the processor and the event-loop watch left no timer behind.
-  assert.deepEqual(
-    process.getActiveResourcesInfo().filter((name) => name === 'Timeout' || name === 'Immediate'),
-    [],
-  );
 });
 
 serviceTest('an event delivered twice is projected once', async () => {
   const state = { publishes: [], acks: [], subscriptions: [], duplicated: false };
+  const telemetry = new Consumed();
   const eventStore = redelivering(new MemoryEventStore(), state);
   const settings = {
     service: SERVICE,
@@ -135,7 +147,7 @@ serviceTest('an event delivered twice is projected once', async () => {
     hubEnabled: false,
     outboxPollIntervalMs: 10,
   };
-  const { app, projection } = build(settings, undefined, { eventStore });
+  const { app, projection } = build(settings, undefined, { eventStore, telemetry });
   await app.start();
   try {
     await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
@@ -145,11 +157,24 @@ serviceTest('an event delivered twice is projected once', async () => {
     // store then handed the processor the same record again with a tampered payload.
     assert.deepEqual(state.subscriptions, [`${SERVICE}.${PROCESSOR}`]);
     assert.deepEqual(state.publishes, [OrderPlaced.type]);
+    assert.deepEqual(telemetry.events, [
+      { processor: PROCESSOR, type: OrderPlaced.type, outcome: 'handled' },
+      { processor: PROCESSOR, type: OrderPlaced.type, outcome: 'duplicate' },
+    ]);
     // The second delivery carried total 999; the stage-1 marker skipped it.
     assert.equal(projection.totals.get('o-1'), 42);
   } finally {
     await app.stop();
   }
+});
+
+serviceTest('stop() leaves no timer behind', async () => {
+  const clock = fakeClock(0);
+  const { app } = build(hublessSettings(), undefined, { clock });
+  await app.start();
+  assert.ok(clock.pendingTimers() > 0, 'the running relay, processor and watch hold timers');
+  await app.stop();
+  assert.equal(clock.pendingTimers(), 0);
 });
 
 serviceTest('the scripted hub carries a command and its query', async () => {

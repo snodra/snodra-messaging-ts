@@ -12,9 +12,28 @@ import { build, settingsFromEnvironment } from './service.js';
 async function main(): Promise<void> {
   const settings = settingsFromEnvironment();
   const { app } = build(settings);
-  await app.start();
-  console.log(`${settings.service}: serving${settings.hubEnabled ? '' : ' without a hub'}; stop with SIGTERM`);
-  await app.run();
+  // The handlers are installed before the start, so a signal that arrives while the service is
+  // starting still stops it; the app is started once (`run()` would start it a second time).
+  let stop!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    stop = resolve;
+  });
+  const onSignal = () => stop();
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
+  let started = false;
+  try {
+    await app.start();
+    started = true;
+    console.log(`${settings.service}: serving${settings.hubEnabled ? '' : ' without a hub'}; stop with SIGTERM`);
+    await stopped;
+  } finally {
+    process.off('SIGTERM', onSignal);
+    process.off('SIGINT', onSignal);
+    if (started) {
+      await app.stop();
+    }
+  }
 }
 
 main().catch((error: unknown) => {

@@ -13,14 +13,14 @@ import {
   type AppOptions,
   type AppSettings,
   type AppSettingsInput,
-  type EventStore,
   MemoryEventStore,
   MemoryStore,
-  type MessageStore,
   message,
   settingsFromEnv,
   t,
 } from 'snodra-messaging';
+import type { Clock } from '../../../packages/snodra-messaging/dist/internal/clock.js';
+import type { HubStream } from '../../../packages/snodra-messaging/dist/internal/transport.js';
 
 /** The name the example registers as unless `SNODRA_SERVICE_NAME` says otherwise. */
 export const SERVICE = 'orders-service';
@@ -60,14 +60,17 @@ export class Projection {
 }
 
 /**
- * The seams a test supplies: its own stores, and the dial of the scripted hub. A real service
- * passes none of them.
+ * The seams a test supplies, and the telemetry a real service may too.
+ *
+ * `clock` and `dial` are the library's internal seams (`Clock`, `HubStream`), named here so the
+ * example's tests run its timers and its transport without real time or a listening hub. They are
+ * not part of a real service and are kept out of the README's "What to look at".
  */
-export interface ServiceOptions {
-  readonly store?: MessageStore;
-  readonly eventStore?: EventStore;
-  /** Opens the stream to one hub target; the tests pass the scripted hub's client. */
-  readonly dial?: (target: string) => unknown;
+export interface ServiceOptions extends AppOptions {
+  /** @internal Runs the app's timers without real time; the tests pass the library's fake clock. */
+  readonly clock?: Clock;
+  /** @internal Opens the stream to one hub target; the tests pass the scripted hub's client. */
+  readonly dial?: (target: string) => HubStream;
 }
 
 /**
@@ -83,25 +86,27 @@ export function settingsFromEnvironment(env: NodeJS.ProcessEnv = process.env): A
 /**
  * The orders service, on the in-memory stores, and the projection it fills.
  *
- * `settings` defaults to the environment, `projection` to an empty one, and `options` is the
- * test's seam; a real service calls `build()` and `app.run()`.
+ * `settings` defaults to the environment, `projection` to an empty one, and `options` carries the
+ * stores and telemetry (and the tests' seams); `main.ts` shows the start/serve/stop lifecycle.
  */
 export function build(
   settings: AppSettingsInput = settingsFromEnvironment(),
   projection: Projection = new Projection(),
   options: ServiceOptions = {},
 ): { app: App; projection: Projection } {
-  const appOptions: AppOptions & { readonly dial?: (target: string) => unknown } = {
+  const appOptions: ServiceOptions = {
     store: options.store ?? new MemoryStore(),
     eventStore: options.eventStore ?? new MemoryEventStore(),
+    ...(options.telemetry === undefined ? {} : { telemetry: options.telemetry }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.dial === undefined ? {} : { dial: options.dial }),
   };
   const app = new App(settings, appOptions);
 
   app.commandHandler(PlaceOrder, OrderAccepted, async (command) => {
-    // The event is appended to the outbox in the command's transaction, so it is published only
-    // if this handler succeeds. A command that writes its own rows writes both in one store
-    // transaction, so neither the data nor the event is lost.
+    // The outbox append is its own transaction here: in memory the event is published even if this
+    // handler fails afterwards. A command that writes its own rows opens one `store.transaction()`
+    // and publishes inside it, so the rows and the event commit together (or neither does).
     await app.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
     return OrderAccepted({});
   });
