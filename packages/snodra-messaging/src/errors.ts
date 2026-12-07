@@ -32,7 +32,11 @@ export type StableCode =
   | 'CONFIGURATION'
   | 'CONNECTION_FAILED'
   | 'INVALID_CONTRACT'
-  | 'LOST_PARTS';
+  | 'LOST_PARTS'
+  | 'EVENT_STORE_REJECTED'
+  | 'EVENT_STORE_FAILED'
+  | 'EVENT_STORE_INVALID'
+  | 'EVENT_STORE_UNSUPPORTED';
 
 /** The base of every error the library raises. */
 export class SnodraError extends Error {

@@ -35,6 +35,41 @@ export {
   SnodraError,
   UnauthenticatedError,
 } from './errors.js';
+export type {
+  Assigned,
+  Capability,
+  Delivery,
+  Earliest,
+  EventStore,
+  EventStoreAdmin,
+  EventStoreSubscription,
+  Latest,
+  OutgoingEvent,
+  Positions,
+  ProcessedMarker,
+  ReplayRange,
+  ResetTarget,
+  Revoked,
+  SegmentPosition,
+  SegmentStatus,
+  SubscriptionEvent,
+  SubscriptionSpec,
+  Timestamp,
+} from './eventstore.js';
+export {
+  deadLetterSource,
+  EVENT_HEADERS,
+  EventStoreError,
+  EventStoreFailedError,
+  EventStoreInvalidError,
+  EventStoreRejectedError,
+  EventStoreUnsupportedError,
+  MAX_POSITION_BYTES,
+  MAX_SEGMENT_BYTES,
+  STANDARD_EVENT_HEADERS,
+  segmentOrder,
+} from './eventstore.js';
+export { DEFAULT_SEGMENTS, MAX_SEGMENTS, MemoryEventStore } from './eventstore-memory.js';
 export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
