@@ -2,7 +2,7 @@
 
 > Level 1 (core) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
 > checked by the conformance runner on every push. The packages are not published to npm yet and the public API is
-> not fixed; levels 2–4 are not implemented.
+> not fixed; level 2 is implemented but not yet claimed, and levels 3–4 are not implemented.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -36,9 +36,9 @@ What level 1 covers here:
 - **The opt-in send retry policy and telemetry:** retries as the protocol's "Never sent or outcome unknown" defines
   them, and the telemetry interface with `snodra-messaging-observability` implementing it on OpenTelemetry.
 
-Not implemented: **levels 2–4** — events and the event store, the message store, processors and dead letters, sagas
-and deadlines, the outbox and external calls — and the add-on kits that prove them; this library declares no event
-contract. The packages are not published to npm yet, so no version is claimed.
+Not implemented: **levels 3–4** — dead letters, sagas and deadlines, external calls — and the add-on kits that prove
+them; level 2 is implemented but not yet claimed, and its proof (the kits against real brokers and databases) lands
+with the add-ons. The packages are not published to npm yet, so no version is claimed.
 
 ## What is in this repository
 
@@ -46,7 +46,8 @@ contract. The packages are not published to npm yet, so no version is claimed.
   OpenTelemetry add-on under `packages/snodra-messaging-observability`.
 - A runnable events example (`examples/events-service`): an orders service whose command appends an event to the
   outbox, whose relay publishes it to the in-memory event store, and whose `projections` processor fills the read model
-  a query answers. It runs without a hub and its tests drive it over the scripted hub.
+  a query answers. It runs without a hub and its tests drive it over the scripted hub. It demonstrates a surface the
+  library implements and does not yet claim.
 - A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
@@ -706,11 +707,14 @@ file and OAuth2 credentials with their refreshes, TLS and mutual TLS with the cl
 connection and a live stream rolled over when the files hold a new pair (before the old certificate's `notAfter`),
 the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards, the caller,
 the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, the opt-in send retry policy,
-and the telemetry interface with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes,
-gauges and handling spans only: no event, processor, dead-letter or saga instruments, which arrive with levels 2 to
-4). A request the hub routes before its `RegisterAck` is served at once on the stream it arrived on. It has no event
-contracts, events, processors, sagas or stores; `examples/conformance-service` is the service the conformance runner
-drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report. Every registration
+and the telemetry interface (level 1's calls, credentials and handling, plus level 2's consumed-event, handled-event
+and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instruments; the add-on's level-2,
+dead-letter and saga instruments are not implemented. A request the hub routes before its `RegisterAck` is served at
+once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
+outbox, the relay, the consumer and the in-memory event and message stores; the add-ons that implement the ports
+against real brokers and databases, the processors' level-3 controls, dead letters, sagas and deadlines are not
+implemented. `examples/conformance-service` is the service the conformance runner drives, and
+`scripts/conformance.sh` starts the hubs, runs the runner and keeps its report. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the
 connection.
 
