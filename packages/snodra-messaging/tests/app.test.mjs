@@ -633,7 +633,8 @@ appTest('a send inside a handler carries the handled request correlation id', as
 
 appTest('app.send writes a command and returns the decoded reply', async () => {
   const hub = scriptedHub();
-  const app = newApp(hub);
+  // The type is handled here too, so the flag is what sends it through the hub (D-29 rule 3).
+  const app = newApp(hub, { alwaysRouteThroughHub: true });
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 42 }));
 
   await startApp(app, hub);
@@ -678,7 +679,7 @@ appTest('a request carries the versions of its request and reply definitions', a
     shape: t.object({ total: t.integer() }),
   });
   const hub = scriptedHub();
-  const app = newApp(hub);
+  const app = newApp(hub, { alwaysRouteThroughHub: true });
   app.commandHandler(VersionedRequest, VersionedReply, () => ({ total: 7 }));
 
   await startApp(app, hub);

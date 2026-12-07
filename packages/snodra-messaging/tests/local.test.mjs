@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Reply, ReplyEnd, ReplyPart, RequestKind, RequestMode, ServerMessage } from '../dist/hubpb/hub.js';
 import {
   App,
   authenticated,
@@ -30,12 +31,61 @@ const WatchSub = message('orders.WatchSub', { shape: t.object({ orderId: t.strin
 const Stock = message('stock.Stock', { shape: t.object({ available: t.boolean() }) });
 const CheckStock = message('stock.CheckStock', { shape: t.object({ quantity: t.integer() }) });
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
 function placeOrder(orderId = 'o-1') {
   return PlaceOrder({ orderId, quantity: 1 });
 }
 
 function receipt(orderId = 'o-1') {
   return { orderId, total: 1 };
+}
+
+async function flush() {
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function stopApp(app, hub) {
+  const stopping = app.stop();
+  void hub.halfClosed.then(() => hub.end());
+  await flush();
+  await stopping;
+}
+
+function requests(hub) {
+  return hub.received.filter((entry) => entry.message?.$case === 'request').map((entry) => entry.message.request);
+}
+
+function replyPayload(hub, id, payload) {
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'reply',
+        reply: Reply.create({
+          requestId: id,
+          result: { $case: 'payload', payload: encoder.encode(JSON.stringify(payload)) },
+        }),
+      },
+    }),
+  );
+}
+
+function incoming(type, payload, id = 'r-1', headers = {}) {
+  return ServerMessage.create({
+    message: {
+      $case: 'request',
+      request: {
+        id,
+        kind: RequestKind.COMMAND,
+        type,
+        payload: encoder.encode(JSON.stringify(payload)),
+        headers,
+      },
+    },
+  });
 }
 
 /** An app with no hub at all; its dial would fail the test if anything tried to connect. */
@@ -51,7 +101,17 @@ function hubless(overrides = {}, options = {}) {
   );
 }
 
-// ---- commands and point queries --------------------------------------------------------------
+/** An app over one scripted hub. */
+function withHub(overrides = {}, options = {}) {
+  const hub = scriptedHub();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+    { dial: () => hub.client, ...options },
+  );
+  return { app, hub };
+}
+
+// ---- no hub: D-29 rule 2 ----------------------------------------------------
 
 appTest('a command of a type the instance serves is answered in-process', async () => {
   const app = hubless();
@@ -77,6 +137,27 @@ appTest('a point query of a type the instance serves is answered in-process', as
   app.queryHandler(CheckStock, Stock, () => ({ available: true }));
   await app.start();
   assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
+  await app.stop();
+});
+
+appTest('a shared query of a type the instance serves is answered in-process too', async () => {
+  // D-29 rule 2: without a hub the instance's own handler answers a shared query, as the Go
+  // `localHandler` does (G/local.go:24-41: `h.cfg.shared && !a.cfg.withoutHubs` is the only case it
+  // leaves to a hub) and Python's `LocalCalls.handler` (P/_local.py:46-51).
+  const app = hubless();
+  let ran = 0;
+  app.queryHandler(
+    CheckStock,
+    Stock,
+    () => {
+      ran += 1;
+      return { available: true };
+    },
+    { shared: true },
+  );
+  await app.start();
+  assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
+  assert.equal(ran, 1);
   await app.stop();
 });
 
@@ -123,8 +204,6 @@ appTest('a nested local query carries the handled request correlation id', async
   await app.stop();
 });
 
-// ---- the mode table --------------------------------------------------------------------------
-
 appTest('a point query of a streaming or subscription type is INVALID_REQUEST', async () => {
   const streaming = hubless();
   streaming.streamHandler(WatchOrders, OrderEvent, async function* () {});
@@ -160,17 +239,6 @@ appTest('a kind the type is not served in, and an unknown type, are NO_HANDLER',
   await app.stop();
 });
 
-appTest('a shared query type needs a hub', async () => {
-  const app = hubless();
-  app.queryHandler(CheckStock, Stock, () => ({ available: true }), { shared: true });
-  await app.start();
-  await assert.rejects(
-    app.query(CheckStock({ quantity: 1 }), Stock),
-    (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
-  );
-  await app.stop();
-});
-
 appTest('a gather, a stream and a subscription need a hub', async () => {
   const app = hubless();
   app.queryHandler(CheckStock, Stock, () => ({ available: true }), { shared: true });
@@ -186,8 +254,6 @@ appTest('a gather, a stream and a subscription need a hub', async () => {
   await assert.rejects(stream.next(), refused);
   await app.stop();
 });
-
-// ---- guards ----------------------------------------------------------------------------------
 
 appTest('a guarded local handler refuses an anonymous caller', async () => {
   const app = hubless(
@@ -207,7 +273,199 @@ appTest('a guarded local handler refuses an anonymous caller', async () => {
   await app.stop();
 });
 
-// ---- always-route-through-hub ----------------------------------------------------------------
+appTest('a hubless app opens no stream and its local handlers still answer', async () => {
+  const hub = scriptedHub();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false },
+    { dial: () => hub.client },
+  );
+  app.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
+  await app.start();
+  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.equal(hub.received.length, 0);
+  await app.stop();
+});
+
+// ---- with a hub: D-29 rule 3 ------------------------------------------------
+
+appTest('with a hub, an own non-shared command is answered in-process', async () => {
+  // Go: `localHandler` returns the command handler when the flag is off (G/local.go:24-41); Python:
+  // `LocalCalls.handler` returns it unless the type is shared (P/_local.py:46-51).
+  const { app, hub } = withHub();
+  let ran = 0;
+  app.commandHandler(PlaceOrder, OrderReceipt, () => {
+    ran += 1;
+    return receipt();
+  });
+  await app.start();
+  await flush();
+  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.equal(ran, 1);
+  assert.equal(requests(hub).length, 0);
+  await stopApp(app, hub);
+});
+
+appTest('with a hub, an own non-shared point query is answered in-process', async () => {
+  const { app, hub } = withHub();
+  let ran = 0;
+  app.queryHandler(CheckStock, Stock, () => {
+    ran += 1;
+    return { available: true };
+  });
+  await app.start();
+  await flush();
+  assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
+  assert.equal(ran, 1);
+  assert.equal(requests(hub).length, 0);
+  await stopApp(app, hub);
+});
+
+appTest('with a hub, a shared query goes through the hub even when the instance serves it', async () => {
+  // Go: `h.cfg.shared && !a.cfg.withoutHubs` leaves it to the hub (G/local.go:34-36); Python:
+  // `handler.shared and not (pool is not None and pool.hubless)` (P/_local.py:47-48).
+  const { app, hub } = withHub();
+  let ran = 0;
+  app.queryHandler(
+    CheckStock,
+    Stock,
+    () => {
+      ran += 1;
+      return { available: true };
+    },
+    { shared: true },
+  );
+  await app.start();
+  await flush();
+
+  const call = app.query(CheckStock({ quantity: 1 }), Stock);
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.type, 'stock.CheckStock');
+  assert.equal(request.kind, RequestKind.QUERY);
+  assert.equal(ran, 0);
+  replyPayload(hub, request.id, { available: true });
+  assert.deepEqual(await call, { available: true });
+  await stopApp(app, hub);
+});
+
+appTest('with a hub, a multi-part call goes through the hub', async () => {
+  const { app, hub } = withHub();
+  app.queryHandler(CheckStock, Stock, () => ({ available: true }), { shared: true });
+  await app.start();
+  await flush();
+
+  const call = app.gather(CheckStock({ quantity: 1 }), Stock);
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.mode, RequestMode.SCATTER_GATHER);
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'part',
+        part: ReplyPart.create({
+          requestId: request.id,
+          seq: 1n,
+          responderService: 'stock-service',
+          responderInstance: 'stock-1',
+          payload: encoder.encode(JSON.stringify({ available: true })),
+        }),
+      },
+    }),
+  );
+  hub.send(
+    ServerMessage.create({
+      message: { $case: 'end', end: ReplyEnd.create({ requestId: request.id, parts: 1 }) },
+    }),
+  );
+  const gathered = await call;
+  assert.equal(gathered.parts.length, 1);
+  assert.deepEqual(gathered.parts[0].value, { available: true });
+  await stopApp(app, hub);
+});
+
+appTest('with a hub, a point query of an own streaming type is answered locally INVALID_REQUEST', async () => {
+  const { app, hub } = withHub();
+  app.streamHandler(WatchOrders, OrderEvent, async function* () {});
+  await app.start();
+  await flush();
+  await assert.rejects(
+    app.query(WatchOrders({ orderId: 'o-1' }), OrderEvent),
+    (error) => error instanceof InvalidRequestError && /STREAMING/.test(error.message),
+  );
+  assert.equal(requests(hub).length, 0);
+  await stopApp(app, hub);
+});
+
+appTest('with a hub, an own local query runs the guards with the caller of the handled request', async () => {
+  // D-29 "with guards and the caller": the hub path's caller (verified token) reaches a local call.
+  const { app, hub } = withHub(
+    {},
+    {
+      identity: async (token) => {
+        assert.equal(token, 'token-1');
+        return { subject: 'user-1', roles: ['admin'], claims: {} };
+      },
+    },
+  );
+  let nested;
+  app.queryHandler(
+    CheckStock,
+    Stock,
+    (_payload, context) => {
+      nested = context;
+      return { available: true };
+    },
+    { guard: authenticated() },
+  );
+  app.commandHandler(PlaceOrder, OrderReceipt, async (payload) => {
+    const stock = await app.query(CheckStock({ quantity: payload.quantity }), Stock);
+    return { orderId: payload.orderId, total: stock.available ? 1 : 0 };
+  });
+  await app.start();
+  await flush();
+
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2 }, 'r-1', { authorization: 'Bearer token-1' }));
+  await flush();
+  const reply = hub.received.find((entry) => entry.message?.$case === 'reply');
+  assert.deepEqual(JSON.parse(decoder.decode(reply.message.reply.result.payload)), { orderId: 'o-1', total: 1 });
+  assert.equal(nested.caller.subject, 'user-1');
+  assert.equal(nested.headers.authorization, 'Bearer token-1');
+  assert.equal(requests(hub).length, 0); // the query never went on the wire
+  await stopApp(app, hub);
+});
+
+appTest('with a hub and always-route-through-hub, own commands and point queries go through the hub', async () => {
+  const { app, hub } = withHub({ alwaysRouteThroughHub: true });
+  let ran = 0;
+  app.commandHandler(PlaceOrder, OrderReceipt, () => {
+    ran += 1;
+    return receipt();
+  });
+  app.queryHandler(CheckStock, Stock, () => {
+    ran += 1;
+    return { available: true };
+  });
+  await app.start();
+  await flush();
+
+  const command = app.send(placeOrder(), OrderReceipt);
+  await flush();
+  const first = requests(hub)[0];
+  assert.equal(first.type, 'orders.PlaceOrder');
+  replyPayload(hub, first.id, receipt());
+  assert.deepEqual(await command, receipt());
+
+  const query = app.query(CheckStock({ quantity: 1 }), Stock);
+  await flush();
+  const second = requests(hub)[1];
+  assert.equal(second.type, 'stock.CheckStock');
+  replyPayload(hub, second.id, { available: true });
+  assert.deepEqual(await query, { available: true });
+  assert.equal(ran, 0);
+  await stopApp(app, hub);
+});
+
+// ---- the D-29 startup refusal ------------------------------------------------
 
 appTest('always-route-through-hub without a hub is refused when the app is built', () => {
   assert.throws(
@@ -221,17 +479,4 @@ appTest('always-route-through-hub without a hub is refused when the app is built
     () => new App({ service: 'orders-service', address: '', alwaysRouteThroughHub: true }),
     (error) => error instanceof ConfigurationError && /connects to no hub/.test(error.message),
   );
-});
-
-appTest('a hubless app opens no stream and its local handlers still answer', async () => {
-  const hub = scriptedHub();
-  const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false },
-    { dial: () => hub.client },
-  );
-  app.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
-  await app.start();
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
-  assert.equal(hub.received.length, 0);
-  await app.stop();
 });

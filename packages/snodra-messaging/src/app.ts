@@ -2549,13 +2549,6 @@ export class App {
     if (local !== undefined) {
       return this.callLocally(local, kind, definition, value, reply, options);
     }
-    if (this.hubless()) {
-      const served = this.handlers.get(definition.type);
-      // A shared query type is spread over every owner by a hub: without one it cannot be answered.
-      if (kind === RequestKind.QUERY && served !== undefined && served.shared) {
-        throw new NeverSentError(`the app connects to no hub (sending ${definition.type})`);
-      }
-    }
     const prepared = await this.prepareCall(definition, reply, value, options);
     const { candidates, timeoutMs } = prepared;
     const id = randomUUID();
@@ -2653,14 +2646,21 @@ export class App {
   }
 
   /**
-   * The request a call of this instance answers itself, in-process, without a hub: a command of a
-   * type it has a command handler for, or a point query of a type it has a query, streaming or
-   * subscription handler for (`protocol.md`, "Requests a service answers itself"; D-29). It is
-   * undefined with `alwaysRouteThroughHub`, with a hub, for a shared query type (a hub spreads it
-   * over every owner) and for a kind the type is not served in.
+   * The request a call of this instance answers itself, in-process (`protocol.md`, "Requests a service
+   * answers itself"; the owner's D-29):
+   *
+   * - `alwaysRouteThroughHub` on: nothing, whatever the hub (D-29 rule 3).
+   * - a command of a type this instance has a command handler for: local, with or without a hub.
+   * - a point query of a type it has a query, streaming or subscription handler for: local, except a
+   *   shared query type while a hub exists (the hub spreads it over every owner; D-29 rule 3). Without
+   *   a hub a shared query is answered here too (D-29 rule 2).
+   *
+   * A kind the type is not served in is undefined, so the hub path (or `NO_HANDLER` without one)
+   * decides; a streaming or subscription type is returned so the mode table answers
+   * `INVALID_REQUEST`. A saga command has no counterpart here until sagas land.
    */
   private localEntry(kind: RequestKind, type: string): HandlerEntry | undefined {
-    if (this.settings.alwaysRouteThroughHub || !this.hubless()) {
+    if (this.settings.alwaysRouteThroughHub) {
       return undefined;
     }
     const entry = this.handlers.get(type);
@@ -2672,7 +2672,10 @@ export class App {
     }
     // A point query: a command handler is NO_HANDLER (no local entry), while a streaming or
     // subscription handler is returned so the mode table answers INVALID_REQUEST.
-    if (entry.kind === 'command' || entry.shared) {
+    if (entry.kind === 'command') {
+      return undefined;
+    }
+    if (entry.shared && !this.hubless()) {
       return undefined;
     }
     return entry;
