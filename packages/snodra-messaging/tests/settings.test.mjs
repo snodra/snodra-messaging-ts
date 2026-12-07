@@ -82,6 +82,8 @@ test('reads every variable this slice knows', () => {
       outboxMaxAttempts: 10,
       outboxLeaseMs: 120_000,
       storeInitSchema: true,
+      consumerEnabled: true,
+      consumerMaxAttempts: 5,
     },
   );
 });

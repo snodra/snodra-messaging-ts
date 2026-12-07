@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { type ELDHistogram, monitorEventLoopDelay } from 'node:perf_hooks';
 import { status } from '@grpc/grpc-js';
 import type { AuthStatus } from './auth.js';
 import type { Caller, HandlerContext } from './context.js';
@@ -46,11 +47,13 @@ import {
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './internal/connection.js';
+import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
 import { EventRegistry } from './internal/event-registry.js';
+import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { OutboundStream } from './internal/outbound-stream.js';
@@ -79,7 +82,7 @@ import {
 } from './retry.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
-import type { MessageStore } from './store.js';
+import { isStoreLifecycle, type MessageStore } from './store.js';
 import {
   type CallKind,
   type CallOutcome,
@@ -117,6 +120,15 @@ const DEFAULT_INITIAL_CREDIT = 64;
 
 /** How long the shutdown waits for the handlers in flight before it aborts what remains. */
 const HANDLER_DRAIN_MS = 5000;
+
+/** How long the shutdown waits for the store's own background work before it goes on. */
+const BACKGROUND_DRAIN_MS = 5000;
+
+/** How often the event-loop watch reads its histogram. */
+const EVENT_LOOP_CHECK_MS = 1000;
+
+/** The histogram's resolution: fine enough to see a delay a heartbeat interval cares about. */
+const EVENT_LOOP_RESOLUTION_MS = 10;
 
 /**
  * The request header names the library sets itself, in lower case: a caller may not give them
@@ -1017,6 +1029,81 @@ type AppState = 'new' | 'starting' | 'started' | 'stopping' | 'stopped';
 
 type HandlerPayload<Definition extends MessageDefinitionLike> = t.InferShape<Definition['shape']>;
 
+/**
+ * Watches the event loop for a block longer than one heartbeat interval and warns once, naming the
+ * measured delay. A handler that blocks the loop starves the heartbeat and the event consumer
+ * (Review Focus 5); the warning is the operator's sign that a handler is doing synchronous work.
+ *
+ * The histogram is read on a `Clock` timer so a test drives it without real time, and it is
+ * disabled on `stop`: no timer and no histogram outlives the app. The threshold is the smallest
+ * heartbeat interval among the live hubs (the default when none is connected yet), so a hub that
+ * asks for a fast heartbeat is judged by its own cadence.
+ */
+class EventLoopWatch {
+  private readonly clock: Clock;
+  private readonly thresholdMs: () => number;
+  private histogram: ELDHistogram | undefined;
+  private timer: ClockTimer | undefined;
+  private warned = false;
+
+  constructor(clock: Clock, thresholdMs: () => number) {
+    this.clock = clock;
+    this.thresholdMs = thresholdMs;
+  }
+
+  start(): void {
+    if (this.histogram !== undefined) {
+      return;
+    }
+    this.histogram = monitorEventLoopDelay({ resolution: EVENT_LOOP_RESOLUTION_MS });
+    this.histogram.enable();
+    this.schedule();
+  }
+
+  stop(): void {
+    const histogram = this.histogram;
+    this.histogram = undefined;
+    if (this.timer !== undefined) {
+      this.clock.clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    histogram?.disable();
+  }
+
+  private schedule(): void {
+    try {
+      this.timer = this.clock.setTimeout(() => {
+        this.timer = undefined;
+        this.check();
+        if (this.histogram !== undefined) {
+          this.schedule();
+        }
+      }, EVENT_LOOP_CHECK_MS);
+    } catch {
+      // A diagnostic must not fail the app: a clock seam that refuses the timer turns the watch off.
+      this.stop();
+    }
+  }
+
+  private check(): void {
+    const histogram = this.histogram;
+    if (histogram === undefined) {
+      return;
+    }
+    const delayMs = histogram.max / 1e6;
+    histogram.reset();
+    const threshold = this.thresholdMs();
+    if (this.warned || !Number.isFinite(delayMs) || !(delayMs > threshold)) {
+      return;
+    }
+    this.warned = true;
+    process.emitWarning(
+      `the event loop was blocked for ${Math.round(delayMs)} ms, longer than the ${threshold} ms heartbeat interval: a handler that blocks this long starves the heartbeat and the event consumer`,
+      { code: 'SNODRA_EVENT_LOOP' },
+    );
+  }
+}
+
 class Slots {
   private available: number;
   private readonly waiters: (() => void)[] = [];
@@ -1094,6 +1181,10 @@ export class App {
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
+  private readonly consumers: EventConsumer[] = [];
+  private backgroundStop: AbortController | undefined;
+  private backgroundTask: Promise<void> | undefined;
+  private delayWatch: EventLoopWatch | undefined;
   private outboxSeq = 0;
   private state: AppState = 'new';
   private startPromise: Promise<void> | undefined;
@@ -1883,13 +1974,20 @@ export class App {
         );
       }
     }
+    // L2-NO-ADD-ON: an event handler needs the two stores it runs on, named before anything dials.
+    this.checkEventStores();
     // The contracts are built and checked before anything connects: a bad version or schema fails
     // start locally, naming the type, rather than as a hub refusal after the stream opened.
     const declared = this.declared();
+    // The store's clock and schema come next, then the consumers that read the event store: an
+    // event that arrives before the schema is there would fail its marker.
+    await this.prepareStore();
+    this.startConsumers();
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
       this.startRelay();
+      this.startBackground();
       return;
     }
     const input: RegisterInput = {
@@ -1933,6 +2031,157 @@ export class App {
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
     this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
     this.startRelay();
+    this.startBackground();
+    this.startDelayWatch();
+  }
+
+  /**
+   * L2-NO-ADD-ON: refuses an event handler without the message store and the event store it runs
+   * on, naming the missing add-on and the first event type, before anything dials. A service that
+   * only publishes is not visible here: its first `publish` fails the same way.
+   */
+  private checkEventStores(): void {
+    const processors = this.events.processors();
+    if (processors.length === 0) {
+      return;
+    }
+    let first: string | undefined;
+    for (const processor of processors) {
+      for (const type of this.events.types(processor)) {
+        if (first === undefined || type < first) {
+          first = type;
+        }
+      }
+    }
+    if (this.store === undefined) {
+      throw new ConfigurationError(
+        `the event handler for ${first ?? '<unknown>'} needs a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)`,
+      );
+    }
+    if (this.eventStore === undefined) {
+      throw new ConfigurationError(
+        `the event handler for ${first ?? '<unknown>'} needs an event store: pass eventStore in AppOptions (MemoryEventStore runs the in-memory one, not durable: tests and local runs)`,
+      );
+    }
+  }
+
+  /** Hands the store its clock, then prepares or checks its schema, when it implements the lifecycle. */
+  private async prepareStore(): Promise<void> {
+    const store = this.store;
+    if (store === undefined || !isStoreLifecycle(store)) {
+      return;
+    }
+    store.useClock(() => this.clock.now());
+    const prepare = this.settings.storeInitSchema;
+    try {
+      if (prepare) {
+        await store.initSchema();
+      } else {
+        await store.checkSchema();
+      }
+    } catch (error) {
+      throw new ConfigurationError(
+        `the message store ${store.name} could not ${prepare ? 'prepare' : 'check'} its schema: ${messageOf(error)}`,
+        { cause: error },
+      );
+    }
+  }
+
+  /** Starts one consumer per processor, `default` first, unless consuming is off or a store is missing. */
+  private startConsumers(): void {
+    const store = this.store;
+    const eventStore = this.eventStore;
+    if (!this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
+      return;
+    }
+    const prefix = this.settings.subscriptionPrefix ?? this.settings.service;
+    const backoff = {
+      ...DEFAULT_EVENT_BACKOFF,
+      ...(this.random === undefined ? {} : { random: this.random }),
+    };
+    for (const processor of this.events.processors()) {
+      const consumer = new EventConsumer({
+        processor,
+        prefix,
+        source: this.settings.eventsSource,
+        store,
+        events: eventStore,
+        registry: this.events,
+        maxAttempts: this.settings.consumerMaxAttempts,
+        backoff,
+        clock: this.clock,
+        telemetry: this.telemetry,
+        decode: decodeMessageValue,
+      });
+      this.consumers.push(consumer);
+      void consumer.start();
+    }
+  }
+
+  /** Runs the store's own background work in a task of its own; a failure is reported and does not stop the app. */
+  private startBackground(): void {
+    const store = this.store;
+    if (store === undefined || !isStoreLifecycle(store)) {
+      return;
+    }
+    const stop = new AbortController();
+    this.backgroundStop = stop;
+    this.backgroundTask = store.background(stop.signal).catch((error: unknown) => {
+      process.emitWarning(`the message store ${store.name} background work failed`, {
+        code: 'SNODRA_STORE',
+        detail: messageOf(error),
+      });
+    });
+  }
+
+  /** Stops the store's background work: the signal is aborted, and its task is waited for, bounded. */
+  private async stopBackground(): Promise<void> {
+    const task = this.backgroundTask;
+    this.backgroundStop?.abort();
+    this.backgroundStop = undefined;
+    this.backgroundTask = undefined;
+    if (task === undefined) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ClockTimer | undefined;
+      const finish = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer !== undefined) {
+          this.clock.clearTimeout(timer);
+        }
+        resolve();
+      };
+      timer = this.clock.setTimeout(finish, BACKGROUND_DRAIN_MS);
+      void task.then(finish, finish);
+    });
+  }
+
+  /** Starts the event-loop watch of the hubs' heartbeat cadence, once the pool runs. */
+  private startDelayWatch(): void {
+    const watch = new EventLoopWatch(this.clock, () => this.heartbeatIntervalMs());
+    this.delayWatch = watch;
+    watch.start();
+  }
+
+  /** The smallest heartbeat interval among the live hubs, else the protocol default. */
+  private heartbeatIntervalMs(): number {
+    const pool = this.pool;
+    if (pool === undefined) {
+      return DEFAULT_HEARTBEAT_INTERVAL_MS;
+    }
+    let smallest: number | undefined;
+    for (const connection of pool.connections()) {
+      const interval = connection.heartbeat.intervalMs;
+      if (Number.isFinite(interval) && interval > 0 && (smallest === undefined || interval < smallest)) {
+        smallest = interval;
+      }
+    }
+    return smallest ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
 
   /** True when this app opens no stream: the hub is turned off or no address was configured. */
@@ -3375,25 +3624,46 @@ export class App {
     } catch (error) {
       failure ??= error;
     }
+    // The event phase, after the hub leave: the consumers finish (or abandon) the record in hand and
+    // close their subscriptions, the relay stops (their handlers may still have published through
+    // it), and the store's own background work ends — each bounded — before the connection closes.
+    for (const consumer of this.consumers) {
+      try {
+        await consumer.stop();
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    this.consumers.length = 0;
+    try {
+      await this.stopRelay();
+    } catch (error) {
+      failure ??= error;
+    }
+    try {
+      await this.stopBackground();
+    } catch (error) {
+      failure ??= error;
+    }
+    this.delayWatch?.stop();
+    this.delayWatch = undefined;
     try {
       await pool?.shutdown();
     } catch (error) {
       failure ??= error;
     }
     try {
-      await this.stopRelay();
+      this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
     } catch (error) {
       failure ??= error;
-    } finally {
-      this.rejectAllPending(new OutcomeUnknownError('the app was stopped before the reply arrived'));
-      this.unsubscribeCredentials?.();
-      this.unsubscribeCredentials = undefined;
-      this.credentials.close();
-      this.closeClients();
-      this.pool = undefined;
-      this.state = 'stopped';
-      this.notifyStopped();
     }
+    this.unsubscribeCredentials?.();
+    this.unsubscribeCredentials = undefined;
+    this.credentials.close();
+    this.closeClients();
+    this.pool = undefined;
+    this.state = 'stopped';
+    this.notifyStopped();
     if (failure !== undefined) {
       throw failure;
     }

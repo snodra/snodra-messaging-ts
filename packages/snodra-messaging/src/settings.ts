@@ -40,6 +40,10 @@ export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 10;
 /** How long a claimed outbox batch stays the relay's unless `SNODRA_OUTBOX_LEASE_MS` says otherwise. */
 export const DEFAULT_OUTBOX_LEASE_MS = 120_000;
 
+// TODO(spec-gap): SG-23
+/** The attempts one record's event handlers get in all unless `SNODRA_CONSUMER_MAX_ATTEMPTS` says otherwise. */
+export const DEFAULT_CONSUMER_MAX_ATTEMPTS = 5;
+
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
 
@@ -181,6 +185,10 @@ export interface AppSettings {
    * checks it instead.
    */
   readonly storeInitSchema?: boolean;
+  /** Read this instance's event processors' subscriptions (`SNODRA_CONSUMER_ENABLED`, true by default). */
+  readonly consumerEnabled?: boolean;
+  /** The attempts one record's event handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
+  readonly consumerMaxAttempts?: number;
 }
 
 /** The OAuth2 client-credentials grant after defaults and validation. */
@@ -235,6 +243,8 @@ export interface ResolvedSettings {
   readonly outboxMaxAttempts: number;
   readonly outboxLeaseMs: number;
   readonly storeInitSchema: boolean;
+  readonly consumerEnabled: boolean;
+  readonly consumerMaxAttempts: number;
 }
 
 /**
@@ -569,6 +579,18 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
       `storeInitSchema (SNODRA_STORE_INIT_SCHEMA) must be true or false, got ${String(input.storeInitSchema)}`,
     );
   }
+  const consumerEnabled = input.consumerEnabled ?? true;
+  if (typeof consumerEnabled !== 'boolean') {
+    throw new ConfigurationError(
+      `consumerEnabled (SNODRA_CONSUMER_ENABLED) must be true or false, got ${String(input.consumerEnabled)}`,
+    );
+  }
+  const consumerMaxAttempts = checkedInt(
+    'consumerMaxAttempts (SNODRA_CONSUMER_MAX_ATTEMPTS)',
+    input.consumerMaxAttempts ?? DEFAULT_CONSUMER_MAX_ATTEMPTS,
+    1,
+    UINT32_MAX,
+  );
 
   return {
     service,
@@ -606,6 +628,8 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     outboxMaxAttempts,
     outboxLeaseMs,
     storeInitSchema,
+    consumerEnabled,
+    consumerMaxAttempts,
   };
 }
 
@@ -697,6 +721,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const outboxMaxAttempts = read(env, 'SNODRA_OUTBOX_MAX_ATTEMPTS');
   const outboxLease = read(env, 'SNODRA_OUTBOX_LEASE_MS');
   const storeInitSchema = read(env, 'SNODRA_STORE_INIT_SCHEMA');
+  const consumerEnabled = read(env, 'SNODRA_CONSUMER_ENABLED');
+  const consumerMaxAttempts = read(env, 'SNODRA_CONSUMER_MAX_ATTEMPTS');
 
   // The policy's variables are checked even while retry is off, as the references do; retry
   // itself is opt-in, so an absent or false SNODRA_SERVER_RETRY_ENABLED is no policy at all.
@@ -791,6 +817,11 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
         ? DEFAULT_OUTBOX_LEASE_MS
         : envUint('SNODRA_OUTBOX_LEASE_MS', outboxLease, 1, TIMER_MAX),
     storeInitSchema: storeInitSchema === undefined ? true : envFlag('SNODRA_STORE_INIT_SCHEMA', storeInitSchema),
+    consumerEnabled: consumerEnabled === undefined ? true : envFlag('SNODRA_CONSUMER_ENABLED', consumerEnabled),
+    consumerMaxAttempts:
+      consumerMaxAttempts === undefined
+        ? DEFAULT_CONSUMER_MAX_ATTEMPTS
+        : envUint('SNODRA_CONSUMER_MAX_ATTEMPTS', consumerMaxAttempts, 1, UINT32_MAX),
   };
 
   const resolved = resolveSettings(input);
@@ -833,5 +864,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     outboxMaxAttempts: resolved.outboxMaxAttempts,
     outboxLeaseMs: resolved.outboxLeaseMs,
     storeInitSchema: resolved.storeInitSchema,
+    consumerEnabled: resolved.consumerEnabled,
+    consumerMaxAttempts: resolved.consumerMaxAttempts,
   };
 }

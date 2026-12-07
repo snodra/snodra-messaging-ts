@@ -26,7 +26,9 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** `packages/snodra-messaging/src/internal/payload.ts` reads the exact JSON number token and refuses
   an integer outside `-(2^53 - 1) .. 2^53 - 1` on read and write, rather than rounding. The message layer
   (`packages/snodra-messaging/src/message.ts`) refuses such a payload with an `INVALID_REQUEST` error before any
-  bytes are written.
+  bytes are written. On the level-2 read path, `packages/snodra-messaging/src/internal/consumer.ts` treats a record
+  whose payload its handler's message cannot hold — an integer above the safe range included — as invalid: it is
+  logged, counted `failed` and acknowledged, never rounded and never retried.
 - **Question:** open: should the specification add a wider integer type, or keep the safe range? A wider type changes
   the bytes on the wire, so the owner decides.
 - **Wire change:** yes, if a wider integer type is added; no change for the current refusal.
@@ -321,4 +323,19 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** `packages/snodra-messaging/src/internal/event-build.ts` treats an empty handled correlation id as
   none and writes a fresh UUID, so a published event never carries an empty `correlationId`.
 - **Question:** open: should a blank `correlationId` header be carried on, refused, or replaced?
+- **Wire change:** no.
+
+### SG-23: an event record's attempts and the wait between them
+
+- **Specification:** [writing-a-library.md, Level 2: Events](https://snodra.damoreira.com/docs/library-authors/writing-a-library/)
+  says a failing event handler is retried, that a record that cannot be handled is logged and acknowledged, and that a
+  failed subscription is joined again after a backoff; it fixes neither the number of attempts nor the wait between
+  them, nor the re-subscribe schedule.
+- **This library:** `packages/snodra-messaging/src/settings.ts` defaults `consumerMaxAttempts` to 5
+  (`SNODRA_CONSUMER_MAX_ATTEMPTS`). `packages/snodra-messaging/src/internal/consumer.ts` waits between two attempts
+  with the level-1 jittered backoff (`internal/backoff.ts`), 1 s doubling to 30 s, and joins a failed subscription
+  again on the same schedule, starting it over after a subscription delivered a record or lived 30 s. Level 2 has no
+  dead letters: a record that exhausts its attempts is counted `failed` and acknowledged.
+- **Question:** open: should the specification fix the attempts and the waits, so a deployment behaves the same in
+  every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.

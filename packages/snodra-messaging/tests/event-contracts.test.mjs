@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { App, ConfigurationError, InvalidContractError, message, RegistrationClosedError, t } from '../dist/index.js';
+import {
+  App,
+  ConfigurationError,
+  InvalidContractError,
+  MemoryEventStore,
+  MemoryStore,
+  message,
+  RegistrationClosedError,
+  t,
+} from '../dist/index.js';
 import { EventRegistry } from '../dist/internal/event-registry.js';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -17,7 +26,7 @@ const OrderShipped = message('orders.OrderShipped', {
 function newApp(hub, overrides = {}) {
   return new App(
     { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
-    { dial: () => hub.client },
+    { dial: () => hub.client, store: new MemoryStore(), eventStore: new MemoryEventStore() },
   );
 }
 
