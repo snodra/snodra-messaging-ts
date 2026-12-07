@@ -202,7 +202,7 @@ export type PlaceOrder = t.Infer<typeof PlaceOrder>;
 `bytes`, `array`, `set`, `map`, `enum`, `object`, `anyJson`, `nullable` and `optional`. A shape is a frozen value;
 `t.Infer<typeof M>` gives the message's TypeScript type, with nullable and optional fields marked optional.
 
-`message(name, { version?, shape, schema? })` returns a callable definition. Calling it builds and validates a value
+`message(name, { version?, shape, schema?, responseSchema? })` returns a callable definition. Calling it builds and validates a value
 and returns it in its native form: a `Date` for a timestamp, a `Uint8Array` for bytes, a `Set` for a set and a plain
 object for a map. A value that does not match the shape is refused with `InvalidRequestError`, whose `code` is
 `INVALID_REQUEST` and whose `path` names the field. Integers are safe integers only; `-0` reads as
@@ -211,7 +211,7 @@ set as an array and a map as an object; the message tests pin the wire form.
 
 The definition carries the wire name (`type`), the `version` (1 by default), the `shape`, the generated `schema` as
 canonical JSON text, the same document as `schemaBytes`, and `schemaOverride`; a `responseSchema` it was given is
-carried the same way as `responseSchema`, `responseSchemaBytes` and `responseSchemaOverride`. The generated document follows the
+carried as `responseSchema`, `responseSchemaBytes` and `responseSchemaOverride`. The generated document follows the
 published rules: the `{"$schema":…,"title":…}` envelope merged with the body, `required` sorted by code point and
 omitted when empty, a nullable field also optional, a nested object without `$schema` or `title`, and the field
 schemas of the specification (timestamp `date-time`, UUID `uuid`, bytes `contentEncoding: base64`, a set with
@@ -643,14 +643,16 @@ own command or non-shared point query; without one, also a shared query (multi-p
 command, query, streaming and subscription handlers, unary sending, scatter-gather, streams and subscriptions,
 flow-control permits, the message contracts of the handled types and their version headers, the static token/token
 file and OAuth2 credentials with their refreshes, TLS and mutual TLS with the client certificate read again at every
-connection, the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards,
-the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, and the telemetry
-interface with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes, gauges and handling
-spans only: no event, processor, dead-letter or saga instruments, which arrive with levels 2 to 4). It has no request
-retry policy, no live client certificate rollover before `notAfter` (a renewed pair is presented at the next
-connection), no event contracts, events, processors, sagas, stores or example service. Every registration
-refusal is retried at the cap with
-the reason kept in `app.rejection()` (and reported by `ready()`), never ending the connection.
+connection and a live stream rolled over when the files hold a new pair (before the old certificate's `notAfter`),
+the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards, the caller,
+the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, and the telemetry interface
+with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes, gauges and handling spans only:
+no event, processor, dead-letter or saga instruments, which arrive with levels 2 to 4). A request the hub routes
+before its `RegisterAck` is served at once on the stream it arrived on. It has no request retry policy, no event
+contracts, events, processors, sagas or stores; `examples/conformance-service` is the service the conformance runner
+drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report. Every registration
+refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the
+connection.
 
 The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the
 connect handshake, the reconnect loop, the hub pool, the rendezvous score, the JWKS verifier, the trace floor, the
