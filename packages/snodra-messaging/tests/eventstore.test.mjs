@@ -303,12 +303,18 @@ storeTest('a delivery carries the key, headers, payload and append time of its e
   assert.equal(Number.isInteger(delivery.timestampMs), true);
   assert.ok(delivery.timestampMs > 0);
 
-  // The store keeps its own copies: a caller mutating what it published changes nothing.
+  // The store keeps its own copies on both sides: mutating what was published, or what was
+  // delivered, changes nothing for the next reader. 0x5b is '[', which the payload does not start
+  // with, so an aliased array is caught.
+  const published = encoder.encode('{"amount":42}');
+  assert.deepEqual(delivery.payload, published);
   event.headers[EVENT_HEADERS.userId] = 'someone-else';
-  event.payload[0] = 0x7b;
+  event.payload[0] = 0x5b;
+  delivery.headers[EVENT_HEADERS.userId] = 'someone-else';
+  delivery.payload[0] = 0x5b;
   const [again] = await drain(store, { name: 'orders.other-projector', source: 'orders.events' }, 1);
   assert.equal(again.headers[EVENT_HEADERS.userId], 'user-1');
-  assert.deepEqual(again.payload, encoder.encode('{"amount":42}'));
+  assert.deepEqual(again.payload, published);
 });
 
 storeTest('a new subscription starts at the earliest position, and its first event is assigned', async () => {
@@ -555,6 +561,13 @@ storeTest('a closed subscription refuses to read and to move its positions, and 
   const store = new MemoryEventStore({ segments: 1 });
   await store.publish(outgoing('event-0'));
   const subscription = await store.subscribe(SPEC);
+  assert.deepEqual(await within(subscription.next()), { kind: 'assigned', segments: ['0'] });
+  await nextDelivery(subscription);
+  // It holds a segment, so closing it must clear what it reports as well as give the segment up.
+  assert.deepEqual(
+    subscription.segments().map((status) => status.segment),
+    ['0'],
+  );
   await subscription.close();
   await subscription.close();
 
