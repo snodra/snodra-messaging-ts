@@ -142,9 +142,8 @@ appTest('a point query of a type the instance serves is answered in-process', as
 
 appTest('a shared query of a type the instance serves is answered in-process too', async () => {
   // D-29 rule 2: without a hub the instance's own handler answers a shared query, as the Go
-  // `localHandler` does (snodra-messaging-go/local.go:21-43: `h.cfg.shared && !a.cfg.withoutHubs`
-  // at :39 is the only case it leaves to a hub) and Python's `LocalCalls.handler`
-  // (snodra-messaging-python/.../_local.py:44-52, the shared check at :51).
+  // `localHandler` does (`h.cfg.shared && !a.cfg.withoutHubs` is the only case it leaves to a hub)
+  // and Python's `LocalCalls.handler` (its `handler.shared and not ... hubless` check).
   const app = hubless();
   let ran = 0;
   app.queryHandler(
@@ -274,6 +273,28 @@ appTest('a guarded local handler refuses an anonymous caller', async () => {
   await app.stop();
 });
 
+appTest('a guarded local handler refuses an anonymous caller before decoding the payload', async () => {
+  const app = hubless(
+    {},
+    {
+      identity: async () => ({ subject: 'user-1', roles: ['admin'], claims: {} }),
+    },
+  );
+  // The same wire type, declared narrower on the caller's side: the bytes lack the `quantity` the
+  // handler's definition requires. The hub path refuses an anonymous caller before decoding
+  // (messages.md, Forwarded identity; L1-IDENTITY), and the in-process path must give the same
+  // error: UNAUTHENTICATED, not INVALID_REQUEST (Go `local.go` `serveLocally`, Python
+  // `_dispatch.py` `answer_checked`).
+  const CallerPlaceOrder = message('orders.PlaceOrder', { shape: t.object({ orderId: t.string() }) });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => receipt(), { guard: authenticated() });
+  await app.start();
+  await assert.rejects(
+    app.send(CallerPlaceOrder({ orderId: 'o-1' }), OrderReceipt),
+    (error) => error instanceof UnauthenticatedError && /requires authentication/.test(error.message),
+  );
+  await app.stop();
+});
+
 appTest('a hubless app opens no stream and its local handlers still answer', async () => {
   const hub = scriptedHub();
   const app = new App(
@@ -290,8 +311,8 @@ appTest('a hubless app opens no stream and its local handlers still answer', asy
 // ---- with a hub: D-29 rule 3 ------------------------------------------------
 
 appTest('with a hub, an own non-shared command is answered in-process', async () => {
-  // Go: `localHandler` returns the command handler when the flag is off (local.go:21-43); Python:
-  // `LocalCalls.handler` returns it unless the type is shared (_local.py:44-52).
+  // Go: `localHandler` returns the command handler when the flag is off; Python:
+  // `LocalCalls.handler` returns it unless the type is shared.
   const { app, hub } = withHub();
   let ran = 0;
   app.commandHandler(PlaceOrder, OrderReceipt, () => {
@@ -322,8 +343,8 @@ appTest('with a hub, an own non-shared point query is answered in-process', asyn
 });
 
 appTest('with a hub, a shared query goes through the hub even when the instance serves it', async () => {
-  // Go: `h.cfg.shared && !a.cfg.withoutHubs` leaves it to the hub (local.go:39); Python:
-  // `handler.shared and not (pool is not None and pool.hubless)` (_local.py:51).
+  // Go: `h.cfg.shared && !a.cfg.withoutHubs` leaves it to the hub; Python:
+  // `handler.shared and not (pool is not None and pool.hubless)`.
   const { app, hub } = withHub();
   let ran = 0;
   app.queryHandler(

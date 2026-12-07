@@ -2628,8 +2628,12 @@ export class App {
       return;
     }
     const next = pending.next + 1;
-    if (next >= pending.candidates.length || this.clock.now() >= pending.deadline) {
+    if (this.clock.now() >= pending.deadline) {
       this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}' within its deadline`));
+      return;
+    }
+    if (next >= pending.candidates.length) {
+      this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}': every live hub was tried`));
       return;
     }
     pending.next = next;
@@ -2728,7 +2732,6 @@ export class App {
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
       headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
-      timeoutMs: options.timeoutMs ?? 0,
       priority: 0,
     });
     const refusal = refusalFor(entry, request);
@@ -2738,20 +2741,14 @@ export class App {
         WireError.create({ requestId: id, code: refusal.code, message: refusal.message }),
       );
     }
-    let payload: unknown;
-    try {
-      payload = decodeMessageValue(entry.request, request.payload);
-    } catch (error) {
-      throw errorFromWire(
-        definition.type,
-        WireError.create({ requestId: id, code: WireErrorCode.INVALID_REQUEST, message: messageOf(error) }),
-      );
-    }
     // The caller the hub path would carry: the request being handled has one when `forwardJwt` is
     // on (its token goes on with the requests the handler sends), else anonymous.
     const parent = currentHandlerContext();
     const caller = this.settings.forwardJwt ? parent?.caller : undefined;
     const authorization = this.settings.forwardJwt ? currentAuthorization() : undefined;
+    // An anonymous caller of a guarded handler is refused before the payload is decoded, so it
+    // cannot probe payload shapes (messages.md, Forwarded identity; L1-IDENTITY) — the hub path's
+    // order (`lookupAdmission`), and Go `local.go` `serveLocally` and Python `_dispatch.py` too.
     if (entry.guards.length > 0 && caller === undefined) {
       throw errorFromWire(
         definition.type,
@@ -2760,6 +2757,15 @@ export class App {
           code: WireErrorCode.UNAUTHENTICATED,
           message: 'handler requires authentication',
         }),
+      );
+    }
+    let payload: unknown;
+    try {
+      payload = decodeMessageValue(entry.request, request.payload);
+    } catch (error) {
+      throw errorFromWire(
+        definition.type,
+        WireError.create({ requestId: id, code: WireErrorCode.INVALID_REQUEST, message: messageOf(error) }),
       );
     }
     if (!allowsGuards(entry.guards, caller, payload)) {
