@@ -223,7 +223,7 @@ test('a supplied propagator reads and writes the trace context', async () => {
   const { provider } = spansOf();
   const calls = [];
   const propagator = {
-    fields: ['traceparent', 'tracestate'],
+    fields: () => ['traceparent', 'tracestate'],
     inject(_context, carrier) {
       calls.push('inject');
       carrier.traceparent = 'injected-by-the-propagator';
@@ -254,4 +254,98 @@ test('the factory builds the telemetry on the global providers', async () => {
   const duration = metricsByName.get('snodra.hub.client.request.duration');
   assert.equal(duration.dataPoints[0].value.count, 1);
   assert.deepEqual(propagation.fields(), [], 'this package installs no global propagator');
+});
+
+test('a supplied propagator parents the span from what it extracts', async () => {
+  const sink = metricsOf();
+  const { exporter, provider } = spansOf();
+  const parent = '00-11111111111111111111111111111111-2222222222222222-01';
+  const propagator = {
+    fields: () => ['traceparent'],
+    inject() {},
+    extract(current, carrier) {
+      const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(carrier.traceparent);
+      if (match === null) {
+        return current;
+      }
+      return trace.setSpanContext(current, {
+        traceId: match[1],
+        spanId: match[2],
+        traceFlags: Number.parseInt(match[3], 16),
+        isRemote: true,
+      });
+    },
+  };
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider, propagator });
+  await obs.handle(
+    { type: 'orders.PlaceOrder', kind: 'command', traceparent: parent, tracestate: undefined },
+    () => {},
+  );
+  const [span] = exporter.getFinishedSpans();
+  assert.equal(span.spanContext().traceId, '11111111111111111111111111111111');
+  assert.equal(span.parentSpanContext.spanId, '2222222222222222');
+  assert.equal(span.parentSpanContext.isRemote, true);
+});
+
+test('a globally installed propagator is honoured', async () => {
+  const sink = metricsOf();
+  const { exporter, provider } = spansOf();
+  const calls = [];
+  const global = {
+    fields: () => ['traceparent', 'x-global'],
+    inject(_current, carrier) {
+      calls.push('inject');
+      carrier['x-global'] = 'yes';
+    },
+    extract(current, carrier) {
+      calls.push(`extract:${carrier.traceparent}`);
+      const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(carrier.traceparent);
+      if (match === null) {
+        return current;
+      }
+      return trace.setSpanContext(current, {
+        traceId: match[1],
+        spanId: match[2],
+        traceFlags: Number.parseInt(match[3], 16),
+        isRemote: true,
+      });
+    },
+  };
+  assert.equal(propagation.setGlobalPropagator(global), true);
+  try {
+    const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+    const headers = {};
+    await obs.handle(
+      { type: 'orders.PlaceOrder', kind: 'command', traceparent: INCOMING, tracestate: undefined },
+      () => {
+        obs.inject(headers);
+      },
+    );
+    assert.deepEqual(calls, [`extract:${INCOMING}`, 'inject']);
+    assert.equal(headers['x-global'], 'yes');
+    const [span] = exporter.getFinishedSpans();
+    assert.equal(span.spanContext().traceId, TRACE_ID);
+    assert.equal(span.parentSpanContext.spanId, PARENT_ID);
+  } finally {
+    propagation.disable();
+  }
+});
+
+test('a traceparent of another version or with a zero id is not a parent', async () => {
+  for (const traceparent of [
+    '01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+    'ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+    '00-00000000000000000000000000000000-00f067aa0ba902b7-01',
+    '00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01',
+    'not-a-traceparent',
+  ]) {
+    const sink = metricsOf();
+    const { exporter, provider } = spansOf();
+    const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+    await obs.handle({ type: 'orders.PlaceOrder', kind: 'command', traceparent, tracestate: 'v=1' }, () => {});
+    const [span] = exporter.getFinishedSpans();
+    assert.equal(span.parentSpanContext, undefined, traceparent);
+    assert.notEqual(span.spanContext().traceId, TRACE_ID, traceparent);
+    assert.equal(span.spanContext().traceState, undefined, traceparent);
+  }
 });

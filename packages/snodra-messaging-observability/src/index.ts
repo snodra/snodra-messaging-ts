@@ -13,7 +13,6 @@
  */
 
 import {
-  type Context,
   type Counter,
   context,
   createTraceState,
@@ -24,6 +23,7 @@ import {
   type Meter,
   type MeterProvider,
   metrics,
+  propagation,
   type SpanContext,
   SpanKind,
   SpanStatusCode,
@@ -60,7 +60,7 @@ const DURATION_BOUNDARIES = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25,
 /** The five results of an access token fetch, so every counter series exists at 0 from the start. */
 const TOKEN_RESULTS = ['ok', 'http_error', 'oauth_error', 'io_error', 'bad_response'] as const;
 
-const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const TRACEPARENT = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
 
 /** What `Observability` records on, and reads and writes trace context with. */
 export interface ObservabilityOptions {
@@ -87,7 +87,8 @@ export interface ObservabilityOptions {
 export class Observability extends NoTelemetry {
   private readonly meter: Meter;
   private readonly tracer: Tracer;
-  private readonly propagator: TextMapPropagator | undefined;
+  private readonly given: TextMapPropagator | undefined;
+  private resolved: TextMapPropagator | undefined;
   private readonly duration: Histogram;
   private readonly tokens: Counter;
   private readonly rotations: Counter;
@@ -99,7 +100,7 @@ export class Observability extends NoTelemetry {
     super();
     this.meter = (options.meterProvider ?? metrics.getMeterProvider()).getMeter(SCOPE_NAME);
     this.tracer = (options.tracerProvider ?? trace.getTracerProvider()).getTracer(SCOPE_NAME);
-    this.propagator = options.propagator;
+    this.given = options.propagator;
 
     this.duration = this.meter.createHistogram(REQUEST_DURATION, {
       unit: 's',
@@ -163,8 +164,15 @@ export class Observability extends NoTelemetry {
   }
 
   override async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
-    const parent = handling.traceparent === undefined ? undefined : this.extract(handling);
-    const span = this.tracer.startSpan(handling.type, { kind: SpanKind.SERVER }, parent ?? context.active());
+    const carrier = {
+      traceparent: handling.traceparent as string,
+      ...(handling.tracestate === undefined ? {} : { tracestate: handling.tracestate }),
+    };
+    const parent =
+      handling.traceparent === undefined
+        ? context.active()
+        : this.propagator().extract(context.active(), carrier, defaultTextMapGetter);
+    const span = this.tracer.startSpan(handling.type, { kind: SpanKind.SERVER }, parent);
     try {
       return await context.with(trace.setSpan(context.active(), span), run);
     } catch (error) {
@@ -177,32 +185,17 @@ export class Observability extends NoTelemetry {
   }
 
   override inject(headers: Record<string, string>): void {
-    if (this.propagator !== undefined) {
-      this.propagator.inject(context.active(), headers, defaultTextMapSetter);
-      return;
-    }
-    const spanContext = trace.getSpanContext(context.active());
-    if (spanContext === undefined || !isSpanContextValid(spanContext)) {
-      return;
-    }
-    headers.traceparent = `00-${spanContext.traceId}-${spanContext.spanId}-${spanContext.traceFlags.toString(16).padStart(2, '0')}`;
-    const tracestate = spanContext.traceState?.serialize();
-    if (tracestate !== undefined && tracestate !== '') {
-      headers.tracestate = tracestate;
-    }
+    this.propagator().inject(context.active(), headers, defaultTextMapSetter);
   }
 
-  /** The parent context of a handled request: its valid `traceparent`, with its `tracestate`. */
-  private extract(handling: Handling): Context | undefined {
-    const carrier = {
-      traceparent: handling.traceparent as string,
-      ...(handling.tracestate === undefined ? {} : { tracestate: handling.tracestate }),
-    };
-    if (this.propagator !== undefined) {
-      return this.propagator.extract(context.active(), carrier, defaultTextMapGetter);
-    }
-    const spanContext = spanContextOf(handling.traceparent as string, handling.tracestate);
-    return spanContext === undefined ? undefined : trace.setSpanContext(context.active(), spanContext);
+  /**
+   * The propagator to read and write the trace context with: the one passed in, else the one
+   * installed globally, else the W3C trace context this package carries. Resolved once, at the
+   * first handled or sent request, as the released libraries resolve theirs.
+   */
+  private propagator(): TextMapPropagator {
+    this.resolved ??= this.given ?? (propagation.fields().length > 0 ? propagation : W3C_TRACE_CONTEXT);
+    return this.resolved;
   }
 
   /** The app's gauges now; a read that throws reads zeros, as a collection must not fail. */
@@ -219,14 +212,51 @@ export class Observability extends NoTelemetry {
   }
 }
 
-/** The W3C trace context of an incoming header pair, or undefined when it is not a valid one. */
+/**
+ * The W3C trace context, on the API's primitives: `traceparent` version `00` only, lower-case hex,
+ * neither id all zeros (`library-authors/messages.md`, "Trace context"); `tracestate` rides along
+ * only with a valid `traceparent`. Used when no propagator was passed in and none is installed
+ * globally.
+ */
+const W3C_TRACE_CONTEXT: TextMapPropagator = {
+  fields: () => ['traceparent', 'tracestate'],
+  inject: (current, carrier, setter = defaultTextMapSetter) => {
+    const spanContext = trace.getSpanContext(current);
+    if (spanContext === undefined || !isSpanContextValid(spanContext)) {
+      return;
+    }
+    setter.set(carrier, 'traceparent', formatTraceparent(spanContext));
+    const traceState = spanContext.traceState?.serialize();
+    if (traceState !== undefined && traceState !== '') {
+      setter.set(carrier, 'tracestate', traceState);
+    }
+  },
+  extract: (current, carrier, getter = defaultTextMapGetter) => {
+    const traceparent = getter.get(carrier, 'traceparent');
+    const value = Array.isArray(traceparent) ? traceparent[0] : traceparent;
+    if (value === undefined) {
+      return current;
+    }
+    const tracestate = getter.get(carrier, 'tracestate');
+    const spanContext = spanContextOf(value, Array.isArray(tracestate) ? tracestate[0] : tracestate);
+    return spanContext === undefined ? current : trace.setSpanContext(current, spanContext);
+  },
+};
+
+/** `00-<trace id>-<span id>-<flags>`, the W3C `traceparent` of a span context. */
+function formatTraceparent(spanContext: SpanContext): string {
+  const flags = spanContext.traceFlags.toString(16).padStart(2, '0');
+  return `00-${spanContext.traceId}-${spanContext.spanId}-${flags}`;
+}
+
+/** The W3C span context of an incoming header pair, or undefined when it is not a valid one. */
 function spanContextOf(traceparent: string, tracestate: string | undefined): SpanContext | undefined {
   const match = TRACEPARENT.exec(traceparent);
   if (match === null) {
     return undefined;
   }
   let traceState: TraceState | undefined;
-  if (tracestate !== undefined) {
+  if (tracestate !== undefined && tracestate !== '') {
     try {
       traceState = createTraceState(tracestate);
     } catch {
@@ -234,9 +264,9 @@ function spanContextOf(traceparent: string, tracestate: string | undefined): Spa
     }
   }
   const spanContext: SpanContext = {
-    traceId: match[2] as string,
-    spanId: match[3] as string,
-    traceFlags: Number.parseInt(match[4] as string, 16),
+    traceId: match[1] as string,
+    spanId: match[2] as string,
+    traceFlags: Number.parseInt(match[3] as string, 16),
     isRemote: true,
     ...(traceState === undefined ? {} : { traceState }),
   };
