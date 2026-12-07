@@ -1442,7 +1442,11 @@ export class App {
           throw new InvalidRequestError(`subscription ${definition.type} ended before its initial result`);
         case 'part': {
           if (Number(event.part.seq) !== 1) {
-            const reason = `subscription ${definition.type} part seq ${String(event.part.seq)} out of order (expected 1)`;
+            const seq = Number(event.part.seq);
+            const reason =
+              seq > 1
+                ? `subscription ${definition.type} lost ${seq - 1} part(s)`
+                : `subscription ${definition.type} part seq ${seq} out of order (expected 1)`;
             stream.cancel(reason);
             cleanup();
             throw new LostPartsError(reason);

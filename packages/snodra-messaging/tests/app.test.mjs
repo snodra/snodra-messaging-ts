@@ -2720,3 +2720,21 @@ appTest('a gather, a stream or a subscription without a hub answers NEVER_SENT',
   assert.equal(hub.received.length, 0);
   await app.stop();
 });
+
+appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async () => {
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  await startApp(app, hub);
+
+  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  await flush();
+  const request = requests(hub)[0];
+  hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
+
+  await assert.rejects(opening, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  assert.deepEqual(
+    cancels(hub).map((cancel) => cancel.requestId),
+    [request.id],
+  );
+  await stopApp(app, hub);
+});
