@@ -100,7 +100,8 @@ contract. The packages are not published to npm yet, so no version is claimed.
 - A public contract builder (`packages/snodra-messaging/src/contracts.ts`): the `Contracts` view `app.contracts()`
   returns and the `Register.contracts` entries the app sends, one per handled command or query type, sorted by type,
   with the kind, the shared flag, both versions and the schema bytes as the definitions hold them (generated canonical
-  text, or an override byte for byte). `Register.event_contracts` stays empty until events land.
+  text, or an override byte for byte). `Register.event_contracts` carries one entry per event type an event handler
+  consumes, sorted by type.
 - A public auth status (`packages/snodra-messaging/src/auth.ts`): the `AuthStatus` `app.authStatus()` returns — the
   credential kind, an access token's expiry, the last fetch failure, the fetch and refresh counts, and the client
   certificate with its fingerprint, end and rotations. It never holds a token, a secret or a key.
@@ -268,7 +269,8 @@ response version is the initial type's; a checked-in schema on the initial or up
 document is what the contract carries and neither type can override it (`SPEC-GAPS.md`, SG-11). A request's
 `responseSchema` describes the whole response instead: a reply without content, a reply that is not a message type of
 its own, or a subscription's pair; a reply type that carries its own checked-in schema cannot also have one. Every `Register`
-carries the same entries in `Register.contracts`; `Register.event_contracts` is empty until events land. A version
+carries the same entries in `Register.contracts`; `Register.event_contracts` carries one entry per event type the app
+consumes. A version
 below 1 or a schema outside the hub's limits raises `InvalidContractError` naming the type, before anything connects:
 `message()` itself already refuses a version below 1 with a `RangeError` and such a schema with a `TypeError`, so the
 contract error is what a definition that bypassed `message()` gets.
