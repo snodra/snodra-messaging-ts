@@ -1036,6 +1036,122 @@ telemetryTest('a local request sent by a handler is injected too, inside its han
   await stopApp(app, hub);
 });
 
+// ---- the handler's outcome survives any telemetry ----------------------------------------------
+
+function localApp(hub, telemetry, handler) {
+  const Local = message('orders.Local', { shape: t.object({ id: t.string() }) });
+  const LocalReply = message('orders.LocalReply', { shape: t.object({ total: t.integer() }) });
+  const app = newApp(hub, telemetry);
+  app.queryHandler(Local, LocalReply, handler);
+  return { app, Local, LocalReply };
+}
+
+const HANDLER_ANSWER = { total: 7 };
+const TELEMETRY_ANSWER = { total: 1 };
+
+for (const [name, handleImpl, throws] of [
+  ['resolves without running the handler', async () => TELEMETRY_ANSWER, false],
+  [
+    'runs the handler, catches its error and resolves',
+    async (run) => {
+      try {
+        await run();
+      } catch {
+        // swallowed
+      }
+      return TELEMETRY_ANSWER;
+    },
+    true,
+  ],
+  [
+    'resolves before the handler settles',
+    async (run) => {
+      void run();
+      return TELEMETRY_ANSWER;
+    },
+    false,
+  ],
+  [
+    'runs the handler and resolves a different value',
+    async (run) => {
+      await run();
+      return TELEMETRY_ANSWER;
+    },
+    false,
+  ],
+  [
+    'runs the handler, catches its error and throws its own',
+    async (run) => {
+      try {
+        await run();
+      } catch {
+        throw new Error('telemetry failed');
+      }
+    },
+    true,
+  ],
+]) {
+  telemetryTest(`the handler's outcome survives a telemetry that ${name}`, async () => {
+    const hub = scriptedHub();
+    const warnings = captureWarnings();
+    class HandleTelemetry extends NoTelemetry {
+      async handle(_handling, run) {
+        return handleImpl(run);
+      }
+    }
+    let ran = 0;
+    const { app, Local, LocalReply } = localApp(hub, new HandleTelemetry(), () => {
+      ran += 1;
+      if (throws) {
+        throw new Error('the handler failed');
+      }
+      return HANDLER_ANSWER;
+    });
+    try {
+      await startApp(app, hub);
+      const sent = app.query(Local({ id: 'l-1' }), LocalReply);
+      if (throws) {
+        await assert.rejects(sent, /the handler failed/);
+      } else {
+        assert.deepEqual(await sent, HANDLER_ANSWER);
+      }
+      assert.equal(ran, 1);
+    } finally {
+      warnings.restore();
+      await stopApp(app, hub);
+    }
+  });
+}
+
+telemetryTest(
+  "a telemetry that throws after the handler's error still gets the handler's error and one warning",
+  async () => {
+    const hub = scriptedHub();
+    const warnings = captureWarnings();
+    class ThrowAfterError extends NoTelemetry {
+      async handle(_handling, run) {
+        try {
+          await run();
+        } catch {
+          throw new Error('telemetry failed');
+        }
+      }
+    }
+    const { app, Local, LocalReply } = localApp(hub, new ThrowAfterError(), () => {
+      throw new Error('the handler failed');
+    });
+    try {
+      await startApp(app, hub);
+      await assert.rejects(app.query(Local({ id: 'l-1' }), LocalReply), /the handler failed/);
+      assert.equal(warnings.warnings.length, 1);
+      assert.equal(warnings.warnings[0].code, 'SNODRA_TELEMETRY');
+    } finally {
+      warnings.restore();
+      await stopApp(app, hub);
+    }
+  },
+);
+
 // ---- a pre-aborted call reports nothing, whatever the app's state ------------------------------
 
 telemetryTest('a pre-aborted call of a hubless, stopped or not-started app reports nothing', async () => {

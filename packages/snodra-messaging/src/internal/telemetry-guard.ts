@@ -14,11 +14,13 @@ import {
  * first failure is warned about once. The implementation keeps being called, so one that fails
  * once and recovers is used again.
  *
- * `handle` needs care: the handler runs inside the implementation's span. A failure before the
- * body starts runs the body plainly; a failure after the body settled keeps the body's result or
- * error; a failure that cuts the body short is the only one that surfaces, because there is
- * nothing left to answer with. The default `NoTelemetry` is returned as it is, so an app without
- * telemetry pays nothing.
+ * `handle` needs care: the handler runs inside the implementation's span, and the handler's own
+ * result or error is always the answer, whatever the implementation does with it. The body runs
+ * at most once, through one promise: a `handle` that never runs it is ignored and the body runs
+ * after; one that resolves early is waited out; one that returns a value of its own is ignored;
+ * one that catches the body's error and resolves still gets that error thrown; one that throws
+ * before the body runs is ignored and the body runs plainly. The default `NoTelemetry` is
+ * returned as it is, so an app without telemetry pays nothing.
  */
 export function guardedTelemetry(telemetry: Telemetry): Telemetry {
   if (telemetry === noTelemetry) {
@@ -65,37 +67,46 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry {
       guard('inject', () => telemetry.inject(headers), undefined);
     },
     async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
-      let started = false;
-      let settled:
-        | { readonly ok: true; readonly value: Result }
-        | { readonly ok: false; readonly error: unknown }
-        | undefined;
+      // The handler's work, started at most once and always awaited here: the implementation's
+      // `handle` is a wrapper, never the owner of the handler's outcome.
+      let body: Promise<Result> | undefined;
+      const start = (): Promise<Result> => {
+        if (body === undefined) {
+          body = Promise.resolve().then(run);
+          // The implementation may return before the body settles and never await it: a rejection
+          // must not become an unhandled one while the body is still the answer being read.
+          body.catch(() => {});
+        }
+        return body;
+      };
       try {
-        return await telemetry.handle(handling, async () => {
-          started = true;
-          try {
-            const value = await run();
-            settled = { ok: true, value };
-            return value;
-          } catch (error) {
-            settled = { ok: false, error };
-            throw error;
-          }
-        });
+        await telemetry.handle(handling, start);
       } catch (error) {
-        if (settled !== undefined) {
-          if (settled.ok) {
-            warn('handle', error);
-            return settled.value;
-          }
-          throw settled.error;
+        if (body === undefined) {
+          // It failed before the handler started: run the handler plainly, and say so once.
+          warn('handle', error);
+          return start();
         }
-        warn('handle', error);
-        if (!started) {
-          return run();
+        const outcome = await body.then(
+          (value) => ({ ok: true as const, value }),
+          (failure: unknown) => ({ ok: false as const, failure }),
+        );
+        // A failure of the handler itself is the one the implementation rethrows: it is the
+        // handler's answer, not a telemetry failure.
+        if (outcome.ok || error !== outcome.failure) {
+          warn('handle', error);
         }
-        throw error;
+        if (outcome.ok) {
+          return outcome.value;
+        }
+        throw outcome.failure;
       }
+      if (body === undefined) {
+        // It returned without running the handler: run it now, as if no telemetry had been asked.
+        warn('handle', new Error('the telemetry did not run the handler'));
+        return start();
+      }
+      return body;
     },
   };
 }
