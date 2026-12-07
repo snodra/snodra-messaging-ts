@@ -21,15 +21,18 @@ workspace also holds the add-on that implements the telemetry interface on OpenT
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
   TypeScript type of the message a shape describes.
-- A public message definition (`packages/snodra-messaging/src/message.ts`): `message(name, { version?, shape, schema? })`
-  returns a callable that builds and validates a value, carries the wire name and version, and holds the generated
-  JSON Schema (or a checked-in override kept byte for byte). A value a definition built is linked to it internally, so
+- A public message definition (`packages/snodra-messaging/src/message.ts`):
+  `message(name, { version?, shape, schema?, responseSchema? })` returns a callable that builds and validates a value,
+  carries the wire name and version, and holds the generated JSON Schema (or a checked-in override kept byte for
+  byte); `responseSchema` overrides the response document of a handler whose reply is not a message type of its own
+  (a reply without content, or a subscription's pair). A value a definition built is linked to it internally, so
   `app.send(PlaceOrder({...}), OrderReceipt)` finds the request's wire type without a second argument.
 - A public `App` (`packages/snodra-messaging/src/app.ts`) over one or several hubs: `commandHandler`, `queryHandler`,
   `streamHandler` and `subscriptionHandler` register a request definition, a reply/item/initial definition (and an
   update definition), a handler and optional guards; `send` and `query` carry a unary call through the hubs,
   `gather` collects a scatter-gather, `stream` reads a streaming query and `subscribe` opens a subscription, each with
-  both schema-version headers; `contracts()` returns what the app declares and `rejection()` the latest hub refusal;
+  both schema-version headers; `contracts()` returns what the app declares, `rejection()` the latest hub refusal,
+  `hubIds()` the acknowledged hubs and `subscriptionsServed` the subscriptions it serves now;
   `start`, `stop`, `run` and `ready` drive the lifecycle, and `authStatus()` reports the credential. Handlers receive
   the decoded payload and a `HandlerContext` with `signal`, the correlation id, the verified caller and the request
   headers. A request sent inside a handler carries the handled request's correlation id, its valid
@@ -63,9 +66,10 @@ workspace also holds the add-on that implements the telemetry interface on OpenT
   `new App` wins over what the environment gave.
 - A public error surface (`packages/snodra-messaging/src/errors.ts`): `SnodraError` and one class per protocol code
   (`NoHandlerError`, `MessageTimeoutError`, `HandlerDisconnectedError`, `RemoteHandlerError`,
-  `UnauthenticatedError`, `InvalidRequestError`, `PermissionDeniedError`, `HandlerBusyError`, `CancelledError`), plus
-  `HandlerError`, `Rejected` and its `ContractRejected` subclass, `NeverSentError`, `OutcomeUnknownError`,
-  `RegistrationClosedError`, `InvalidContractError` and `ConfigurationError`.
+  `UnauthenticatedError`, `InvalidRequestError` and its `ReservedHeaderError` subclass, `PermissionDeniedError`,
+  `HandlerBusyError`, `CancelledError`), plus `HandlerError`, `Rejected` and its `ContractRejected` subclass,
+  `NeverSentError`, `OutcomeUnknownError`, `RegistrationClosedError`, `InvalidContractError` and
+  `ConfigurationError`.
 - A public contract builder (`packages/snodra-messaging/src/contracts.ts`): the `Contracts` view `app.contracts()`
   returns and the `Register.contracts` entries the app sends, one per handled command or query type, sorted by type,
   with the kind, the shared flag, both versions and the schema bytes as the definitions hold them (generated canonical
@@ -206,7 +210,8 @@ object for a map. A value that does not match the shape is refused with `Invalid
 set as an array and a map as an object; the message tests pin the wire form.
 
 The definition carries the wire name (`type`), the `version` (1 by default), the `shape`, the generated `schema` as
-canonical JSON text, the same document as `schemaBytes`, and `schemaOverride`. The generated document follows the
+canonical JSON text, the same document as `schemaBytes`, and `schemaOverride`; a `responseSchema` it was given is
+carried the same way as `responseSchema`, `responseSchemaBytes` and `responseSchemaOverride`. The generated document follows the
 published rules: the `{"$schema":…,"title":…}` envelope merged with the body, `required` sorted by code point and
 omitted when empty, a nullable field also optional, a nested object without `$schema` or `title`, and the field
 schemas of the specification (timestamp `date-time`, UUID `uuid`, bytes `contentEncoding: base64`, a set with
@@ -232,7 +237,9 @@ subscription flags, both versions and the payload and response schemas as they a
 checked-in override byte for byte). A streaming query's response is its item type. A subscription's response is the
 pair document titled `<request type>.Response`, with the initial and update types nested under `$defs`, and its
 response version is the initial type's; a checked-in schema on the initial or update type is refused, because the pair
-document is what the contract carries and neither type can override it (`SPEC-GAPS.md`, SG-11). Every `Register`
+document is what the contract carries and neither type can override it (`SPEC-GAPS.md`, SG-11). A request's
+`responseSchema` describes the whole response instead: a reply without content, a reply that is not a message type of
+its own, or a subscription's pair; a reply type that carries its own checked-in schema cannot also have one. Every `Register`
 carries the same entries in `Register.contracts`; `Register.event_contracts` is empty until events land. A version
 below 1 or a schema outside the hub's limits raises `InvalidContractError` naming the type, before anything connects:
 `message()` itself already refuses a version below 1 with a `RangeError` and such a schema with a `TypeError`, so the

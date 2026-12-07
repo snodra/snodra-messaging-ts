@@ -206,6 +206,19 @@ export class InvalidRequestError extends SnodraError {
   }
 }
 
+/**
+ * A caller gave a request header the library sets itself (`authorization`, `traceparent`,
+ * `tracestate`, `correlationId`, `correlation-id` or a schema version): the call is refused before
+ * anything is sent, and it is safe to send again without the header. It is an
+ * `InvalidRequestError` for a caller that matches the protocol code, and distinct for a caller that
+ * must tell a local refusal from a hub's `INVALID_REQUEST` (the conformance service's outcome).
+ */
+export class ReservedHeaderError extends InvalidRequestError {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 /** The caller is not allowed to run the handler. */
 export class PermissionDeniedError extends SnodraError {
   override readonly code = 'PERMISSION_DENIED' as const;

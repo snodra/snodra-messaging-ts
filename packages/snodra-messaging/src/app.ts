@@ -22,6 +22,7 @@ import {
   Rejected,
   type Rejection,
   RemoteHandlerError,
+  ReservedHeaderError,
   type SnodraError,
   UnauthenticatedError,
 } from './errors.js';
@@ -1677,6 +1678,21 @@ export class App {
   }
 
   /**
+   * The hub ids this instance holds an acknowledged stream to, in target order, without repeats:
+   * `RegisterAck.hub_id` of every hub that acknowledged the registration now (an empty id reads as
+   * the configured `host:port`). A hub still connecting, refused or parked is not listed. Empty
+   * before `start()` and after `stop()`.
+   */
+  hubIds(): string[] {
+    return this.pool?.liveIds() ?? [];
+  }
+
+  /** The subscriptions this instance serves now (its own limit is `maxSubscriptions`). */
+  get subscriptionsServed(): number {
+    return this.subscriptions.size;
+  }
+
+  /**
    * The latest refusal of this instance's registration by a hub, or undefined while none ever
    * refused it; a later acceptance does not clear it, as the released libraries keep it. Every
    * refusal is retried at the backoff cap and the registration attempt stays alive; this surface
@@ -2539,7 +2555,7 @@ export class App {
     const own = options.headers ?? {};
     for (const name of Object.keys(own)) {
       if (RESERVED_HEADERS.has(name.toLowerCase())) {
-        throw new InvalidRequestError(
+        throw new ReservedHeaderError(
           `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
         );
       }
@@ -2874,7 +2890,7 @@ export class App {
     const own = options.headers ?? {};
     for (const name of Object.keys(own)) {
       if (RESERVED_HEADERS.has(name.toLowerCase())) {
-        throw new InvalidRequestError(
+        throw new ReservedHeaderError(
           `header '${name}' is set by the library and cannot be given in SendOptions.headers`,
         );
       }

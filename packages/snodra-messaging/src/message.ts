@@ -21,6 +21,14 @@ export interface MessageOptions<Shape extends t.Shape> {
   readonly shape: Shape;
   /** A checked-in schema, sent byte for byte instead of the generated one. */
   readonly schema?: string | Uint8Array | URL;
+  /**
+   * A checked-in document for the response of a handler of this type, when the response is not a
+   * message type of its own: a reply without content, or the initial and update pair of a
+   * subscription query. It is titled `<type>.Response` and sent byte for byte, like `schema`; a
+   * reply type that carries its own override, or a subscription whose initial or update type
+   * does, cannot also give this one (`library-authors/contracts.md`).
+   */
+  readonly responseSchema?: string | Uint8Array | URL;
 }
 
 /**
@@ -41,6 +49,12 @@ export interface MessageDefinitionLike {
   readonly schemaBytes: Uint8Array;
   /** True when `schema` is a checked-in override. */
   readonly schemaOverride: boolean;
+  /** The response document of a handler of this type, when it gave one; absent otherwise. */
+  readonly responseSchema: string | undefined;
+  /** The response document's bytes as they are sent, when it gave one; absent otherwise. */
+  readonly responseSchemaBytes: Uint8Array | undefined;
+  /** True when `responseSchema` is a checked-in override. */
+  readonly responseSchemaOverride: boolean;
 }
 
 /**
@@ -85,20 +99,17 @@ export function message<Shape extends t.Shape>(name: string, options: MessageOpt
   let schemaBytes: Uint8Array;
   if (options.schema !== undefined) {
     schemaBytes = readOverride(name, options.schema);
-    if (schemaBytes[0] === 0xef && schemaBytes[1] === 0xbb && schemaBytes[2] === 0xbf) {
-      throw new TypeError(
-        `The JSON Schema of ${JSON.stringify(name)} starts with a byte order mark; save it as UTF-8 without one`,
-      );
-    }
-    try {
-      schema = decoder.decode(schemaBytes);
-    } catch {
-      throw new TypeError(`The JSON Schema of ${JSON.stringify(name)} is not valid UTF-8`);
-    }
-    checkSchemaDocument(name, schemaBytes, schema);
+    schema = checkedDocument(name, schemaBytes, 'The JSON Schema');
   } else {
     schema = generateSchema(shape, name);
     schemaBytes = encoder.encode(schema);
+  }
+  const responseSchemaOverride = options.responseSchema !== undefined;
+  let responseSchema: string | undefined;
+  let responseSchemaBytes: Uint8Array | undefined;
+  if (options.responseSchema !== undefined) {
+    responseSchemaBytes = readOverride(name, options.responseSchema);
+    responseSchema = checkedDocument(name, responseSchemaBytes, 'The response JSON Schema');
   }
 
   let definition: MessageDefinition<Shape>;
@@ -116,8 +127,28 @@ export function message<Shape extends t.Shape>(name: string, options: MessageOpt
     schema: { value: schema, enumerable: true },
     schemaBytes: { value: schemaBytes, enumerable: true },
     schemaOverride: { value: schemaOverride, enumerable: true },
+    responseSchema: { value: responseSchema, enumerable: true },
+    responseSchemaBytes: { value: responseSchemaBytes, enumerable: true },
+    responseSchemaOverride: { value: responseSchemaOverride, enumerable: true },
   });
   return definition;
+}
+
+/** The text of a checked-in document, refusing a byte order mark, bad UTF-8 or a bad document. */
+function checkedDocument(name: string, bytes: Uint8Array, role: string): string {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new TypeError(
+      `${role} of ${JSON.stringify(name)} starts with a byte order mark; save it as UTF-8 without one`,
+    );
+  }
+  let text: string;
+  try {
+    text = decoder.decode(bytes);
+  } catch {
+    throw new TypeError(`${role} of ${JSON.stringify(name)} is not valid UTF-8`);
+  }
+  checkSchemaDocument(name, bytes, text);
+  return text;
 }
 
 /**

@@ -2449,6 +2449,29 @@ appTest('a subscription handler registers the type and answers the initial reque
   await stopApp(app, hub);
 });
 
+appTest('hubIds names the acknowledged hubs and subscriptionsServed counts the open subscriptions', async () => {
+  const hub = scriptedHub({ hubId: 'hub-7' });
+  const app = newApp(hub);
+  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+    item: query.item,
+    level: 1,
+  }));
+
+  assert.deepEqual(app.hubIds(), []);
+  assert.equal(app.subscriptionsServed, 0);
+  await startApp(app, hub);
+  assert.deepEqual(app.hubIds(), ['hub-7']);
+  assert.equal(app.subscriptionsServed, 0);
+
+  hub.send(incomingSubscription('stock.WatchInventory', { item: 'sku-1' }, 'w#1'));
+  await flush();
+  assert.equal(app.subscriptionsServed, 1);
+
+  await stopApp(app, hub);
+  assert.deepEqual(app.hubIds(), []);
+  assert.equal(app.subscriptionsServed, 0);
+});
+
 appTest('a subscription target gets the updates its match accepts and ends cleanly', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);

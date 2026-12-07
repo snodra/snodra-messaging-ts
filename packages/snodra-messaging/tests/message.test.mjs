@@ -197,6 +197,25 @@ test('a map or any-JSON key named __proto__ stays an own property', () => {
   assert.equal(Object.getOwnPropertyDescriptor(wire.any, '__proto__')?.value, 'x');
 });
 
+test('a response override is kept byte for byte, checked like the payload one', () => {
+  const text = '{ "title" : "t.Answer",\n  "type" : "object" }';
+  const Answer = message('t.Question', { shape: t.object({}), responseSchema: text });
+  assert.equal(Answer.responseSchema, text);
+  assert.equal(new TextDecoder().decode(Answer.responseSchemaBytes), text);
+  assert.equal(Answer.responseSchemaOverride, true);
+  assert.equal(Answer.schemaOverride, false);
+  assert.match(Answer.schema, /"title":"t.Question"/);
+
+  assert.throws(
+    () => message('t.Bad', { shape: t.object({}), responseSchema: '{"title":"t.Bad"} {}' }),
+    /not valid JSON/,
+  );
+  assert.throws(
+    () => message('t.Bad', { shape: t.object({}), responseSchema: new Uint8Array([0x7b, 0xff, 0x7d]) }),
+    /not valid UTF-8/,
+  );
+});
+
 test('a recursive shape with an override is refused before a value is walked forever', () => {
   const node = { kind: 'object', fields: {} };
   node.fields.self = node;

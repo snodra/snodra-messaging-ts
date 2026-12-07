@@ -31,6 +31,7 @@ export {
   RegistrationClosedError,
   Rejected,
   RemoteHandlerError,
+  ReservedHeaderError,
   SnodraError,
   UnauthenticatedError,
 } from './errors.js';

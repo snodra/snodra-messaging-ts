@@ -187,6 +187,64 @@ appTest('a checked-in schema is declared byte for byte on either side and flags 
   await stopApp(app, hub);
 });
 
+appTest('a response override on the request is declared byte for byte on the response side', async () => {
+  const answerText = '{ "title" : "orders.Plain.Response",\n  "type" : "object" }';
+  const Plain = message('orders.Plain', {
+    shape: t.object({ n: t.integer() }),
+    responseSchema: answerText,
+  });
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(Plain, OrderPlaced, () => ({ orderId: 'o-1' }));
+
+  await app.start();
+  await flush();
+  const contract = hub.registers[0].contracts[0];
+  assert.deepEqual(contract.payloadSchema, Plain.schemaBytes);
+  assert.deepEqual(contract.responseSchema, encoder.encode(answerText));
+  assert.equal(decoder.decode(contract.responseSchema), answerText);
+  assert.equal(contract.schemaOverride, true);
+  await stopApp(app, hub);
+});
+
+appTest('a reply override and a response override cannot describe the same document', () => {
+  const Plain = message('orders.Plain', {
+    shape: t.object({ n: t.integer() }),
+    responseSchema: '{"title":"orders.Plain.Response","type":"object"}',
+  });
+  const CheckedReply = message('orders.CheckedReply', {
+    shape: t.object({ ok: t.boolean() }),
+    schema: '{"title":"orders.CheckedReply","type":"object"}',
+  });
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.commandHandler(Plain, CheckedReply, () => ({ ok: true }));
+  assert.throws(
+    () => app.contracts(),
+    (error) => error instanceof InvalidContractError && /carries its own checked-in schema/.test(error.message),
+  );
+});
+
+appTest('a subscription declares its response override as the pair document', async () => {
+  const pairText = '{"title":"fixtures.WatchOrder.Response","type":"object","$defs":{"initial":{},"update":{}}}';
+  const Watch = message('fixtures.WatchOrder', {
+    shape: t.object({ orderId: t.string() }),
+    responseSchema: pairText,
+  });
+  const hub = scriptedHub();
+  const app = newApp(hub);
+  app.subscriptionHandler(Watch, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
+
+  await app.start();
+  await flush();
+  const contract = hub.registers[0].contracts[0];
+  assert.equal(contract.subscription, true);
+  assert.deepEqual(contract.responseSchema, encoder.encode(pairText));
+  assert.equal(decoder.decode(contract.responseSchema), pairText);
+  assert.equal(contract.schemaOverride, true);
+  await stopApp(app, hub);
+});
+
 // ---- app.contracts() ------------------------------------------------------------------------
 
 appTest('contracts() answers before and after start, with copies of the documents', async () => {

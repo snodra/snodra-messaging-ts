@@ -135,6 +135,13 @@ export function declareContracts(handlers: readonly DeclaredHandler[]): Declared
   };
 }
 
+/** One document as the contract checks it: its version, its text and its wire bytes. */
+interface DocumentLike {
+  readonly version: number;
+  readonly schema: string;
+  readonly schemaBytes: Uint8Array;
+}
+
 /** The response a contract carries: the reply/item document, or the subscription's pair. */
 function responseDocument(handler: DeclaredHandler): {
   readonly version: number;
@@ -142,7 +149,22 @@ function responseDocument(handler: DeclaredHandler): {
   readonly override: boolean;
 } {
   const type = handler.request.type;
+  const own = handler.request.responseSchemaBytes;
+  const ownText = handler.request.responseSchema;
+  if (own !== undefined && ownText === undefined) {
+    throw new InvalidContractError(`The response of '${type}' carries schema bytes but no schema text`);
+  }
   if (handler.kind !== 'subscription') {
+    if (own !== undefined && ownText !== undefined) {
+      if (handler.reply.schemaOverride) {
+        throw new InvalidContractError(
+          `The reply of '${type}' carries its own checked-in schema, so the response override on '${type}' is refused: give one of them`,
+        );
+      }
+      const document = { version: handler.reply.version, schema: ownText, schemaBytes: own };
+      checkDocument(type, 'response', document);
+      return { version: handler.reply.version, schemaBytes: own, override: true };
+    }
     checkDocument(type, 'response', handler.reply);
     return {
       version: handler.reply.version,
@@ -164,6 +186,11 @@ function responseDocument(handler: DeclaredHandler): {
       `The initial type of '${type}' has version ${String(handler.reply.version)}: a message version is a positive 32-bit integer`,
     );
   }
+  if (own !== undefined && ownText !== undefined) {
+    const document = { version: handler.reply.version, schema: ownText, schemaBytes: own };
+    checkDocument(type, 'response', document);
+    return { version: handler.reply.version, schemaBytes: own, override: true };
+  }
   try {
     const schema = generateSubscriptionSchema(handler.reply.shape, update.shape, `${type}.Response`);
     return { version: handler.reply.version, schemaBytes: encoder.encode(schema), override: false };
@@ -176,7 +203,7 @@ function responseDocument(handler: DeclaredHandler): {
 }
 
 /** The hub's checks for one document, before any connection; the document is not reformatted. */
-function checkDocument(type: string, role: 'payload' | 'response', definition: MessageDefinitionLike): void {
+function checkDocument(type: string, role: 'payload' | 'response', definition: DocumentLike): void {
   if (!Number.isInteger(definition.version) || definition.version < 1 || definition.version > 0xffffffff) {
     throw new InvalidContractError(
       `The ${role} of '${type}' has version ${String(definition.version)}: a message version is a positive 32-bit integer`,
