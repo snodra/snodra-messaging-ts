@@ -1178,6 +1178,9 @@ telemetryTest('a pre-aborted call of a hubless, stopped or not-started app repor
 
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
+  // A live hub: the same pre-aborted signal writes nothing and reports nothing.
+  await assert.rejects(app.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  assert.deepEqual(requests(hub), []);
   await stopApp(app, hub);
   await assert.rejects(app.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
 
