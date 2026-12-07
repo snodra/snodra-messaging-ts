@@ -228,3 +228,27 @@ test('reads the identity settings and refuses a JWKS without an issuer or with a
   assert.equal(settings.rolesClaim, 'roles');
   assert.equal(settings.forwardJwt, true);
 });
+
+test('a jwksUrl with credentials is never echoed into the error', () => {
+  for (const jwksUrl of [
+    'https://user:hunter2@host/jwks', // parses; the userinfo is refused
+    'https://user:hunter2@', // does not parse; the message names the redacted URL
+    'https://user:hunter2@host/jwks?client_secret=hunter2', // userinfo and query credentials
+    'https://user:hunter2@?client_secret=hunter2', // neither parses nor has a host
+  ]) {
+    assert.throws(
+      () =>
+        settingsFromEnv({
+          SNODRA_SERVICE_NAME: 'svc',
+          SNODRA_JWKS_URL: jwksUrl,
+          SNODRA_ISSUER: 'https://issuer.test/',
+        }),
+      (error) =>
+        error instanceof ConfigurationError &&
+        /SNODRA_JWKS_URL/.test(error.message) &&
+        !error.message.includes('hunter2') &&
+        !error.message.includes('user:'),
+      jwksUrl,
+    );
+  }
+});

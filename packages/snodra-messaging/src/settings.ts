@@ -149,6 +149,14 @@ export interface ResolvedSettings {
   readonly forwardJwt: boolean;
 }
 
+/**
+ * A URL safe to name in an error: its userinfo, query and fragment are dropped, because any of
+ * them may carry a password. An unparseable URL is redacted textually before it is echoed (N-5).
+ */
+function redactedUrl(value: string): string {
+  return value.replace(/(\/\/)[^/?#]*@/, '$1').replace(/[?#].*$/, '');
+}
+
 function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const value = env[name]?.trim();
   return value === undefined || value === '' ? undefined : value;
@@ -340,12 +348,12 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
       url = new URL(jwksUrl);
     } catch {
       throw new ConfigurationError(
-        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(jwksUrl)}`,
+        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(redactedUrl(jwksUrl))}`,
       );
     }
     if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.hostname === '') {
       throw new ConfigurationError(
-        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(jwksUrl)}`,
+        `jwksUrl (SNODRA_JWKS_URL) must be an http:// or https:// URL, got ${JSON.stringify(redactedUrl(jwksUrl))}`,
       );
     }
     if (url.username !== '' || url.password !== '') {
