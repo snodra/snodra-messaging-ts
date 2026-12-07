@@ -240,3 +240,21 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should the walk re-rank over the current live hubs on every hop and start over when the live set
   changed, or is the snapshot taken at the call's start acceptable?
 - **Wire change:** no.
+
+### SG-17: the telemetry interface and the instrument names
+
+- **Specification:** the design's feature list says a library has "a telemetry interface in the core with a no-op
+  default; a separate OpenTelemetry package with the six `snodra.hub.client.*` instruments, a server span per handled
+  request as a child of the incoming `traceparent`, and the trace carried on", and the observability page names the
+  hub-client instruments and their prefixes. Neither the library-author specification nor that page fixes the
+  interface's method names, the outcome and result label values, the span's name or its attributes.
+- **This library:** `packages/snodra-messaging/src/telemetry.ts` names the interface `Telemetry` with `requestDone`,
+  `tokenFetched`, `certificateRotated`, `credentialsRefreshSent`, `observeGauges`, `handle` and `inject`, and
+  `NoTelemetry` as the default; the outcome names are the hub's codes in lower case (`no_handler`, `timeout`,
+  `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`, `invalid_request`, `cancelled`), plus
+  `ok`, `unavailable` and `error`, and the token fetch results are `ok`, `http_error`, `oauth_error`, `io_error` and
+  `bad_response`. `packages/snodra-messaging-observability/src/index.ts` uses the released instrument names, the
+  message type as the server span's name and no span attributes.
+- **Question:** open: should the specification fix the interface, the label sets and the span shape, so that every
+  library's telemetry is substitutable rather than merely similar?
+- **Wire change:** no.

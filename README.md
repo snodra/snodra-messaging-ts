@@ -8,12 +8,15 @@ blocks for the hub's duplex stream. Its public surface today is the message shap
 `t` and their types), the `App` with command, query, streaming and subscription handlers over one or several hubs
 (including the message contracts it declares, their version headers, its credentials towards the hub, the caller it
 forwards and verifies, and the guards a handler puts on its callers), point queries, scatter-gather, streams and
-subscriptions (`gather`, `stream`, `subscribe`), the requests it answers in-process without a hub, `settingsFromEnv()`,
-and the stable error classes. Everything else is internal.
+subscriptions (`gather`, `stream`, `subscribe`), the requests it answers in-process without a hub, the telemetry
+interface with its no-op default, `settingsFromEnv()`, and the stable error classes. Everything else is internal. The
+workspace also holds the add-on that implements the telemetry interface on OpenTelemetry,
+`packages/snodra-messaging-observability`, the npm name `snodra-messaging-observability`.
 
 ## What is in this repository
 
-- An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging`.
+- An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging` and the
+  OpenTelemetry add-on under `packages/snodra-messaging-observability`.
 - A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
@@ -95,6 +98,18 @@ and the stable error classes. Everything else is internal.
 - An internal trace floor (`packages/snodra-messaging/src/internal/trace.ts`): only a valid W3C `traceparent`
   (version `00`, lower-case hex, no all-zero trace or parent id) is forwarded on a nested request, with its
   `tracestate` when one came in; an invalid one is dropped, never passed on.
+- A public telemetry interface (`packages/snodra-messaging/src/telemetry.ts`): `Telemetry` with `requestDone` (one
+  outcome per call through the hubs, with its kind, type and seconds), `tokenFetched` (the five results),
+  `certificateRotated`, `credentialsRefreshSent`, `observeGauges` (a read of the connected hubs and the handlers in
+  flight, at each collection), `handle` (the span of a request a handler serves) and `inject` (the trace context of a
+  request about to be sent), plus `NoTelemetry` as the default an implementation subclasses to override only some
+  methods. `new App(settings, { telemetry })` takes one; the app reports each event once, after the call settles and
+  not per hop.
+- An OpenTelemetry add-on (`packages/snodra-messaging-observability/src/index.ts`): the interface implemented on
+  `@opentelemetry/api` alone (the SDK is a dev dependency of its tests), with the six `snodra.hub.client.*` instruments
+  of the released libraries on the meter scope `snodra`, a server span per handled request named after the message
+  type and parented from its valid `traceparent`, and `inject` writing `traceparent`/`tracestate` with the W3C trace
+  context the API itself provides. `observability()` uses the global providers, or the ones passed to it.
 - A public entry point (`packages/snodra-messaging/src/index.ts`) that exports `message`, `t`, `App`,
   `settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`, the contracts and auth-status types,
   the stable errors and the types their signatures need; `package.json` maps the package's `exports` to the built ESM
@@ -153,9 +168,12 @@ and the stable error classes. Everything else is internal.
   resolution and the JWKS verifier, the guards and their refusal order, the trace propagation, the query modes (gather,
   stream and subscribe), the stream and subscription handlers with their credit, mode and shutdown rules, the hub pool
   (rendezvous vectors, round-robin, parking, permit split and top-up, status cadence, failover and the 8-move cap, the
-  `NO_HANDLER` walk, DNS re-resolution), the in-process calls, and the `App`; the stream, hub, local and app tests use
+  `NO_HANDLER` walk, DNS re-resolution), the in-process calls, the telemetry the app reports (a recording telemetry
+  pins one outcome per call, none for an in-process, refused or caller-cancelled call, the token fetch results, the
+  rotation, the refresh, the gauges and the handling contexts), and the `App`; the stream, hub, local and app tests use
   the in-memory pair, the scripted hub and the local JWKS fixture rather than a real hub, token endpoint or keys
-  endpoint.
+  endpoint. The add-on's own tests use the OpenTelemetry SDK's in-memory span and metric exporters and a
+  `NodeTracerProvider`, with no collector and no network.
   `packages/snodra-messaging/tests/types.test.ts` checks `t.Infer` and the handler/send types at the type level.
 - `SPEC-GAPS.md`, which records the specification questions these slices leave open.
 
@@ -197,9 +215,11 @@ file `URL`) replaces generation and is kept byte for byte; the hub's local limit
 64 KiB, a JSON object, at most 100 levels, no repeated key in an object) are checked without reformatting it. A
 recursive shape without an override is refused.
 
-The package exposes `message`, `t`, `App`, `Updates` (the handle a subscription handler returns), `settingsFromEnv`,
-`authenticated`, `role`, `callerMatches`, `messageMatches`, the `Gathered`/`GatherPart` and `Subscription` types, the
-contracts and auth-status types, the stable errors and the types their signatures need. The codec, the stream wrapper,
+The package exposes `message`, `t`, `App`, `AppOptions`, `Updates` (the handle a subscription handler returns),
+`settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`, the `Gathered`/`GatherPart` and
+`Subscription` types, `Telemetry` with `NoTelemetry` and its `Gauges`, `Handling`, `CallKind`, `CallOutcome` and
+`TokenResult` types, the contracts and auth-status types, the stable errors and the types their signatures need. The
+codec, the stream wrapper,
 the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the credential, the TLS transport,
 the identity resolver, the JWKS verifier, the trace floor, the handler context storage, the outbound stream queue, the
 credit ledger, the served-subscription registry and the test fixtures are internal.
@@ -275,6 +295,42 @@ A nested request carries the handled request's valid `traceparent` and, when one
 failure, the fetch and refresh counts, and the client certificate's fingerprint, end and rotations. `app.ready(timeoutMs?)`
 resolves once the hub acknowledged the registration, rejects at once on a refusal (as `Rejected`/`ContractRejected`,
 while the connection keeps retrying it), and fails `NEVER_SENT` after the timeout; call it after `start()`.
+
+### Telemetry
+
+`new App(settings, { telemetry })` takes a `Telemetry`; without one the app reports nothing (`NoTelemetry`). The
+interface covers what level 1 emits, with the released libraries' names and outcomes:
+
+- `requestDone(kind, type, outcome, seconds)`: one call through the hubs, from the call to its result with every hop
+  and retry included. `kind` is `command` or `query`; `outcome` is `ok`, `no_handler`, `timeout`,
+  `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`, `invalid_request`, `cancelled`,
+  `unavailable` (no hub took it, or its stream broke before the answer) or `error`. A call answered in-process, a call
+  whose options refuse and a call its caller cancels report nothing.
+- `tokenFetched(result)`: one access token fetch, by `ok`, `http_error`, `oauth_error`, `io_error` or
+  `bad_response`.
+- `certificateRotated()` and `credentialsRefreshSent()`: a renewed client certificate presented after another one, and
+  a `ClientMessage.credentials` written to a hub.
+- `observeGauges(read)`: called once by `start()`; `read()` returns `{ handlersInFlight, connectedHubs }` from memory,
+  at each collection.
+- `handle(handling, run)`: runs a served request's handler (and, for a stream, its items) with the span of the request
+  active; `handling` names the type, the kind and the request's valid `traceparent`/`tracestate`. An in-process call
+  opens its own handling context, a child of the request being handled.
+- `inject(headers)`: puts the trace context of the current span on the headers of a request about to be sent; the
+  library takes back only a valid W3C `traceparent`, with its `tracestate`, and ignores every other key.
+
+`NoTelemetry` implements all of them as no-ops; subclass it to override only the methods a service needs. The
+OpenTelemetry implementation is the separate package:
+
+```ts
+import { observability } from 'snodra-messaging-observability';
+
+const app = new App(settingsFromEnv(), { telemetry: observability() });
+```
+
+`observability()` reads the global meter and tracer providers and writes the W3C trace context on the API alone; pass
+`meterProvider`, `tracerProvider` or `propagator` to choose them. The SDK and its exporters are the application's to
+install before the app is built. The interface's and the instruments' names are not in the library-author
+specification yet (`SPEC-GAPS.md`, SG-17).
 
 ### An app, its handlers and its calls
 
@@ -577,9 +633,11 @@ command, query, streaming and subscription handlers, unary sending, scatter-gath
 flow-control permits, the message contracts of the handled types and their version headers, the static token/token
 file and OAuth2 credentials with their refreshes, TLS and mutual TLS with the client certificate read again at every
 connection, the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards,
-the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack. It has no request
+the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, and the telemetry
+interface with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes, gauges and handling
+spans only: no event, processor, dead-letter or saga instruments, which arrive with levels 2 to 4). It has no request
 retry policy, no live client certificate rollover before `notAfter` (a renewed pair is presented at the next
-connection), no event contracts, events, processors, sagas, stores, add-ons or example service. Every registration
+connection), no event contracts, events, processors, sagas, stores or example service. Every registration
 refusal is retried at the cap with
 the reason kept in `app.rejection()` (and reported by `ready()`), never ending the connection.
 
