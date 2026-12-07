@@ -5,7 +5,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
-import { ErrorCode, Reply, Request, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
+import {
+  ErrorCode,
+  Reply,
+  Request,
+  RequestKind,
+  RequestMode,
+  ServerMessage,
+  Error as WireError,
+} from '../dist/hubpb/hub.js';
 import {
   App,
   CancelledError,
@@ -553,5 +561,110 @@ telemetryTest('a credentials refresh written to a stream is reported', async () 
   assert.deepEqual(telemetry.tokens, ['ok', 'ok']);
   assert.equal(telemetry.refreshes, 1);
 
+  await stopApp(app, hub);
+});
+
+// ---- handling --------------------------------------------------------------------------------
+
+telemetryTest('a handled request runs in the handling context with its type, kind and traceparent', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry);
+  let active;
+  app.commandHandler(PlaceOrder, OrderReceipt, () => {
+    active = telemetry.handlingActive;
+    return { orderId: 'o-1', total: 42 };
+  });
+  await startApp(app, hub);
+
+  const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+  const request = incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' });
+  request.message.request.headers = { traceparent, tracestate: 'v=1' };
+  hub.send(request);
+  await flush();
+
+  assert.equal(active, 1);
+  assert.deepEqual(telemetry.handlingRecords, [
+    { type: 'orders.PlaceOrder', kind: 'command', traceparent, tracestate: 'v=1' },
+  ]);
+  await stopApp(app, hub);
+});
+
+telemetryTest('an invalid traceparent is not a handling parent', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry);
+  app.queryHandler(GetOrder, Order, () => ({ orderId: 'o-1', total: 42 }));
+  await startApp(app, hub);
+
+  const request = incoming('orders.GetOrder', { orderId: 'o-1' }, 'q-1');
+  request.message.request.kind = RequestKind.QUERY;
+  request.message.request.headers = { traceparent: 'garbage', tracestate: 'v=1' };
+  hub.send(request);
+  await flush();
+
+  assert.deepEqual(telemetry.handlingRecords, [
+    { type: 'orders.GetOrder', kind: 'query', traceparent: undefined, tracestate: undefined },
+  ]);
+  await stopApp(app, hub);
+});
+
+telemetryTest('a streaming handler runs in the handling context', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry);
+  const Watch = message('orders.Watch', { shape: t.object({ id: t.string() }) });
+  const Tick = message('orders.Tick', { shape: t.object({ n: t.integer() }) });
+  let active;
+  app.streamHandler(Watch, Tick, async function* () {
+    active = telemetry.handlingActive;
+    yield { n: 1 };
+  });
+  await startApp(app, hub);
+
+  const request = incoming('orders.Watch', { id: 'w-1' }, 's-1');
+  request.message.request.kind = RequestKind.QUERY;
+  request.message.request.mode = RequestMode.STREAMING;
+  hub.send(request);
+  await flush();
+  await flush();
+
+  assert.equal(active, 1);
+  assert.deepEqual(
+    telemetry.handlingRecords.map((record) => [record.type, record.kind]),
+    [['orders.Watch', 'query']],
+  );
+  await stopApp(app, hub);
+});
+
+telemetryTest('an in-process call runs in its own handling context inside the caller one', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry);
+  let nestedActive;
+  const Local = message('orders.Local', { shape: t.object({ id: t.string() }) });
+  const LocalReply = message('orders.LocalReply', { shape: t.object({ total: t.integer() }) });
+  app.queryHandler(Local, LocalReply, () => {
+    nestedActive = telemetry.handlingActive;
+    return { total: 7 };
+  });
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    await app.query(Local({ id: 'l-1' }), LocalReply);
+    return { orderId: 'o-1', total: 42 };
+  });
+  await startApp(app, hub);
+
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
+  await flush();
+  await flush();
+
+  assert.equal(nestedActive, 2);
+  assert.deepEqual(
+    telemetry.handlingRecords.map((record) => [record.type, record.traceparent]),
+    [
+      ['orders.PlaceOrder', undefined],
+      ['orders.Local', undefined],
+    ],
+  );
   await stopApp(app, hub);
 });

@@ -63,7 +63,14 @@ import {
 } from './message.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
-import { type CallKind, type CallOutcome, type Gauges, noTelemetry, type Telemetry } from './telemetry.js';
+import {
+  type CallKind,
+  type CallOutcome,
+  type Gauges,
+  type Handling,
+  noTelemetry,
+  type Telemetry,
+} from './telemetry.js';
 
 const nodeRequire = createRequire(import.meta.url);
 const { version: PACKAGE_VERSION } = nodeRequire('../package.json') as { version: string };
@@ -2073,7 +2080,9 @@ export class App {
         };
         let result: unknown;
         try {
-          result = await runInHandlerContext(context, authorization, () => entry.handler(payload, context));
+          result = await this.telemetry.handle(handlingOf(request), () =>
+            runInHandlerContext(context, authorization, () => entry.handler(payload, context)),
+          );
         } catch (error) {
           if (!controller.signal.aborted) {
             this.replyFailure(connection, request.id, error);
@@ -2154,16 +2163,22 @@ export class App {
             );
             return;
           }
-          let iterable: AsyncIterable<unknown> | AsyncIterator<unknown>;
-          try {
-            iterable = await runInHandlerContext(context, authorization, () => stream(payload, context));
-          } catch (error) {
-            if (!controller.signal.aborted) {
-              served.end(errorToWire(request.id, error));
-            }
-            return;
-          }
-          await this.pumpStream(served, iterable, entry.reply, controller);
+          // The handler's span covers its items too: the stream is pumped inside the handling
+          // context, so a request the handler sends from its generator carries the same trace.
+          await this.telemetry.handle(handlingOf(request), () =>
+            runInHandlerContext(context, authorization, async () => {
+              let iterable: AsyncIterable<unknown> | AsyncIterator<unknown>;
+              try {
+                iterable = await stream(payload, context);
+              } catch (error) {
+                if (!controller.signal.aborted) {
+                  served.end(errorToWire(request.id, error));
+                }
+                return;
+              }
+              await this.pumpStream(served, iterable, entry.reply, controller);
+            }),
+          );
         } finally {
           this.slots.release();
         }
@@ -2881,7 +2896,13 @@ export class App {
     };
     let result: unknown;
     try {
-      result = await runInHandlerContext(context, authorization, () => entry.handler(payload, context));
+      // An in-process call has no incoming traceparent: its handling span is a child of the
+      // request being handled, when one is (the report's telemetry note: "a local call ... should
+      // start one from the handled context").
+      result = await this.telemetry.handle(
+        { type: definition.type, kind: kindLabel(kind), traceparent: undefined, tracestate: undefined },
+        () => runInHandlerContext(context, authorization, () => entry.handler(payload, context)),
+      );
     } catch (error) {
       throw errorFromWire(definition.type, errorToWire(id, error));
     }
@@ -3333,6 +3354,21 @@ function correlationOf(request: Request): string {
 /** The `kind` label of a call (`requestDone`): `command` or `query`. */
 function kindLabel(kind: RequestKind): CallKind {
   return kind === RequestKind.COMMAND ? 'command' : 'query';
+}
+
+/**
+ * What the telemetry hears of a request a handler is about to serve (`Telemetry.handle`): its
+ * type, its kind and its incoming W3C trace context, only when the `traceparent` is valid
+ * (`library-authors/messages.md`, "Trace context").
+ */
+function handlingOf(request: Request): Handling {
+  const traceparent = validTraceparent(request.headers.traceparent);
+  return {
+    type: request.type,
+    kind: kindLabel(request.kind),
+    traceparent,
+    tracestate: traceparent === undefined ? undefined : request.headers.tracestate,
+  };
 }
 
 /**
