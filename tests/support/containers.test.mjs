@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { getContainerRuntimeClient } from 'testcontainers';
 import { freePort, skipOrFail, startContainer } from './containers.mjs';
 
 const ALPINE = 'alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f';
@@ -50,6 +51,10 @@ test('freePort hands out a port nothing listens on', async () => {
   assert.notEqual(first, second);
 });
 
+test('startContainer refuses an image without a digest', async () => {
+  await assert.rejects(startContainer({ image: 'alpine:3.22', ports: {}, waitFor: { log: 'listening' } }), /digest/);
+});
+
 test('startContainer starts, waits for a log line, maps a port and stops', async (t) => {
   if (!skipOrFail(t)) return;
   const container = await startContainer({
@@ -59,7 +64,9 @@ test('startContainer starts, waits for a log line, maps a port and stops', async
     command: ['sh', '-c', 'echo listening && sleep 60'],
   });
   try {
-    assert.equal(container.host, 'localhost');
+    // The daemon's host: `localhost` for a local daemon, the remote one behind DOCKER_HOST=tcp://.
+    assert.ok(container.host.length > 0);
+    assert.match(container.name, /^snodra-ts-/);
     assert.ok(container.port('shell') > 1024);
     assert.equal(typeof container.id, 'string');
   } finally {
@@ -68,7 +75,21 @@ test('startContainer starts, waits for a log line, maps a port and stops', async
   await container.stop();
 });
 
-test('startContainer refuses an image without a digest', async (t) => {
+test('startContainer removes its own container when the wait fails', async (t) => {
   if (!skipOrFail(t)) return;
-  await assert.rejects(startContainer({ image: 'alpine:3.22', ports: {}, waitFor: { log: 'listening' } }), /digest/);
+  const error = await startContainer({
+    image: ALPINE,
+    ports: { shell: 80 },
+    waitFor: { log: 'never-printed' },
+    command: ['sh', '-c', 'sleep 60'],
+    startupTimeoutMs: 2_000,
+  }).then(
+    () => assert.fail('the start should have failed'),
+    (failure) => failure,
+  );
+  const name = /snodra-ts-[0-9a-f-]{36}/.exec(error.message)?.[0];
+  assert.ok(name, `the error names the container: ${error.message}`);
+  const runtime = await getContainerRuntimeClient();
+  const left = (await runtime.container.list()).filter((info) => (info.Names ?? []).includes(`/${name}`));
+  assert.deepEqual(left, []);
 });
