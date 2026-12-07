@@ -1000,3 +1000,34 @@ telemetryTest('a token fetch reports one result even when its hook throws', asyn
   assert.equal(credentials.kind.jwt, 'jwt-1');
   assert.deepEqual(results, ['ok']);
 });
+
+telemetryTest('a local request sent by a handler is injected too, inside its handling context', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+  telemetry.injectWith = (headers) => {
+    headers.traceparent = `00-${traceId}-00f067aa0ba902b7-01`;
+  };
+  const app = newApp(hub, telemetry);
+  const Local = message('orders.Local', { shape: t.object({ id: t.string() }) });
+  const LocalReply = message('orders.LocalReply', { shape: t.object({ total: t.integer() }) });
+  app.queryHandler(Local, LocalReply, () => ({ total: 7 }));
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    await app.query(Local({ id: 'l-1' }), LocalReply);
+    return { orderId: 'o-1', total: 42 };
+  });
+  await startApp(app, hub);
+
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
+  await flush();
+  await flush();
+
+  // The outer send of the test is outside any handling; the handler's local query is inside one.
+  assert.deepEqual(
+    telemetry.injections.map((injection) => injection.insideHandling),
+    [true],
+  );
+  assert.deepEqual(telemetry.calls, []);
+
+  await stopApp(app, hub);
+});
