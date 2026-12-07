@@ -1,7 +1,8 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 // TODO(spec-gap): SG-1: a JSON integer a JavaScript number cannot hold is refused, never rounded.
-const MAX_SAFE_INTEGER_DECIMAL = '9007199254740991';
+/** The largest integer a JavaScript number holds exactly, as decimal text; the outbox check shares it. */
+export const MAX_SAFE_INTEGER_DECIMAL = '9007199254740991';
 // TODO(spec-gap): SG-2: integer-valued number forms are accepted; fractional and string forms are refused.
 const JSON_NUMBER = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?)(\d+))?$/;
 const MAX_PRINTED_TOKEN = 32;

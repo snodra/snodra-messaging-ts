@@ -10,6 +10,11 @@
  */
 
 import { MessageStoreInvalidMessageError } from '../store.js';
+// The safe-integer bound is the one `internal/payload.ts` states, imported rather than restated so the
+// two cannot drift. The classification deliberately differs: an integer-valued exponent form such as
+// `9007199254740993e0` is a double to an outbox payload and is accepted (an outbox keeps what the other
+// libraries' publishers accept), while `payload.ts` reads it as an integer field and refuses it (SG-2).
+import { MAX_SAFE_INTEGER_DECIMAL } from './payload.js';
 
 /**
  * The deepest outbox payload, as MySQL's `JSON_DEPTH` counts it: a scalar or an empty object or
@@ -18,10 +23,6 @@ import { MessageStoreInvalidMessageError } from '../store.js';
  * (one under MySQL's own limit for a document ending in a scalar).
  */
 export const MAX_PAYLOAD_DEPTH = 100;
-
-/** The largest integer a JavaScript number holds exactly, as decimal text. */
-// TODO(spec-gap): SG-1: an integer a JavaScript number cannot hold is refused, never rounded.
-const MAX_SAFE_INTEGER_DECIMAL = '9007199254740991';
 
 /** The most characters of a refused number an error message quotes. */
 const MAX_SHOWN_NUMBER = 64;
