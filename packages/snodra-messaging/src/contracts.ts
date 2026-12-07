@@ -79,6 +79,7 @@ export interface Declared {
 }
 
 /**
+ * @internal
  * Builds `Register.contracts` and `Register.event_contracts` from the handlers the app registered,
  * in the order the references use (sorted by type name), plus the public view `contracts()`
  * returns.
