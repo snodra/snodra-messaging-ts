@@ -51,6 +51,7 @@ import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
+import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
 import type { HubStream } from './internal/transport.js';
@@ -1072,7 +1073,9 @@ export class App {
   constructor(settings: AppSettingsInput, options: AppOptions | InternalAppOptions = {}) {
     this.settings = resolveSettings(settings);
     this.clock = (options as InternalAppOptions).clock ?? systemClock;
-    this.telemetry = options.telemetry ?? noTelemetry;
+    // A telemetry implementation that throws must not fail a call, a handler or a send: every
+    // method is isolated, and the first failure is warned about once (`guardedTelemetry`).
+    this.telemetry = guardedTelemetry(options.telemetry ?? noTelemetry);
     const seams = options as InternalAppOptions;
     this.random = seams.random;
     this.resolve = seams.resolve;

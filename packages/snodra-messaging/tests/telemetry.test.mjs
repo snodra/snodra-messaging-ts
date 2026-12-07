@@ -8,6 +8,7 @@ import { credentials as grpcCredentials, status } from '@grpc/grpc-js';
 import {
   ErrorCode,
   Reply,
+  ReplyPart,
   Request,
   RequestKind,
   RequestMode,
@@ -17,6 +18,8 @@ import {
 import {
   App,
   CancelledError,
+  HandlerBusyError,
+  HandlerDisconnectedError,
   InvalidRequestError,
   MessageTimeoutError,
   message,
@@ -28,7 +31,7 @@ import {
   RegistrationClosedError,
   t,
 } from '../dist/index.js';
-import { buildCredentials, TokenError } from '../dist/internal/credentials.js';
+import { buildCredentials, TokenAnswerTooLarge, TokenError } from '../dist/internal/credentials.js';
 import { resolveSettings } from '../dist/settings.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
@@ -118,6 +121,18 @@ function incoming(type, payload, id = 'r-1') {
       }),
     },
   });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function replies(hub) {
+  return hub.received.filter((message) => message.message?.$case === 'reply').map((message) => message.message.reply);
 }
 
 function replyTo(hub, requestId, payload) {
@@ -751,4 +766,237 @@ telemetryTest('a wait for a live hub that runs out records unavailable with its 
   ]);
 
   await app.stop();
+});
+
+// ---- the remaining outcomes, gauges and call modes ---------------------------------------------
+
+telemetryTest('handler_disconnected and resource_exhausted are their own outcomes', async () => {
+  for (const [code, error, outcome] of [
+    [ErrorCode.HANDLER_DISCONNECTED, HandlerDisconnectedError, 'handler_disconnected'],
+    [ErrorCode.RESOURCE_EXHAUSTED, HandlerBusyError, 'resource_exhausted'],
+  ]) {
+    const hub = scriptedHub();
+    const telemetry = new RecordingTelemetry();
+    const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+    await startApp(app, hub);
+    const sent = app.send(placeOrder(), OrderReceipt);
+    await flush();
+    const [request] = requests(hub);
+    hub.send(
+      ServerMessage.create({
+        message: { $case: 'error', error: WireError.create({ requestId: request.id, code, message: 'nope' }) },
+      }),
+    );
+    await assert.rejects(sent, error);
+    assert.deepEqual(
+      telemetry.calls.map((call) => call.outcome),
+      [outcome],
+    );
+    await stopApp(app, hub);
+  }
+});
+
+telemetryTest('a subscription the app opens records no call outcome', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
+  const Watch = message('orders.Watch', { shape: t.object({ item: t.string() }) });
+  const Status = message('orders.Status', { shape: t.object({ level: t.integer() }) });
+  const StatusUpdate = message('orders.StatusUpdate', { shape: t.object({ level: t.integer() }) });
+  await startApp(app, hub);
+
+  const subscribing = app.subscribe(Watch({ item: 'widget' }), Status, StatusUpdate);
+  await flush();
+  const [request] = requests(hub);
+  assert.equal(request.mode, RequestMode.SUBSCRIPTION);
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'part',
+        part: ReplyPart.create({ requestId: request.id, seq: 1n, payload: encoder.encode('{"level":1}') }),
+      },
+    }),
+  );
+  const subscription = await subscribing;
+  assert.deepEqual(subscription.initial, { level: 1 });
+  assert.deepEqual(telemetry.calls, []);
+  subscription.cancel();
+
+  await stopApp(app, hub);
+});
+
+telemetryTest("a subscription handler's initial request opens a handling context", async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry);
+  const Watch = message('orders.Watch', { shape: t.object({ item: t.string() }) });
+  const Status = message('orders.Status', { shape: t.object({ level: t.integer() }) });
+  const StatusUpdate = message('orders.StatusUpdate', { shape: t.object({ level: t.integer() }) });
+  let active;
+  app.subscriptionHandler(Watch, { initial: Status, update: StatusUpdate }, () => {
+    active = telemetry.handlingActive;
+    return { level: 1 };
+  });
+  await startApp(app, hub);
+
+  const initial = incoming('orders.Watch', { item: 'widget' }, 'sub-1#0');
+  initial.message.request.kind = RequestKind.QUERY;
+  hub.send(initial);
+  await flush();
+
+  assert.equal(active, 1);
+  assert.deepEqual(
+    telemetry.handlingRecords.map((record) => [record.type, record.kind]),
+    [['orders.Watch', 'query']],
+  );
+  await stopApp(app, hub);
+});
+
+telemetryTest('a request waiting for a handler permit is counted in flight', async () => {
+  const hub = scriptedHub();
+  const telemetry = new RecordingTelemetry();
+  const app = newApp(hub, telemetry, { maxConcurrentHandlers: 1 });
+  const release = deferred();
+  let started = 0;
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    started += 1;
+    await release.promise;
+    return { orderId: 'o-1', total: 42 };
+  });
+  await startApp(app, hub);
+
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }, 'r-1'));
+  hub.send(incoming('orders.PlaceOrder', { orderId: 'o-2', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }, 'r-2'));
+  await flush();
+  // One handler runs and the second waits for the instance's single slot: both are in flight.
+  assert.equal(started, 1);
+  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 2, connectedHubs: 1 });
+  release.resolve();
+  await flush();
+  assert.equal(started, 2);
+  assert.deepEqual(telemetry.gauges(), { handlersInFlight: 0, connectedHubs: 1 });
+
+  await stopApp(app, hub);
+});
+
+telemetryTest('a token answer over the bound is a bad_response, not an io_error', async () => {
+  const clock = fakeClock(0);
+  const results = [];
+  const provider = buildCredentials(
+    credentialSettings,
+    clock,
+    () => 0.5,
+    async () => {
+      throw new TokenAnswerTooLarge('the answer is over 1048576 bytes');
+    },
+    (result) => results.push(result),
+  );
+  await assert.rejects(provider.forRegister(), TokenError);
+  provider.close();
+  assert.deepEqual(results, ['bad_response']);
+});
+
+// ---- a telemetry that throws -------------------------------------------------------------------
+
+function captureWarnings() {
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  return { warnings, restore: () => (process.emitWarning = original) };
+}
+
+telemetryTest('a throwing telemetry never fails a call, a handler or a send, and warns once', async () => {
+  const hub = scriptedHub();
+  const warnings = captureWarnings();
+  class Throwing extends NoTelemetry {
+    requestDone() {
+      throw new Error('requestDone failed');
+    }
+    tokenFetched() {
+      throw new Error('tokenFetched failed');
+    }
+    certificateRotated() {
+      throw new Error('certificateRotated failed');
+    }
+    credentialsRefreshSent() {
+      throw new Error('credentialsRefreshSent failed');
+    }
+    observeGauges() {
+      throw new Error('observeGauges failed');
+    }
+    async handle() {
+      throw new Error('handle failed before the body');
+    }
+    inject() {
+      throw new Error('inject failed');
+    }
+  }
+  const app = newApp(hub, new Throwing(), { alwaysRouteThroughHub: true });
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 42 }));
+  try {
+    await startApp(app, hub);
+    const sent = app.send(placeOrder(), OrderReceipt);
+    await flush();
+    const [request] = requests(hub);
+    replyTo(hub, request.id, { orderId: 'o-1', total: 42 });
+    assert.deepEqual(await sent, { orderId: 'o-1', total: 42 });
+
+    // The handler ran plainly when the telemetry failed before its body, and answered.
+    hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
+    await flush();
+    assert.equal(replies(hub).length, 1);
+
+    assert.equal(warnings.warnings.length, 1);
+    assert.equal(warnings.warnings[0].code, 'SNODRA_TELEMETRY');
+    assert.match(warnings.warnings[0].warning, /telemetry implementation threw/);
+  } finally {
+    warnings.restore();
+    await stopApp(app, hub);
+  }
+});
+
+telemetryTest("a telemetry that fails after the handler settled keeps the handler's answer", async () => {
+  const hub = scriptedHub();
+  const warnings = captureWarnings();
+  class ThrowingAfter extends NoTelemetry {
+    async handle(_handling, run) {
+      await run();
+      throw new Error('handle failed after the body');
+    }
+  }
+  const app = newApp(hub, new ThrowingAfter());
+  app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 42 }));
+  try {
+    await startApp(app, hub);
+    hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
+    await flush();
+    const [reply] = replies(hub);
+    assert.equal(reply.result.$case, 'payload');
+    assert.equal(warnings.warnings.length, 1);
+  } finally {
+    warnings.restore();
+    await stopApp(app, hub);
+  }
+});
+
+telemetryTest('a token fetch reports one result even when its hook throws', async () => {
+  const clock = fakeClock(0);
+  const results = [];
+  const provider = buildCredentials(
+    credentialSettings,
+    clock,
+    () => 0.5,
+    async () => tokenResponse('jwt-1'),
+    (result) => {
+      results.push(result);
+      throw new Error('the hook failed');
+    },
+  );
+  const credentials = await provider.forRegister();
+  provider.close();
+  assert.equal(credentials.kind.$case, 'jwt');
+  assert.equal(credentials.kind.jwt, 'jwt-1');
+  assert.deepEqual(results, ['ok']);
 });

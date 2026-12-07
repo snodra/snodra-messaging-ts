@@ -331,6 +331,7 @@ class TokenProvider {
     if (this.closed) {
       throw new TokenError('the app is shutting down');
     }
+    let result: TokenResult = 'io_error';
     try {
       const fetched = await this.source.fetch();
       this.fetches += 1;
@@ -338,13 +339,26 @@ class TokenProvider {
       const token = this.publish(fetched);
       this.retryMs = TOKEN_RETRY_MIN_MS;
       this.schedule();
-      this.onFetched?.('ok');
+      result = 'ok';
       return token;
     } catch (error) {
       this.fetches += 1;
       this.lastError = error instanceof Error ? error.message : String(error);
-      this.onFetched?.(error instanceof TokenError ? error.result : 'io_error');
+      result = error instanceof TokenError ? error.result : 'io_error';
       throw error;
+    } finally {
+      // One result per fetch attempt, once: a hook that throws must not report a second time nor
+      // fail a fetch that already published its token.
+      this.reportFetch(result);
+    }
+  }
+
+  /** Reports one fetch's result; a hook that throws is the app's telemetry's problem, not the fetch's. */
+  private reportFetch(result: TokenResult): void {
+    try {
+      this.onFetched?.(result);
+    } catch {
+      // `guardedTelemetry` isolates the app's own hook; a raw one is never allowed to break a fetch.
     }
   }
 
@@ -439,7 +453,7 @@ export interface TokenHttpResponse {
 }
 
 /** The token endpoint answered more than the most that is read: a response, not a failed exchange. */
-class TokenAnswerTooLarge extends Error {}
+export class TokenAnswerTooLarge extends Error {}
 
 /** One POST to the token endpoint; the seam a test replaces so no test uses the network. */
 export type TokenHttp = (request: {
