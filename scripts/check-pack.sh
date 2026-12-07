@@ -24,7 +24,7 @@ for package in snodra-messaging snodra-messaging-observability; do
     exit 1
   fi
   contents="$(tar -tzf "$tarball")"
-  for required in package/dist/index.js package/dist/index.d.ts; do
+  for required in package/dist/index.js package/dist/index.d.ts package/LICENSE package/README.md; do
     if ! grep -qx "$required" <<<"$contents"; then
       echo "$package-$version.tgz does not contain $required" >&2
       echo "$contents" >&2
