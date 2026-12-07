@@ -205,6 +205,7 @@ export class HubPool {
   connections(): readonly RegisteredConnection[] {
     return this.live().map((entry) => entry.connection as RegisteredConnection);
   }
+
   /** The hub ids this instance holds an acknowledged stream to, in target order, without repeats. */
   liveIds(): string[] {
     const ids: string[] = [];
