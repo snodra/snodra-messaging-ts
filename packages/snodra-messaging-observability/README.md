@@ -8,17 +8,27 @@ exporters; this package creates no provider, reads no configuration and opens no
 
 ## Use
 
+Install the SDK and its exporters, and its context manager, before the app — with `service.name` set to the Snodra
+service name:
+
 ```ts
+import { context } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { App, settingsFromEnv } from 'snodra-messaging';
 import { observability } from 'snodra-messaging-observability';
+
+// The API's own context manager is a no-op: without this one a handler's span is not current
+// across its `await`s and the requests it sends carry no trace context.
+context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 
 const app = new App(settingsFromEnv(), { telemetry: observability() });
 ```
 
-`observability()` uses the global meter and tracer providers, as they are when the app is built, and the W3C trace
-context (the API alone, no other runtime dependency). Pass `meterProvider`, `tracerProvider` or `propagator` to
-`observability({...})` to choose them. Install the SDK before the app, with `service.name` set to the Snodra service
-name.
+`observability()` uses the global meter and tracer providers, as they are when the app is built, and the trace
+context of the propagator installed globally — the W3C trace context this package writes itself on the API alone when
+none is. Pass `meterProvider`, `tracerProvider` or `propagator` to `observability({...})` to choose them; a
+`propagator` given there wins over the global one, and the global one is resolved at the first handled or sent
+request, as the released libraries resolve theirs.
 
 ## What it records
 
@@ -50,7 +60,11 @@ A request a handler serves gets a server span named after the message type, a ch
   shut down; the callback reads zeros from then on.
 - An in-process call gets its own handling span, a child of the request being handled (the released libraries do not
   open one); it is recorded as a call outcome nowhere, as they do.
-- No metric export is started, no propagator is installed globally, and no span is created for the connection itself.
+- No metric export is started, no provider and no propagator is installed globally, and no span is created for the
+  connection itself. A propagator installed globally after the first handled or sent request is not picked up.
+- The package writes the W3C `traceparent`/`tracestate` itself when no propagator is installed (the API carries the
+  primitives, the propagator lives in `@opentelemetry/core`, which is not a dependency here). It accepts version `00`
+  only, as the core does.
 
 ## Commands
 

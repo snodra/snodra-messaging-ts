@@ -124,7 +124,8 @@ export interface Telemetry {
 }
 
 /**
- * The default `Telemetry`: reports nothing, allocates nothing and reads no clock.
+ * The default `Telemetry`: reports nothing, reads no clock and allocates nothing but the promise
+ * `handle` returns with the body's own.
  *
  * Subclass it to implement only some methods: the ones left out do nothing.
  */

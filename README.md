@@ -301,11 +301,13 @@ while the connection keeps retrying it), and fails `NEVER_SENT` after the timeou
 `new App(settings, { telemetry })` takes a `Telemetry`; without one the app reports nothing (`NoTelemetry`). The
 interface covers what level 1 emits, with the released libraries' names and outcomes:
 
-- `requestDone(kind, type, outcome, seconds)`: one call through the hubs, from the call to its result with every hop
-  and retry included. `kind` is `command` or `query`; `outcome` is `ok`, `no_handler`, `timeout`,
-  `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`, `invalid_request`, `cancelled`,
-  `unavailable` (no hub took it, or its stream broke before the answer) or `error`. A call answered in-process, a call
-  whose options refuse and a call its caller cancels report nothing.
+- `requestDone(kind, type, outcome, seconds)`: one call through the hubs, from the call to its result with every hop,
+  every retry and the wait for a live hub included. `kind` is `command` or `query`; `outcome` is `ok`, `no_handler`,
+  `timeout`, `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`, `invalid_request`, `cancelled`,
+  `unavailable` (no hub took it, its stream broke before the answer, or the app was stopped or never started) or
+  `error`. A call that cannot reach a hub is reported too — `no_handler` for a hubless app. A call answered
+  in-process, a call whose options refuse (a reserved header, a timeout out of range, an unencodable payload) and a
+  call its caller cancels report nothing.
 - `tokenFetched(result)`: one access token fetch, by `ok`, `http_error`, `oauth_error`, `io_error` or
   `bad_response`.
 - `certificateRotated()` and `credentialsRefreshSent()`: a renewed client certificate presented after another one, and
@@ -327,9 +329,11 @@ import { observability } from 'snodra-messaging-observability';
 const app = new App(settingsFromEnv(), { telemetry: observability() });
 ```
 
-`observability()` reads the global meter and tracer providers and writes the W3C trace context on the API alone; pass
-`meterProvider`, `tracerProvider` or `propagator` to choose them. The SDK and its exporters are the application's to
-install before the app is built. The interface's and the instruments' names are not in the library-author
+`observability()` reads the global meter and tracer providers and the globally installed propagator, and writes the
+W3C trace context itself (on the API alone) when none is installed; pass `meterProvider`, `tracerProvider` or
+`propagator` to choose them. The SDK, its exporters and its `AsyncLocalStorageContextManager` are the application's to
+install before the app is built (the API's own context manager is a no-op, so without it a handler's span is not
+current across its awaits). The interface's and the instruments' names are not in the library-author
 specification yet (`SPEC-GAPS.md`, SG-17).
 
 ### An app, its handlers and its calls
