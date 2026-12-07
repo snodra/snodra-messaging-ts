@@ -8,6 +8,8 @@ import {
   CancelledError,
   ConfigurationError,
   ContractRejected,
+  HandlerBusyError,
+  HandlerDisconnectedError,
   HandlerError,
   InvalidRequestError,
   LostPartsError,
@@ -15,10 +17,13 @@ import {
   NeverSentError,
   NoHandlerError,
   OutcomeUnknownError,
+  PermissionDeniedError,
   RegistrationClosedError,
   Rejected,
   type Rejection,
+  RemoteHandlerError,
   type SnodraError,
+  UnauthenticatedError,
 } from './errors.js';
 import type { Guard } from './guards.js';
 import {
@@ -58,6 +63,7 @@ import {
 } from './message.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
+import { type CallKind, type CallOutcome, type Gauges, noTelemetry, type Telemetry } from './telemetry.js';
 
 const nodeRequire = createRequire(import.meta.url);
 const { version: PACKAGE_VERSION } = nodeRequire('../package.json') as { version: string };
@@ -185,8 +191,18 @@ export interface Gathered<T> {
   readonly timedOut: number;
 }
 
+/** The options of an app besides its settings. */
+export interface AppOptions {
+  /**
+   * Where the app reports its calls, credentials, gauges and handling, for metrics and traces.
+   * `NoTelemetry` (nothing) by default; `snodra-messaging-observability` implements it on
+   * OpenTelemetry.
+   */
+  readonly telemetry?: Telemetry;
+}
+
 /** @internal The seams a test supplies instead of a real hub and the real clock. */
-interface InternalAppOptions {
+interface InternalAppOptions extends AppOptions {
   /** Opens one stream to a target; a test supplies the in-memory pair's client. */
   readonly dial?: (target: string) => HubStream;
   readonly clock?: Clock;
@@ -1008,6 +1024,7 @@ class Slots {
 export class App {
   private readonly settings: ResolvedSettings;
   private readonly clock: Clock;
+  private readonly telemetry: Telemetry;
   private readonly random: (() => number) | undefined;
   private readonly dial: (target: string) => HubStream;
   private readonly resolve: ((name: string, port: number) => Promise<readonly string[]>) | undefined;
@@ -1044,26 +1061,25 @@ export class App {
   constructor(settings: AppSettingsInput);
   /** @internal */
   constructor(settings: AppSettingsInput, options: InternalAppOptions);
-  constructor(settings: AppSettingsInput, options: InternalAppOptions = {}) {
+  constructor(settings: AppSettingsInput, options: AppOptions);
+  constructor(settings: AppSettingsInput, options: AppOptions | InternalAppOptions = {}) {
     this.settings = resolveSettings(settings);
-    this.clock = options.clock ?? systemClock;
-    this.random = options.random;
-    this.resolve = options.resolve;
-    this.clientVersion = clientVersionOf(options.packageVersion ?? PACKAGE_VERSION);
+    this.clock = (options as InternalAppOptions).clock ?? systemClock;
+    this.telemetry = options.telemetry ?? noTelemetry;
+    const seams = options as InternalAppOptions;
+    this.random = seams.random;
+    this.resolve = seams.resolve;
+    this.clientVersion = clientVersionOf(seams.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
     this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions);
     // The credential's files are checked here, before anything dials: a configured secret that is
     // not there is a deployment error, not a stream of failed fetches.
-    this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, options.tokenHttp);
+    this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, seams.tokenHttp);
     // The TLS material is checked here too: a client certificate that cannot be used is a
     // deployment error before any dial.
-    this.transport = buildHubTransport(
-      this.settings,
-      () => this.clock.now(),
-      ...(options.tlsSeams === undefined ? [] : [options.tlsSeams]),
-    );
+    this.transport = buildHubTransport(this.settings, () => this.clock.now(), seams.tlsSeams);
     const verifier =
-      options.identity ??
+      seams.identity ??
       (this.settings.jwksUrl === undefined || this.settings.issuer === undefined
         ? undefined
         : jwksVerifier({
@@ -1071,11 +1087,11 @@ export class App {
             issuer: this.settings.issuer,
             rolesClaim: this.settings.rolesClaim,
             now: () => this.clock.now(),
-            ...(options.jwksHttp === undefined ? {} : { http: options.jwksHttp }),
+            ...(seams.jwksHttp === undefined ? {} : { http: seams.jwksHttp }),
           }));
     this.verifies = verifier !== undefined;
     this.identities = identityResolver(verifier);
-    this.dial = options.dial ?? ((target) => this.dialHub(target));
+    this.dial = seams.dial ?? ((target) => this.dialHub(target));
   }
 
   /**
@@ -1729,6 +1745,7 @@ export class App {
     const declared = this.declared();
     if (this.hubless()) {
       this.state = 'started';
+      this.telemetry.observeGauges(() => this.gauges());
       return;
     }
     const input: RegisterInput = {
@@ -1764,6 +1781,9 @@ export class App {
       ...(this.resolve === undefined ? {} : { resolve: this.resolve }),
     });
     this.state = 'started';
+    // The gauges are registered before the first stream opens, under no library lock: the
+    // implementation reads them whenever it collects (`observeGauges`).
+    this.telemetry.observeGauges(() => this.gauges());
     this.pool.start();
     // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
@@ -1773,6 +1793,46 @@ export class App {
   /** True when this app opens no stream: the hub is turned off or no address was configured. */
   private hubless(): boolean {
     return !this.settings.hubEnabled || (this.settings.hubs.length === 0 && this.settings.dnsTarget === undefined);
+  }
+
+  /** The gauges of this app now, read from memory: what `observeGauges` reads at each collection. */
+  private gauges(): Gauges {
+    return { handlersInFlight: this.active.size, connectedHubs: this.pool?.liveIds().length ?? 0 };
+  }
+
+  /**
+   * The headers of a request about to be sent: the caller's own, the correlation id, the caller's
+   * token and the forwarded trace context, then the trace context the telemetry injects for the
+   * current span. Only a valid W3C `traceparent`, with its `tracestate`, is taken back
+   * (`library-authors/messages.md`, "Trace context").
+   */
+  private outgoingHeaders(
+    definition: MessageDefinition,
+    reply: MessageDefinition,
+    own: Readonly<Record<string, string>>,
+  ): Record<string, string> {
+    const headers = outgoingHeaders(definition, reply, own, this.settings.forwardJwt);
+    if (this.telemetry === noTelemetry) {
+      return headers;
+    }
+    const scratch: Record<string, string> = {};
+    if (headers.traceparent !== undefined) {
+      scratch.traceparent = headers.traceparent;
+    }
+    if (headers.tracestate !== undefined) {
+      scratch.tracestate = headers.tracestate;
+    }
+    this.telemetry.inject(scratch);
+    const traceparent = validTraceparent(scratch.traceparent);
+    if (traceparent === undefined) {
+      return headers;
+    }
+    headers.traceparent = traceparent;
+    const tracestate = scratch.tracestate;
+    if (tracestate !== undefined && tracestate.trim() !== '') {
+      headers.tracestate = tracestate;
+    }
+    return headers;
   }
 
   private connected(connection: RegisteredConnection): void {
@@ -2491,7 +2551,7 @@ export class App {
       timeoutMs,
       guard,
       payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+      headers: this.outgoingHeaders(definition, reply, own),
     };
   }
 
@@ -2562,35 +2622,61 @@ export class App {
       timeoutMs,
       priority: 0,
     });
-    return new Promise((resolve, reject) => {
-      const pending: PendingCall = {
-        id,
-        type: definition.type,
-        reply,
-        connection: candidates[0] as RegisteredConnection,
-        resolve,
-        reject,
-        timer: undefined,
-        signal: options.signal,
-        onAbort: undefined,
-        request,
-        candidates,
-        next: 0,
-        deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
-        timeoutMs,
-        moves: 0,
-      };
-      this.pending.set(id, pending);
-      if (options.signal !== undefined) {
-        const onAbort = () => this.cancelPending(id, new CancelledError('the request was cancelled'));
-        pending.onAbort = onAbort;
-        options.signal.addEventListener('abort', onAbort, { once: true });
+    // One outcome per call, from here to its result with every hop and retry included; a call the
+    // caller cancelled reports nothing (its own cancellation is not an outcome).
+    const started = this.clock.now();
+    let cancelledByCaller = false;
+    let failure: unknown;
+    let answered = false;
+    try {
+      const result = await new Promise<unknown>((resolve, reject) => {
+        const pending: PendingCall = {
+          id,
+          type: definition.type,
+          reply,
+          connection: candidates[0] as RegisteredConnection,
+          resolve,
+          reject,
+          timer: undefined,
+          signal: options.signal,
+          onAbort: undefined,
+          request,
+          candidates,
+          next: 0,
+          deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
+          timeoutMs,
+          moves: 0,
+        };
+        this.pending.set(id, pending);
+        if (options.signal !== undefined) {
+          const onAbort = () => {
+            cancelledByCaller = true;
+            this.cancelPending(id, new CancelledError('the request was cancelled'));
+          };
+          pending.onAbort = onAbort;
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        this.sendPending(pending);
+        if (options.signal?.aborted) {
+          cancelledByCaller = true;
+          this.cancelPending(id, new CancelledError('the request was cancelled'));
+        }
+      });
+      answered = true;
+      return result;
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      if (!cancelledByCaller) {
+        this.telemetry.requestDone(
+          kindLabel(kind),
+          definition.type,
+          answered ? 'ok' : outcomeOf(failure),
+          (this.clock.now() - started) / 1000,
+        );
       }
-      this.sendPending(pending);
-      if (options.signal?.aborted) {
-        this.cancelPending(id, new CancelledError('the request was cancelled'));
-      }
-    });
+    }
   }
 
   /**
@@ -2731,7 +2817,7 @@ export class App {
       type: definition.type,
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
-      headers: outgoingHeaders(definition, reply, own, this.settings.forwardJwt),
+      headers: this.outgoingHeaders(definition, reply, own),
       priority: 0,
     });
     const refusal = refusalFor(entry, request);
@@ -3229,6 +3315,48 @@ function correlationOf(request: Request): string {
   }
   const value = request.headers.correlationId;
   return typeof value === 'string' ? value : request.id;
+}
+
+/** The `kind` label of a call (`requestDone`): `command` or `query`. */
+function kindLabel(kind: RequestKind): CallKind {
+  return kind === RequestKind.COMMAND ? 'command' : 'query';
+}
+
+/**
+ * The `outcome` label of a call that failed with `error` (`requestDone`): the hub's own outcome
+ * names for the errors it answered with, `unavailable` for a call no hub took or whose stream
+ * broke before the answer, and `error` for anything else. A call its caller cancelled is not an
+ * outcome: the caller records nothing for it, before this is asked.
+ */
+function outcomeOf(error: unknown): CallOutcome {
+  if (error instanceof NoHandlerError) {
+    return 'no_handler';
+  }
+  if (error instanceof MessageTimeoutError) {
+    return 'timeout';
+  }
+  if (error instanceof HandlerDisconnectedError) {
+    return 'handler_disconnected';
+  }
+  if (error instanceof HandlerBusyError) {
+    return 'resource_exhausted';
+  }
+  if (error instanceof RemoteHandlerError || error instanceof HandlerError) {
+    return 'handler_error';
+  }
+  if (error instanceof UnauthenticatedError || error instanceof PermissionDeniedError) {
+    return 'denied';
+  }
+  if (error instanceof InvalidRequestError) {
+    return 'invalid_request';
+  }
+  if (error instanceof CancelledError) {
+    return 'cancelled';
+  }
+  if (error instanceof NeverSentError || error instanceof OutcomeUnknownError) {
+    return 'unavailable';
+  }
+  return 'error';
 }
 
 function messageOf(error: unknown): string {
