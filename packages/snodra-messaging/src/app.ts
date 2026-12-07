@@ -2631,9 +2631,11 @@ export class App {
         ? new NeverSentError(`the app connects to no hub (sending ${type})`)
         : new NoHandlerError(type);
     }
-    // A retry passes what is left of its budget, so a call whose hubs are all reconnecting does
-    // not outwait the budget it is spending.
-    const readyBound = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : readyBoundMs;
+    // A retry passes what is left of its budget, and that wins over the caller's timeout: a retried
+    // call whose hubs are all reconnecting must not outwait the budget every attempt shares. Without
+    // a retry (or for a multi-part call) the caller's chosen timeout is the bound, as before.
+    const chosen = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : undefined;
+    const readyBound = readyBoundMs ?? chosen;
     const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal, readyBound);
     if (options.signal?.aborted) {
       throw new NeverSentError('the request was cancelled before it was sent');

@@ -8,6 +8,7 @@ import {
   HandlerDisconnectedError,
   MessageTimeoutError,
   message,
+  NeverSentError,
   NoHandlerError,
   OutcomeUnknownError,
   RetryPolicy,
@@ -231,6 +232,38 @@ appTest('a retry that cannot leave max(initial backoff, 250 ms) of the budget en
   clock.advance(5000);
   await flush();
   assert.equal(requests(hub).length, 1, 'a 300 ms budget cannot pay a 100 ms wait and a 250 ms attempt');
+  await stop(app, hubs, clock);
+});
+
+appTest('a retried attempt waits for a hub only what is left of the budget', async () => {
+  const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
+  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const first = await firstRequest(hub);
+  // The first attempt burns 4.6 s of the budget; the 100 ms wait leaves 300 ms for the retry.
+  clock.advance(4600);
+  errorReply(hub, first.id, ErrorCode.NO_HANDLER);
+  await flush();
+  let settled = false;
+  call.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  hub.end(); // no acknowledged hub for the retry's readiness wait
+  await flush();
+  clock.advance(100); // t=4700: the retry attempt starts with 300 ms left
+  await flush();
+  clock.advance(200); // t=4900: still inside those 300 ms
+  await flush();
+  assert.equal(settled, false, 'the retry gave up before its remaining budget ran out');
+  clock.advance(100); // t=5000: the readiness wait ran out, not 5 s after the attempt
+  await flush();
+  assert.equal(settled, true, 'the readiness wait outlived the attempt budget');
+  await assert.rejects(call, (error) => error instanceof NeverSentError);
+  assert.equal(hubs.length, 1, 'the call waited past its budget for the reconnect');
   await stop(app, hubs, clock);
 });
 
