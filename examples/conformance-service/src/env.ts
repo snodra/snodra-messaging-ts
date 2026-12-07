@@ -4,7 +4,7 @@
  * absent.
  */
 
-import { type AppSettings, ConfigurationError } from 'snodra-messaging';
+import { type AppSettings, ConfigurationError, RetryPolicy } from 'snodra-messaging';
 
 /** The capacity the contract names when `CONFORMANCE_CAPACITY` is absent. */
 const DEFAULT_CAPACITY = 64;
@@ -14,8 +14,11 @@ export interface Env {
   readonly settings: AppSettings;
   readonly service: string;
   readonly instance: string;
-  /** Whether a retry policy applies to the service's sends; this library has none yet. */
-  readonly retry: boolean;
+  /**
+   * The retry policy of every send, from `CONFORMANCE_RETRY_MAX_ATTEMPTS` and
+   * `CONFORMANCE_RETRY_INITIAL_BACKOFF_MS` (100 by default); undefined when the first is not set.
+   */
+  readonly retry: RetryPolicy | undefined;
 }
 
 function get(environ: Readonly<Record<string, string | undefined>>, name: string): string | undefined {
@@ -70,14 +73,19 @@ export function envFrom(environ: Readonly<Record<string, string | undefined>> = 
   const jwksUrl = get(environ, 'CONFORMANCE_JWKS_URL');
   const issuer = get(environ, 'CONFORMANCE_ISSUER');
 
-  // The retry variables are read for their shape only: this library has no retry policy yet, so
-  // conformance.View says so and L1-RETRY is skipped rather than claimed.
-  if (get(environ, 'CONFORMANCE_RETRY_MAX_ATTEMPTS') !== undefined) {
-    positive('CONFORMANCE_RETRY_MAX_ATTEMPTS', get(environ, 'CONFORMANCE_RETRY_MAX_ATTEMPTS') as string);
+  // The policy of every send, as the references read it: CONFORMANCE_RETRY_MAX_ATTEMPTS attempts,
+  // the first backoff CONFORMANCE_RETRY_INITIAL_BACKOFF_MS (100 by default); no policy without it.
+  const attempts = get(environ, 'CONFORMANCE_RETRY_MAX_ATTEMPTS');
+  let retry: RetryPolicy | undefined;
+  if (attempts !== undefined) {
+    const maxAttempts = positive('CONFORMANCE_RETRY_MAX_ATTEMPTS', attempts);
     const backoff = get(environ, 'CONFORMANCE_RETRY_INITIAL_BACKOFF_MS');
-    if (backoff !== undefined) {
-      nonNegative('CONFORMANCE_RETRY_INITIAL_BACKOFF_MS', backoff);
-    }
+    retry = new RetryPolicy({
+      maxAttempts,
+      ...(backoff === undefined
+        ? {}
+        : { initialBackoffMs: nonNegative('CONFORMANCE_RETRY_INITIAL_BACKOFF_MS', backoff) }),
+    });
   }
 
   const tls = tlsCa !== undefined || tlsServerName !== undefined || clientCert !== undefined || clientKey !== undefined;
@@ -88,6 +96,7 @@ export function envFrom(environ: Readonly<Record<string, string | undefined>> = 
     address: hubs,
     maxConcurrentHandlers: capacity === undefined ? DEFAULT_CAPACITY : positive('CONFORMANCE_CAPACITY', capacity),
     alwaysRouteThroughHub: true,
+    ...(retry === undefined ? {} : { retry }),
     ...(maxSubscriptions === undefined
       ? {}
       : { maxSubscriptions: positive('CONFORMANCE_MAX_SUBSCRIPTIONS', maxSubscriptions) }),
@@ -110,5 +119,5 @@ export function envFrom(environ: Readonly<Record<string, string | undefined>> = 
     ...(jwksUrl === undefined ? {} : { jwksUrl }),
     ...(issuer === undefined ? {} : { issuer }),
   };
-  return { settings, service, instance, retry: false };
+  return { settings, service, instance, retry };
 }

@@ -13,7 +13,7 @@ test('the required variables map onto the library settings', () => {
   const env = envFrom(base);
   assert.equal(env.service, 'conformance-typescript');
   assert.equal(env.instance, 'instance-7');
-  assert.equal(env.retry, false);
+  assert.equal(env.retry, undefined);
   assert.equal(env.settings.address, '127.0.0.1:7000,127.0.0.1:7100');
   assert.equal(env.settings.maxConcurrentHandlers, 64);
   assert.equal(env.settings.alwaysRouteThroughHub, true);
@@ -52,16 +52,27 @@ test('capacity, subscriptions and the credit timeout are positive integers', () 
   }
 });
 
-test('the retry variables are validated but no policy is claimed', () => {
-  assert.equal(envFrom({ ...base, CONFORMANCE_RETRY_MAX_ATTEMPTS: '3' }).retry, false);
-  assert.throws(
-    () => envFrom({ ...base, CONFORMANCE_RETRY_MAX_ATTEMPTS: '0' }),
-    (error) => error instanceof ConfigurationError,
-  );
-  assert.throws(
-    () => envFrom({ ...base, CONFORMANCE_RETRY_MAX_ATTEMPTS: '3', CONFORMANCE_RETRY_INITIAL_BACKOFF_MS: 'soon' }),
-    (error) => error instanceof ConfigurationError,
-  );
+test('the retry variables build the policy of every send', () => {
+  assert.equal(envFrom(base).retry, undefined);
+  const defaults = envFrom({ ...base, CONFORMANCE_RETRY_MAX_ATTEMPTS: '3' });
+  assert.deepEqual({ ...defaults.retry }, { maxAttempts: 3, initialBackoffMs: 100, multiplier: 2, maxBackoffMs: 2000 });
+  assert.equal(defaults.settings.retry, defaults.retry);
+  const tuned = envFrom({
+    ...base,
+    CONFORMANCE_RETRY_MAX_ATTEMPTS: '2',
+    CONFORMANCE_RETRY_INITIAL_BACKOFF_MS: '250',
+  });
+  assert.deepEqual({ ...tuned.retry }, { maxAttempts: 2, initialBackoffMs: 250, multiplier: 2, maxBackoffMs: 2000 });
+  for (const [name, value] of [
+    ['CONFORMANCE_RETRY_MAX_ATTEMPTS', '0'],
+    ['CONFORMANCE_RETRY_INITIAL_BACKOFF_MS', 'soon'],
+  ]) {
+    assert.throws(
+      () => envFrom({ ...base, CONFORMANCE_RETRY_MAX_ATTEMPTS: '3', [name]: value }),
+      (error) => error instanceof ConfigurationError && error.message.includes(name),
+      `${name}=${value}`,
+    );
+  }
 });
 
 test('credentials, TLS and the callers JWKS map onto the settings', () => {

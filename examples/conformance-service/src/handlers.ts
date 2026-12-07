@@ -159,7 +159,7 @@ export function registerHandlers(app: App, env: Env): Sends {
       hubIds: app.hubIds(),
       lastRejection: rejection === undefined ? null : `${rejection.code}: ${rejection.message}`,
       subscriptionsServed: app.subscriptionsServed,
-      retry: env.retry,
+      retry: env.retry !== undefined,
     };
   });
 

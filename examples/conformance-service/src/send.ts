@@ -12,6 +12,7 @@ import {
   NeverSentError,
   OutcomeUnknownError,
   ReservedHeaderError,
+  RetryPolicy,
   type SendOptions,
   type SnodraError,
   type Subscription,
@@ -196,6 +197,7 @@ function options(m: SendPayload, signal: AbortSignal | undefined, keyed: boolean
     headers?: Readonly<Record<string, string>>;
     initialCredit?: number;
     maxResults?: number;
+    retry?: RetryPolicy;
     signal?: AbortSignal;
   } = {};
   if (keyed && m.routingKey !== undefined) {
@@ -212,6 +214,12 @@ function options(m: SendPayload, signal: AbortSignal | undefined, keyed: boolean
   }
   if (m.maxResults !== undefined) {
     out.maxResults = m.maxResults;
+  }
+  if (m.retry !== undefined) {
+    out.retry = new RetryPolicy({
+      maxAttempts: m.retry.maxAttempts,
+      ...(m.retry.initialBackoffMs === undefined ? {} : { initialBackoffMs: m.retry.initialBackoffMs }),
+    });
   }
   if (signal !== undefined) {
     out.signal = signal;
@@ -293,27 +301,22 @@ export class Sends {
   private async run(m: SendPayload, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
     const started = Date.now();
     let out: Record<string, unknown>;
-    if (m.retry !== undefined) {
-      // The contract's per-call policy is for a library that takes one; this one has none.
-      out = unsupported('this library has no per-call retry policy');
-    } else {
-      switch (m.op) {
-        case 'unary':
-        case '':
-          out = await this.unary(m, signal);
-          break;
-        case 'scatter':
-          out = await this.scatter(m, signal);
-          break;
-        case 'stream':
-          out = await this.stream(m, signal);
-          break;
-        case 'subscribe':
-          out = await this.subscribe(m, signal);
-          break;
-        default:
-          out = unsupported(`op ${m.op} is not a contract op`);
-      }
+    switch (m.op) {
+      case 'unary':
+      case '':
+        out = await this.unary(m, signal);
+        break;
+      case 'scatter':
+        out = await this.scatter(m, signal);
+        break;
+      case 'stream':
+        out = await this.stream(m, signal);
+        break;
+      case 'subscribe':
+        out = await this.subscribe(m, signal);
+        break;
+      default:
+        out = unsupported(`op ${m.op} is not a contract op`);
     }
     out.elapsedMs = Date.now() - started;
     return out;
