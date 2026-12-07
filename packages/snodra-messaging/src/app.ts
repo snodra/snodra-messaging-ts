@@ -46,7 +46,7 @@ import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
-import { buildHubTransport, type HubTransport } from './internal/tls.js';
+import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
 import type { HubStream } from './internal/transport.js';
 import {
@@ -204,6 +204,8 @@ interface InternalAppOptions {
   readonly identity?: CallerVerifier;
   /** The JWKS fetch seam; a test answers from a local fixture instead of the network. */
   readonly jwksHttp?: JwksHttp;
+  /** The gRPC TLS credential constructors; a test records what each connection presents. */
+  readonly tlsSeams?: TlsSeams;
 }
 
 type HandlerKind = 'command' | 'query' | 'stream' | 'subscription';
@@ -1057,7 +1059,11 @@ export class App {
     this.credentials = buildCredentials(this.settings, this.clock, this.random ?? Math.random, options.tokenHttp);
     // The TLS material is checked here too: a client certificate that cannot be used is a
     // deployment error before any dial.
-    this.transport = buildHubTransport(this.settings, () => this.clock.now());
+    this.transport = buildHubTransport(
+      this.settings,
+      () => this.clock.now(),
+      ...(options.tlsSeams === undefined ? [] : [options.tlsSeams]),
+    );
     const verifier =
       options.identity ??
       (this.settings.jwksUrl === undefined || this.settings.issuer === undefined

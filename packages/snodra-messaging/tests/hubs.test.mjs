@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { X509Certificate } from 'node:crypto';
+import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { credentials as grpcCredentials } from '@grpc/grpc-js';
 import { ErrorCode, Reply, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
 import { App, message, NeverSentError, NoHandlerError, t } from '../dist/index.js';
 import { MAX_UNWRITTEN_MOVES, shareOf } from '../dist/internal/pool.js';
@@ -400,6 +406,69 @@ appTest('when every hub declines, the last NO_HANDLER is the answer', async () =
   await rejected;
   assert.equal(answered.size, 2);
   await stopApp(app, hubs);
+});
+
+// ---- certificates ----------------------------------------------------------------------------
+
+appTest('a renewed client certificate is presented at the next connection', async () => {
+  const fixtures = fileURLToPath(new URL('./fixtures/tls/', import.meta.url));
+  const directory = mkdtempSync(join(tmpdir(), 'snodra-rollover-'));
+  const liveCert = join(directory, 'client.pem');
+  const liveKey = join(directory, 'client.key');
+  copyFileSync(join(fixtures, 'client-cert.pem'), liveCert);
+  copyFileSync(join(fixtures, 'client-key.pem'), liveKey);
+
+  // Every connection records the pair it presents; the channel itself stays plain text, because
+  // no hub listens on this test's port.
+  const presented = [];
+  const seams = {
+    createSsl: (_ca, key, cert) => {
+      presented.push({ key: key?.toString() ?? '', cert: cert?.toString() ?? '' });
+      return grpcCredentials.createInsecure();
+    },
+    createInsecure: () => grpcCredentials.createInsecure(),
+  };
+  const app = new App(
+    {
+      service: 'orders-service',
+      instance: 'instance-1',
+      address: '127.0.0.1:1',
+      tls: true,
+      clientCert: liveCert,
+      clientKey: liveKey,
+      reconnectBackoffMinMs: 1,
+      reconnectBackoffMaxMs: 1,
+    },
+    { tlsSeams: seams },
+  );
+  const firstPem = readFileSync(liveCert, 'utf8');
+  const secondPem = readFileSync(join(fixtures, 'client-cert-2.pem'), 'utf8');
+  const waitFor = async (predicate) => {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      if (predicate()) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('the condition was not reached');
+  };
+
+  try {
+    await app.start();
+    await waitFor(() => presented.some((entry) => entry.cert === firstPem));
+    assert.equal(app.authStatus().certificateRotations, 0);
+
+    copyFileSync(join(fixtures, 'client-cert-2.pem'), liveCert);
+    copyFileSync(join(fixtures, 'client-key-2.pem'), liveKey);
+    await waitFor(() => presented.some((entry) => entry.cert === secondPem));
+    assert.equal(app.authStatus().certificateRotations, 1);
+    assert.equal(
+      app.authStatus().certificateFingerprint,
+      new X509Certificate(secondPem).fingerprint256.replaceAll(':', '').toLowerCase().slice(0, 8),
+    );
+  } finally {
+    await app.stop();
+  }
 });
 
 // ---- DNS -------------------------------------------------------------------------------------
