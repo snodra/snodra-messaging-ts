@@ -38,11 +38,12 @@ export interface AppSettings {
   /** `Register.instance_id` (`SNODRA_INSTANCE_ID`); a fresh UUID by default. */
   readonly instance?: string;
   /**
-   * The hub address (`SNODRA_SERVER_ADDRESS`): one `host:port` (`static://` optional) or one
-   * `dns:///name:port`. This slice serves one hub per app; several hubs land in a later slice.
+   * The hubs (`SNODRA_SERVER_ADDRESS`): a comma-separated list of `host:port` targets (a
+   * `static://` prefix optional), or one `dns:///name:port` resolved again every 30 s. Absent is
+   * the default hub; an explicitly blank value means no hub at all.
    */
   readonly address?: string;
-  /** Connect to the hub (`SNODRA_SERVER_ENABLED`, true by default). Off opens no stream. */
+  /** Connect to the hubs (`SNODRA_SERVER_ENABLED`, true by default). Off opens no stream. */
   readonly hubEnabled?: boolean;
   /** Handlers run at once (`SNODRA_MAX_CONCURRENT_HANDLERS`, 256 by default): `initial_permits`. */
   readonly maxConcurrentHandlers?: number;
@@ -140,12 +141,15 @@ export interface OAuth2Settings {
 /** What `new App` accepts: every field optional except the service name, checked when built. */
 export type AppSettingsInput = Partial<AppSettings>;
 
-/** The settings after defaults and validation, with the gRPC target the dial uses. */
+/** The settings after defaults and validation, with the gRPC targets the pool dials. */
 export interface ResolvedSettings {
   readonly service: string;
   readonly instance: string;
   readonly address: string;
-  readonly target: string;
+  /** The fixed hub targets, as `host:port`; empty for a `dns:///` target or no hub. */
+  readonly hubs: readonly string[];
+  /** The one `dns:///name:port` target, resolved again every 30 s. */
+  readonly dnsTarget: string | undefined;
   readonly hubEnabled: boolean;
   readonly maxConcurrentHandlers: number;
   readonly reconnectBackoffMinMs: number;
@@ -215,24 +219,57 @@ function checkedInt(name: string, value: number, min: number, max: number): numb
 }
 
 /**
- * The gRPC target of one hub address: `host:port` with an optional `static://`, or one
- * `dns:///name:port`. A comma-separated list is refused because this slice serves one hub.
+ * The hub addresses one `SNODRA_SERVER_ADDRESS` names: a comma-separated list of `host:port`
+ * targets (a `static://` prefix optional), or one `dns:///name:port` that is resolved again every
+ * 30 s. A `dns:///` target is exclusive: a name resolves to every hub behind it, so it cannot be
+ * mixed with fixed targets (`protocol.md`, "Several hubs", Addresses).
  */
-export function hubTarget(address: string): string {
+export interface HubAddresses {
+  /** The fixed targets, as `host:port`, in configuration order. */
+  readonly targets: readonly string[];
+  /** The one `dns:///name:port` target, or undefined for a fixed list. */
+  readonly dns: string | undefined;
+}
+
+/** One fixed target as `host:port`: `static://` is stripped, another scheme or a bad port refused. */
+function fixedTarget(entry: string): string {
+  let target = entry;
+  if (target.startsWith('static://')) {
+    target = target.slice('static://'.length);
+  }
+  if (target.includes('://')) {
+    throw new ConfigurationError(
+      `SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} must be host:port, static://host:port or dns:///name:port`,
+    );
+  }
+  const match = /^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})$/.exec(target);
+  if (match === null) {
+    throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} is not host:port`);
+  }
+  const port = Number(match[2]);
+  if (port < 1 || port > 65535) {
+    throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} has no valid port`);
+  }
+  return `${match[1]}:${port}`;
+}
+
+/** The hub addresses an address string names; a blank string is the default hub. */
+export function hubAddresses(address: string): HubAddresses {
   const entries = address
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry !== '');
   if (entries.length === 0) {
-    return hubTarget(DEFAULT_HUB_ADDRESS);
+    return hubAddresses(DEFAULT_HUB_ADDRESS);
   }
-  if (entries.length > 1) {
-    throw new ConfigurationError(
-      `SNODRA_SERVER_ADDRESS names ${entries.length} hubs: this app serves one hub; several hubs land in a later slice`,
-    );
-  }
-  let entry = entries[0] as string;
-  if (entry.startsWith('dns:///')) {
+  const dns = entries.filter((entry) => entry.startsWith('dns:///'));
+  if (dns.length > 0) {
+    if (entries.length > 1) {
+      throw new ConfigurationError(
+        `SNODRA_SERVER_ADDRESS names a dns:/// target beside ${entries.length - 1} fixed hub address(es): give one dns:///name:port or a list of host:port targets`,
+      );
+    }
+    const entry = dns[0] as string;
     const name = entry.slice('dns:///'.length);
     const match = /^(.+):([0-9]{1,5})$/.exec(name);
     if (match === null) {
@@ -242,25 +279,9 @@ export function hubTarget(address: string): string {
     if (port < 1 || port > 65535) {
       throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} has no valid port`);
     }
-    return entry;
+    return { targets: [], dns: entry };
   }
-  if (entry.startsWith('static://')) {
-    entry = entry.slice('static://'.length);
-  }
-  if (entry.includes('://')) {
-    throw new ConfigurationError(
-      `SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} must be host:port, static://host:port or dns:///name:port`,
-    );
-  }
-  const match = /^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})$/.exec(entry);
-  if (match === null) {
-    throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} is not host:port`);
-  }
-  const port = Number(match[2]);
-  if (port < 1 || port > 65535) {
-    throw new ConfigurationError(`SNODRA_SERVER_ADDRESS ${JSON.stringify(entry)} has no valid port`);
-  }
-  return `${match[1]}:${port}`;
+  return { targets: entries.map(fixedTarget), dns: undefined };
 }
 
 /** Applies the defaults and validates every field; a bad value names the field and its variable. */
@@ -274,8 +295,10 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     throw new ConfigurationError('the instance id (instance, SNODRA_INSTANCE_ID) must not be empty');
   }
   const address = input.address?.trim();
-  const resolvedAddress = address === undefined || address === '' ? DEFAULT_HUB_ADDRESS : address;
-  const target = hubTarget(resolvedAddress);
+  // An absent address is the default hub; an explicitly blank one is a service with no hub.
+  const hubless = input.address !== undefined && address === '';
+  const resolvedAddress = hubless ? '' : address === undefined || address === '' ? DEFAULT_HUB_ADDRESS : address;
+  const addresses = hubless ? { targets: [] as string[], dns: undefined } : hubAddresses(resolvedAddress);
 
   const hubEnabled = input.hubEnabled ?? true;
   if (typeof hubEnabled !== 'boolean') {
@@ -410,7 +433,8 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     service,
     instance: instance === undefined ? randomUUID() : instance,
     address: resolvedAddress,
-    target,
+    hubs: addresses.targets,
+    dnsTarget: addresses.dns,
     hubEnabled,
     maxConcurrentHandlers,
     reconnectBackoffMinMs,

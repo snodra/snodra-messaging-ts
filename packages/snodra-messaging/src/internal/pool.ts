@@ -1,0 +1,606 @@
+import { lookup } from 'node:dns/promises';
+import { ClientMessage, InstanceStatus, type ServerMessage } from '../hubpb/hub.js';
+import type { Clock, ClockTimer } from './clock.js';
+import type { RegisteredConnection, RegisterInput, RegisterRejection } from './connection.js';
+import type { CredentialProvider } from './credentials.js';
+import { type ReconnectingConnection, reconnectHub } from './reconnect.js';
+import { rank } from './rendezvous.js';
+import type { HubStream } from './transport.js';
+
+/** How often a `dns:///name:port` target is resolved again (`protocol.md`, Several hubs, Addresses). */
+export const DNS_REFRESH_MS = 30_000;
+
+/** How many times a request lost before it was written may move to another hub (`L1-HUB-FAILOVER`). */
+export const MAX_UNWRITTEN_MOVES = 8;
+
+/** The share of the local capacity one stream offers: `ceil(max / n)`, at least one. */
+export function shareOf(max: number, n: number): number {
+  return Math.max(1, Math.ceil(max / Math.max(1, n)));
+}
+
+/** One hub refusal, with the hub it came from. */
+export interface PoolRejection {
+  /** The hub to name in the public rejection: the configured address for one hub, else its target. */
+  readonly hub: string;
+  /** `RegisterAck.hub_id` of the attempt, when it reached an ack. */
+  readonly hubId: string | undefined;
+  readonly rejection: RegisterRejection;
+}
+
+/** The seams and policy of the hub pool. Everything is internal. */
+export interface PoolOptions {
+  /** The configured address, named in a single-hub refusal as the released libraries name it. */
+  readonly address: string;
+  /** The fixed targets, as `host:port`, in configuration order. */
+  readonly targets: readonly string[];
+  /** One `dns:///name:port` target, resolved again every 30 s; exclusive with `targets`. */
+  readonly dnsTarget?: string;
+  /** Opens one stream to a target; a test supplies the in-memory pair's client. */
+  readonly dial: (target: string) => HubStream;
+  readonly clock: Clock;
+  readonly credentials?: CredentialProvider;
+  readonly presentsCertificate: boolean;
+  readonly random?: () => number;
+  readonly backoffMinMs: number;
+  readonly backoffMaxMs: number;
+  readonly statusIntervalMs: number;
+  readonly maxConcurrentHandlers: number;
+  /** The `Register` fields of an attempt, with the initial permits this stream offers. */
+  readonly register: (initialPermits: number) => RegisterInput;
+  readonly onMessage: (message: ServerMessage, connection: RegisteredConnection) => void;
+  readonly onConnect: (connection: RegisteredConnection, target: string) => void;
+  readonly onEnd: (connection: RegisteredConnection) => void;
+  readonly onTick: () => void;
+  /** Handlers running now, over all hubs (`InstanceStatus.handlers_in_flight`). */
+  readonly handlersInFlight: () => number;
+  /** How a `dns:///` name is resolved: `host:port` targets; a test supplies its own. */
+  readonly resolve?: (name: string, port: number) => Promise<readonly string[]>;
+}
+
+/** The hub a request goes to first, and the ones after it when it did not take the request. */
+export type HubOrder = readonly RegisteredConnection[];
+
+type Role = 'active' | 'duplicate' | 'draining';
+
+interface Entry {
+  readonly target: string;
+  loop: ReconnectingConnection;
+  role: Role;
+  /** The hub id this target acknowledged and keeps while it is live or reconnecting. */
+  hubId: string | undefined;
+  /** The id a parked duplicate answered: it is connected again once no active entry owns it. */
+  parkedId: string | undefined;
+  /** The acknowledged stream now, or undefined between attempts. */
+  connection: RegisteredConnection | undefined;
+  /** True once this target's first connect attempt ended, however it ended. */
+  firstAttemptOver: boolean;
+  /** The refusal of the attempts since the last ack; cleared by an ack. */
+  refusal: RegisterRejection | undefined;
+}
+
+/**
+ * The connections of an app, one stream per hub, all sending the identical `Register`
+ * (`protocol.md`, "Several hubs"; `L1-HUBS`):
+ *
+ * - **Identity.** A hub is its `RegisterAck.hub_id`, or its target as `host:port` for an empty id.
+ *   The first target to acknowledge an id owns it while it is kept, live or reconnecting; a later
+ *   target answering the same id is closed and parked, out of the routing, the permit split and
+ *   the status, and connected again once no active target owns that id.
+ * - **Routing.** An unkeyed request goes round-robin over the hubs whose stream is acknowledged
+ *   (reconnecting hubs are skipped); a keyed one goes to the live hub with the highest rendezvous
+ *   score for `(hub_id, routing key)` (`rendezvous.ts`).
+ * - **Permits.** N counts the active hubs that are live or still on their first connect attempt
+ *   (a first attempt that fails counts as gone). A new stream offers `ceil(max / N)`; when N
+ *   shrinks every live stream is topped up to `ceil(max / N)` with one `Permits{count, grant}`.
+ *   Nothing is ever revoked and the local bound stays `max`.
+ * - **Status.** An `InstanceStatus` goes to every live stream every `statusIntervalMs`, and at once
+ *   whenever the set of live hubs changes (`L1-STATUS`).
+ * - **DNS.** A `dns:///name:port` target is resolved at start and every 30 s: a new address gets a
+ *   connection, a vanished one leaves the routing at once, gets the empty `Register` and is closed.
+ *   A failed or empty answer keeps the hubs.
+ */
+export class HubPool {
+  private readonly options: PoolOptions;
+  private readonly entries: Entry[] = [];
+  private readonly liveWaiters: (() => void)[] = [];
+  private readonly rejectionWaiters: ((rejection: PoolRejection) => void)[] = [];
+  private turn = 0;
+  private statusTimer: ClockTimer | undefined;
+  private dnsTimer: ClockTimer | undefined;
+  private stopped = false;
+  private closed = false;
+  private readySettled = false;
+  private lastRejectionValue: PoolRejection | undefined;
+  private resolveReady!: (connection: RegisteredConnection | undefined) => void;
+  private resolveDone!: () => void;
+  private readonly donePromise: Promise<void>;
+  readonly ready: Promise<RegisteredConnection | undefined>;
+
+  constructor(options: PoolOptions) {
+    this.options = options;
+    this.ready = new Promise((resolve) => {
+      this.resolveReady = resolve;
+    });
+    this.donePromise = new Promise((resolve) => {
+      this.resolveDone = resolve;
+    });
+  }
+
+  /** Opens every fixed target's connection and starts the status and DNS loops. */
+  start(): void {
+    // Every fixed target exists before any stream opens, so the first Register already offers its
+    // share of the whole configuration (`protocol.md`, Several hubs, L1-HUB-PERMITS).
+    const entries = this.options.targets.map((target) => this.addEntry(target));
+    for (const entry of entries) {
+      this.startLoop(entry);
+    }
+    this.startStatus();
+    this.startDns();
+  }
+
+  get lastRejection(): PoolRejection | undefined {
+    return this.lastRejectionValue;
+  }
+
+  get currentRejection(): PoolRejection | undefined {
+    for (const entry of this.entries) {
+      if (entry.refusal !== undefined) {
+        return this.view(entry, entry.refusal);
+      }
+    }
+    return undefined;
+  }
+
+  /** Resolves with the next refusal recorded by any hub; `cancel()` removes the waiter. */
+  waitForRejection(): { readonly promise: Promise<PoolRejection>; cancel(): void } {
+    let resolve!: (rejection: PoolRejection) => void;
+    const promise = new Promise<PoolRejection>((done) => {
+      resolve = done;
+    });
+    this.rejectionWaiters.push(resolve);
+    return {
+      promise,
+      cancel: () => {
+        const index = this.rejectionWaiters.indexOf(resolve);
+        if (index >= 0) {
+          this.rejectionWaiters.splice(index, 1);
+        }
+      },
+    };
+  }
+
+  /** Resolves once the pool shut down or aborted and every connection loop ended. */
+  get done(): Promise<void> {
+    return this.donePromise;
+  }
+
+  /** The hubs a request with `key` may go to, in order; empty while none is acknowledged. */
+  order(key: string): HubOrder {
+    const live = this.entries.filter((entry) => entry.role === 'active' && entry.connection !== undefined);
+    if (live.length === 0) {
+      return [];
+    }
+    if (key === '') {
+      const first = this.turn % live.length;
+      this.turn += 1;
+      return live
+        .slice(first)
+        .concat(live.slice(0, first))
+        .map((entry) => entry.connection as RegisteredConnection);
+    }
+    const byId = new Map(live.map((entry) => [hubIdOf(entry), entry]));
+    const ranked: RegisteredConnection[] = [];
+    for (const id of rank([...byId.keys()], key)) {
+      const entry = byId.get(id);
+      if (entry?.connection !== undefined) {
+        ranked.push(entry.connection);
+      }
+    }
+    return ranked;
+  }
+
+  /** The hubs a request with `key` goes to now, or undefined while none is acknowledged. */
+  connectionFor(key: string): RegisteredConnection | undefined {
+    return this.order(key)[0];
+  }
+
+  /** Every acknowledged stream, in target order, without taking a round-robin turn. */
+  connections(): readonly RegisteredConnection[] {
+    return this.live().map((entry) => entry.connection as RegisteredConnection);
+  }
+
+  /** The hub ids this instance holds an acknowledged stream to, in target order, without repeats. */
+  liveIds(): string[] {
+    const ids: string[] = [];
+    for (const entry of this.live()) {
+      const id = hubIdOf(entry);
+      if (!ids.includes(id)) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  /** Resolves the next time a hub may have become live (a connect, a loss or a park). */
+  waitForLive(): { readonly promise: Promise<void>; cancel(): void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    this.liveWaiters.push(resolve);
+    return {
+      promise,
+      cancel: () => {
+        const index = this.liveWaiters.indexOf(resolve);
+        if (index >= 0) {
+          this.liveWaiters.splice(index, 1);
+        }
+      },
+    };
+  }
+
+  /** The ordered shutdown's first half: every kept hub gets the empty `Register`. */
+  async deregister(): Promise<void> {
+    this.closed = true;
+    const results = await Promise.allSettled(
+      this.entries.filter((entry) => entry.role === 'active').map((entry) => entry.loop.deregister()),
+    );
+    throwFirstFailure(results);
+  }
+
+  /** The ordered shutdown's second half: every stream is half-closed and no timer is left. */
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    this.stopped = true;
+    this.stopTimers();
+    this.settleReady(undefined);
+    const results = await Promise.allSettled(this.entries.map((entry) => entry.loop.shutdown()));
+    this.settleLive();
+    this.resolveDone();
+    throwFirstFailure(results);
+  }
+
+  /** Abrupt local stop: every stream is cancelled, with no empty `Register` or half-close. */
+  abort(): void {
+    this.closed = true;
+    this.stopped = true;
+    this.stopTimers();
+    for (const entry of this.entries) {
+      entry.loop.abort();
+    }
+    this.settleReady(undefined);
+    this.settleLive();
+    this.resolveDone();
+  }
+
+  private live(): Entry[] {
+    return this.entries.filter((entry) => entry.role === 'active' && entry.connection !== undefined);
+  }
+
+  private startEntry(target: string): Entry {
+    const entry = this.addEntry(target);
+    this.startLoop(entry);
+    return entry;
+  }
+
+  /** One target's record, with no connection loop yet (the share needs every target to exist). */
+  private addEntry(target: string): Entry {
+    const entry: Entry = {
+      target,
+      loop: undefined as unknown as ReconnectingConnection,
+      role: 'active',
+      hubId: undefined,
+      parkedId: undefined,
+      connection: undefined,
+      firstAttemptOver: false,
+      refusal: undefined,
+    };
+    this.entries.push(entry);
+    return entry;
+  }
+
+  /** Starts one target's reconnect loop with the initial permits its share of N allows. */
+  private startLoop(entry: Entry): void {
+    const initialPermits = shareOf(this.options.maxConcurrentHandlers, this.hubCount(entry));
+    entry.loop = reconnectHub({
+      dial: () => this.options.dial(entry.target),
+      clock: this.options.clock,
+      ...(this.options.credentials === undefined ? {} : { credentials: this.options.credentials }),
+      presentsCertificate: this.options.presentsCertificate,
+      input: this.options.register(initialPermits),
+      onMessage: (message) => {
+        const connection = entry.connection;
+        if (connection !== undefined) {
+          this.options.onMessage(message, connection);
+        }
+      },
+      onConnect: (connection) => this.connected(entry, connection),
+      onEnd: () => this.ended(entry),
+      onTick: this.options.onTick,
+      onBackoff: (_delay, failures) => {
+        if (failures > 0 && !entry.firstAttemptOver) {
+          entry.firstAttemptOver = true;
+          this.changed();
+        }
+      },
+      ...(this.options.random === undefined ? {} : { random: this.options.random }),
+      backoffMinMs: this.options.backoffMinMs,
+      backoffMaxMs: this.options.backoffMaxMs,
+    });
+    this.watchRejections(entry);
+  }
+
+  /** Keeps the latest refusal of one target and forwards it to the waiters, until the pool stops. */
+  private watchRejections(entry: Entry): void {
+    const wait = entry.loop.waitForRejection();
+    void wait.promise.then((rejection) => {
+      if (this.stopped || entry.role !== 'active') {
+        return;
+      }
+      this.noteRejection(entry, rejection);
+      this.watchRejections(entry);
+    });
+  }
+
+  private connected(entry: Entry, connection: RegisteredConnection): void {
+    const id = hubIdOf(entry, connection.ack.hubId);
+    const owner = this.entries.find((other) => other !== entry && other.role === 'active' && other.hubId === id);
+    if (owner !== undefined) {
+      // The hub this address reaches is kept by another target: close this stream and park the
+      // address. Its `Register` already replaced the owner's session, so the owner reconnects once.
+      entry.role = 'duplicate';
+      entry.parkedId = id;
+      entry.hubId = undefined;
+      entry.connection = undefined;
+      entry.refusal = undefined;
+      entry.loop.abort();
+      this.changed();
+      return;
+    }
+    entry.hubId = id;
+    entry.connection = connection;
+    entry.firstAttemptOver = false;
+    entry.refusal = undefined;
+    this.settleReady(connection);
+    this.reviveParked();
+    this.options.onConnect(connection, entry.target);
+    this.changed();
+  }
+
+  private ended(entry: Entry): void {
+    const connection = entry.connection;
+    entry.connection = undefined;
+    if (connection === undefined) {
+      return;
+    }
+    entry.firstAttemptOver = true;
+    this.options.onEnd(connection);
+    if (entry.role === 'active') {
+      this.changed();
+    }
+  }
+
+  /** Reconnects a parked address whose hub id no active target owns any more. */
+  private reviveParked(): void {
+    if (this.closed) {
+      return;
+    }
+    for (const entry of [...this.entries]) {
+      if (entry.role !== 'duplicate' || entry.parkedId === undefined) {
+        continue;
+      }
+      const owned = this.entries.some(
+        (other) => other !== entry && other.role === 'active' && other.hubId === entry.parkedId,
+      );
+      if (owned) {
+        continue;
+      }
+      const target = entry.target;
+      this.entries.splice(this.entries.indexOf(entry), 1);
+      this.startEntry(target);
+    }
+  }
+
+  /** N of the permit split: active hubs live, or still on their first connect attempt. */
+  private hubCount(including: Entry | undefined): number {
+    let count = 0;
+    for (const entry of this.entries) {
+      if (entry.role !== 'active') {
+        continue;
+      }
+      if (entry === including || entry.connection !== undefined || !entry.firstAttemptOver) {
+        count += 1;
+      }
+    }
+    return Math.max(1, count);
+  }
+
+  /** Tops every live stream up to the new share, reports the status and wakes the waiting calls. */
+  private changed(): void {
+    if (this.stopped) {
+      return;
+    }
+    const share = shareOf(this.options.maxConcurrentHandlers, this.hubCount(undefined));
+    for (const entry of this.live()) {
+      entry.connection?.permits.topUp(share);
+    }
+    this.reportStatus();
+    this.settleLive();
+  }
+
+  private reportStatus(): void {
+    const live = this.live();
+    if (live.length === 0) {
+      return;
+    }
+    const ids = this.liveIds();
+    const handlersInFlight = this.options.handlersInFlight();
+    for (const entry of live) {
+      const status = InstanceStatus.create({
+        connectedHubIds: [...ids],
+        handlersInFlight,
+        processors: [],
+      });
+      try {
+        entry.connection?.send(ClientMessage.create({ message: { $case: 'status', status } }));
+      } catch {
+        // The stream ended between the check and the write; the next report goes to its successor.
+      }
+    }
+  }
+
+  private startStatus(): void {
+    const interval = Math.max(1, this.options.statusIntervalMs);
+    const tick = (): void => {
+      if (this.stopped) {
+        return;
+      }
+      this.reportStatus();
+      this.statusTimer = this.options.clock.setTimeout(tick, interval);
+    };
+    this.statusTimer = this.options.clock.setTimeout(tick, interval);
+  }
+
+  private startDns(): void {
+    const target = this.options.dnsTarget;
+    if (target === undefined) {
+      return;
+    }
+    const parsed = parseDnsTarget(target);
+    const resolve = this.options.resolve ?? resolveHost;
+    const run = async (): Promise<void> => {
+      try {
+        const addresses = await resolve(parsed.name, parsed.port);
+        if (!this.stopped && addresses.length > 0) {
+          this.apply([...new Set(addresses)]);
+        }
+      } catch {
+        // A failed answer keeps the hubs this instance already holds.
+      }
+      if (this.stopped) {
+        return;
+      }
+      this.dnsTimer = this.options.clock.setTimeout(() => void run(), DNS_REFRESH_MS);
+    };
+    void run();
+  }
+
+  /** Applies one DNS answer: a new address connects, a vanished one drains. */
+  private apply(addresses: readonly string[]): void {
+    if (this.closed) {
+      return;
+    }
+    for (const address of addresses) {
+      if (!this.entries.some((entry) => entry.target === address)) {
+        this.startEntry(address);
+      }
+    }
+    for (const entry of [...this.entries]) {
+      if (entry.role === 'active' && !addresses.includes(entry.target)) {
+        this.drain(entry);
+      }
+    }
+  }
+
+  /** Takes a vanished address out of the routing, announces it and closes it. */
+  private drain(entry: Entry): void {
+    entry.role = 'draining';
+    this.changed();
+    const connection = entry.connection;
+    const finish = (): void => {
+      this.entries.splice(this.entries.indexOf(entry), 1);
+    };
+    if (connection === undefined) {
+      void entry.loop.shutdown().then(finish, finish);
+      return;
+    }
+    void connection
+      .deregister()
+      .catch(() => undefined)
+      .then(() => entry.loop.shutdown())
+      .then(finish, finish);
+  }
+
+  private stopTimers(): void {
+    if (this.statusTimer !== undefined) {
+      this.options.clock.clearTimeout(this.statusTimer);
+      this.statusTimer = undefined;
+    }
+    if (this.dnsTimer !== undefined) {
+      this.options.clock.clearTimeout(this.dnsTimer);
+      this.dnsTimer = undefined;
+    }
+  }
+
+  private view(entry: Entry, rejection: RegisterRejection): PoolRejection {
+    const hub =
+      this.options.targets.length === 1 && this.options.dnsTarget === undefined ? this.options.address : entry.target;
+    return { hub, hubId: entry.hubId, rejection };
+  }
+
+  private settleReady(connection: RegisteredConnection | undefined): void {
+    if (this.readySettled) {
+      return;
+    }
+    this.readySettled = true;
+    this.resolveReady(connection);
+  }
+
+  private settleLive(): void {
+    for (const waiter of this.liveWaiters.splice(0)) {
+      waiter();
+    }
+  }
+
+  private noteRejection(entry: Entry, rejection: RegisterRejection): void {
+    entry.refusal = rejection;
+    const view = this.view(entry, rejection);
+    this.lastRejectionValue = view;
+    for (const waiter of this.rejectionWaiters.splice(0)) {
+      waiter(view);
+    }
+  }
+}
+
+/** The id of a hub: its `RegisterAck.hub_id`, or its target as `host:port` for an empty one. */
+function hubIdOf(entry: Entry, ackId?: string): string {
+  const id = ackId ?? entry.hubId;
+  return id === undefined || id === '' ? entry.target : id;
+}
+
+/** Rethrows the first failure of a settled batch once every member had its chance to finish. */
+function throwFirstFailure(results: readonly PromiseSettledResult<unknown>[]): void {
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      throw result.reason;
+    }
+  }
+}
+
+/** The `dns:///name:port` target split into its name and port. */
+function parseDnsTarget(target: string): { readonly name: string; readonly port: number } {
+  const rest = target.slice('dns:///'.length);
+  const separator = rest.lastIndexOf(':');
+  return { name: rest.slice(0, separator), port: Number(rest.slice(separator + 1)) };
+}
+
+/**
+ * The production resolver: every address of the name, reduced to its IPv4 addresses when it has
+ * any, else its IPv6 ones, without repeats (`protocol.md`, Several hubs, Addresses: a dual-stack
+ * name lists every hub under both families, and two streams of one instance to one hub replace
+ * each other).
+ */
+async function resolveHost(name: string, port: number): Promise<string[]> {
+  const answers = await lookup(name, { all: true, verbatim: true });
+  const v4 = answers.filter((answer) => answer.family === 4);
+  const chosen = v4.length > 0 ? v4 : answers.filter((answer) => answer.family === 6);
+  const targets: string[] = [];
+  for (const answer of chosen) {
+    const address = answer.address.replace(/%.*$/, '');
+    const target = answer.family === 6 ? `[${address}]:${port}` : `${address}:${port}`;
+    if (!targets.includes(target)) {
+      targets.push(target);
+    }
+  }
+  return targets;
+}

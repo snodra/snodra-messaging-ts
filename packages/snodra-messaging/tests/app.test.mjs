@@ -448,9 +448,10 @@ appTest('stop deregisters before it drains, so the reply goes out on the open st
   const stopping = app.stop();
   await flush();
 
-  // The empty Register and its Heartbeat went out first, while the handler is still running.
+  // The empty Register and its Heartbeat went out first, while the handler is still running. (The
+  // periodic `InstanceStatus` is not part of this order; its own tests pin it.)
   assert.deepEqual(
-    hub.received.map((message) => message.message?.$case),
+    hub.received.filter((message) => message.message?.$case !== 'status').map((message) => message.message?.$case),
     ['register', 'heartbeat', 'register', 'heartbeat'],
   );
   assert.deepEqual(hub.registers[1].commandTypes, []);

@@ -19,15 +19,15 @@ export const PERMIT_FLUSH_AFTER_MS = 50;
  * A finished request gives its permit back on the stream it arrived on: at once when the hub is
  * down to the low-water mark `min(16, initial_permits / 2)` (with one permit: every completion)
  * or when 16 grants are pending, otherwise 50 ms after the first grant not sent yet. The mark is
- * the stream's `Register.initial_permits` alone: this slice serves one hub, so no top-up raises it
- * (`Permits.grant` is the several-hubs slice). A stream that ends takes its permits with it; the
- * hub resets a lost session's permits.
+ * what this stream offered in total: its `Register.initial_permits` plus every top-up, so a
+ * survivor of a hub outage is topped up before it is held to a low-water mark of the split
+ * (`SG-4`). A stream that ends takes its permits with it; the hub resets a lost session's permits.
  *
  * This mirrors `PermitLedger` in the Kotlin base implementation (`received`, `returned`, `pending`
  * and the same three rules) and `permitLedger` in the Go library.
  */
 export class StreamPermits {
-  private readonly initial: number;
+  private initial: number;
   private readonly clock: Clock;
   private readonly write: (message: ClientMessage) => void;
   private received = 0;
@@ -40,6 +40,29 @@ export class StreamPermits {
     this.initial = initial;
     this.clock = clock;
     this.write = write;
+  }
+
+  /**
+   * The several-hubs top-up (`L1-HUB-PERMITS`): when the hub count shrank, raise this stream's cap
+   * to `share` with one `Permits{count = share - offered, grant = share}`. Nothing is ever
+   * revoked, and a share at or below what was offered writes nothing. Returns the count written.
+   */
+  topUp(share: number): number {
+    if (this.stopped || share <= this.initial) {
+      return 0;
+    }
+    const count = share - this.initial;
+    this.initial = share;
+    try {
+      this.write(
+        ClientMessage.create({
+          message: { $case: 'permits', permits: Permits.create({ count, grant: share }) },
+        }),
+      );
+    } catch {
+      // The stream is gone; a lost session's permits are reset by the hub.
+    }
+    return count;
   }
 
   /** A request the hub forwarded on this stream: it spent one of the stream's permits. */

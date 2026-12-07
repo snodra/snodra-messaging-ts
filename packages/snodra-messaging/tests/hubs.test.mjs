@@ -1,0 +1,453 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ErrorCode, Reply, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
+import { App, message, NeverSentError, NoHandlerError, t } from '../dist/index.js';
+import { MAX_UNWRITTEN_MOVES, shareOf } from '../dist/internal/pool.js';
+import { rank, score } from '../dist/internal/rendezvous.js';
+import { fakeClock } from './fake-clock.mjs';
+import { scriptedHub } from './scripted-hub.mjs';
+
+const appTest = (name, fn) => test(name, { timeout: 5000 }, fn);
+
+const PlaceOrder = message('orders.PlaceOrder', {
+  shape: t.object({ orderId: t.string(), quantity: t.integer() }),
+});
+const OrderReceipt = message('orders.OrderReceipt', {
+  shape: t.object({ orderId: t.string(), total: t.integer() }),
+});
+
+const encoder = new TextEncoder();
+
+function placeOrder(orderId = 'o-1') {
+  return PlaceOrder({ orderId, quantity: 1 });
+}
+
+function receipt(orderId = 'o-1') {
+  return { orderId, total: 1 };
+}
+
+/** A scripted hub farm: a new scripted hub per dial of a target, all of a target's hubs kept. */
+function farm({ hubId = (target) => target, overrides = () => ({}) } = {}) {
+  const perTarget = new Map();
+  const dialled = [];
+  const dial = (target) => {
+    const hub = scriptedHub({ hubId: hubId(target), ...overrides(target) });
+    const list = perTarget.get(target) ?? [];
+    list.push(hub);
+    perTarget.set(target, list);
+    dialled.push({ target, hub });
+    return hub.client;
+  };
+  return {
+    perTarget,
+    dial,
+    dialled,
+    answered: new Set(),
+    hubs: (target) => perTarget.get(target) ?? [],
+    hub: (target) => perTarget.get(target)?.[0],
+    all: () => [...perTarget.values()].flat(),
+  };
+}
+
+function newApp(address, hubs, overrides = {}, options = {}) {
+  return new App(
+    { service: 'orders-service', instance: 'instance-1', address, ...overrides },
+    { dial: hubs.dial, ...options },
+  );
+}
+
+async function flush() {
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function stopApp(app, hubs, clock) {
+  const stopping = app.stop();
+  for (const hub of hubs.all()) {
+    void hub.halfClosed.then(() => hub.end());
+  }
+  if (clock !== undefined) {
+    clock.advance(10_000);
+  }
+  await flush();
+  await stopping;
+}
+
+function requests(hub) {
+  return hub.received.filter((entry) => entry.message?.$case === 'request').map((entry) => entry.message.request);
+}
+
+function permits(hub) {
+  return hub.received.filter((entry) => entry.message?.$case === 'permits').map((entry) => entry.message.permits);
+}
+
+function statuses(hub) {
+  return hub.received.filter((entry) => entry.message?.$case === 'status').map((entry) => entry.message.status);
+}
+
+function replyPayload(hub, id, payload) {
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'reply',
+        reply: Reply.create({
+          requestId: id,
+          result: { $case: 'payload', payload: encoder.encode(JSON.stringify(payload)) },
+        }),
+      },
+    }),
+  );
+}
+
+function replyError(hub, id, code) {
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'error',
+        error: WireError.create({ requestId: id, code, message: 'no handler' }),
+      },
+    }),
+  );
+}
+
+/** Answers the one request any hub of the farm holds unanswered, and resolves the call. */
+async function ask(app, hubs, value, options = {}, payload = receipt()) {
+  const call = app.send(value, OrderReceipt, options);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await flush();
+    for (const hub of hubs.all()) {
+      for (const request of requests(hub)) {
+        if (!hubs.answered.has(request.id)) {
+          hubs.answered.add(request.id);
+          replyPayload(hub, request.id, payload);
+          return await call;
+        }
+      }
+    }
+  }
+  throw new Error('no hub received the request');
+}
+
+// ---- rendezvous ------------------------------------------------------------------------------
+
+test('the rendezvous score matches the shared test vectors', () => {
+  assert.equal(score('', ''), 0xb9034ad37056f5fbn);
+  assert.equal(score('hub-1', 'order-42'), 0x5c855509f5ad7c8dn);
+  assert.equal(score('hub-2', 'order-42'), 0xd109ca177e04ae14n);
+  assert.deepEqual(rank(['hub-1', 'hub-2'], 'order-42'), ['hub-2', 'hub-1']);
+  assert.deepEqual(rank(['hub-2', 'hub-1'], 'order-42'), ['hub-2', 'hub-1']);
+});
+
+test('a hub share is ceil(max / n), at least one', () => {
+  assert.equal(shareOf(5, 2), 3);
+  assert.equal(shareOf(5, 1), 5);
+  assert.equal(shareOf(4, 3), 2);
+  assert.equal(shareOf(1, 2), 1);
+});
+
+// ---- routing ---------------------------------------------------------------------------------
+
+appTest('unkeyed requests go round-robin over the acknowledged hubs', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs, { maxConcurrentHandlers: 4 });
+  await app.start();
+  await flush();
+
+  const seen = [];
+  for (let i = 0; i < 4; i += 1) {
+    const call = app.send(placeOrder(`o-${i}`), OrderReceipt);
+    await flush();
+    for (const list of hubs.perTarget.values()) {
+      const request = requests(list[0]).find((entry) => !seen.includes(entry.id));
+      if (request !== undefined) {
+        seen.push(request.id);
+        replyPayload(list[0], request.id, receipt(`o-${i}`));
+        break;
+      }
+    }
+    await call;
+  }
+  assert.equal(requests(hubs.hub('hub-a:7000')).length, 2);
+  assert.equal(requests(hubs.hub('hub-b:7000')).length, 2);
+  await stopApp(app, hubs);
+});
+
+appTest('a keyed request goes to the rendezvous winner on every call', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  const winner = rank(['hub-a:7000', 'hub-b:7000'], 'order-42')[0];
+  for (let i = 0; i < 3; i += 1) {
+    await ask(app, hubs, placeOrder(), { routingKey: 'order-42' });
+  }
+  assert.equal(requests(hubs.hub(winner)).length, 3);
+  const other = winner === 'hub-a:7000' ? 'hub-b:7000' : 'hub-a:7000';
+  assert.equal(requests(hubs.hub(other)).length, 0);
+  await stopApp(app, hubs);
+});
+
+appTest('a target that answers a hub id another target keeps is closed and parked', async () => {
+  const hubs = farm({ hubId: () => 'hub-x' });
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  // The first target to acknowledge owns the id; the second stream was closed.
+  assert.equal(hubs.hub('hub-a:7000').registers.length, 1);
+  assert.equal(hubs.hub('hub-b:7000').registers.length, 1);
+  assert.equal(hubs.hub('hub-b:7000').client.destroyed, true);
+  const owner = hubs.hub('hub-a:7000');
+  const report = statuses(owner).at(-1);
+  assert.deepEqual(report.connectedHubIds, ['hub-x']);
+
+  await ask(app, hubs, placeOrder());
+  assert.equal(requests(owner).length, 1);
+  assert.equal(requests(hubs.hub('hub-b:7000')).length, 0);
+  await stopApp(app, hubs);
+});
+
+appTest('a single hub address keeps the single-hub routing and permits', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000', hubs, { maxConcurrentHandlers: 5 });
+  await app.start();
+  await flush();
+
+  assert.equal(hubs.hub('hub-a:7000').registers[0].initialPermits, 5);
+  await ask(app, hubs, placeOrder(), { routingKey: 'order-42' });
+  await ask(app, hubs, placeOrder('o-2'));
+  assert.equal(requests(hubs.hub('hub-a:7000')).length, 2);
+  assert.deepEqual(permits(hubs.hub('hub-a:7000')), []);
+  await stopApp(app, hubs);
+});
+
+// ---- permits and status ----------------------------------------------------------------------
+
+appTest('permits are split over the hubs and topped up when one leaves', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs, { maxConcurrentHandlers: 5 }, { clock, random: () => 0.5 });
+  await app.start();
+  await flush();
+
+  assert.equal(hubs.hub('hub-a:7000').registers[0].initialPermits, 3);
+  assert.equal(hubs.hub('hub-b:7000').registers[0].initialPermits, 3);
+
+  // hub-b gone: hub-a takes its share with one Permits{count, grant}.
+  hubs.hub('hub-b:7000').end();
+  await flush();
+  assert.deepEqual(permits(hubs.hub('hub-a:7000')), [{ count: 2, grant: 5 }]);
+
+  // hub-b back: its new stream offers ceil(5 / 2); nothing is revoked from hub-a.
+  clock.advance(2000);
+  await flush();
+  const back = hubs.hubs('hub-b:7000')[1];
+  assert.ok(back !== undefined);
+  assert.equal(back.registers[0].initialPermits, 3);
+
+  // hub-b gone again: hub-a offered 5 already, so it gets nothing more.
+  back.end();
+  await flush();
+  assert.deepEqual(permits(hubs.hub('hub-a:7000')), [{ count: 2, grant: 5 }]);
+  await stopApp(app, hubs, clock);
+});
+
+appTest('every live stream gets an InstanceStatus every status interval', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const app = newApp(
+    'hub-a:7000,hub-b:7000',
+    hubs,
+    { maxConcurrentHandlers: 5, statusIntervalMs: 200 },
+    { clock, random: () => 0.5 },
+  );
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    await gate;
+    return receipt();
+  });
+  await app.start();
+  await flush();
+
+  const a = hubs.hub('hub-a:7000');
+  const b = hubs.hub('hub-b:7000');
+  // One report at each change of the live set (its connect, then the other's).
+  const atStart = statuses(a).length;
+  assert.ok(atStart >= 1);
+  assert.deepEqual(statuses(a).at(-1).connectedHubIds, ['hub-a:7000', 'hub-b:7000']);
+  assert.equal(statuses(a).at(-1).handlersInFlight, 0);
+  assert.deepEqual(statuses(a).at(-1).processors, []);
+  assert.ok(statuses(b).length >= 1);
+
+  clock.advance(200);
+  await flush();
+  assert.equal(statuses(a).length, atStart + 1);
+  clock.advance(200);
+  await flush();
+  assert.equal(statuses(a).length, atStart + 2);
+
+  // A handler in flight counts over all hubs.
+  a.send(
+    ServerMessage.create({
+      message: {
+        $case: 'request',
+        request: {
+          id: 'r-1',
+          kind: RequestKind.COMMAND,
+          type: 'orders.PlaceOrder',
+          payload: encoder.encode(JSON.stringify({ orderId: 'o-1', quantity: 1 })),
+          headers: {},
+        },
+      },
+    }),
+  );
+  await flush();
+  clock.advance(200);
+  await flush();
+  assert.equal(statuses(a).at(-1).handlersInFlight, 1);
+  release();
+  await flush();
+  await stopApp(app, hubs, clock);
+});
+
+// ---- failover --------------------------------------------------------------------------------
+
+appTest('a request lost before it was written moves to another hub with the same id', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  // The first hub's transport refuses every write from now on: the request never left the library.
+  hubs.hub('hub-a:7000').client.write = () => {
+    throw new Error('the stream is gone');
+  };
+  const result = await ask(app, hubs, placeOrder());
+  assert.deepEqual(result, receipt());
+  assert.equal(requests(hubs.hub('hub-a:7000')).length, 0);
+  assert.equal(requests(hubs.hub('hub-b:7000')).length, 1);
+  await stopApp(app, hubs);
+});
+
+appTest('a ninth unwritten loss fails the call as never sent', async () => {
+  const targets = Array.from({ length: MAX_UNWRITTEN_MOVES + 1 }, (_, index) => `hub-${index}:7000`);
+  const hubs = farm();
+  const app = newApp(targets.join(','), hubs, { maxConcurrentHandlers: 32 });
+  await app.start();
+  await flush();
+  assert.equal(hubs.dialled.length, MAX_UNWRITTEN_MOVES + 1);
+  for (const hub of hubs.all()) {
+    hub.client.write = () => {
+      throw new Error('the stream is gone');
+    };
+  }
+  await assert.rejects(
+    app.send(placeOrder(), OrderReceipt),
+    (error) => error instanceof NeverSentError && /not written: 9 hub streams lost before it was/.test(error.message),
+  );
+  await stopApp(app, hubs);
+});
+
+appTest('a NO_HANDLER answer is tried on the other hubs with the same id', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  const order = rank(['hub-a:7000', 'hub-b:7000'], 'order-42');
+  const first = hubs.hub(order[0]);
+  const second = hubs.hub(order[1]);
+  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
+  await flush();
+  const declined = requests(first)[0];
+  replyError(first, declined.id, ErrorCode.NO_HANDLER);
+  await flush();
+  const retried = requests(second)[0];
+  assert.equal(retried.id, declined.id);
+  replyPayload(second, retried.id, receipt());
+  assert.deepEqual(await call, receipt());
+  await stopApp(app, hubs);
+});
+
+appTest('when every hub declines, the last NO_HANDLER is the answer', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000', hubs);
+  await app.start();
+  await flush();
+
+  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
+  const rejected = assert.rejects(call, (error) => error instanceof NoHandlerError);
+  const answered = new Set();
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await flush();
+    for (const [target, list] of hubs.perTarget) {
+      for (const hub of list) {
+        for (const request of requests(hub)) {
+          const key = `${target}:${request.id}`;
+          if (!answered.has(key)) {
+            answered.add(key);
+            replyError(hub, request.id, ErrorCode.NO_HANDLER);
+          }
+        }
+      }
+    }
+  }
+  await rejected;
+  assert.equal(answered.size, 2);
+  await stopApp(app, hubs);
+});
+
+// ---- DNS -------------------------------------------------------------------------------------
+
+appTest('a dns target is resolved again, connecting new addresses and draining vanished ones', async () => {
+  const clock = fakeClock(0);
+  const answers = [['10.0.0.1:7000'], ['10.0.0.1:7000', '10.0.0.2:7000'], ['10.0.0.1:7000']];
+  let resolution = 0;
+  const hubs = farm({
+    hubId: (target) => `hub-${target}`,
+    // The 30 s re-resolutions run on the fake clock: a real heartbeat cadence would make the
+    // scripted hub look silent while time jumps.
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const app = newApp(
+    'dns:///hubs.test:7000',
+    hubs,
+    {},
+    {
+      clock,
+      random: () => 0.5,
+      resolve: async () => answers[Math.min(resolution++, answers.length - 1)],
+    },
+  );
+  await app.start();
+  await flush();
+  assert.deepEqual(
+    hubs.dialled.map((entry) => entry.target),
+    ['10.0.0.1:7000'],
+  );
+
+  clock.advance(30_000);
+  await flush();
+  assert.deepEqual(
+    hubs.dialled.map((entry) => entry.target),
+    ['10.0.0.1:7000', '10.0.0.2:7000'],
+  );
+
+  // The second address leaves the answer: it gets the empty Register and is closed.
+  clock.advance(30_000);
+  await flush();
+  const vanished = hubs.hub('10.0.0.2:7000');
+  void vanished.halfClosed.then(() => vanished.end());
+  for (let attempt = 0; attempt < 20 && !vanished.client.destroyed; attempt += 1) {
+    await flush();
+  }
+  assert.equal(vanished.registers.length, 2);
+  assert.deepEqual(vanished.registers[1].commandTypes, []);
+  assert.equal(vanished.client.destroyed, true);
+  await stopApp(app, hubs, clock);
+});

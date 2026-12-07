@@ -119,10 +119,15 @@ test('refuses a missing service name, a bad flag and a bad number, naming the va
   );
 });
 
-test('refuses more than one hub address in this slice', () => {
+test('accepts a list of hubs and one dns target, and refuses a bad address', () => {
+  const listed = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'svc',
+    SNODRA_SERVER_ADDRESS: 'one:7000, static://two:7001,[::1]:7002',
+  });
+  assert.equal(listed.address, 'one:7000, static://two:7001,[::1]:7002');
   assert.throws(
-    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'one:7000,two:7000' }),
-    (error) => error instanceof ConfigurationError && /one hub/.test(error.message),
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000,other:7000' }),
+    (error) => error instanceof ConfigurationError && /dns:\/\/\/ target beside/.test(error.message),
   );
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'hub-without-port' }),
