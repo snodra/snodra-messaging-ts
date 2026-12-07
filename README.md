@@ -42,11 +42,12 @@ and the stable error classes. Everything else is internal.
   `Permits.grant` top-up, an `InstanceStatus` on every stream every `statusIntervalMs`, the never-written move and the
   `NO_HANDLER` walk of a unary request, and a `dns:///name:port` target resolved again every 30 s. A single-hub
   address keeps the one-stream routing and the whole local capacity on that stream.
-- Local dispatch (`packages/snodra-messaging/src/app.ts`, `localEntry` and `callLocally`): with no hub
-  (`hubEnabled: false`, or no address) and `alwaysRouteThroughHub` off, a command or point query of a type this
-  instance serves is answered in-process, through the same mode table, decoding, guards, caller and error mapping a
-  forwarded request goes through. A shared query type and every multi-part call still need a hub;
-  `alwaysRouteThroughHub` with no hub is refused when the app is built.
+- Local dispatch (`packages/snodra-messaging/src/app.ts`, `localEntry` and `callLocally`): the owner's D-29 rules. With
+  a hub and `alwaysRouteThroughHub` off, an own command or non-shared point query is answered in-process, while a
+  shared query and every multi-part call go through the hub. With no hub (`hubEnabled: false`, or no address) a
+  command, a point query and a shared query of a type this instance serves are answered in-process. All of them go
+  through the same mode table, decoding, guards, caller and error mapping a forwarded request goes through;
+  `alwaysRouteThroughHub` on sends everything through the hub and is refused when there is none.
 - An internal outbound stream queue (`packages/snodra-messaging/src/internal/outbound-stream.ts`): the frames of one
   streaming query or subscription this instance sent, in arrival order, the credit it refills (`Flow`, half the window
   after that many parts were consumed), and the one `Cancel` a break, an abort or a lost reader writes.
@@ -409,7 +410,8 @@ repeats). The app opens one `Hub.Connect` stream per hub, all with the identical
 an empty id. A target that answers an id another target keeps is closed and parked, out of the routing, the permit
 split and the status, and connected again once no kept target owns that id. An address that leaves a `dns:///` answer
 leaves the routing at once, gets the empty `Register` and is closed after that ack: calls already written to it are
-failed `OUTCOME_UNKNOWN` rather than awaited (a graceful drain waits for them; this slice does not).
+failed `OUTCOME_UNKNOWN` rather than awaited (a graceful drain waits for them; this slice does not — `SPEC-GAPS.md`,
+SG-15).
 
 Routing follows the protocol's "Several hubs": an unkeyed request goes round-robin over the acknowledged hubs (a
 reconnecting hub is skipped), and a request with a `routingKey` goes to the live hub with the highest
@@ -432,16 +434,25 @@ A single-hub address keeps the one-stream routing: no split, no top-up and no mo
 
 ### Requests answered in-process
 
-With no hub at all — `hubEnabled: false` (`SNODRA_SERVER_ENABLED=false`) or an explicitly empty address — and
-`alwaysRouteThroughHub` off, a command or a point query of a type this instance serves is answered by its own handler
-without a hub: the same mode table, decoding, guards, caller and error mapping a forwarded request goes through, with
-the headers a request through the hub would carry (both schema versions, the handled request's correlation id and
+The owner's D-29 rules decide which calls this instance answers itself:
+
+- **`alwaysRouteThroughHub` on** (`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB=true`): every command and query goes
+  through a hub, even when this instance handles the type. It needs a hub: on together with a hub turned off (or no
+  address) it is refused when the app is built, naming both settings.
+- **A hub, flag off**: a command, or a point query of a type that is not shared, is answered by this instance's own
+  handler without going on the wire. A shared query goes through the hub even when this instance serves it (the hub
+  spreads it over every owner), and so does every multi-part call (`gather`, `stream`, `subscribe`).
+- **No hub** (`hubEnabled: false`, `SNODRA_SERVER_ENABLED=false`, or an explicitly empty address), flag off: a command,
+  a point query, and a shared query of a type this instance serves are all answered in-process. A type it does not
+  serve fails `NO_HANDLER`; `gather`, `stream` and `subscribe` fail `NEVER_SENT` (no hub can take them). A saga command
+  to an own type is answered the same way once sagas land; they do not exist in this library yet.
+
+A local call goes through the same mode table, decoding, guards, caller and error mapping a forwarded request does,
+with the headers a request through the hub would carry (both schema versions, the handled request's correlation id and
 trace, and its `authorization` when `SNODRA_FORWARD_JWT` is on), and nothing on the wire: no permit, no routing key,
 no timeout of the library's own and no retry. A point query of a type served by a streaming or subscription handler is
-`INVALID_REQUEST`, as it is through a hub. A shared query type and every multi-part call still need a hub: without one
-a shared query fails `NEVER_SENT`, as do `gather`, `stream` and `subscribe`. `alwaysRouteThroughHub`
-(`SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB=true`) needs a hub: on together with a hub turned off it is refused when the
-app is built, naming both settings.
+`INVALID_REQUEST`, as it is through a hub. The caller of a local call made inside a handler is the handled request's
+caller, so its guards see the same identity the hub path would give them.
 
 ### Settings
 
@@ -456,7 +467,7 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `instance` | `SNODRA_INSTANCE_ID` | a fresh UUID |
 | `address` | `SNODRA_SERVER_ADDRESS` | `static://snodra-server:7000`; a comma-separated list, or one `dns:///name:port` |
 | `hubEnabled` | `SNODRA_SERVER_ENABLED` | `true` (off opens no stream and answers own unary calls in-process) |
-| `alwaysRouteThroughHub` | `SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB` | `false` (needs a hub; refused with the hub off) |
+| `alwaysRouteThroughHub` | `SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB` | `false` (on: every call goes through the hub; refused with no hub) |
 | `maxConcurrentHandlers` | `SNODRA_MAX_CONCURRENT_HANDLERS` | `256` |
 | `reconnectBackoffMinMs` | `SNODRA_RECONNECT_BACKOFF_MIN_MS` | `500` |
 | `reconnectBackoffMaxMs` | `SNODRA_RECONNECT_BACKOFF_MAX_MS` | `5000` |
@@ -555,15 +566,16 @@ for generator output; it is still typechecked and tested.
 This slice connects to **one or several hubs** — a comma-separated `SNODRA_SERVER_ADDRESS` or one `dns:///name:port`
 resolved every 30 s — with one stream per hub, duplicate-address parking, round-robin and rendezvous routing, the
 permit split and its `Permits.grant` top-ups, `InstanceStatus` reporting, the never-written move with its 8-move cap
-and the `NO_HANDLER` walk. It answers a command or a point query of a type it serves in-process when it has no hub. It
-has command, query, streaming and subscription handlers, unary sending, scatter-gather, streams and subscriptions,
+and the `NO_HANDLER` walk. It answers the calls the owner's D-29 rules give to the instance in-process: with a hub, an
+own command or non-shared point query; without one, also a shared query (multi-part calls always need a hub). It has
+command, query, streaming and subscription handlers, unary sending, scatter-gather, streams and subscriptions,
 flow-control permits, the message contracts of the handled types and their version headers, the static token/token
 file and OAuth2 credentials with their refreshes, TLS and mutual TLS with the client certificate read again at every
 connection, the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards,
-the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack. It has no local
-dispatch while a hub is configured (every call goes through the hub), no request retry policy, no live client
-certificate rollover before `notAfter` (a renewed pair is presented at the next connection), no event contracts,
-events, processors, sagas, stores, add-ons or example service. Every registration refusal is retried at the cap with
+the caller, the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack. It has no request
+retry policy, no live client certificate rollover before `notAfter` (a renewed pair is presented at the next
+connection), no event contracts, events, processors, sagas, stores, add-ons or example service. Every registration
+refusal is retried at the cap with
 the reason kept in `app.rejection()` (and reported by `ready()`), never ending the connection.
 
 The generated bindings, the `@grpc/grpc-js` dependency, the stream wrapper, the heartbeat loop, the stream reader, the

@@ -211,3 +211,17 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should a library with no buffer model the buffered case (for example by queueing a write while a
   stream is being replaced), or is a throwing write the only observable "never written"?
 - **Wire change:** no.
+
+### SG-15: a drained DNS address is closed before its in-flight work ends
+
+- **Specification:** [protocol.md, Several hubs](https://snodra.damoreira.com/docs/library-authors/protocol/#several-hubs)
+  says an address that leaves a `dns:///` answer "leaves the routing at once, gets a `Register` with no types, and is
+  closed once nothing of the instance is in flight on it". It does not say what "in flight" covers (unary calls,
+  gathers, streams, subscriptions, served requests) or how long a library may wait.
+- **This library:** `packages/snodra-messaging/src/internal/pool.ts` (`drain`) takes the address out of the routing,
+  writes the empty `Register` through `RegisteredConnection.deregister()` (waiting at most its 1 s ack bound) and then
+  shuts the stream down; a call already written to that stream fails `OUTCOME_UNKNOWN` when it ends instead of being
+  awaited. The graceful drain the reference libraries do needs a per-connection in-flight count (the app has one:
+  `pending`, `gathers`, `outboundStreams`, `servedStreams` and the served subscriptions) and a bounded wait.
+- **Question:** open: should a drained stream wait for its in-flight calls and served requests, and for how long?
+- **Wire change:** no; it changes when the stream is closed and how a call already on it fails.
