@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { Observability, observability, SCOPE_NAME } from '../dist/index.js';
+
+// The application installs the SDK; its context manager is what makes a span current across the
+// handler's awaits (the API's own is a no-op).
+context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+
+const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
+const PARENT_ID = '00f067aa0ba902b7';
+const INCOMING = `00-${TRACE_ID}-${PARENT_ID}-01`;
+
+function metricsOf() {
+  const exporter = new InMemoryMetricExporter();
+  const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 3_600_000 });
+  const provider = new MeterProvider({ readers: [reader] });
+  return { exporter, reader, provider };
+}
+
+/** One collection, as the metric names map. */
+async function collect({ exporter, reader }) {
+  exporter.reset();
+  await reader.forceFlush();
+  const byName = new Map();
+  for (const resource of exporter.getMetrics()) {
+    for (const scope of resource.scopeMetrics) {
+      assert.equal(scope.scope.name, SCOPE_NAME);
+      for (const metric of scope.metrics) {
+        byName.set(metric.descriptor.name, metric);
+      }
+    }
+  }
+  return byName;
+}
+
+function spansOf() {
+  const exporter = new InMemorySpanExporter();
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  return { exporter, provider };
+}
+
+function pointsOf(metric) {
+  return new Map(metric.dataPoints.map((point) => [JSON.stringify(point.attributes), point]));
+}
+
+test('the six hub client instruments have the documented names, units, labels and scope', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+
+  obs.requestDone('command', 'orders.PlaceOrder', 'ok', 0.03);
+  obs.requestDone('query', 'orders.GetOrder', 'timeout', 2);
+  obs.tokenFetched('ok');
+  obs.tokenFetched('ok');
+  obs.tokenFetched('oauth_error');
+  obs.certificateRotated();
+  obs.credentialsRefreshSent();
+  obs.credentialsRefreshSent();
+  obs.observeGauges(() => ({ handlersInFlight: 3, connectedHubs: 2 }));
+
+  const metricsByName = await collect(sink);
+
+  const duration = metricsByName.get('snodra.hub.client.request.duration');
+  assert.equal(duration.descriptor.unit, 's');
+  assert.equal(
+    duration.descriptor.description,
+    'Commands and queries sent through the hub, from the call to its result (retries included), per kind, type and outcome',
+  );
+  const durations = pointsOf(duration);
+  const ok = durations.get(JSON.stringify({ kind: 'command', type: 'orders.PlaceOrder', outcome: 'ok' }));
+  const timeout = durations.get(JSON.stringify({ kind: 'query', type: 'orders.GetOrder', outcome: 'timeout' }));
+  assert.equal(ok.value.count, 1);
+  assert.ok(Math.abs(ok.value.sum - 0.03) < 1e-9);
+  assert.equal(timeout.value.count, 1);
+  assert.ok(Math.abs(timeout.value.sum - 2) < 1e-9);
+  assert.deepEqual(
+    [...ok.value.buckets.boundaries],
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+  );
+
+  const handlers = metricsByName.get('snodra.hub.client.handlers.in.flight');
+  assert.equal(handlers.descriptor.description, 'Incoming hub requests being handled or waiting for a handler permit');
+  assert.equal(handlers.descriptor.unit, '');
+  assert.equal(handlers.dataPoints.length, 1);
+  assert.equal(handlers.dataPoints[0].value, 3);
+
+  const hubs = metricsByName.get('snodra.hub.client.connected.hubs');
+  assert.equal(hubs.descriptor.description, 'Hubs with an acknowledged stream');
+  assert.equal(hubs.dataPoints[0].value, 2);
+
+  const tokens = metricsByName.get('snodra.hub.client.token.fetches');
+  assert.equal(tokens.descriptor.description, 'Access token fetches by result');
+  assert.deepEqual(Object.fromEntries(tokens.dataPoints.map((point) => [point.attributes.result, point.value])), {
+    ok: 2,
+    http_error: 0,
+    oauth_error: 1,
+    io_error: 0,
+    bad_response: 0,
+  });
+
+  const rotations = metricsByName.get('snodra.hub.client.certificate.rotations');
+  assert.equal(rotations.descriptor.description, 'Client certificate pairs adopted from the files');
+  assert.equal(rotations.dataPoints[0].value, 1);
+
+  const refreshes = metricsByName.get('snodra.hub.client.credentials.refreshes.sent');
+  assert.equal(refreshes.descriptor.description, 'ClientMessage.credentials written to the hubs');
+  assert.equal(refreshes.dataPoints[0].value, 2);
+
+  assert.deepEqual(
+    [...metricsByName.keys()].sort(),
+    [
+      'snodra.hub.client.certificate.rotations',
+      'snodra.hub.client.connected.hubs',
+      'snodra.hub.client.credentials.refreshes.sent',
+      'snodra.hub.client.handlers.in.flight',
+      'snodra.hub.client.request.duration',
+      'snodra.hub.client.token.fetches',
+    ],
+    'the six hub client instruments, and nothing else at level 1',
+  );
+});
+
+test('the gauges are read at every collection, from memory', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  let gauges = { handlersInFlight: 0, connectedHubs: 1 };
+  obs.observeGauges(() => gauges);
+
+  let metricsByName = await collect(sink);
+  assert.equal(metricsByName.get('snodra.hub.client.handlers.in.flight').dataPoints[0].value, 0);
+  assert.equal(metricsByName.get('snodra.hub.client.connected.hubs').dataPoints[0].value, 1);
+
+  gauges = { handlersInFlight: 4, connectedHubs: 0 };
+  metricsByName = await collect(sink);
+  assert.equal(metricsByName.get('snodra.hub.client.handlers.in.flight').dataPoints[0].value, 4);
+  assert.equal(metricsByName.get('snodra.hub.client.connected.hubs').dataPoints[0].value, 0);
+
+  // A read that throws must not fail the collection.
+  obs.observeGauges(() => {
+    throw new Error('the app is gone');
+  });
+  metricsByName = await collect(sink);
+  assert.equal(metricsByName.get('snodra.hub.client.handlers.in.flight').dataPoints[0].value, 0);
+});
+
+test('the handler span is a child of the incoming traceparent and carries its tracestate', async () => {
+  const sink = metricsOf();
+  const { exporter, provider } = spansOf();
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+
+  const headers = {};
+  await obs.handle({ type: 'orders.PlaceOrder', kind: 'command', traceparent: INCOMING, tracestate: 'v=1' }, () => {
+    obs.inject(headers);
+  });
+
+  const spans = exporter.getFinishedSpans();
+  assert.equal(spans.length, 1);
+  const [span] = spans;
+  assert.equal(span.name, 'orders.PlaceOrder');
+  assert.equal(span.kind, SpanKind.SERVER);
+  assert.equal(span.instrumentationScope.name, SCOPE_NAME);
+  assert.equal(span.spanContext().traceId, TRACE_ID);
+  assert.equal(span.parentSpanContext.spanId, PARENT_ID);
+  assert.equal(span.parentSpanContext.isRemote, true);
+  assert.equal(span.attributes.kind, undefined, 'the reference libraries set no span attributes');
+  assert.equal(headers.traceparent, `00-${TRACE_ID}-${span.spanContext().spanId}-01`);
+  assert.equal(headers.tracestate, 'v=1');
+});
+
+test('a failed handling marks its span with the error', async () => {
+  const sink = metricsOf();
+  const { exporter, provider } = spansOf();
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+
+  await assert.rejects(
+    obs.handle({ type: 'orders.GetOrder', kind: 'query', traceparent: undefined, tracestate: undefined }, () => {
+      throw new Error('handler timed out');
+    }),
+    /handler timed out/,
+  );
+
+  const [span] = exporter.getFinishedSpans();
+  assert.equal(span.name, 'orders.GetOrder');
+  assert.equal(span.status.code, SpanStatusCode.ERROR);
+  assert.match(span.status.message, /handler timed out/);
+  assert.equal(span.events[0].name, 'exception');
+});
+
+test('an asynchronous handling keeps the span active until the body settles', async () => {
+  const sink = metricsOf();
+  const { exporter, provider } = spansOf();
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+
+  const headers = {};
+  await obs.handle(
+    { type: 'orders.PlaceOrder', kind: 'command', traceparent: INCOMING, tracestate: undefined },
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      obs.inject(headers);
+    },
+  );
+
+  const [span] = exporter.getFinishedSpans();
+  assert.equal(headers.traceparent, `00-${TRACE_ID}-${span.spanContext().spanId}-01`);
+  assert.equal(headers.tracestate, undefined);
+});
+
+test('inject writes nothing outside any handling', async () => {
+  const sink = metricsOf();
+  const { provider } = spansOf();
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider });
+  const headers = {};
+  obs.inject(headers);
+  assert.deepEqual(headers, {});
+});
+
+test('a supplied propagator reads and writes the trace context', async () => {
+  const sink = metricsOf();
+  const { provider } = spansOf();
+  const calls = [];
+  const propagator = {
+    fields: ['traceparent', 'tracestate'],
+    inject(_context, carrier) {
+      calls.push('inject');
+      carrier.traceparent = 'injected-by-the-propagator';
+    },
+    extract(_context, carrier) {
+      calls.push(`extract:${carrier.traceparent}`);
+      return context.active();
+    },
+  };
+  const obs = new Observability({ meterProvider: sink.provider, tracerProvider: provider, propagator });
+  const headers = {};
+  await obs.handle({ type: 'orders.PlaceOrder', kind: 'command', traceparent: INCOMING, tracestate: 'v=1' }, () => {
+    obs.inject(headers);
+  });
+  assert.deepEqual(calls, ['extract:00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', 'inject']);
+  assert.equal(headers.traceparent, 'injected-by-the-propagator');
+});
+
+test('the factory builds the telemetry on the global providers', async () => {
+  const sink = metricsOf();
+  const { provider } = spansOf();
+  metrics.setGlobalMeterProvider(sink.provider);
+  trace.setGlobalTracerProvider(provider);
+  const telemetry = observability();
+  assert.ok(telemetry instanceof Observability);
+  telemetry.requestDone('command', 'orders.PlaceOrder', 'ok', 0.01);
+  const metricsByName = await collect(sink);
+  const duration = metricsByName.get('snodra.hub.client.request.duration');
+  assert.equal(duration.dataPoints[0].value.count, 1);
+  assert.deepEqual(propagation.fields(), [], 'this package installs no global propagator');
+});

@@ -1,0 +1,249 @@
+/**
+ * OpenTelemetry instrumentation for Snodra Messaging for TypeScript: the six `snodra.hub.client.*`
+ * instruments and a server span for every request a handler serves, on the OpenTelemetry API only.
+ * The application installs the SDK and its exporters; this package creates no provider, reads no
+ * configuration and opens no socket.
+ *
+ * One `Observability` serves one app: the gauges it observes are that app's, and it stops reading
+ * them when the app is shut down (the callback reads zeros from then on).
+ *
+ * A request a handler serves gets a server span named after the message type, a child of the
+ * request's valid `traceparent` header (with its `tracestate`). The requests the handler sends
+ * carry the span's trace context as their `traceparent` and `tracestate` (`inject`).
+ */
+
+import {
+  type Context,
+  type Counter,
+  context,
+  createTraceState,
+  defaultTextMapGetter,
+  defaultTextMapSetter,
+  type Histogram,
+  isSpanContextValid,
+  type Meter,
+  type MeterProvider,
+  metrics,
+  type SpanContext,
+  SpanKind,
+  SpanStatusCode,
+  type TextMapPropagator,
+  type Tracer,
+  type TracerProvider,
+  type TraceState,
+  trace,
+} from '@opentelemetry/api';
+import {
+  type CallKind,
+  type CallOutcome,
+  type Gauges,
+  type Handling,
+  NoTelemetry,
+  type Telemetry,
+  type TokenResult,
+} from 'snodra-messaging';
+
+/** The instrumentation scope of the instruments and the spans. */
+export const SCOPE_NAME = 'snodra';
+
+// TODO(spec-gap): SG-17 (the telemetry's names and the instrument names are not specified).
+const REQUEST_DURATION = 'snodra.hub.client.request.duration';
+const HANDLERS_IN_FLIGHT = 'snodra.hub.client.handlers.in.flight';
+const CONNECTED_HUBS = 'snodra.hub.client.connected.hubs';
+const TOKEN_FETCHES = 'snodra.hub.client.token.fetches';
+const CERTIFICATE_ROTATIONS = 'snodra.hub.client.certificate.rotations';
+const CREDENTIALS_REFRESHES = 'snodra.hub.client.credentials.refreshes.sent';
+
+/** The bucket boundaries of the request duration, in seconds: the hub's own. */
+const DURATION_BOUNDARIES = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
+
+/** The five results of an access token fetch, so every counter series exists at 0 from the start. */
+const TOKEN_RESULTS = ['ok', 'http_error', 'oauth_error', 'io_error', 'bad_response'] as const;
+
+const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+
+/** What `Observability` records on, and reads and writes trace context with. */
+export interface ObservabilityOptions {
+  /** The meter provider; the global one (`metrics.getMeterProvider()`) by default. */
+  readonly meterProvider?: MeterProvider;
+  /** The tracer provider; the global one (`trace.getTracerProvider()`) by default. */
+  readonly tracerProvider?: TracerProvider;
+  /**
+   * The propagator that reads a handled request's trace context and writes a sent request's; the
+   * W3C trace context (`traceparent` and `tracestate`) by default, on the API alone.
+   */
+  readonly propagator?: TextMapPropagator;
+}
+
+/**
+ * The `Telemetry` of the core on OpenTelemetry: the six `snodra.hub.client.*` instruments and a
+ * server span per handled request, on the API only. The SDK and its exporters are the
+ * application's to install, before the app is built.
+ *
+ * Every counter series of the hub client exists at 0 from the start, so a rate or an increase sees
+ * the first event. The gauges are read at each collection from what the app samples in memory, so
+ * an export never waits for a connection.
+ */
+export class Observability extends NoTelemetry {
+  private readonly meter: Meter;
+  private readonly tracer: Tracer;
+  private readonly propagator: TextMapPropagator | undefined;
+  private readonly duration: Histogram;
+  private readonly tokens: Counter;
+  private readonly rotations: Counter;
+  private readonly refreshes: Counter;
+  private read: (() => Gauges) | undefined;
+  private registered = false;
+
+  constructor(options: ObservabilityOptions = {}) {
+    super();
+    this.meter = (options.meterProvider ?? metrics.getMeterProvider()).getMeter(SCOPE_NAME);
+    this.tracer = (options.tracerProvider ?? trace.getTracerProvider()).getTracer(SCOPE_NAME);
+    this.propagator = options.propagator;
+
+    this.duration = this.meter.createHistogram(REQUEST_DURATION, {
+      unit: 's',
+      description:
+        'Commands and queries sent through the hub, from the call to its result (retries included), per kind, type and outcome',
+      advice: { explicitBucketBoundaries: DURATION_BOUNDARIES },
+    });
+    this.tokens = this.meter.createCounter(TOKEN_FETCHES, {
+      description: 'Access token fetches by result',
+    });
+    this.rotations = this.meter.createCounter(CERTIFICATE_ROTATIONS, {
+      description: 'Client certificate pairs adopted from the files',
+    });
+    this.refreshes = this.meter.createCounter(CREDENTIALS_REFRESHES, {
+      description: 'ClientMessage.credentials written to the hubs',
+    });
+
+    for (const result of TOKEN_RESULTS) {
+      this.tokens.add(0, { result });
+    }
+    this.rotations.add(0);
+    this.refreshes.add(0);
+  }
+
+  override requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void {
+    this.duration.record(seconds, { kind, type, outcome });
+  }
+
+  override tokenFetched(result: TokenResult): void {
+    this.tokens.add(1, { result });
+  }
+
+  override certificateRotated(): void {
+    this.rotations.add(1);
+  }
+
+  override credentialsRefreshSent(): void {
+    this.refreshes.add(1);
+  }
+
+  override observeGauges(read: () => Gauges): void {
+    this.read = read;
+    if (this.registered) {
+      return;
+    }
+    this.registered = true;
+    const handlers = this.meter.createObservableGauge(HANDLERS_IN_FLIGHT, {
+      description: 'Incoming hub requests being handled or waiting for a handler permit',
+    });
+    const hubs = this.meter.createObservableGauge(CONNECTED_HUBS, {
+      description: 'Hubs with an acknowledged stream',
+    });
+    this.meter.addBatchObservableCallback(
+      (observer) => {
+        const gauges = this.gauges();
+        observer.observe(handlers, gauges.handlersInFlight);
+        observer.observe(hubs, gauges.connectedHubs);
+      },
+      [handlers, hubs],
+    );
+  }
+
+  override async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
+    const parent = handling.traceparent === undefined ? undefined : this.extract(handling);
+    const span = this.tracer.startSpan(handling.type, { kind: SpanKind.SERVER }, parent ?? context.active());
+    try {
+      return await context.with(trace.setSpan(context.active(), span), run);
+    } catch (error) {
+      span.recordException(error instanceof Error ? error : String(error));
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error instanceof Error ? error.message : String(error) });
+      throw error;
+    } finally {
+      span.end();
+    }
+  }
+
+  override inject(headers: Record<string, string>): void {
+    if (this.propagator !== undefined) {
+      this.propagator.inject(context.active(), headers, defaultTextMapSetter);
+      return;
+    }
+    const spanContext = trace.getSpanContext(context.active());
+    if (spanContext === undefined || !isSpanContextValid(spanContext)) {
+      return;
+    }
+    headers.traceparent = `00-${spanContext.traceId}-${spanContext.spanId}-${spanContext.traceFlags.toString(16).padStart(2, '0')}`;
+    const tracestate = spanContext.traceState?.serialize();
+    if (tracestate !== undefined && tracestate !== '') {
+      headers.tracestate = tracestate;
+    }
+  }
+
+  /** The parent context of a handled request: its valid `traceparent`, with its `tracestate`. */
+  private extract(handling: Handling): Context | undefined {
+    const carrier = {
+      traceparent: handling.traceparent as string,
+      ...(handling.tracestate === undefined ? {} : { tracestate: handling.tracestate }),
+    };
+    if (this.propagator !== undefined) {
+      return this.propagator.extract(context.active(), carrier, defaultTextMapGetter);
+    }
+    const spanContext = spanContextOf(handling.traceparent as string, handling.tracestate);
+    return spanContext === undefined ? undefined : trace.setSpanContext(context.active(), spanContext);
+  }
+
+  /** The app's gauges now; a read that throws reads zeros, as a collection must not fail. */
+  private gauges(): Gauges {
+    const read = this.read;
+    if (read === undefined) {
+      return { handlersInFlight: 0, connectedHubs: 0 };
+    }
+    try {
+      return read();
+    } catch {
+      return { handlersInFlight: 0, connectedHubs: 0 };
+    }
+  }
+}
+
+/** The W3C trace context of an incoming header pair, or undefined when it is not a valid one. */
+function spanContextOf(traceparent: string, tracestate: string | undefined): SpanContext | undefined {
+  const match = TRACEPARENT.exec(traceparent);
+  if (match === null) {
+    return undefined;
+  }
+  let traceState: TraceState | undefined;
+  if (tracestate !== undefined) {
+    try {
+      traceState = createTraceState(tracestate);
+    } catch {
+      return undefined;
+    }
+  }
+  const spanContext: SpanContext = {
+    traceId: match[2] as string,
+    spanId: match[3] as string,
+    traceFlags: Number.parseInt(match[4] as string, 16),
+    isRemote: true,
+    ...(traceState === undefined ? {} : { traceState }),
+  };
+  return isSpanContextValid(spanContext) ? spanContext : undefined;
+}
+
+/** The OpenTelemetry telemetry of an app: `new Observability(options)`, as the API's example reads. */
+export function observability(options: ObservabilityOptions = {}): Telemetry {
+  return new Observability(options);
+}

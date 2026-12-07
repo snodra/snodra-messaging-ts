@@ -11,13 +11,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p packages/snodra-messaging",
+    "build": "tsc -p packages/snodra-messaging && tsc -p packages/snodra-messaging-observability",
     "check": "biome check .",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "lint": "biome lint .",
-    "typecheck": "tsc -p packages/snodra-messaging --noEmit && tsc -p packages/snodra-messaging/tsconfig.test.json",
-    "test": "npm run build && node --test packages/snodra-messaging/tests/*.test.mjs"
+    "typecheck": "npm run build && tsc -p packages/snodra-messaging/tsconfig.test.json",
+    "test": "npm run build && node --test packages/*/tests/*.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

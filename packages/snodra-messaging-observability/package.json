@@ -1,0 +1,28 @@
+{
+  "name": "snodra-messaging-observability",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OpenTelemetry instrumentation for Snodra Messaging for TypeScript",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.9.0",
+    "snodra-messaging": "0.0.0"
+  },
+  "devDependencies": {
+    "@opentelemetry/context-async-hooks": "^2.12.1",
+    "@opentelemetry/sdk-metrics": "^2.12.1",
+    "@opentelemetry/sdk-trace-base": "^2.12.1",
+    "@opentelemetry/sdk-trace-node": "^2.12.1"
+  }
+}
