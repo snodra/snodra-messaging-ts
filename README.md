@@ -458,15 +458,37 @@ serves the type (see below) and fails `NO_HANDLER` otherwise.
 
 `app.send(PlaceOrder({...}), OrderReceipt, options?)` sends a command and resolves with the decoded reply;
 `app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
-value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs`, `signal` and
-`headers`: extra headers the handler sees, never the names the library sets itself (`authorization`, `traceparent`,
-`tracestate`, `correlationId`, `correlation-id` and both schema-version names, in any letter case — those are refused
-with `InvalidRequestError` before anything is sent). `initialCredit` is the stream's or subscription's window, and
-`maxResults` bounds a gather, a stream or a subscription; a command and a point query ignore both.
+value, so pass `PlaceOrder({...})`, not a hand-built object. `options` carries `routingKey`, `timeoutMs`, `signal`,
+`headers` and `retry`: extra headers the handler sees, never the names the library sets itself (`authorization`,
+`traceparent`, `tracestate`, `correlationId`, `correlation-id` and both schema-version names, in any letter case —
+those are refused with `InvalidRequestError` before anything is sent). `initialCredit` is the stream's or
+subscription's window, and `maxResults` bounds a gather, a stream or a subscription; a command and a point query
+ignore both.
 A timeout or an abort after the request was written sends the hub a `Cancel`; a call that never reached the wire (the
 5 s wait for an acknowledged stream, or an abort before the write) fails `NEVER_SENT`, so it is safe to retry. Every
 call is also guarded locally: the hub's own bound for the request plus 1 s, whether or not the call chose a timeout.
 `start()` and `stop()` are idempotent.
+
+### Retries
+
+Retries are opt-in, as the protocol asks: an app has no policy unless `SNODRA_SERVER_RETRY_ENABLED` is true, and then
+the policy is `SNODRA_SERVER_RETRY_MAX_ATTEMPTS` (3), `SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS` (100),
+`SNODRA_SERVER_RETRY_MULTIPLIER` (2) and `SNODRA_SERVER_RETRY_MAX_BACKOFF_MS` (2000); the four are checked even while
+retry is off. A call may take its own `retry: new RetryPolicy({...})` (or its options), or switch the app's off with
+`retry: false`. `new RetryPolicy()` is the reference default and `maxAttempts: 1` is no retry.
+
+Only a failure where the handler never ran is retried for a command: the request never sent, `NO_HANDLER` and
+`RESOURCE_EXHAUSTED`. A query is also retried after an unknown outcome: `TIMEOUT`, `HANDLER_DISCONNECTED` and a hub
+stream broken after the request was written (`OUTCOME_UNKNOWN`). Anything else — a handler's own error, an auth
+refusal, an invalid request — is the answer, never retried.
+
+Every attempt is a new request with a fresh id and the remaining budget as its `timeout_ms` (never 0). The budget is
+the caller's timeout, else the library's configured default, else the hub's per-type override or its default request
+timeout, else 5 s; all attempts share it. The wait before attempt n is `initialBackoffMs × multiplier^(n-2)` jittered
+by ±20 % on the injected clock, at the cap downward only (80-100 %), and a retry starts only with at least
+`max(initialBackoffMs, 250 ms)` of the budget left after its wait; otherwise the last error is the answer. A gather, a
+stream and a subscription are bound to the hub they were written to and are never replayed, so the policy applies to
+`send` and `query`. The outcome the call reports is the one of its last attempt, with every attempt in its duration.
 
 ### Several hubs
 
@@ -544,6 +566,7 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `reconnectBackoffMinMs` | `SNODRA_RECONNECT_BACKOFF_MIN_MS` | `500` |
 | `reconnectBackoffMaxMs` | `SNODRA_RECONNECT_BACKOFF_MAX_MS` | `5000` |
 | `requestTimeoutMs` | `SNODRA_SERVER_REQUEST_TIMEOUT_MS` | none (`0`) |
+| `retry` | `SNODRA_SERVER_RETRY_ENABLED` (`false`), `SNODRA_SERVER_RETRY_MAX_ATTEMPTS` (`3`), `SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS` (`100`), `SNODRA_SERVER_RETRY_MULTIPLIER` (`2`), `SNODRA_SERVER_RETRY_MAX_BACKOFF_MS` (`2000`) | none (opt-in; on: 3 attempts, 100 ms doubling to 2 s) |
 | `statusIntervalMs` | `SNODRA_SERVER_STATUS_INTERVAL_MS` | `5000` (an `InstanceStatus` on every stream) |
 | `streamCreditTimeoutMs` | `SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS` | `600000` (a streaming handler waits this long for the caller's credit) |
 | `maxSubscriptions` | `SNODRA_SERVER_MAX_SUBSCRIPTIONS` | `1024` (subscriptions served at once) |
@@ -568,8 +591,8 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
-`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, the `SNODRA_SERVER_RETRY_*` policy,
-and the events, sagas, stores and processors settings. No `SNODRA_*`
+`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the events, sagas, stores and
+processors settings. No `SNODRA_*`
 variable configures the shutdown: the reference libraries use the protocol's own bounds, and so does `stop()`.
 
 ### Errors
@@ -645,10 +668,10 @@ flow-control permits, the message contracts of the handled types and their versi
 file and OAuth2 credentials with their refreshes, TLS and mutual TLS with the client certificate read again at every
 connection and a live stream rolled over when the files hold a new pair (before the old certificate's `notAfter`),
 the forwarded caller's token and the reserved-header refusal, the JWKS verifier and the handler guards, the caller,
-the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, and the telemetry interface
-with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes, gauges and handling spans only:
-no event, processor, dead-letter or saga instruments, which arrive with levels 2 to 4). A request the hub routes
-before its `RegisterAck` is served at once on the stream it arrived on. It has no request retry policy, no event
+the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, the opt-in send retry policy,
+and the telemetry interface with the OpenTelemetry add-on (level 1's calls, token fetches, rotations, refreshes,
+gauges and handling spans only: no event, processor, dead-letter or saga instruments, which arrive with levels 2 to
+4). A request the hub routes before its `RegisterAck` is served at once on the stream it arrived on. It has no event
 contracts, events, processors, sagas or stores; `examples/conformance-service` is the service the conformance runner
 drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the

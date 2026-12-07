@@ -20,5 +20,6 @@ SNODRA_HUB_PORT=17000 scripts/conformance.sh # when port 7000 is taken (AirPlay 
 The service is built to `dist/`; `npm run build` at the root builds it with the packages. The report names one line
 per check; a skipped check means the level was not reached, not that it passed.
 
-`conformance.View.retry` is `false`: this library has no send retry policy yet, so the runner skips `L1-RETRY`. That is
-the one level-1 check this service does not exercise; the library gap is recorded in the root `README.md`.
+`conformance.View.retry` reflects the configured policy: `CONFORMANCE_RETRY_MAX_ATTEMPTS` and
+`CONFORMANCE_RETRY_INITIAL_BACKOFF_MS` build the policy of every send, as the references read them, so the runner
+exercises `L1-RETRY` instead of skipping it. A `conformance.Send` may also take the contract's per-call `retry`.
