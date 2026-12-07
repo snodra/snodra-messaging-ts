@@ -73,6 +73,12 @@ import {
   type Tx,
   t,
 } from '../src/index.js';
+import {
+  EVENT_STORE_CHECKS,
+  type EventStoreCheck,
+  type EventStoreKit,
+  runEventStoreConformance,
+} from '../src/testing/index.js';
 
 const PlaceOrder = message('orders.PlaceOrder', {
   version: 2,
@@ -852,3 +858,13 @@ void ordered;
 void capabilities;
 void published;
 void planned;
+
+// The conformance kit's subpath: the types a third-party add-on compiles against.
+const kit: EventStoreKit = { source: 'conformance.events', open: () => eventStore, markers: processedEvents };
+const checks: readonly EventStoreCheck[] = EVENT_STORE_CHECKS;
+const conformance: Promise<void> = runEventStoreConformance(kit, { level: 2 });
+const alone: Promise<void> = EVENT_STORE_CHECKS[0]?.run(kit) ?? Promise.resolve();
+void kit;
+void checks;
+void conformance;
+void alone;

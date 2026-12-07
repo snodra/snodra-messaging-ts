@@ -53,9 +53,13 @@ for package in snodra-messaging snodra-messaging-observability; do
     exit 1
   fi
   contents="$(tar -tzf "$tarball")"
-  for required in package/dist/index.js package/dist/index.d.ts package/LICENSE package/README.md; do
-    if ! grep -qx "$required" <<<"$contents"; then
-      echo "$package-$version.tgz does not contain $required" >&2
+  required=(package/dist/index.js package/dist/index.d.ts package/LICENSE package/README.md)
+  case "$package" in
+    snodra-messaging) required+=(package/dist/testing/index.js package/dist/testing/index.d.ts) ;;
+  esac
+  for entry in "${required[@]}"; do
+    if ! grep -qx "$entry" <<<"$contents"; then
+      echo "$package-$version.tgz does not contain $entry" >&2
       echo "$contents" >&2
       exit 1
     fi
@@ -79,6 +83,7 @@ npm install "${install_args[@]}" "${tarballs[@]}" >/dev/null
 node --input-type=module -e '
 import assert from "node:assert/strict";
 import { App, message, NoTelemetry, settingsFromEnv, t } from "snodra-messaging";
+import { EVENT_STORE_CHECKS, runEventStoreConformance } from "snodra-messaging/testing";
 import { Observability, observability, SCOPE_NAME } from "snodra-messaging-observability";
 
 const Ping = message("pkg.Ping", { shape: t.object({ id: t.string() }) });
@@ -88,4 +93,6 @@ assert.equal(typeof settingsFromEnv, "function");
 assert.equal(new NoTelemetry().constructor.name, "NoTelemetry");
 assert.equal(SCOPE_NAME, "snodra");
 assert.ok(observability() instanceof Observability);
+assert.equal(EVENT_STORE_CHECKS.length, 9);
+assert.equal(typeof runEventStoreConformance, "function");
 '
