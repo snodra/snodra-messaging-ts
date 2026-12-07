@@ -8,8 +8,9 @@
  *   decimal indexes of a segment's events, from `0`. Member ids are `memory-<n>`.
  * - **A subscription per name**, shared by every `subscribe` of that name in the process
  *   (competing instances): its segments are spread over its members, and a segment moves to another
- *   member only after the one holding it saw it revoked, was closed or was dropped. The committed
- *   positions are kept per name in memory.
+ *   member only after the one holding it saw it revoked or closed. There is no drop notification: an
+ *   instance that stops calling `next` keeps its segments until it closes. The committed positions
+ *   are kept per name in memory.
  * - **Capabilities** `lag` only: the level-3 reset arrives with its `admin`, and the store declares
  *   no `browse` and no `native-dead-letter` (the dead letters stay in the message store).
  * - **Not durable**: it keeps every event it is given until the process ends, and loses them all
