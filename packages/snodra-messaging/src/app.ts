@@ -2847,6 +2847,12 @@ export class App {
     policy: RetryPolicy,
     onCallerAbort: () => void,
   ): Promise<unknown> {
+    // A hubless app answers its own types in-process; a type it does not serve is `NO_HANDLER` at
+    // once, because no hub will bring an owner. Nothing to retry (Python `with_retry`'s hubless
+    // guard, Go `localRefusal`, Rust `no_handler_without_hub`).
+    if (this.hubless()) {
+      return this.attemptCall(kind, definition, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
+    }
     const ack = this.pool?.connections()[0]?.ack;
     const budget = retryBudgetMs(ack, definition.type, prepared.timeoutMs, DEFAULT_CALL_DEADLINE_MS);
     const deadline = this.clock.now() + budget;

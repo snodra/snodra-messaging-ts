@@ -306,6 +306,23 @@ appTest('an abort during the retry wait ends the call and writes nothing more', 
   await stop(app, hubs, clock);
 });
 
+appTest('a hubless app does not retry its NO_HANDLER: no hub will bring an owner', async () => {
+  const clock = fakeClock();
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, retry: new RetryPolicy() },
+    {
+      dial: () => {
+        throw new Error('a hubless app must not dial');
+      },
+      clock,
+    },
+  );
+  await app.start();
+  await assert.rejects(app.send(placeOrder(), OrderReceipt), (error) => error instanceof NoHandlerError);
+  assert.equal(clock.pendingTimers(), 0, 'a retry wait was scheduled with no hub to retry on');
+  await app.stop();
+});
+
 appTest('the waits double on the clock: 100 ms then 200 ms', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
   const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
