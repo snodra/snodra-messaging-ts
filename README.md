@@ -362,7 +362,8 @@ served subscription with a `ReplyEnd` before it half-closes.
 The subscription type is declared in `Register.subscription_query_types` on every `Register`; the hub then serves it in
 mode `SUBSCRIPTION` only. A unary request of a streaming or subscription type answers `INVALID_REQUEST` naming the mode
 to use, and a streaming or subscription request to a unary handler answers `INVALID_REQUEST` in a `ReplyEnd`; a command
-type answers `NO_HANDLER`.
+type answers `NO_HANDLER`. A gather, a stream and a subscription are the hub's: without one (`hubEnabled` false) they
+fail `NEVER_SENT` saying the app connects to no hub, while a unary call keeps the `NO_HANDLER` it always had.
 
 `app.send(PlaceOrder({...}), OrderReceipt, options?)` sends a command and resolves with the decoded reply;
 `app.query(...)` does the same for a point query. The request's wire type and shape are the definition that built the
