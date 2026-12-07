@@ -263,8 +263,13 @@ export interface SegmentStatus {
  */
 export interface EventStoreSubscription {
   /**
-   * The next assignment change or delivery; waits for one. Cancel-safe: dropping the await before
-   * it completes loses nothing (the core races it with its shutdown and its timers).
+   * The next assignment change or delivery; waits for one. A promise is hot: the store's own work
+   * runs to completion once this is called, and an await that is dropped still takes the event, so
+   * the core starts one read at a time and carries the pending promise across its timers and status
+   * ticks, never dropping it mid-run; only the read a `stop` leaves behind is abandoned, and the
+   * event it may take was not acknowledged, so it comes again. An add-on's `next` owes a live
+   * subscription each event once (again only after `close` or `redeliver`) and the at-least-once
+   * redelivery of the contract, not cancel-safety.
    */
   next(): Promise<SubscriptionEvent>;
   /**
