@@ -3,11 +3,40 @@
 # and installs those tarballs into a scratch project: what is checked is what a consumer gets —
 # the packed files (the built `dist` above all), the entry points and the runtime dependencies,
 # with nothing of the workspace leaking in.
+#
+# The scratch install fetches the tarballs' runtime dependencies from the registry unless offline
+# mode is asked for. A hosted runner's npm cache is cold for them (`npm ci` does not leave every
+# tarball the scratch project resolves in the cache), so `--offline` there fails with ENOTCACHED;
+# offline mode is for a local run whose npm cache is warm:
+#
+#   scripts/check-pack.sh                  # online (the default, and what CI runs)
+#   scripts/check-pack.sh --offline        # the local npm cache only
+#   CHECK_PACK_OFFLINE=1 scripts/check-pack.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+offline=no
+case "${CHECK_PACK_OFFLINE:-}" in
+  1 | true | yes) offline=yes ;;
+  "" | 0 | false | no) ;;
+  *)
+    echo "CHECK_PACK_OFFLINE must be 1/true/yes or 0/false/no, got '$CHECK_PACK_OFFLINE'" >&2
+    exit 2
+    ;;
+esac
+for argument in "$@"; do
+  case "$argument" in
+    --offline) offline=yes ;;
+    --online) offline=no ;;
+    *)
+      echo "usage: $0 [--offline|--online]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 npm --prefix "$root" run build >/dev/null
 
@@ -41,7 +70,11 @@ done
 mkdir "$work/consumer"
 cd "$work/consumer"
 npm init --yes >/dev/null
-npm install --offline --ignore-scripts --no-audit --no-fund "${tarballs[@]}" >/dev/null
+install_args=(--ignore-scripts --no-audit --no-fund)
+if [ "$offline" = yes ]; then
+  install_args=(--offline "${install_args[@]}")
+fi
+npm install "${install_args[@]}" "${tarballs[@]}" >/dev/null
 
 node --input-type=module -e '
 import assert from "node:assert/strict";

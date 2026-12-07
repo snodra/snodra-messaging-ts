@@ -93,8 +93,10 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-      # Packs every published package and installs the tarballs into a scratch project.
-      - run: bash scripts/check-pack.sh
+      # Packs every published package and installs the tarballs into a scratch project. The hosted
+      # runner has network: the scratch install fetches the tarballs' dependencies, which `npm ci`
+      # does not leave in the npm cache (an --offline install there fails ENOTCACHED).
+      - run: bash scripts/check-pack.sh --online
 
   conformance:
     runs-on: ubuntu-latest
