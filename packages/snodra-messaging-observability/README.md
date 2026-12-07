@@ -27,8 +27,9 @@ const app = new App(settingsFromEnv(), { telemetry: observability() });
 `observability()` uses the global meter and tracer providers, as they are when the app is built, and the trace
 context of the propagator installed globally — the W3C trace context this package writes itself on the API alone when
 none is. Pass `meterProvider`, `tracerProvider` or `propagator` to `observability({...})` to choose them; a
-`propagator` given there wins over the global one, and the global one is resolved at the first handled or sent
-request, as the released libraries resolve theirs.
+`propagator` given there wins over the global one. The global propagator is looked up at the first handled or sent
+request: one installed after that is not seen, while one *replaced* later is (the API's facade delegates to the
+current global).
 
 ## What it records
 
