@@ -28,7 +28,8 @@ is settled; where an entry is settled its behaviour is the specification. The co
   (`packages/snodra-messaging/src/message.ts`) refuses such a payload with an `INVALID_REQUEST` error before any
   bytes are written. On the level-2 read path, `packages/snodra-messaging/src/internal/consumer.ts` treats a record
   whose payload its handler's message cannot hold — an integer above the safe range included — as invalid: it is
-  logged, counted `failed` and acknowledged, never rounded and never retried.
+  logged, counted `failed` and acknowledged, never rounded and never retried. The decode attempt itself is timed once
+  for the handler-duration instrument, as the released consumers time the attempt that failed to decode.
 - **Question:** open: should the specification add a wider integer type, or keep the safe range? A wider type changes
   the bytes on the wire, so the owner decides.
 - **Wire change:** yes, if a wider integer type is added; no change for the current refusal.

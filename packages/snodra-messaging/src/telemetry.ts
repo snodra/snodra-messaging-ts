@@ -145,7 +145,11 @@ export interface Telemetry {
    */
   eventConsumed(processor: string, type: string, outcome: EventConsumeOutcome): void;
 
-  /** The stage-1 handlers of one consumed event, and how long they took in seconds. */
+  /**
+   * One stage-1 attempt of one consumed event, and how long it took in seconds: the handlers that
+   * ran, failed or found the marker, or the decode that a payload no handler's message can hold
+   * failed.
+   */
   eventHandled(processor: string, type: string, seconds: number): void;
 
   /**
