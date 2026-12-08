@@ -1,0 +1,111 @@
+name: release
+
+# Publishes the npm packages of a released version. Run by hand with the version to publish:
+#
+#   gh workflow run release.yml -f version=0.1.0
+#
+# The repository keeps no release commit (the design's decision 20): the version is stamped from this
+# input into the manifests at pack time, and only the tarballs carry it. The core is published first,
+# then the packages that depend on it. The tag v<version> is created after a successful publish, so a
+# failed run leaves no tag behind.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to publish, for example 0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag after a successful publish
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+
+      - name: the version is a release version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node -e '
+            const version = process.env.VERSION;
+            if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version)) {
+              console.error(`release: not a version: ${version}`);
+              process.exit(1);
+            }
+          '
+
+      - run: npm ci
+
+      - name: stamp the version into the published manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm pkg set "version=${VERSION}" --workspace packages/snodra-messaging
+          npm pkg delete private --workspace packages/snodra-messaging
+          npm pkg set "version=${VERSION}" --workspace packages/snodra-messaging-observability
+          npm pkg delete private --workspace packages/snodra-messaging-observability
+          npm pkg set "dependencies.snodra-messaging=${VERSION}" --workspace packages/snodra-messaging-observability
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            for (const path of ["packages/snodra-messaging", "packages/snodra-messaging-observability"]) {
+              const manifest = JSON.parse(fs.readFileSync(`${path}/package.json`, "utf8"));
+              if (manifest.private) throw new Error(`${manifest.name} is still private`);
+              if (manifest.version !== version) throw new Error(`${manifest.name} is ${manifest.version}`);
+            }
+            const observability = JSON.parse(fs.readFileSync("packages/snodra-messaging-observability/package.json", "utf8"));
+            if (observability.dependencies["snodra-messaging"] !== version) {
+              throw new Error("the observability package does not depend on the released core");
+            }
+          '
+
+      - run: npm run build
+      - run: npm run check
+      - run: npm test
+
+      - name: publish the core, then the packages that depend on it
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_ACCESS_TOKEN || vars.NPM_ACCESS_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::NPM_ACCESS_TOKEN is not set (as a secret or a variable)"
+            exit 1
+          fi
+          npm publish --workspace packages/snodra-messaging --access public
+          npm publish --workspace packages/snodra-messaging-observability --access public
+
+      - name: tag the published version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="v${VERSION}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "tag ${tag} already exists; nothing to do"
+            exit 0
+          fi
+          git tag -a "${tag}" -m "snodra-messaging ${VERSION}"
+          git push origin "refs/tags/${tag}"
