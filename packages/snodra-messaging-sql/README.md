@@ -1,0 +1,113 @@
+# snodra-messaging-sql
+
+> Work in progress. This package is not published, and its API is not fixed.
+
+The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
+`MessageStore` in the service's own relational database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later**
+(InnoDB, a STRICT `sql_mode`; MariaDB is not supported). Its runtime dependencies are
+[`pg`](https://github.com/brianc/node-postgres) 8.23.1 and [`mysql2`](https://github.com/sidorares/node-mysql2) 3.26.1,
+and nothing else; the core never loads either.
+
+The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
+shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters, the processor
+control, the external calls and the sagas are declared by the port and throw `MessageStoreUnsupportedError` until the
+level that gives them behaviour.
+
+## Use
+
+```ts
+import { App, settingsFromEnv } from 'snodra-messaging';
+import { sql, sqlConfigFromEnv } from 'snodra-messaging-sql';
+
+const app = new App(settingsFromEnv(), {
+  store: sql(sqlConfigFromEnv()), // the service's own database
+  eventStore: yourEventStore,
+});
+```
+
+`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER` and `SNODRA_STORE_SQL_NOTIFY`;
+a field passed to `sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
+(`SNODRA_STORE_INIT_SCHEMA`, true by default) or checks it, hands the store the application's clock and starts its
+background work.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `url` | `SNODRA_STORE_SQL_URL`, required | `postgres://…`, `postgresql://…` or `mysql://…` |
+| `driver` | the URL's scheme (`SNODRA_STORE_SQL_DRIVER`) | `postgres` or `mysql`; set it only when the scheme does not say |
+| `notify` | `true` (`SNODRA_STORE_SQL_NOTIFY`) | PostgreSQL: an append's transaction sends `NOTIFY snodra_outbox` and the store listens, so the relay claims at once; turn it off behind PgBouncer in transaction mode. MySQL always polls |
+| `maxConnections` | `10`, at least 2 | the pool: a write that commits on its own inside the service's transaction takes a second connection |
+
+`sql()` refuses a blank URL, a driver that is neither `postgres` nor `mysql`, a URL whose scheme names neither, and a
+pool below two, with `ConfigurationError` naming the field — never a part of the URL, which can hold a password.
+
+A MySQL 8.4 server authenticates with `caching_sha2_password`; over a plaintext connection the driver then needs the
+server's public key, which `mysql2` refuses to fetch unless the URL says `?allowPublicKeyRetrieval=true` (or the
+connection uses TLS). Add that parameter to `SNODRA_STORE_SQL_URL` for a local plaintext server; a production database
+should use TLS instead.
+
+## What it guarantees
+
+- **The transaction is the service's.** `store.transaction(body)` begins a transaction, binds it to the current
+  context and hands `body` a `Tx` whose `inner` is the normalized `SqlSession` of one pooled connection: the service's
+  own statements (`tx.inner.query(text, values)`, `?` placeholders on both engines) run in the same transaction as the
+  outbox entry and the marker, and commit or roll back with them. A nested call joins the bound transaction; a call
+  outside one runs in a short READ COMMITTED transaction of its own.
+- **The frozen schema.** `initSchema()` applies the published V1 files, byte for byte and checked against their
+  published SHA-256 values, under the database lock the layout fixes — PostgreSQL's session advisory lock
+  `pg_try_advisory_lock(6002810473706375245)` (retried, at most 60 s), MySQL's `GET_LOCK('snodra_schema', 60)` — so
+  instances of any Snodra library starting together apply it once. `checkSchema()` only checks it and refuses a
+  database below V1.
+- **Safe competing relays.** A claim takes at most `limit` pending entries in `(created_at, seq, id)` order with
+  `SELECT … FOR UPDATE SKIP LOCKED`, in a READ COMMITTED transaction of its own: those nobody holds, those whose
+  holder's lease has passed and those the claimer holds already, never one another claimer holds. It returns within
+  the same transaction that it holds them for the lease.
+- **PostgreSQL wake-up.** An append sends `pg_notify('snodra_outbox', '')` in the append's transaction, so a rollback
+  notifies nobody and a commit wakes the relay; `onAppend` listens on a connection of its own, outside the pool (so the
+  pool's size is what the service's work gets). MySQL registers nothing and the relay polls.
+- **One marker per id.** A marker records once (`ON CONFLICT DO NOTHING` on PostgreSQL, a duplicate key on MySQL), a
+  marker recorded in a transaction is visible only when it commits, and a purge keeps the markers recorded after its
+  bound.
+- **JSON is read as text (SG-1).** Both drivers parse JSON with JavaScript numbers and would round an integer above
+  2^53; the store reads every JSON column as the text the database stored — a per-pool `TypeOverrides` on PostgreSQL
+  (never the module-global `pg.types`, which would change the host application's parsers) and `jsonStrings` on MySQL
+  — so a payload another library wrote is returned exactly and the strict decoder refuses it instead of seeing a
+  rounded number.
+- **Bounds and U+0000.** Processor 64, source 255, segment 128, position 128, type and names 255, library ids 255
+  characters, checked before any write and never truncated; the character U+0000 is refused in every text
+  (PostgreSQL's `jsonb` cannot keep it); free text (an error) is cut at 16 KiB of UTF-8 on a character boundary.
+- **Times** the store stamps itself (an entry's sending, a claim's lease) come from the application's clock
+  (`useClock`), never the database's. MySQL's session runs at UTC (`timezone: 'Z'`), so a `DATETIME(3)` reads back
+  the instant it was written.
+
+## Limits
+
+- **Level 2 only.** The outbox and the processed-event markers are implemented. `deadLetters`, `control`, `external`
+  and `sagas` throw `MessageStoreUnsupportedError`; no dead-letter table is written yet.
+- **No retention task of its own.** `outbox.purge(sentBeforeMs)` and `processed.purge(beforeMs)` are the ports' own
+  calls; the level-2 library does not schedule them, so a service that wants retention calls them (or its own
+  scheduler does).
+- **The schema is V1.** A later change is V2 in the same history; code at version 1 reads a database at version 1 or
+  later. `initSchema()` never applies a version it does not know.
+- **One database per logical service.** The tables carry no service name: different services use separate databases or
+  schemas.
+
+## Testing
+
+`tests/schema.test.mjs` pins both schema files against the published SHA-256 values (and, in a workspace with the
+site checkout, against the site's copies) and runs `initSchema`/`checkSchema` on both engines, including the shared
+lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs` starts
+`postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
+`mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
+`tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
+kit (all nine checks) on both, and pins the layout's own rules. Both skip without Docker locally and fail instead in
+CI.
+
+From the workspace root:
+
+```sh
+npm ci --offline
+npm run build
+node --test packages/snodra-messaging-sql/tests/schema.test.mjs   # needs Docker for the second test
+node --test packages/snodra-messaging-sql/tests/sql-kit.test.mjs  # needs Docker
+npm run check
+```

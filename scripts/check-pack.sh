@@ -16,7 +16,7 @@
 # `snodra-messaging-kafka` is a native module: its install script fetches a prebuilt librdkafka
 # binary with node-pre-gyp, and the scratch install runs with `--ignore-scripts`, so a tarball
 # installed there would load a module without its binary. Its tarball is therefore checked by its
-# contents only; the scratch project installs and imports the two pure-JavaScript packages.
+# contents only; the scratch project installs and imports the pure-JavaScript packages.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -46,7 +46,7 @@ done
 npm --prefix "$root" run build >/dev/null
 
 tarballs=()
-for package in snodra-messaging snodra-messaging-observability snodra-messaging-kafka; do
+for package in snodra-messaging snodra-messaging-observability snodra-messaging-kafka snodra-messaging-sql; do
   directory="$root/packages/$package"
   version="$(node -p "require('$directory/package.json').version")"
   tarball="$work/$package-$version.tgz"
@@ -61,6 +61,9 @@ for package in snodra-messaging snodra-messaging-observability snodra-messaging-
   required=(package/dist/index.js package/dist/index.d.ts package/LICENSE package/README.md)
   case "$package" in
     snodra-messaging) required+=(package/dist/testing/index.js package/dist/testing/index.d.ts) ;;
+    snodra-messaging-sql)
+      required+=(package/dist/schema/postgresql/V1__snodra.sql package/dist/schema/mysql/V1__snodra.sql)
+      ;;
   esac
   for entry in "${required[@]}"; do
     if ! grep -qx "$entry" <<<"$contents"; then
@@ -98,6 +101,7 @@ import {
   runStoreConformance,
 } from "snodra-messaging/testing";
 import { Observability, observability, SCOPE_NAME } from "snodra-messaging-observability";
+import { SCHEMA_VERSION, sql, SqlStore } from "snodra-messaging-sql";
 
 const Ping = message("pkg.Ping", { shape: t.object({ id: t.string() }) });
 assert.equal(Ping({ id: "x" }).id, "x");
@@ -110,4 +114,7 @@ assert.equal(EVENT_STORE_CHECKS.length, 9);
 assert.equal(typeof runEventStoreConformance, "function");
 assert.equal(MESSAGE_STORE_CHECKS.length, 9);
 assert.equal(typeof runStoreConformance, "function");
+assert.equal(SCHEMA_VERSION, 1);
+assert.equal(typeof SqlStore, "function");
+assert.equal(typeof sql, "function");
 '
