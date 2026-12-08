@@ -251,16 +251,25 @@ is settled; where an entry is settled its behaviour is the specification. The co
   default; a separate OpenTelemetry package with the six `snodra.hub.client.*` instruments, a server span per handled
   request as a child of the incoming `traceparent`, and the trace carried on", and the observability page names the
   hub-client instruments and their prefixes. Neither the library-author specification nor that page fixes the
-  interface's method names, the outcome and result label values, the span's name or its attributes.
+  interface's method names, the outcome and result label values, the span's name or its attributes, nor the level-2
+  outbox and event instruments (`snodra.outbox.published`, `snodra.events.consumed`, `snodra.event.handler.duration`,
+  `snodra.outbox.pending`, `snodra.outbox.oldest.age`) that the monitoring page lists for the level-4 libraries.
 - **This library:** `packages/snodra-messaging/src/telemetry.ts` names the interface `Telemetry` with `requestDone`,
-  `tokenFetched`, `certificateRotated`, `credentialsRefreshSent`, `observeGauges`, `handle` and `inject`, and
-  `NoTelemetry` as the default; the outcome names are the hub's codes in lower case (`no_handler`, `timeout`,
-  `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`, `invalid_request`, `cancelled`), plus
-  `ok`, `unavailable` and `error`, and the token fetch results are `ok`, `http_error`, `oauth_error`, `io_error` and
-  `bad_response`. `packages/snodra-messaging-observability/src/index.ts` uses the released instrument names, the
-  message type as the server span's name and no span attributes.
-- **Question:** open: should the specification fix the interface, the label sets and the span shape, so that every
-  library's telemetry is substitutable rather than merely similar?
+  `tokenFetched`, `certificateRotated`, `credentialsRefreshSent`, `observeGauges`, `handle` and `inject` for level 1,
+  and `outboxPublished(outcome)`, `eventConsumed(processor, type, outcome)`, `eventHandled(processor, type, seconds)`
+  and `countsOutbox` for level 2, with `NoTelemetry` as the default; the outcome names are the hub's codes in lower
+  case (`no_handler`, `timeout`, `handler_disconnected`, `resource_exhausted`, `handler_error`, `denied`,
+  `invalid_request`, `cancelled`), plus `ok`, `unavailable` and `error`, the token fetch results are `ok`,
+  `http_error`, `oauth_error`, `io_error` and `bad_response`, and the consumed outcomes are `handled`, `duplicate`,
+  `skipped` and `failed`. `packages/snodra-messaging-observability/src/index.ts` uses the released instrument names
+  (the six `snodra.hub.client.*` and the five level-2 ones, with the monitoring page's labels and units), the message
+  type as the server span's name and no span attributes. Two series rules are this package's reading of the released
+  libraries: the outbox counter and its two gauges exist from the relay's first count (none before it, so an uncounted
+  outbox never reads as empty), and a record whose payload its handler's message cannot hold gets one
+  `event.handler.duration` sample for the decode attempt, as Kotlin, Go and Python each time the attempt that failed to
+  decode.
+- **Question:** open: should the specification fix the interface, the label sets, the span shape and the level-2
+  instrument semantics, so that every library's telemetry is substitutable rather than merely similar?
 - **Wire change:** no.
 
 ### SG-18: a retry policy on unary calls only
