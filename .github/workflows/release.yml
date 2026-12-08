@@ -90,6 +90,7 @@ jobs:
 
       - name: publish the core, then the packages that depend on it
         env:
+          VERSION: ${{ inputs.version }}
           NPM_SECRET: ${{ secrets.NPM_ACCESS_TOKEN }}
           NPM_VARIABLE: ${{ vars.NPM_ACCESS_TOKEN }}
         run: |
@@ -104,8 +105,19 @@ jobs:
             exit 1
           fi
           export NODE_AUTH_TOKEN="${token}"
-          npm publish --workspace packages/snodra-messaging --access public
-          npm publish --workspace packages/snodra-messaging-observability --access public
+          published() {
+            npm view "$1@$VERSION" version >/dev/null 2>&1
+          }
+          if published snodra-messaging; then
+            echo "snodra-messaging@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging --access public
+          fi
+          if published snodra-messaging-observability; then
+            echo "snodra-messaging-observability@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging-observability --access public
+          fi
 
       - name: tag the published version
         env:
@@ -116,5 +128,7 @@ jobs:
             echo "tag ${tag} already exists; nothing to do"
             exit 0
           fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${tag}" -m "snodra-messaging ${VERSION}"
           git push origin "refs/tags/${tag}"
