@@ -6,6 +6,7 @@ The MongoDB message store for [Snodra](https://snodra.damoreira.com/) Messaging 
 `MessageStore` in the service's own MongoDB database, on a **replica set** (a single-node one is enough: MongoDB runs a
 multi-document transaction only on a replica set). Its runtime dependency is the official
 [`mongodb`](https://github.com/mongodb/node-mongodb-native) driver 7.10.0, and nothing else; the core never loads it.
+The driver is pure JavaScript, and the package runs on Node 24 and Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead

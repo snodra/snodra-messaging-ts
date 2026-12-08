@@ -6,7 +6,8 @@ The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for 
 `MessageStore` in the service's own relational database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later**
 (InnoDB, a STRICT `sql_mode`; MariaDB is not supported). Its runtime dependencies are
 [`pg`](https://github.com/brianc/node-postgres) 8.23.1 and [`mysql2`](https://github.com/sidorares/node-mysql2) 3.26.1,
-and nothing else; the core never loads either.
+and nothing else; the core never loads either. Both drivers are pure JavaScript, and the package runs on Node 24 and
+Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters, the processor
