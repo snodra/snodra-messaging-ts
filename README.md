@@ -1,8 +1,10 @@
 # Snodra Messaging for TypeScript
 
 > Level 1 (core) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
-> checked by the conformance runner on every push. The packages are not published to npm yet and the public API is
-> not fixed; level 2 is implemented but not yet claimed, and levels 3–4 are not implemented.
+> checked by the conformance runner on every push. Published on npm as
+> [`snodra-messaging@0.1.1`](https://www.npmjs.com/package/snodra-messaging) and
+> [`snodra-messaging-observability@0.1.1`](https://www.npmjs.com/package/snodra-messaging-observability); the public API
+> is not fixed before v1, level 2 is implemented but not yet claimed, and levels 3–4 are not implemented.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -14,6 +16,16 @@ subscriptions (`gather`, `stream`, `subscribe`), the requests it answers in-proc
 interface with its no-op default, `settingsFromEnv()`, and the stable error classes. Everything else is internal. The
 workspace also holds the add-on that implements the telemetry interface on OpenTelemetry,
 `packages/snodra-messaging-observability`, the npm name `snodra-messaging-observability`.
+
+## Install
+
+```sh
+npm install snodra-messaging@0.1.1
+npm install snodra-messaging-observability@0.1.1   # optional: the OpenTelemetry telemetry
+```
+
+Both packages need Node.js 24 or later. `snodra-messaging-observability@0.1.1` depends on
+`snodra-messaging@0.1.1`; install it only for the telemetry add-on.
 
 ## Feature level
 
@@ -38,7 +50,7 @@ What level 1 covers here:
 
 Not implemented: **levels 3–4** — dead letters, sagas and deadlines, external calls — and the add-on kits that prove
 them; level 2 is implemented but not yet claimed, and its proof (the kits against real brokers and databases) lands
-with the add-ons. The packages are not published to npm yet, so no version is claimed.
+with the add-ons. Level 1 is the whole claim. The packages are published on npm at `0.1.1`, which is `latest`.
 
 ## What is in this repository
 
