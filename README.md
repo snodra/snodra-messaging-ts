@@ -117,8 +117,8 @@ npm at `0.1.1`, which is `latest`; the four store add-ons are not published.
   the payload refusal of the outbox (`checkOutboxPayload`).
 - The conformance kits (`packages/snodra-messaging/src/testing/`, exported as `snodra-messaging/testing`):
   `runEventStoreConformance` with `EVENT_STORE_CHECKS` (the nine event-store ids) and `runStoreConformance` with
-  `MESSAGE_STORE_CHECKS` (the nine message-store ids), the Rust kit's ids one to one. A kit imports only
-  `node:assert/strict` and the core.
+  `MESSAGE_STORE_CHECKS` (the nine message-store ids), the specification's ids one to one. A kit imports Node's
+  standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else.
 - Four store add-ons, each a workspace package with its client as its only new dependency: `snodra-messaging-kafka`
   (`@confluentinc/kafka-javascript`), `snodra-messaging-rabbitmq` (`rabbitmq-stream-js-client`),
   `snodra-messaging-sql` (`pg` and `mysql2`) and `snodra-messaging-mongo` (`mongodb`). None is published; each has its
@@ -732,8 +732,9 @@ missing add-on.
 
 **The relay.** Every instance runs a relay unless `SNODRA_OUTBOX_ENABLED` is false. It claims pending entries under a
 lease (`SNODRA_OUTBOX_LEASE_MS`, 120 s, which must be longer than one send), publishes them in `(createdAt, seq)` order,
-and marks each sent or failed; a store that wakes the relay on an append (`MemoryStore`, the SQL and MongoDB add-ons) is
-published at once, the others at `SNODRA_OUTBOX_POLL_INTERVAL_MS`. One send may take at most 45 s (`SPEC-GAPS.md`,
+and marks each sent or failed; a store that wakes the relay on an append (`MemoryStore`, the SQL and MongoDB add-ons)
+is published at once, the others at `SNODRA_OUTBOX_POLL_INTERVAL_MS` (the MongoDB wake is in-process: an append another
+instance committed waits for the poll). One send may take at most 45 s (`SPEC-GAPS.md`,
 SG-19); an entry the store rejects (`EventStoreRejectedError`) is given up at once, and another failure is one attempt,
 retried at the next claim up to `SNODRA_OUTBOX_MAX_ATTEMPTS` (`SPEC-GAPS.md`, SG-20).
 
@@ -755,8 +756,8 @@ the service name when absent; `SNODRA_CONSUMER_ENABLED`, true by default). For e
 A record is never acknowledged before its handling committed, so a crash in between leaves it to the next subscription
 of the same name. A subscription that fails is closed and joined again on 1 s doubling to 30 s. The consumer's handlers
 receive the decoded event and a `HandlerContext` filled from the record: its `correlationId` header, its headers, no
-caller (an event carries a `userId`, never a token), and a `signal` aborted at shutdown. A processor's handlers run in
-the app's own concurrency, and `stop()` drains the record in hand (at most 5 s) before it closes the subscription.
+caller (an event carries a `userId`, never a token), and a `signal` aborted at shutdown. A processor handles one record
+at a time, and `stop()` drains the record in hand (at most 5 s) before it closes the subscription.
 
 ### Stores and the in-memory implementations
 
@@ -777,8 +778,8 @@ so a third-party add-on compiles once against the level-2 surface:
 - **`MemoryStore` and `MemoryEventStore`** run the whole level-2 contract in one process: real transactions (a second
   live transaction writing a record is a `MessageStoreConflictError`), the outbox under a lease with the append wake,
   one marker per id, one log per source in four segments, one subscription per name shared by its members, and `lag`
-  only. Neither is durable — each warns once — and both are for tests and local runs. `MemoryEventStore` takes
-  `{ segments }`; `MemoryStore` takes `{ clock }`.
+  only. Neither is durable: `MemoryEventStore` warns once that it is not, and `MemoryStore` does not warn. Both are
+  for tests and local runs. `MemoryEventStore` takes `{ segments }`; `MemoryStore` takes `{ clock }`.
 
 The four add-ons in this workspace implement the ports against real infrastructure: `snodra-messaging-kafka` and
 `snodra-messaging-rabbitmq` are event stores, `snodra-messaging-sql` and `snodra-messaging-mongo` are message stores.
@@ -801,8 +802,8 @@ await runStoreConformance(() => sql(config));
 
 `EVENT_STORE_CHECKS` and `MESSAGE_STORE_CHECKS` are the check lists (`checks.txt` and `store-checks.txt` in the source
 hold the same ids, and a test compares them), and each kit runs them in order, stopping at the first failure with the
-check's id and the store's name. A kit imports only `node:assert/strict` and the core, so an add-on depends on the core
-and never the reverse.
+check's id and the store's name. A kit imports Node's standard library and the core only, so an add-on depends on the
+core and never the reverse.
 
 ### Settings
 
