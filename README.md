@@ -1,10 +1,12 @@
 # Snodra Messaging for TypeScript
 
-> Level 1 (core) claimed and checked by the conformance runner on every push; level 2 (events) implemented and
-> proved by the add-on kits and the stores interop run, not yet claimed by the runner. Published on npm as
-> [`snodra-messaging@0.2.0`](https://www.npmjs.com/package/snodra-messaging) and
-> [`snodra-messaging-observability@0.2.0`](https://www.npmjs.com/package/snodra-messaging-observability); the public API
-> is not fixed before v1, and levels 3–4 are not implemented.
+> Level 2 (events) claimed: level 1 is checked by the conformance runner on every push, and level 2 is proved by the
+> four add-on kits, the cross-language stores interop run and the library's own tests for the rules the runner does
+> not check yet. Published on npm at `0.2.0`:
+> [`snodra-messaging`](https://www.npmjs.com/package/snodra-messaging),
+> [`snodra-messaging-observability`](https://www.npmjs.com/package/snodra-messaging-observability) and the four
+> add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1, and levels 3–4 are
+> not implemented.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -17,29 +19,41 @@ requests it answers in-process without a hub, the event-store and message-store 
 implementations, the conformance kits for add-ons, the telemetry interface with its no-op default, `settingsFromEnv()`,
 and the stable error classes. Everything else is internal. The workspace also holds the add-on that implements the
 telemetry interface on OpenTelemetry, `packages/snodra-messaging-observability`, and the four store add-ons (Kafka,
-RabbitMQ Streams, SQL, MongoDB), which are not published yet.
+RabbitMQ Streams, SQL, MongoDB), each published on npm.
 
 ## Install
 
 ```sh
 npm install snodra-messaging@0.2.0
 npm install snodra-messaging-observability@0.2.0   # optional: the OpenTelemetry telemetry
+
+# one event store and one message store, chosen from:
+npm install snodra-messaging-kafka@0.2.0      # Kafka event store
+npm install snodra-messaging-rabbitmq@0.2.0   # RabbitMQ Streams event store
+npm install snodra-messaging-sql@0.2.0        # PostgreSQL and MySQL message store
+npm install snodra-messaging-mongo@0.2.0      # MongoDB message store
 ```
 
-Both packages need Node.js 24 or later. `snodra-messaging-observability@0.2.0` depends on
-`snodra-messaging@0.2.0`; install it only for the telemetry add-on.
+All six packages need Node.js 24 or later. `snodra-messaging-observability@0.2.0` and each add-on at `0.2.0`
+depend on `snodra-messaging@0.2.0`.
 
-The four store add-ons — `snodra-messaging-kafka`, `snodra-messaging-rabbitmq`, `snodra-messaging-sql` and
-`snodra-messaging-mongo` — are **not published**: they live in this workspace, are built by `npm run build` and are
-used from source (a workspace dependency, or a path install) until their release. No install line names a version for
-them.
+| Package | Kind | Capabilities |
+|---|---|---|
+| `snodra-messaging-kafka` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
+| `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
+| `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events; levels 3–4 absent |
+| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events; levels 3–4 absent |
+
+The add-ons are built by `npm run build` when working on this repository, and a service uses them from npm. Their
+settings, guarantees and tested platforms are on the [add-ons pages](https://snodra.damoreira.com/docs/add-ons/).
 
 ## Feature level
 
-This library claims **level 1 (core)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
+This library claims **level 2 (events)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
 The [conformance runner](https://github.com/snodra/snodra-conformance) `v0.6.0`, against `snodra/snodra-server:0.8.1`,
 reports **39 passed, 0 failed, 0 skipped: level 1 reached**, and the CI `conformance` job runs that check on every push
-and fails on any failure or skip. Level 1 is the highest level this library claims today.
+and fails on any failure or skip. Level 2 is proved by the four add-on kits, the cross-language `stores` interop run
+and the library's own tests; the runner does not check level 2 yet.
 
 What level 1 covers here:
 
@@ -55,7 +69,7 @@ What level 1 covers here:
 - **The opt-in send retry policy and telemetry:** retries as the protocol's "Never sent or outcome unknown" defines
   them, and the telemetry interface with `snodra-messaging-observability` implementing it on OpenTelemetry.
 
-**Level 2 (events) is implemented and is not claimed yet.** The level-2 rules the runner does not check yet
+**Level 2 (events) is claimed.** Its level-2 rules that the runner does not check yet
 (`L2-HEADERS`, `L2-OUTBOX`, `L2-CONSUME`, `L2-NO-ADD-ON`) are proved by this library's own tests, and the two kit
 checks are proved by the add-ons:
 
@@ -65,7 +79,8 @@ checks are proved by the add-ons:
   checks (`runStoreConformance`), each against a real database.
 - **The stores interop run:** the `store-interop` example is the TypeScript probe of the cross-language stores profile
   at level 2, so events a TypeScript service publishes are read by the other languages' probes through one Kafka
-  consumer group, one RabbitMQ Streams consumer name and one set of shared databases, and theirs are read here.
+  consumer group, one RabbitMQ Streams consumer name and one set of shared databases, and theirs are read here. The
+  profile passes with Go, Python and TypeScript on Kafka, RabbitMQ Streams, PostgreSQL, MySQL and MongoDB.
 
 What level 2 gives here:
 
@@ -88,14 +103,14 @@ What level 2 gives here:
   `snodra-messaging-observability` records as the five level-2 instruments.
 
 **Not implemented: levels 3–4** — named processors' status and control, reset and replay, dead letters, sagas,
-deadlines and idempotent external calls — and the level-3/4 kit checks that prove them. The packages are published on
-npm at `0.2.0`, which is `latest`; the four store add-ons are not published.
+deadlines and idempotent external calls — and the level-3/4 kit checks that prove them. The six packages are published
+on npm at `0.2.0`, which is `latest`.
 
 ## What is in this repository
 
 - An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging`, the
   OpenTelemetry add-on under `packages/snodra-messaging-observability`, and the four store add-ons under
-  `packages/snodra-messaging-{kafka,rabbitmq,sql,mongo}` (unpublished).
+  `packages/snodra-messaging-{kafka,rabbitmq,sql,mongo}`, each published on npm at `0.2.0`.
 - A public event-store port (`packages/snodra-messaging/src/eventstore.ts`): `EventStore` with `publish`, `subscribe`
   and `compare`, `EventStoreSubscription` (`next`, `ack`, `redeliver`, `pause`, `resume`, `segments`, `close`),
   `EventStoreAdmin` for a reset, the capability set (`replay`, `lag`, `native-dead-letter`, `browse`), the seven
@@ -942,8 +957,8 @@ and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instr
 dead-letter and saga instruments are not implemented. A request the hub routes before its `RegisterAck` is served at
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
-add-ons implement the ports against real brokers and databases but are not published, and the processors' level-3
-controls, dead letters, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
+add-ons implement the ports against real brokers and databases and are published on npm at `0.2.0`, and the
+processors' level-3 controls, dead letters, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the

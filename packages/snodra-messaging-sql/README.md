@@ -1,6 +1,7 @@
 # snodra-messaging-sql
 
-> Work in progress. This package is not published, and its API is not fixed.
+> Published on npm as `snodra-messaging-sql@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not fixed
+> before v1. The PostgreSQL and MySQL message store for Snodra Messaging for TypeScript.
 
 The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `MessageStore` in the service's own relational database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later**

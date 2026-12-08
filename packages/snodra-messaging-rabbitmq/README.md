@@ -1,6 +1,7 @@
 # snodra-messaging-rabbitmq
 
-> Work in progress. This package is not published, and its API is not fixed.
+> Published on npm as `snodra-messaging-rabbitmq@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not
+> fixed before v1. The RabbitMQ Streams event store for Snodra Messaging for TypeScript.
 
 The RabbitMQ Streams event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `EventStore` on RabbitMQ 3.13 or later with the stream plugin, on
