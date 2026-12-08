@@ -46,7 +46,9 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run check
-      - run: npm test
+      # The container kits run in their own CI jobs on every push; the release verify stays
+      # deterministic and runs the core suite here.
+      - run: npm run test:core
 
   core:
     needs: verify
