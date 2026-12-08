@@ -1,0 +1,61 @@
+name: bootstrap
+
+# Creates the npm names of the four store add-ons so their trusted publishers can be configured.
+# npm only lets a trusted publisher be attached to a package that already exists, and an OIDC
+# publish cannot create a new name. This workflow publishes one placeholder per add-on, tagged
+# `stage` (never `latest`), with the NPM_ACCESS_TOKEN secret. Run it once, configure the trusted
+# publisher for each name, then release with release.yml:
+#
+#   gh workflow run bootstrap.yml
+#   gh workflow run release.yml -f version=0.2.0
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: stamp the placeholder
+        run: |
+          for path in packages/snodra-messaging-kafka packages/snodra-messaging-sql packages/snodra-messaging-mongo packages/snodra-messaging-rabbitmq; do
+            npm pkg set "version=0.0.0-stage" --workspace "$path"
+            npm pkg delete private --workspace "$path"
+            npm pkg set "dependencies.snodra-messaging=0.2.0" --workspace "$path"
+          done
+      - run: npm run build
+      - name: publish the placeholders under the stage tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_ACCESS_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::NPM_ACCESS_TOKEN is not set"
+            exit 1
+          fi
+          for name in snodra-messaging-kafka snodra-messaging-sql snodra-messaging-mongo snodra-messaging-rabbitmq; do
+            if npm view "${name}@0.0.0-stage" version >/dev/null 2>&1; then
+              echo "${name}@0.0.0-stage already exists; skipping"
+            else
+              npm publish --workspace "packages/${name}" --access public --tag stage
+            fi
+          done
