@@ -89,12 +89,20 @@ jobs:
 
       - name: publish the core, then the packages that depend on it
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_ACCESS_TOKEN || vars.NPM_ACCESS_TOKEN }}
+          NPM_SECRET: ${{ secrets.NPM_ACCESS_TOKEN }}
+          NPM_VARIABLE: ${{ vars.NPM_ACCESS_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "::error::NPM_ACCESS_TOKEN is not set (as a secret or a variable)"
+          if [ -n "${NPM_SECRET}" ]; then
+            echo "using the NPM_ACCESS_TOKEN secret"
+            token="${NPM_SECRET}"
+          elif [ -n "${NPM_VARIABLE}" ]; then
+            echo "using the NPM_ACCESS_TOKEN variable"
+            token="${NPM_VARIABLE}"
+          else
+            echo "::error::NPM_ACCESS_TOKEN is empty: add it as a repository secret or variable (or an environment one and set 'environment:' on this job)"
             exit 1
           fi
+          export NODE_AUTH_TOKEN="${token}"
           npm publish --workspace packages/snodra-messaging --access public
           npm publish --workspace packages/snodra-messaging-observability --access public
 
