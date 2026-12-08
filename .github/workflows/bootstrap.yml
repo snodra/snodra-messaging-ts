@@ -39,7 +39,7 @@ jobs:
       - name: stamp the placeholder
         run: |
           for path in packages/snodra-messaging-kafka packages/snodra-messaging-sql packages/snodra-messaging-mongo packages/snodra-messaging-rabbitmq; do
-            npm pkg set "version=0.0.0-stage" --workspace "$path"
+            npm pkg set "version=0.0.1" --workspace "$path"
             npm pkg delete private --workspace "$path"
             npm pkg set "dependencies.snodra-messaging=0.2.0" --workspace "$path"
           done
@@ -53,8 +53,8 @@ jobs:
             exit 1
           fi
           for name in snodra-messaging-kafka snodra-messaging-sql snodra-messaging-mongo snodra-messaging-rabbitmq; do
-            if npm view "${name}@0.0.0-stage" version >/dev/null 2>&1; then
-              echo "${name}@0.0.0-stage already exists; skipping"
+            if npm view "${name}@0.0.1" version >/dev/null 2>&1; then
+              echo "${name}@0.0.1 already exists; skipping"
             else
               npm publish --workspace "packages/${name}" --access public --tag stage
             fi
