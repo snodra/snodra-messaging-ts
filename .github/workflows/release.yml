@@ -3,18 +3,20 @@ name: release
 # Publishes the npm packages of a released version with npm trusted publishing (OIDC, no token).
 # Run by hand with the version to publish:
 #
-#   gh workflow run release.yml -f version=0.1.1
+#   gh workflow run release.yml -f version=0.2.0
 #
 # Each package is published from the GitHub environment its trusted publisher names on npmjs.com:
-# `npm` for snodra-messaging and `npm-observability` for snodra-messaging-observability. The version
-# is stamped from the input into the manifests at pack time (the repository keeps no release commit),
-# the core is published before the package that depends on it, and the tag v<version> is created only
-# after both uploads succeed.
+# `npm` for snodra-messaging, `npm-observability` for snodra-messaging-observability, and
+# `npm-kafka`, `npm-sql`, `npm-mongo` and `npm-rabbitmq` for the four store add-ons. The version
+# is stamped from the input into the manifests at pack time (the repository keeps no release
+# commit): the core is published first, then the observability add-on, then the four store
+# add-ons, each with its `snodra-messaging` dependency set to the released version. The tag
+# v<version> is created only after every upload succeeds.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: The version to publish, for example 0.1.1
+        description: The version to publish, for example 0.2.0
         required: true
         type: string
 
@@ -128,8 +130,168 @@ jobs:
             npm publish --workspace packages/snodra-messaging-observability --access public --provenance
           fi
 
-  tag:
+  # The four store add-ons, one job each: their own environment (and trusted publisher), the
+  # version stamped into the manifest, `private` removed, and `snodra-messaging` pinned to the
+  # core version published by the `core` job. They follow `observability` so a cut publishes the
+  # packages in one order, and the tag waits for all six.
+  kafka:
     needs: [core, observability]
+    runs-on: ubuntu-latest
+    environment: npm-kafka
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: stamp the version into the manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging
+          npm pkg delete private --workspace packages/snodra-messaging
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-kafka
+          npm pkg delete private --workspace packages/snodra-messaging-kafka
+          npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-kafka
+      - run: npm run build
+      - run: npm run check
+      - name: publish with trusted publishing
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if npm view "snodra-messaging-kafka@${VERSION}" version >/dev/null 2>&1; then
+            echo "snodra-messaging-kafka@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging-kafka --access public --provenance
+          fi
+
+  sql:
+    needs: [core, observability]
+    runs-on: ubuntu-latest
+    environment: npm-sql
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: stamp the version into the manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging
+          npm pkg delete private --workspace packages/snodra-messaging
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-sql
+          npm pkg delete private --workspace packages/snodra-messaging-sql
+          npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-sql
+      - run: npm run build
+      - run: npm run check
+      - name: publish with trusted publishing
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if npm view "snodra-messaging-sql@${VERSION}" version >/dev/null 2>&1; then
+            echo "snodra-messaging-sql@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging-sql --access public --provenance
+          fi
+
+  mongo:
+    needs: [core, observability]
+    runs-on: ubuntu-latest
+    environment: npm-mongo
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: stamp the version into the manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging
+          npm pkg delete private --workspace packages/snodra-messaging
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-mongo
+          npm pkg delete private --workspace packages/snodra-messaging-mongo
+          npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-mongo
+      - run: npm run build
+      - run: npm run check
+      - name: publish with trusted publishing
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if npm view "snodra-messaging-mongo@${VERSION}" version >/dev/null 2>&1; then
+            echo "snodra-messaging-mongo@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging-mongo --access public --provenance
+          fi
+
+  rabbitmq:
+    needs: [core, observability]
+    runs-on: ubuntu-latest
+    environment: npm-rabbitmq
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: stamp the version into the manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging
+          npm pkg delete private --workspace packages/snodra-messaging
+          npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-rabbitmq
+          npm pkg delete private --workspace packages/snodra-messaging-rabbitmq
+          npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-rabbitmq
+      - run: npm run build
+      - run: npm run check
+      - name: publish with trusted publishing
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if npm view "snodra-messaging-rabbitmq@${VERSION}" version >/dev/null 2>&1; then
+            echo "snodra-messaging-rabbitmq@${VERSION} is already published; skipping"
+          else
+            npm publish --workspace packages/snodra-messaging-rabbitmq --access public --provenance
+          fi
+
+  tag:
+    needs: [core, observability, kafka, sql, mongo, rabbitmq]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the tag
