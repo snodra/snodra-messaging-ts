@@ -17,7 +17,8 @@
     "format:check": "biome format .",
     "lint": "biome lint .",
     "typecheck": "npm run build && tsc -p packages/snodra-messaging/tsconfig.test.json",
-    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs examples/events-service/tests/*.test.mjs examples/store-interop/tests/*.test.mjs tests/support/*.test.mjs"
+    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs examples/events-service/tests/*.test.mjs examples/store-interop/tests/*.test.mjs tests/support/*.test.mjs",
+    "test:core": "npm run build && node --test packages/snodra-messaging/tests/*.test.mjs packages/snodra-messaging-observability/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs examples/events-service/tests/*.test.mjs examples/store-interop/tests/*.test.mjs tests/support/*.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

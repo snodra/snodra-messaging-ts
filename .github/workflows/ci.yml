@@ -65,7 +65,10 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
-      - run: npm test
+      # The core, the in-memory stores and the examples: no broker or database (the container
+      # helper's own test starts one small container). Each add-on's kit runs in its own job,
+      # against its real broker or database.
+      - run: npm run test:core
 
   build:
     runs-on: ubuntu-latest
@@ -97,6 +100,129 @@ jobs:
       # runner has network: the scratch install fetches the tarballs' dependencies, which `npm ci`
       # does not leave in the npm cache (an --offline install there fails ENOTCACHED).
       - run: bash scripts/check-pack.sh --online
+
+  # The four store add-ons, one job each: the add-on's conformance kit and the wire rules its public
+  # page pins, against a real broker or database through Testcontainers. The images are the ones the
+  # other libraries pin (by digest in the tests); a run creates its own topics, super streams and
+  # databases with a fresh suffix and removes them, and stops only the containers it started.
+  # CI=true turns a runner without Docker into a failure instead of a skipped test. Kafka's client
+  # is a native module with a prebuilt binary for both Node versions; the others run on 24, the
+  # floor the workspace supports.
+  kafka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["24", "26"]
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # The event-store kit's nine checks and the Kafka wire rules.
+      - run: node --test packages/snodra-messaging-kafka/tests/*.test.mjs
+
+  sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # The message-store kit's nine checks and the layout's rules on PostgreSQL and MySQL.
+      - run: node --test packages/snodra-messaging-sql/tests/*.test.mjs
+
+  mongo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # The message-store kit's nine checks and the layout's rules on a single-node replica set.
+      - run: node --test packages/snodra-messaging-mongo/tests/*.test.mjs
+
+  rabbitmq:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # The event-store kit's nine checks and the Streams wire rules.
+      - run: node --test packages/snodra-messaging-rabbitmq/tests/*.test.mjs
+
+  # The cross-language stores profile at level 2: the driver, the hub, Go's and Python's probes and
+  # this checkout's probe, over one Kafka broker, one RabbitMQ Streams broker, PostgreSQL, MySQL and
+  # MongoDB. The harness is snodra-conformance (interop/README.md); TS_SRC builds the probe image
+  # from this checkout, so the run proves the commit under test. The harness is the workspace root
+  # and the library a subdirectory, so the probe's Docker build context holds the library alone (not
+  # the driver's target/). run.sh removes its own compose project on exit, and the project is named
+  # after this run.
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SNODRA_SERVER_VERSION: ${{ vars.SNODRA_SERVER_VERSION || '0.8.1' }}
+      SNODRA_HUB_PORT: "17000"
+      INTEROP_STRICT: "1"
+      INTEROP_PROJECT: snodra-interop-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: snodra/snodra-conformance
+          ref: ${{ vars.SNODRA_CONFORMANCE_REF || 'main' }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: ts
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-23
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Go's and Python's probes build main of their libraries, which carry the level-4 probe and
+      # the shared schemas; this checkout's probe is at level 2.
+      - name: The stores profile at level 2, over Go, Python and TypeScript
+        env:
+          TS_SRC: ${{ github.workspace }}/ts
+        run: bash interop/run.sh --profile stores --stores-level 2
 
   conformance:
     runs-on: ubuntu-latest
