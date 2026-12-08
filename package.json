@@ -11,13 +11,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p packages/snodra-messaging && tsc -p packages/snodra-messaging-observability && tsc -p packages/snodra-messaging-kafka && tsc -p packages/snodra-messaging-sql && node scripts/copy-sql-schema.mjs && tsc -p packages/snodra-messaging-mongo && tsc -p packages/snodra-messaging-rabbitmq && tsc -p examples/conformance-service && tsc -p examples/events-service",
+    "build": "tsc -p packages/snodra-messaging && tsc -p packages/snodra-messaging-observability && tsc -p packages/snodra-messaging-kafka && tsc -p packages/snodra-messaging-sql && node scripts/copy-sql-schema.mjs && tsc -p packages/snodra-messaging-mongo && tsc -p packages/snodra-messaging-rabbitmq && tsc -p examples/conformance-service && tsc -p examples/events-service && tsc -p examples/store-interop",
     "check": "biome check .",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "lint": "biome lint .",
     "typecheck": "npm run build && tsc -p packages/snodra-messaging/tsconfig.test.json",
-    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs examples/events-service/tests/*.test.mjs tests/support/*.test.mjs"
+    "test": "npm run build && node --test packages/*/tests/*.test.mjs examples/conformance-service/tests/*.test.mjs examples/events-service/tests/*.test.mjs examples/store-interop/tests/*.test.mjs tests/support/*.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

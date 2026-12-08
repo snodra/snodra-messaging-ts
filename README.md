@@ -60,6 +60,11 @@ with the add-ons. Level 1 is the whole claim. The packages are published on npm 
   outbox, whose relay publishes it to the in-memory event store, and whose `projections` processor fills the read model
   a query answers. It runs without a hub and its tests drive it over the scripted hub. It demonstrates a surface the
   library implements and does not yet claim.
+- The cross-language stores probe (`examples/store-interop`): the service the snodra-conformance `stores` profile
+  drives at level 2. One `App` per store family on the in-memory message store, the SQL and MongoDB add-ons, the
+  Kafka event store and the RabbitMQ Streams event store; it serves the profile's shared `orders.interop.*` commands
+  and consumes `orders.OrderPlaced` in the processor the Go and Python probes share, so the three languages read one
+  Kafka consumer group, one RabbitMQ consumer name and one set of shared databases.
 - A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
