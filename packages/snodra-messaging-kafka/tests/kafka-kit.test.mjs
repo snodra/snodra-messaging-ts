@@ -208,11 +208,12 @@ test('the Kafka event store passes the kit and the pinned wire rules against a r
     await t.test('the producer places a keyed record on the pinned partition', async () => {
       const source = await topic(PARTITIONS);
       const events = store();
-      // The pinned partitioner: murmur2 with seed 0x9747b28c, masked positive, modulo 6, so
-      // `order-1` → 4 and `order-42` → 0 (offsets.test.mjs pins the math). librdkafka's default,
-      // `consistent_random`, is CRC32 and would place them on other partitions, while the kit's
-      // "one segment per key, in publish order" would still pass — this is the only check that
-      // sees the producer's `partitioner: 'murmur2_random'` go away.
+      // The pinned placement: murmur2 with seed 0x9747b28c, masked positive, modulo 6, so `order-1` → 4
+      // and `order-42` → 0 (offsets.test.mjs pins the math). librdkafka's default, `consistent_random`,
+      // is CRC32 and would place them elsewhere, while the kit's "one segment per key, in publish order"
+      // would still pass. The client's KafkaJS producer sets `partitioner=murmur2_random` itself, so
+      // deleting the add-on's line cannot be seen here; this ties the murmur2 vectors to a live broker
+      // and catches losing the `kafkaJS` block, a client that stops forcing the value, or an override.
       const subscription = await events.subscribe({ name: `orders.placement.${randomUUID()}`, source });
       try {
         await events.publish(event(source, 'order-1', randomUUID()));
