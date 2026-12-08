@@ -35,7 +35,8 @@
  *
  * Every record's final outcome in the processor goes to the telemetry once (`handled`, `duplicate`,
  * `skipped` or `failed`), under its type when the processor handles it, else `other`; each stage-1
- * attempt is timed, whether the handlers ran, failed or found the marker.
+ * attempt is timed, whether the handlers ran, failed or found the marker, and a payload its
+ * handler's message cannot hold is timed once too, for the decode attempt no retry can change.
  *
  * `library-authors/writing-a-library.md`, "Level 2: Events".
  */
@@ -431,11 +432,15 @@ export class EventConsumer {
       return;
     }
     let payloads: unknown[];
+    const decodeStartedAt = performance.now();
     try {
       payloads = handlers.map((handler) => this.decode(handler.definition, delivery.payload));
     } catch (error) {
       // A payload no handler's message can hold (a shape mismatch, an integer above 2^53): another
       // attempt cannot change it, so it is counted failed and acknowledged (Review Focus 3, SG-1).
+      // The decode is timed like a stage-1 attempt: every released consumer records one handler
+      // duration for a record it cannot decode, so the histogram sees the attempt, not only the count.
+      this.telemetry.eventHandled(this.processor, type, (performance.now() - decodeStartedAt) / 1000);
       this.invalid(delivery, type, detail(error));
       await this.ack(subscription, delivery);
       return;

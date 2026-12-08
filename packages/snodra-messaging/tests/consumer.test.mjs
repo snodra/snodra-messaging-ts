@@ -305,8 +305,15 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
     await waitFor(() => telemetry.consumed.length === 2, 'the unsafe integer to fail');
 
     assert.equal(calls, 0);
-    // Neither record reached a stage-1 attempt: a payload no handler can read is never retried.
-    assert.equal(telemetry.handled.length, 0);
+    // Each record is timed once, as every released consumer times the decode inside its stage-1 attempt,
+    // even though neither is retried: a payload no handler can read never redelivers.
+    assert.deepEqual(
+      telemetry.handled.map((record) => [record.processor, record.type, typeof record.seconds]),
+      [
+        ['default', 'orders.OrderPlaced', 'number'],
+        ['default', 'orders.OrderPlaced', 'number'],
+      ],
+    );
     assert.deepEqual(
       telemetry.consumed.map((record) => record.outcome),
       ['failed', 'failed'],
