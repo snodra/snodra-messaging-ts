@@ -205,6 +205,59 @@ test('the Kafka event store passes the kit and the pinned wire rules against a r
       }
     });
 
+    await t.test('the producer places a keyed record on the pinned partition', async () => {
+      const source = await topic(PARTITIONS);
+      const events = store();
+      // The pinned partitioner: murmur2 with seed 0x9747b28c, masked positive, modulo 6, so
+      // `order-1` → 4 and `order-42` → 0 (offsets.test.mjs pins the math). librdkafka's default,
+      // `consistent_random`, is CRC32 and would place them on other partitions, while the kit's
+      // "one segment per key, in publish order" would still pass — this is the only check that
+      // sees the producer's `partitioner: 'murmur2_random'` go away.
+      const subscription = await events.subscribe({ name: `orders.placement.${randomUUID()}`, source });
+      try {
+        await events.publish(event(source, 'order-1', randomUUID()));
+        await events.publish(event(source, 'order-42', randomUUID()));
+        const seen = [];
+        while (seen.length < 2) {
+          const got = await delivery(subscription);
+          if (!seen.some((prior) => prior.key === got.key)) {
+            seen.push(got);
+          }
+          await subscription.ack(got.segment, got.position);
+        }
+        const segmentOfKey = new Map(seen.map((got) => [got.key, got.segment]));
+        assert.equal(segmentOfKey.get('order-1'), '4', 'order-1 lands on partition 4');
+        assert.equal(segmentOfKey.get('order-42'), '0', 'order-42 lands on partition 0');
+      } finally {
+        await subscription.close();
+      }
+    });
+
+    await t.test('segments() reports the position, the committed offset, the head and the lag', async () => {
+      const source = await topic(1);
+      const events = store();
+      const subscription = await events.subscribe({ name: `orders.lag.${randomUUID()}`, source });
+      try {
+        await events.publish(event(source, 'order-1', randomUUID()));
+        await events.publish(event(source, 'order-1', randomUUID()));
+        const got = await delivery(subscription);
+        await subscription.ack(got.segment, got.position);
+        // `position` is the next offset to read; `committed` is the acknowledged one; `head` is
+        // the end offset the status poll reads. Two records, one read: the lag is one.
+        const status = await eventually(
+          () => Promise.resolve(subscription.segments()[0]),
+          (read) => read !== undefined && read.head === '2' && read.lag === 1,
+        );
+        assert.equal(status?.segment, got.segment);
+        assert.equal(status?.position, '1', 'the next position to read');
+        assert.equal(status?.committed, '1', 'the acknowledged position plus one');
+        assert.equal(status?.head, '2', 'the end offset');
+        assert.equal(status?.lag, 1, 'one record not yet read');
+      } finally {
+        await subscription.close();
+      }
+    });
+
     await t.test('a crash before the ack redelivers exactly the unacknowledged records', async () => {
       const source = await topic(1);
       const events = store();
