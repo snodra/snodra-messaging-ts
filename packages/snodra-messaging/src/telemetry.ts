@@ -163,7 +163,7 @@ export interface Telemetry {
  */
 export class NoTelemetry implements Telemetry {
   /** The default counts nothing: the outbox gauges are off unless an implementation asks for them. */
-  readonly countsOutbox = false;
+  readonly countsOutbox: boolean = false;
 
   requestDone(_kind: CallKind, _type: string, _outcome: CallOutcome, _seconds: number): void {}
 
