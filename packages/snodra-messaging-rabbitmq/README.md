@@ -1,6 +1,6 @@
 # snodra-messaging-rabbitmq
 
-> Published on npm as `snodra-messaging-rabbitmq@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not
+> Published on npm as `snodra-messaging-rabbitmq`; it depends on `snodra-messaging`, and its API is not
 > fixed before v1. The RabbitMQ Streams event store for Snodra Messaging for TypeScript.
 
 The RabbitMQ Streams event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's

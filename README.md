@@ -2,7 +2,7 @@
 
 > Level 2 (events) claimed: level 1 is checked by the conformance runner on every push, and level 2 is proved by the
 > four add-on kits, the cross-language stores interop run and the library's own tests for the rules the runner does
-> not check yet. Published on npm at `0.2.0`:
+> not check yet. Published on npm:
 > [`snodra-messaging`](https://www.npmjs.com/package/snodra-messaging),
 > [`snodra-messaging-observability`](https://www.npmjs.com/package/snodra-messaging-observability) and the four
 > add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1, and levels 3–4 are
@@ -24,18 +24,18 @@ RabbitMQ Streams, SQL, MongoDB), each published on npm.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.2.0
-npm install snodra-messaging-observability@0.2.0   # optional: the OpenTelemetry telemetry
+npm install snodra-messaging@latest
+npm install snodra-messaging-observability@latest   # optional: the OpenTelemetry telemetry
 
 # one event store and one message store, chosen from:
-npm install snodra-messaging-kafka@0.2.0      # Kafka event store
-npm install snodra-messaging-rabbitmq@0.2.0   # RabbitMQ Streams event store
-npm install snodra-messaging-sql@0.2.0        # PostgreSQL and MySQL message store
-npm install snodra-messaging-mongo@0.2.0      # MongoDB message store
+npm install snodra-messaging-kafka@latest      # Kafka event store
+npm install snodra-messaging-rabbitmq@latest   # RabbitMQ Streams event store
+npm install snodra-messaging-sql@latest        # PostgreSQL and MySQL message store
+npm install snodra-messaging-mongo@latest      # MongoDB message store
 ```
 
-All six packages need Node.js 24 or later. `snodra-messaging-observability@0.2.0` and each add-on at `0.2.0`
-depend on `snodra-messaging@0.2.0`.
+All six packages need Node.js 24 or later. `snodra-messaging-observability` and each add-on 
+depend on `snodra-messaging`.
 
 | Package | Kind | Capabilities |
 |---|---|---|
@@ -104,13 +104,13 @@ What level 2 gives here:
 
 **Not implemented: levels 3–4** — named processors' status and control, reset and replay, dead letters, sagas,
 deadlines and idempotent external calls — and the level-3/4 kit checks that prove them. The six packages are published
-on npm at `0.2.0`, which is `latest`.
+on npm; `latest` is the newest release.
 
 ## What is in this repository
 
 - An npm workspace rooted at `packages/*`, with the library package under `packages/snodra-messaging`, the
   OpenTelemetry add-on under `packages/snodra-messaging-observability`, and the four store add-ons under
-  `packages/snodra-messaging-{kafka,rabbitmq,sql,mongo}`, each published on npm at `0.2.0`.
+  `packages/snodra-messaging-{kafka,rabbitmq,sql,mongo}`, each published on npm.
 - A public event-store port (`packages/snodra-messaging/src/eventstore.ts`): `EventStore` with `publish`, `subscribe`
   and `compare`, `EventStoreSubscription` (`next`, `ack`, `redeliver`, `pause`, `resume`, `segments`, `close`),
   `EventStoreAdmin` for a reset, the capability set (`replay`, `lag`, `native-dead-letter`, `browse`), the seven
@@ -957,7 +957,7 @@ and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instr
 dead-letter and saga instruments are not implemented. A request the hub routes before its `RegisterAck` is served at
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
-add-ons implement the ports against real brokers and databases and are published on npm at `0.2.0`, and the
+add-ons implement the ports against real brokers and databases and are published on npm, and the
 processors' level-3 controls, dead letters, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

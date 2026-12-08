@@ -1,6 +1,6 @@
 # snodra-messaging-kafka
 
-> Published on npm as `snodra-messaging-kafka@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not fixed
+> Published on npm as `snodra-messaging-kafka`; it depends on `snodra-messaging`, and its API is not fixed
 > before v1. The Kafka event store for Snodra Messaging for TypeScript.
 
 The Apache Kafka event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's

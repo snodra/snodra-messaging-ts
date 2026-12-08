@@ -1,6 +1,6 @@
 # snodra-messaging-mongo
 
-> Published on npm as `snodra-messaging-mongo@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not
+> Published on npm as `snodra-messaging-mongo`; it depends on `snodra-messaging`, and its API is not
 > fixed before v1. The MongoDB message store for Snodra Messaging for TypeScript.
 
 The MongoDB message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's

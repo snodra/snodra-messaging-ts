@@ -1,6 +1,6 @@
 # snodra-messaging-sql
 
-> Published on npm as `snodra-messaging-sql@0.2.0`; it depends on `snodra-messaging@0.2.0`, and its API is not fixed
+> Published on npm as `snodra-messaging-sql`; it depends on `snodra-messaging`, and its API is not fixed
 > before v1. The PostgreSQL and MySQL message store for Snodra Messaging for TypeScript.
 
 The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
