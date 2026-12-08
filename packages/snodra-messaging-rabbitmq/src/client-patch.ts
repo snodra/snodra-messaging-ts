@@ -23,20 +23,30 @@
  * consumer-update callback — it copies none of it — and hands the update, its `active` byte
  * included, to the add-on before the client answers the broker.
  *
- * The third replaces one method of the client's AMQP 1.0 reader. The client writes an empty header
- * value as an AMQP null (`amqpWriteString` has no empty-string form) and its own reader refuses both
- * a null and an empty string with `invalid nextByteType`, which ends the connection: an event whose
- * `userId` is empty — every event published without a verified user, by every official library —
- * would break a TypeScript consumer. {@link parseApplicationProperties} reads both as an empty
- * value, which is what the publishing libraries mean by them.
+ * The third replaces two methods of the client's AMQP 1.0 reader, both of which end the connection
+ * on a message another library writes:
+ *
+ * - `ApplicationProperties.parse` refuses an empty header value. The client writes one as an AMQP
+ *   null (`amqpWriteString` has no empty-string form) and its own reader refuses both a null and an
+ *   empty string with `invalid nextByteType`: an event whose `userId` is empty — every event
+ *   published without a verified user, by every official library — would break a TypeScript
+ *   consumer. {@link parseApplicationProperties} reads both as an empty value, which is what the
+ *   publishing libraries mean by them.
+ * - `Properties.parse` reads the `group-sequence` field as a bare 4-byte uint whatever its format
+ *   code says. A message section written by a Go client carries `group-sequence: 0` in the compact
+ *   `uint0` form (one byte, no value), so the stock reader consumes four bytes of the next section
+ *   and ends the connection with `Not supported format code`. {@link parseProperties} reads every
+ *   property by its own format code.
  */
 
 import { createRequire } from 'node:module';
 import { Client, type DeclareConsumerParams } from 'rabbitmq-stream-js-client';
 import { ApplicationProperties } from 'rabbitmq-stream-js-client/dist/amqp10/applicationProperties.js';
+import { Properties } from 'rabbitmq-stream-js-client/dist/amqp10/properties.js';
 import { type Connection, errorMessageOf } from 'rabbitmq-stream-js-client/dist/connection.js';
 import { computeExtendedConsumerId } from 'rabbitmq-stream-js-client/dist/consumer.js';
 import { defaultCreditPolicy } from 'rabbitmq-stream-js-client/dist/consumer_credit_policy.js';
+import type { MessageProperties } from 'rabbitmq-stream-js-client/dist/publisher.js';
 import { SubscribeRequest } from 'rabbitmq-stream-js-client/dist/requests/subscribe_request.js';
 import { decodeFormatCode, readUTF8String } from 'rabbitmq-stream-js-client/dist/response_decoder.js';
 import type { ConsumerUpdateQuery } from 'rabbitmq-stream-js-client/dist/responses/consumer_update_query.js';
@@ -86,7 +96,8 @@ export function installClientPatch(): void {
   const present =
     typeof prototype.declareConsumerOnConnection === 'function' &&
     typeof prototype.getConsumerUpdateCallback === 'function' &&
-    typeof (ApplicationProperties as unknown as Record<string, unknown>).parse === 'function';
+    typeof (ApplicationProperties as unknown as Record<string, unknown>).parse === 'function' &&
+    typeof (Properties as unknown as Record<string, unknown>).parse === 'function';
   if (version !== PINNED_CLIENT || !present) {
     throw new EventStoreUnsupportedError(
       `rabbitmq-stream-js-client ${PINNED_CLIENT} (installed: ${version ?? 'unknown'}, ` +
@@ -115,8 +126,9 @@ export function installClientPatch(): void {
     };
   };
 
-  // `ApplicationProperties.parse` is static: the client's decoder calls it on the class.
+  // The two readers are static: the client's decoder calls them on their classes.
   (ApplicationProperties as unknown as Record<string, unknown>).parse = parseApplicationProperties;
+  (Properties as unknown as Record<string, unknown>).parse = parseProperties;
 }
 
 /** The version of the installed client, from its own manifest, or undefined when it cannot be read. */
@@ -134,8 +146,10 @@ export function observeConsumerUpdates(client: Client, observer: ConsumerUpdateO
   observers.set(client, observer);
 }
 
-/** The AMQP 1.0 null type code. */
+/** The AMQP 1.0 type codes the reader below names. */
 const AMQP_NULL = 0x40;
+const AMQP_VBIN8 = 0xa0;
+const AMQP_VBIN32 = 0xb0;
 
 /**
  * The client's `ApplicationProperties.parse`, which reads an empty value instead of refusing it: a
@@ -160,6 +174,80 @@ function parseApplicationProperties(dataReader: DataReader, elementsLength: numb
     properties[name] = value as string | number;
   }
   return properties;
+}
+
+/**
+ * The client's `Properties.parse`, which reads every field by its own format code: `userId` is the
+ * one binary field (the client's decoder returns only a binary's length), the two timestamps are
+ * dates and the group sequence a number. A field the list omits is an AMQP null and is skipped, as
+ * the client reads it.
+ */
+function parseProperties(dataReader: DataReader, fields: number): MessageProperties {
+  const properties: MessageProperties = {};
+  for (let index = 0; index < fields; index += 1) {
+    if (dataReader.isAtEnd()) {
+      break;
+    }
+    const type = dataReader.readUInt8();
+    if (type === AMQP_NULL) {
+      continue;
+    }
+    switch (index) {
+      case 0:
+        properties.messageId = text(decodeFormatCode(dataReader, type));
+        break;
+      case 1:
+        if (type === AMQP_VBIN8) {
+          properties.userId = dataReader.readBufferOf(dataReader.readUInt8());
+        } else if (type === AMQP_VBIN32) {
+          properties.userId = dataReader.readBufferOf(dataReader.readUInt32());
+        } else {
+          properties.userId = Buffer.from(text(decodeFormatCode(dataReader, type)));
+        }
+        break;
+      case 2:
+        properties.to = text(decodeFormatCode(dataReader, type));
+        break;
+      case 3:
+        properties.subject = text(decodeFormatCode(dataReader, type));
+        break;
+      case 4:
+        properties.replyTo = text(decodeFormatCode(dataReader, type));
+        break;
+      case 5:
+        properties.correlationId = text(decodeFormatCode(dataReader, type));
+        break;
+      case 6:
+        properties.contentType = text(decodeFormatCode(dataReader, type));
+        break;
+      case 7:
+        properties.contentEncoding = text(decodeFormatCode(dataReader, type));
+        break;
+      case 8:
+        properties.absoluteExpiryTime = new Date(Number(decodeFormatCode(dataReader, type)));
+        break;
+      case 9:
+        properties.creationTime = new Date(Number(decodeFormatCode(dataReader, type)));
+        break;
+      case 10:
+        properties.groupId = text(decodeFormatCode(dataReader, type));
+        break;
+      case 11:
+        properties.groupSequence = Number(decodeFormatCode(dataReader, type));
+        break;
+      case 12:
+        properties.replyToGroupId = text(decodeFormatCode(dataReader, type));
+        break;
+      default:
+        throw new Error('PropertiesError');
+    }
+  }
+  return properties;
+}
+
+/** A decoded AMQP simple value as the text a property holds. */
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : String(value);
 }
 
 /**

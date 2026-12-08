@@ -93,11 +93,13 @@ The dead-letter source is the plain stream `<source>.dlt`; the store publishes t
 `singleActive`, `consumerRef`, `filter` and `consumerTag` and offers no parameter for another. The package carries the
 patched function in its own `dist` (`src/client-patch.ts`, installed on the client's prototype before the first
 connection), so a packed tarball behaves the same with `--ignore-scripts` as without: nothing rewrites `node_modules`
-and there is no `patch-package` postinstall. The same module adds two smaller hooks the client's public API leaves out —
-the `active` flag of a consumer update, which tells an assignment from a revocation, and a reader that accepts an empty
-header value (see the limits below). Because the copy is the client's own function, the install refuses any client
-version but the pinned `1.1.0` and checks that the three members it replaces exist: a bumped or de-duplicated client
-fails with `EventStoreUnsupportedError` naming the version instead of being mis-patched.
+and there is no `patch-package` postinstall. The same module adds smaller hooks the client's public API leaves out — the
+`active` flag of a consumer update, which tells an assignment from a revocation, and two readers that accept what the
+other libraries write: an empty header value (see the limits below) and a `group-sequence` in the compact one-byte form
+a Go client writes (the stock reader consumes four bytes of the next section and ends the connection). Because the
+copies are the client's own functions, the install refuses any client version but the pinned `1.1.0` and checks that
+the four members it replaces exist: a bumped or de-duplicated client fails with `EventStoreUnsupportedError` naming
+the version instead of being mis-patched.
 
 ## Limits
 
@@ -108,6 +110,9 @@ fails with `EventStoreUnsupportedError` naming the version instead of being mis-
   this library publishes, and it does not move when the event is delivered again (SG-28).
 - **An empty header value is an AMQP null on the wire.** The client writes an empty string as null, and reads both as
   the empty value the header means; a reader that refuses nulls (the stock client does) sees no value (SG-26).
+- **A `group-sequence` of zero is one byte.** A Go client writes the field in the AMQP `uint0` form; the stock reader
+  assumes a four-byte uint and desynchronises on the next section (SG-31). The add-on's reader reads every property by
+  its own format code.
 - **An empty key carries no `x-routing-key` annotation.** The client has no way to write an empty AMQP string, so the
   annotation is left out; the routing still uses the empty key (SG-27).
 - **The consumer's connection may be a replica.** The client picks a replica for a consumer, so an offset read or a

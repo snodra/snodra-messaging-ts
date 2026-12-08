@@ -444,3 +444,22 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should the specification fix the parsed range (uint64, as the protocol has it) so Go can be
   corrected, or is an add-on free to read only what its language's integer holds?
 - **Wire change:** no (an ordering rule, not bytes).
+
+### SG-31: the AMQP reader of the RabbitMQ Streams client and a Go `group-sequence`
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says every header is an application property with a string value, the event id is the string message-id and the key
+  is the `x-routing-key` annotation; the message itself is AMQP 1.0, so a `properties` section may carry any of its
+  fields in any of the type's encodings.
+- **The released libraries:** Go's `rabbitmq-stream-go-client` 1.10.0 writes a message's `properties` list with the
+  `group-sequence` field always present and zero, in the compact `uint0` form (one byte, no value). The AMQP 1.0
+  specification allows that form for a uint of zero.
+- **This library:** `rabbitmq-stream-js-client` 1.1.0's `Properties.parse` reads the field with a bare four-byte
+  `readUInt32()` whatever its format code says, so a Go-published event desynchronises the reader on the next section
+  (`Not supported format code 0`) and ends the connection. `packages/snodra-messaging-rabbitmq/src/client-patch.ts`
+  replaces the reader with one that reads every property by its own format code, as the empty-header-value reader
+  already does; the patch is installed with the client's other hooks.
+- **Question:** open: does the client's maintainer want the fix upstream, and should the specification say a reader
+  must accept every encoding AMQP 1.0 allows for a `properties` field (the wire rules say what an add-on writes, not
+  what it must read from another language)?
+- **Wire change:** no (a reader fix; the bytes are valid AMQP 1.0).
