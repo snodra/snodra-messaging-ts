@@ -120,8 +120,112 @@ test('the six hub client instruments have the documented names, units, labels an
       'snodra.hub.client.request.duration',
       'snodra.hub.client.token.fetches',
     ],
-    'the six hub client instruments, and nothing else at level 1',
+    'the six hub client instruments, and nothing else before the outbox or a consumer reports',
   );
+});
+
+test('the outbox and event instruments have the documented names, units and labels', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  assert.equal(obs.countsOutbox, true, 'the package asks the relay for the outbox gauges');
+
+  obs.outboxPublished('ok');
+  obs.outboxPublished('ok');
+  obs.outboxPublished('failed');
+  obs.eventConsumed('default', 'orders.OrderPlaced', 'handled');
+  obs.eventConsumed('billing', 'other', 'skipped');
+  obs.eventHandled('default', 'orders.OrderPlaced', 0.03);
+  obs.observeGauges(() => ({
+    handlersInFlight: 0,
+    connectedHubs: 1,
+    outboxCounted: true,
+    outboxPending: 4,
+    outboxOldestAgeSeconds: 2.5,
+  }));
+
+  const metricsByName = await collect(sink);
+
+  const published = metricsByName.get('snodra.outbox.published');
+  assert.equal(published.descriptor.description, 'Outbox send attempts by outcome');
+  assert.equal(published.descriptor.unit, '');
+  assert.deepEqual(Object.fromEntries(published.dataPoints.map((point) => [point.attributes.outcome, point.value])), {
+    ok: 2,
+    failed: 1,
+  });
+
+  const consumed = metricsByName.get('snodra.events.consumed');
+  assert.equal(consumed.descriptor.description, 'Records consumed per event processor, by final outcome');
+  assert.equal(consumed.descriptor.unit, '');
+  const consumedPoints = pointsOf(consumed);
+  assert.equal(consumed.dataPoints.length, 2);
+  const handled = consumedPoints.get(
+    JSON.stringify({ processor: 'default', type: 'orders.OrderPlaced', outcome: 'handled' }),
+  );
+  assert.equal(handled.value, 1);
+  const skipped = consumedPoints.get(JSON.stringify({ processor: 'billing', type: 'other', outcome: 'skipped' }));
+  assert.equal(skipped.value, 1);
+
+  const duration = metricsByName.get('snodra.event.handler.duration');
+  assert.equal(duration.descriptor.unit, 's');
+  assert.equal(duration.descriptor.description, 'Stage-1 handling time of a consumed record');
+  const [[key, point]] = [...pointsOf(duration)];
+  assert.equal(key, JSON.stringify({ processor: 'default', type: 'orders.OrderPlaced' }));
+  assert.equal(point.value.count, 1);
+  assert.ok(Math.abs(point.value.sum - 0.03) < 1e-9);
+  assert.deepEqual(
+    [...point.value.buckets.boundaries],
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+  );
+
+  const pending = metricsByName.get('snodra.outbox.pending');
+  assert.equal(pending.descriptor.description, 'Outbox documents not yet published (and not given up on)');
+  assert.equal(pending.descriptor.unit, '');
+  assert.equal(pending.dataPoints.length, 1);
+  assert.equal(pending.dataPoints[0].value, 4);
+
+  const age = metricsByName.get('snodra.outbox.oldest.age');
+  assert.equal(age.descriptor.description, 'Age of the oldest unpublished outbox document, 0 when none');
+  assert.equal(age.descriptor.unit, 's');
+  assert.equal(age.dataPoints.length, 1);
+  assert.equal(age.dataPoints[0].value, 2.5);
+});
+
+test('the outbox series exist from the relay’s first count, at 0 for an empty outbox', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  let counted = false;
+  let pending = 0;
+  let oldest = 0;
+  obs.observeGauges(() => ({
+    handlersInFlight: 0,
+    connectedHubs: 0,
+    outboxCounted: counted,
+    outboxPending: pending,
+    outboxOldestAgeSeconds: oldest,
+  }));
+
+  let metricsByName = await collect(sink);
+  assert.equal(metricsByName.has('snodra.outbox.published'), false, 'nothing before the relay counted');
+  assert.equal(metricsByName.has('snodra.outbox.pending'), false);
+  assert.equal(metricsByName.has('snodra.outbox.oldest.age'), false);
+
+  counted = true;
+  metricsByName = await collect(sink);
+  assert.deepEqual(
+    Object.fromEntries(
+      metricsByName.get('snodra.outbox.published').dataPoints.map((point) => [point.attributes.outcome, point.value]),
+    ),
+    { ok: 0, failed: 0 },
+    'both send outcomes exist at 0 from the first count',
+  );
+  assert.equal(metricsByName.get('snodra.outbox.pending').dataPoints[0].value, 0);
+  assert.equal(metricsByName.get('snodra.outbox.oldest.age').dataPoints[0].value, 0);
+
+  pending = 5;
+  oldest = 7.5;
+  metricsByName = await collect(sink);
+  assert.equal(metricsByName.get('snodra.outbox.pending').dataPoints[0].value, 5);
+  assert.equal(metricsByName.get('snodra.outbox.oldest.age').dataPoints[0].value, 7.5);
 });
 
 test('the gauges are read at every collection, from memory', async () => {

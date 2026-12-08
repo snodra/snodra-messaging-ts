@@ -1,11 +1,17 @@
 /**
  * OpenTelemetry instrumentation for Snodra Messaging for TypeScript: the six `snodra.hub.client.*`
- * instruments and a server span for every request a handler serves, on the OpenTelemetry API only.
- * The application installs the SDK and its exporters; this package creates no provider, reads no
- * configuration and opens no socket.
+ * instruments, the five outbox and event instruments, and a server span for every request a
+ * handler serves, on the OpenTelemetry API only. The application installs the SDK and its
+ * exporters; this package creates no provider, reads no configuration and opens no socket.
  *
  * One `Observability` serves one app: the gauges it observes are that app's, and it stops reading
  * them when the app is shut down (the callback reads zeros from then on).
+ *
+ * The outbox and event instruments are the released libraries': `snodra.outbox.published` per send
+ * attempt, `snodra.events.consumed` and `snodra.event.handler.duration` per consumed record, and
+ * the `snodra.outbox.pending` and `snodra.outbox.oldest.age` gauges. It asks the relay for the
+ * outbox gauges (`countsOutbox`): both send outcomes exist at 0 from the relay's first count, and
+ * the outbox gauges do not exist before it, so an uncounted outbox never reads as an empty one.
  *
  * A request a handler serves gets a server span named after the message type, a child of the
  * request's valid `traceparent` header (with its `tracestate`). The requests the handler sends
@@ -36,6 +42,7 @@ import {
 import {
   type CallKind,
   type CallOutcome,
+  type EventConsumeOutcome,
   type Gauges,
   type Handling,
   NoTelemetry,
@@ -53,6 +60,11 @@ const CONNECTED_HUBS = 'snodra.hub.client.connected.hubs';
 const TOKEN_FETCHES = 'snodra.hub.client.token.fetches';
 const CERTIFICATE_ROTATIONS = 'snodra.hub.client.certificate.rotations';
 const CREDENTIALS_REFRESHES = 'snodra.hub.client.credentials.refreshes.sent';
+const OUTBOX_PUBLISHED = 'snodra.outbox.published';
+const OUTBOX_PENDING = 'snodra.outbox.pending';
+const OUTBOX_OLDEST_AGE = 'snodra.outbox.oldest.age';
+const EVENTS_CONSUMED = 'snodra.events.consumed';
+const EVENT_HANDLER_DURATION = 'snodra.event.handler.duration';
 
 /** The bucket boundaries of the request duration, in seconds: the hub's own. */
 const DURATION_BOUNDARIES = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
@@ -76,15 +88,19 @@ export interface ObservabilityOptions {
 }
 
 /**
- * The `Telemetry` of the core on OpenTelemetry: the six `snodra.hub.client.*` instruments and a
- * server span per handled request, on the API only. The SDK and its exporters are the
- * application's to install, before the app is built.
+ * The `Telemetry` of the core on OpenTelemetry: the six `snodra.hub.client.*` instruments, the
+ * five outbox and event instruments, and a server span per handled request, on the API only. The
+ * SDK and its exporters are the application's to install, before the app is built.
  *
  * Every counter series of the hub client exists at 0 from the start, so a rate or an increase sees
- * the first event. The gauges are read at each collection from what the app samples in memory, so
- * an export never waits for a connection.
+ * the first event. Both send outcomes of the outbox exist at 0 from the relay's first count, and
+ * the outbox gauges exist from it too: until then the outbox is unknown, not empty. The gauges are
+ * read at each collection from what the app samples in memory, so an export never waits for a
+ * connection.
  */
 export class Observability extends NoTelemetry {
+  /** The outbox gauges are wanted: the relay counts the outbox for them. */
+  override readonly countsOutbox = true;
   private readonly meter: Meter;
   private readonly tracer: Tracer;
   private readonly given: TextMapPropagator | undefined;
@@ -93,8 +109,12 @@ export class Observability extends NoTelemetry {
   private readonly tokens: Counter;
   private readonly rotations: Counter;
   private readonly refreshes: Counter;
+  private readonly published: Counter;
+  private readonly consumed: Counter;
+  private readonly handled: Histogram;
   private read: (() => Gauges) | undefined;
   private registered = false;
+  private outboxZeroed = false;
 
   constructor(options: ObservabilityOptions = {}) {
     super();
@@ -116,6 +136,17 @@ export class Observability extends NoTelemetry {
     });
     this.refreshes = this.meter.createCounter(CREDENTIALS_REFRESHES, {
       description: 'ClientMessage.credentials written to the hubs',
+    });
+    this.published = this.meter.createCounter(OUTBOX_PUBLISHED, {
+      description: 'Outbox send attempts by outcome',
+    });
+    this.consumed = this.meter.createCounter(EVENTS_CONSUMED, {
+      description: 'Records consumed per event processor, by final outcome',
+    });
+    this.handled = this.meter.createHistogram(EVENT_HANDLER_DURATION, {
+      unit: 's',
+      description: 'Stage-1 handling time of a consumed record',
+      advice: { explicitBucketBoundaries: DURATION_BOUNDARIES },
     });
 
     for (const result of TOKEN_RESULTS) {
@@ -141,6 +172,18 @@ export class Observability extends NoTelemetry {
     this.refreshes.add(1);
   }
 
+  override outboxPublished(outcome: 'ok' | 'failed'): void {
+    this.published.add(1, { outcome });
+  }
+
+  override eventConsumed(processor: string, type: string, outcome: EventConsumeOutcome): void {
+    this.consumed.add(1, { processor, type, outcome });
+  }
+
+  override eventHandled(processor: string, type: string, seconds: number): void {
+    this.handled.record(seconds, { processor, type });
+  }
+
   override observeGauges(read: () => Gauges): void {
     this.read = read;
     if (this.registered) {
@@ -153,13 +196,34 @@ export class Observability extends NoTelemetry {
     const hubs = this.meter.createObservableGauge(CONNECTED_HUBS, {
       description: 'Hubs with an acknowledged stream',
     });
+    const pending = this.meter.createObservableGauge(OUTBOX_PENDING, {
+      description: 'Outbox documents not yet published (and not given up on)',
+    });
+    const oldest = this.meter.createObservableGauge(OUTBOX_OLDEST_AGE, {
+      unit: 's',
+      description: 'Age of the oldest unpublished outbox document, 0 when none',
+    });
     this.meter.addBatchObservableCallback(
       (observer) => {
         const gauges = this.gauges();
         observer.observe(handlers, gauges.handlersInFlight);
         observer.observe(hubs, gauges.connectedHubs);
+        if (!gauges.outboxCounted) {
+          return;
+        }
+        observer.observe(pending, gauges.outboxPending);
+        observer.observe(oldest, Math.max(0, gauges.outboxOldestAgeSeconds));
+        if (this.outboxZeroed) {
+          return;
+        }
+        this.outboxZeroed = true;
+        // Both send outcomes exist from the relay's first count, at 0 until a send, so a rate or
+        // an increase sees the first one. A synchronous measurement from an observable callback is
+        // recorded by the SDK before it collects the counters of the same collection.
+        this.published.add(0, { outcome: 'ok' });
+        this.published.add(0, { outcome: 'failed' });
       },
-      [handlers, hubs],
+      [handlers, hubs, pending, oldest],
     );
   }
 
@@ -201,8 +265,8 @@ export class Observability extends NoTelemetry {
   /** The app's gauges now; a read that throws reads zeros, as a collection must not fail. */
   private gauges(): Gauges {
     const read = this.read;
-    // The outbox gauges stay zero here until the relay's instruments are added; the app reports
-    // them, and this package reads whatever it is given.
+    // The fallback reports nothing counted: the outbox gauges stay absent until the relay counts
+    // it, as in an app without a relay.
     const none: Gauges = {
       handlersInFlight: 0,
       connectedHubs: 0,
