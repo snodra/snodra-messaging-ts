@@ -1,6 +1,6 @@
 # snodra-messaging
 
-> Published on npm as `snodra-messaging@0.1.1`. It is pre-1.0, so its public API is not fixed. It claims feature
+> Published on npm as `snodra-messaging@0.2.0`. It is pre-1.0, so its public API is not fixed. It claims feature
 > level 1 (core) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
 > and implements level 2 (events), proved by the add-on kits and the stores interop run; the conformance runner does
 > not claim level 2 yet, and levels 3–4 are not implemented.
@@ -15,7 +15,7 @@ implementations, and the conformance kits under the `snodra-messaging/testing` s
 ## Install
 
 ```sh
-npm install snodra-messaging@0.1.1
+npm install snodra-messaging@0.2.0
 ```
 
 The store add-ons (`snodra-messaging-kafka`, `-rabbitmq`, `-sql`, `-mongo`) are not published; they are used from the

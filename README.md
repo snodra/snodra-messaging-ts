@@ -2,8 +2,8 @@
 
 > Level 1 (core) claimed and checked by the conformance runner on every push; level 2 (events) implemented and
 > proved by the add-on kits and the stores interop run, not yet claimed by the runner. Published on npm as
-> [`snodra-messaging@0.1.1`](https://www.npmjs.com/package/snodra-messaging) and
-> [`snodra-messaging-observability@0.1.1`](https://www.npmjs.com/package/snodra-messaging-observability); the public API
+> [`snodra-messaging@0.2.0`](https://www.npmjs.com/package/snodra-messaging) and
+> [`snodra-messaging-observability@0.2.0`](https://www.npmjs.com/package/snodra-messaging-observability); the public API
 > is not fixed before v1, and levels 3–4 are not implemented.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
@@ -22,12 +22,12 @@ RabbitMQ Streams, SQL, MongoDB), which are not published yet.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.1.1
-npm install snodra-messaging-observability@0.1.1   # optional: the OpenTelemetry telemetry
+npm install snodra-messaging@0.2.0
+npm install snodra-messaging-observability@0.2.0   # optional: the OpenTelemetry telemetry
 ```
 
-Both packages need Node.js 24 or later. `snodra-messaging-observability@0.1.1` depends on
-`snodra-messaging@0.1.1`; install it only for the telemetry add-on.
+Both packages need Node.js 24 or later. `snodra-messaging-observability@0.2.0` depends on
+`snodra-messaging@0.2.0`; install it only for the telemetry add-on.
 
 The four store add-ons — `snodra-messaging-kafka`, `snodra-messaging-rabbitmq`, `snodra-messaging-sql` and
 `snodra-messaging-mongo` — are **not published**: they live in this workspace, are built by `npm run build` and are
@@ -89,7 +89,7 @@ What level 2 gives here:
 
 **Not implemented: levels 3–4** — named processors' status and control, reset and replay, dead letters, sagas,
 deadlines and idempotent external calls — and the level-3/4 kit checks that prove them. The packages are published on
-npm at `0.1.1`, which is `latest`; the four store add-ons are not published.
+npm at `0.2.0`, which is `latest`; the four store add-ons are not published.
 
 ## What is in this repository
 
@@ -972,10 +972,12 @@ timeout.
 ends with a `ReplyEnd` and the handlers in flight finish with their replies still going out (at most 5 s), then
 whatever is still running is aborted through its `signal`, then the heartbeat stops and the stream half-closes (at most
 2 s more for the hub's side), and only then do calls still waiting for an answer fail with `OUTCOME_UNKNOWN`. A handler that finishes during `stop()` therefore still
-gets its reply. The release workflow publishes `snodra-messaging` and `snodra-messaging-observability` only, with
-`gh workflow run release.yml -f version=<version>`; the four store add-ons are not published and have no release
-automation yet. Integers wider than the JavaScript safe range remain refused rather than represented by a private
-extension. The open specification questions are in [`SPEC-GAPS.md`](SPEC-GAPS.md).
+gets its reply. The release workflow publishes all six packages with `gh workflow run release.yml -f version=<version>`:
+one trusted-publishing environment per package, the core first, the four store add-ons after it with their
+`snodra-messaging` dependency pinned to the version, and the tag last. The four store add-ons are not on npm yet: npm
+configures a trusted publisher only for a package that already exists, so each name needs the owner's one-time
+bootstrap before the workflow can publish it. Integers wider than the JavaScript safe range remain refused rather than
+represented by a private extension. The open specification questions are in [`SPEC-GAPS.md`](SPEC-GAPS.md).
 
 ## License
 

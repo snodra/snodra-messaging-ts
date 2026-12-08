@@ -1,6 +1,6 @@
 # snodra-messaging-observability
 
-> Published on npm as `snodra-messaging-observability@0.1.1`, beside `snodra-messaging@0.1.1`. It is pre-1.0, so
+> Published on npm as `snodra-messaging-observability@0.2.0`, beside `snodra-messaging@0.2.0`. It is pre-1.0, so
 > its API is not fixed.
 
 OpenTelemetry instrumentation for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the telemetry
@@ -10,7 +10,7 @@ exporters; this package creates no provider, reads no configuration and opens no
 ## Install
 
 ```sh
-npm install snodra-messaging-observability@0.1.1
+npm install snodra-messaging-observability@0.2.0
 ```
 
 ## Use
