@@ -1,0 +1,1252 @@
+/**
+ * The MongoDB message store: the message-store contract in the service's own MongoDB database, in
+ * the collections and document fields of the published MongoDB layout, so documents written by
+ * another Snodra library stay readable without a migration.
+ *
+ * - **A replica set.** The store's transactions are MongoDB multi-document transactions on a
+ *   client session, which MongoDB runs only on a replica set (a single-node one is enough).
+ *   `store.transaction(body)` opens a session, runs `body` in a transaction with the store bound to
+ *   the current context and commits it, letting the driver retry a transient conflict; `begin`,
+ *   `commit` and `rollback` map onto the session's `startTransaction`, `commitTransaction` and
+ *   `abortTransaction`. `plain()` is no transaction.
+ * - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt,
+ *   seq, attempts, sentAt, failedAt}` with `owner` and `leaseUntil` added by a claim: camelCase
+ *   names, `_id` a string, `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the
+ *   application's clock. The optional fields `key`, `sentAt` and `failedAt` are written as `null`
+ *   (the rule the Rust and Go add-ons follow); a reader treats `null` and absent the same, and
+ *   ignores a field it does not know. A marker is `{_id, type, processedAt}`, plus `processor`,
+ *   `topic`, `partition` and `offset` on a stage-1 marker, a canonical segment stored as an `Int32`
+ *   and a canonical position as a `Long`.
+ * - **The payload keeps its digits (SG-1).** The client is opened with `promoteValues: false`, so
+ *   the store reads the stored BSON types instead of the driver's promoted JavaScript values, and
+ *   it re-encodes the payload to compact relaxed Extended JSON itself: a `Long` keeps its digits
+ *   instead of passing through a `number`, so an integer above 2^53 is refused on decode rather
+ *   than published rounded.
+ * - **The level-2 ports.** The outbox (append, claim under a lease, the sent/failed marks, the
+ *   purge, the pending counts, the append wake) and the processed-event markers (record once,
+ *   exists, the reset's range deletion, the purge). The dead letters, the processor control, the
+ *   external calls and the sagas are declared by the port and throw `MessageStoreUnsupportedError`
+ *   until their levels.
+ * - **The schema is the indexes.** `initSchema` creates the indexes of the two level-2 collections,
+ *   idempotently, which also creates the collections before the first transaction writes to them;
+ *   `checkSchema` verifies them and creates nothing.
+ *
+ * The package's runtime dependency is `mongodb` and nothing else; the core never loads it.
+ */
+
+import {
+  BSON,
+  type ClientSession,
+  type Collection,
+  type Db,
+  type Document,
+  type IndexDescriptionInfo,
+  MongoClient,
+  type MongoClientOptions,
+  MongoError,
+} from 'mongodb';
+import {
+  ConfigurationError,
+  checkOutboxPayload,
+  currentTransaction,
+  type DeadLetterStore,
+  type ExternalCallStore,
+  type MessageStore,
+  MessageStoreConflictError,
+  MessageStoreError,
+  MessageStoreFailedError,
+  MessageStoreInvalidMessageError,
+  MessageStoreUnsupportedError,
+  NO_TRANSACTION,
+  type OutboxEntry,
+  type OutboxStore,
+  type ProcessedMarker,
+  type ProcessedStore,
+  type ProcessorControlStore,
+  type ReplayRange,
+  runInTransaction,
+  type SagaStores,
+  type StoreLifecycle,
+  type Tx,
+} from 'snodra-messaging';
+
+/** The store's name, for logs and errors. */
+const NAME = 'mongo';
+
+/** The `outbox` collection. */
+const OUTBOX = 'outbox';
+
+/** The `processed_events` collection. */
+const PROCESSED_EVENTS = 'processed_events';
+
+/**
+ * The ten collections of the published layout, in its order. The names are fixed: no prefix, no
+ * setting changes them.
+ */
+export const COLLECTIONS: readonly string[] = Object.freeze([
+  OUTBOX,
+  PROCESSED_EVENTS,
+  'dead_letters',
+  'processor_control',
+  'external_calls',
+  'sagas',
+  'saga_dispatch',
+  'saga_dispatch_leases',
+  'deadlines',
+  'saga_failures',
+]);
+
+/** The two collections this level creates and writes; the rest arrive at levels 3 and 4. */
+export const LEVEL2_COLLECTIONS: readonly string[] = Object.freeze([OUTBOX, PROCESSED_EVENTS]);
+
+/** The outbox TTL: the layout's default retention of 7 days, in the seconds a TTL index takes. */
+// TODO(spec-gap): SG-24
+const OUTBOX_RETENTION_SECONDS = 7 * 86_400;
+
+/** The idempotency TTL: the layout's default retention of 30 days. */
+// TODO(spec-gap): SG-24
+const IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400;
+
+/** The smallest and largest `Int32` MongoDB stores. */
+const INT32_MIN = -(2 ** 31);
+const INT32_MAX = 2 ** 31 - 1;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: false });
+
+/** How the store reaches its database. */
+export interface MongoConfig {
+  /** The connection string: `mongodb://…` or `mongodb+srv://…` (`SNODRA_STORE_MONGO_URI`). */
+  readonly uri: string;
+  /** The service's own database, which holds the shared collections (`SNODRA_STORE_MONGO_DATABASE`). */
+  readonly database: string;
+  /** The connection pool's size: 100, the official driver's default; TypeScript-only. */
+  readonly maxPoolSize?: number;
+}
+
+/** One index of the layout: its name, its ascending keys and its TTL when it has one. */
+interface IndexSpec {
+  readonly name: string;
+  readonly keys: readonly (readonly [string, 1])[];
+  readonly ttlSeconds?: number;
+}
+
+/** The indexes `initSchema` creates and `checkSchema` verifies, by collection. */
+const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
+  [OUTBOX]: Object.freeze([
+    Object.freeze({
+      name: 'sentAt_1_createdAt_1_seq_1',
+      keys: Object.freeze([
+        ['sentAt', 1],
+        ['createdAt', 1],
+        ['seq', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'sentAt_ttl',
+      keys: Object.freeze([['sentAt', 1]] as const),
+      ttlSeconds: OUTBOX_RETENTION_SECONDS,
+    }),
+  ]),
+  [PROCESSED_EVENTS]: Object.freeze([
+    Object.freeze({
+      name: 'processedAt_ttl',
+      keys: Object.freeze([['processedAt', 1]] as const),
+      ttlSeconds: IDEMPOTENCY_RETENTION_SECONDS,
+    }),
+  ]),
+});
+
+/** One document of the store's collections: every `_id` is a string, never an ObjectId. */
+interface Stored extends Document {
+  _id: string;
+}
+
+/** One transaction's state, as the store's operations resolve it. */
+interface TransactionState {
+  readonly session: ClientSession;
+  ended: boolean;
+  /** Whether the transaction appended an outbox entry, so its commit wakes the relay. */
+  appended: boolean;
+}
+
+/**
+ * The MongoDB message store: see the module comment. Construct it with {@link mongo}.
+ */
+export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
+  readonly name = NAME;
+  readonly outbox: OutboxStore;
+  readonly processed: ProcessedStore;
+
+  readonly #client: MongoClient;
+  readonly #database: Db;
+  readonly #outbox: Collection<Stored>;
+  readonly #processed: Collection<Stored>;
+  readonly #transactions = new WeakMap<Tx, TransactionState>();
+  readonly #listeners = new Map<number, () => void>();
+  #nextListener = 1;
+  #clock: () => number = Date.now;
+  #closed = false;
+
+  constructor(config: MongoConfig) {
+    const settings = resolveConfig(config);
+    const options: MongoClientOptions = { promoteValues: false, appName: 'snodra-messaging' };
+    if (settings.maxPoolSize !== undefined) {
+      options.maxPoolSize = settings.maxPoolSize;
+    }
+    this.#client = new MongoClient(settings.uri, options);
+    this.#database = this.#client.db(settings.database);
+    this.#outbox = this.#database.collection(OUTBOX);
+    this.#processed = this.#database.collection(PROCESSED_EVENTS);
+    this.outbox = {
+      append: (entry, tx) => this.#append(entry, tx),
+      appendNow: (entry) => this.#appendNow(entry),
+      claim: (owner, leaseMs, limit) => this.#claim(owner, leaseMs, limit),
+      markSent: (ids) => this.#markSent(ids),
+      markAttemptFailed: (id, error) => this.#markAttemptFailed(id, error),
+      markFailed: (id, error) => this.#markFailed(id, error),
+      purge: (sentBeforeMs) => this.#purge(sentBeforeMs),
+      pending: () => this.#pending(),
+      oldestPending: () => this.#oldestPending(),
+      onAppend: (wake) => this.#onAppend(wake),
+    };
+    this.processed = {
+      record: (marker, tx) => this.#record(marker, tx),
+      exists: (id) => this.#exists(id),
+      deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
+      purge: (beforeMs) => this.#purgeProcessed(beforeMs),
+    };
+  }
+
+  /** The dead letters are level 3's. */
+  get deadLetters(): DeadLetterStore {
+    throw new MessageStoreUnsupportedError('deadLetters');
+  }
+
+  /** The processors' control state is level 3's. */
+  get control(): ProcessorControlStore {
+    throw new MessageStoreUnsupportedError('control');
+  }
+
+  /** The external-call records are level 4's. */
+  get external(): ExternalCallStore {
+    throw new MessageStoreUnsupportedError('external');
+  }
+
+  /** The saga ports are level 4's. */
+  get sagas(): SagaStores {
+    throw new MessageStoreUnsupportedError('sagas');
+  }
+
+  /**
+   * Runs `body` in a transaction: joins the bound one, or opens a session and runs it in a
+   * transaction of its own, which commits when `body` resolves and rolls back when it throws. A
+   * transient conflict is the driver's to retry, as the layout's retryable conflict.
+   */
+  async transaction<Result>(body: (tx: Tx<ClientSession>) => Promise<Result>): Promise<Result> {
+    this.#ensureOpen();
+    const bound = currentTransaction<ClientSession>();
+    if (bound !== undefined && !bound.isNone) {
+      return body(bound);
+    }
+    const session = this.#client.startSession();
+    const tx: Tx<ClientSession> = Object.freeze({ inner: session, isNone: false });
+    const state: TransactionState = { session, ended: false, appended: false };
+    this.#transactions.set(tx, state);
+    try {
+      const result = await session.withTransaction(async () => {
+        // A retried attempt starts clean: what it appended is gone with the attempt it aborted.
+        state.appended = false;
+        return runInTransaction(tx, () => body(tx));
+      });
+      state.ended = true;
+      if (state.appended) {
+        this.#wake();
+      }
+      return result;
+    } catch (error) {
+      state.ended = true;
+      throw translate(error);
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  /** A transaction, held by the caller until it commits or rolls back. */
+  async begin(): Promise<Tx<ClientSession>> {
+    this.#ensureOpen();
+    const session = this.#client.startSession();
+    try {
+      session.startTransaction();
+    } catch (error) {
+      await session.endSession().catch(() => undefined);
+      throw translate(error);
+    }
+    const tx: Tx<ClientSession> = Object.freeze({ inner: session, isNone: false });
+    this.#transactions.set(tx, { session, ended: false, appended: false });
+    return tx;
+  }
+
+  /** Commits what `tx` wrote, all or nothing; a write conflict is `MessageStoreConflictError`. */
+  async commit(tx: Tx<ClientSession>): Promise<void> {
+    if (tx.isNone) {
+      return;
+    }
+    const state = this.#transactions.get(tx);
+    if (state === undefined) {
+      throw new MessageStoreFailedError('the MongoDB message store was given another store’s transaction');
+    }
+    if (state.ended) {
+      return;
+    }
+    state.ended = true;
+    try {
+      await state.session.commitTransaction();
+    } catch (error) {
+      throw translate(error);
+    } finally {
+      await state.session.endSession().catch(() => undefined);
+    }
+    if (state.appended) {
+      this.#wake();
+    }
+  }
+
+  /** Abandons the transaction's writes; never fails, not even for another store's transaction. */
+  async rollback(tx: Tx<ClientSession>): Promise<void> {
+    if (tx.isNone) {
+      return;
+    }
+    const state = this.#transactions.get(tx);
+    if (state === undefined || state.ended) {
+      return;
+    }
+    state.ended = true;
+    await state.session.abortTransaction().catch(() => undefined);
+    await state.session.endSession().catch(() => undefined);
+  }
+
+  /** No transaction: what a read or a write outside any transaction uses. */
+  plain(): Tx<ClientSession> {
+    return NO_TRANSACTION;
+  }
+
+  useClock(clock: () => number): void {
+    this.#clock = clock;
+  }
+
+  /**
+   * Creates the indexes of the two level-2 collections, idempotently. Creating them also creates the
+   * collections, before any transaction writes to them: a transaction must not be a collection's
+   * first write.
+   */
+  async initSchema(): Promise<void> {
+    this.#ensureOpen();
+    for (const [collection, indexes] of Object.entries(INDEXES)) {
+      const models: IndexDescriptionInfo[] = indexes.map((index) => {
+        const model: IndexDescriptionInfo = { key: Object.fromEntries(index.keys), name: index.name };
+        if (index.ttlSeconds !== undefined) {
+          model.expireAfterSeconds = index.ttlSeconds;
+        }
+        return model;
+      });
+      try {
+        await this.#database.collection(collection).createIndexes(models);
+      } catch (error) {
+        throw translate(error);
+      }
+    }
+  }
+
+  /** Fails unless the database has the level-2 collections and their indexes; creates nothing. */
+  async checkSchema(): Promise<void> {
+    this.#ensureOpen();
+    let present: ReadonlySet<string>;
+    try {
+      present = new Set((await this.#database.listCollections().toArray()).map((collection) => collection.name));
+    } catch (error) {
+      throw translate(error);
+    }
+    for (const [collection, indexes] of Object.entries(INDEXES)) {
+      if (!present.has(collection)) {
+        throw new MessageStoreFailedError(
+          `the MongoDB message store’s schema has no '${collection}' collection: call initSchema(), or prepare the layout’s indexes yourself`,
+        );
+      }
+      let listed: readonly IndexDescriptionInfo[];
+      try {
+        listed = await this.#database.collection(collection).indexes();
+      } catch (error) {
+        throw translate(error);
+      }
+      for (const index of indexes) {
+        const actual = listed.find((candidate) => candidate.name === index.name);
+        if (actual === undefined) {
+          throw new MessageStoreFailedError(
+            `the MongoDB message store’s schema has no '${index.name}' index on '${collection}': call initSchema(), or prepare the layout’s indexes yourself`,
+          );
+        }
+        const keys = Object.entries(actual.key);
+        if (!sameKeys(keys, index.keys)) {
+          throw new MessageStoreFailedError(
+            `the MongoDB message store’s index '${index.name}' on '${collection}' has the keys ${shownKeys(keys)}, not ${shownKeys(index.keys)}: drop it and call initSchema()`,
+          );
+        }
+        if (index.ttlSeconds !== undefined && ttlOf(actual.expireAfterSeconds) !== index.ttlSeconds) {
+          throw new MessageStoreFailedError(
+            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${String(actual.expireAfterSeconds)}, not ${index.ttlSeconds}: every instance sharing a database needs the same retentions`,
+          );
+        }
+      }
+    }
+  }
+
+  /** Waits until the application stops, then closes the client. */
+  async background(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      await this.close();
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    await this.close();
+  }
+
+  /** Closes the client. Idempotent; the store is not usable afterwards. */
+  async close(): Promise<void> {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    this.#listeners.clear();
+    await this.#client.close().catch(() => undefined);
+  }
+
+  // ---- the outbox ------------------------------------------------------------------------------
+
+  async #append(entry: OutboxEntry, tx: Tx | undefined): Promise<void> {
+    this.#ensureOpen();
+    const document = outboxDocument(entry);
+    const state = this.#resolve(tx);
+    try {
+      await this.#outbox.insertOne(document, sessionOptions(state));
+    } catch (error) {
+      if (isDuplicateKey(error)) {
+        throw new MessageStoreConflictError(`duplicate key: an outbox entry '${entry.id}' exists`);
+      }
+      throw translate(error);
+    }
+    if (state === undefined) {
+      this.#wake();
+    } else {
+      state.appended = true;
+    }
+  }
+
+  async #appendNow(entry: OutboxEntry): Promise<void> {
+    await this.#append(entry, NO_TRANSACTION);
+  }
+
+  /**
+   * At most `limit` pending entries, now held by `owner` for `leaseMs` from the application's clock,
+   * in `(createdAt, seq)` order: the candidates come from one `find`, and each is won by its own
+   * conditional `findOneAndUpdate`, so of two relays racing for an entry exactly one wins it. Never
+   * joins a transaction.
+   */
+  async #claim(owner: string, leaseMs: number, limit: number): Promise<readonly OutboxEntry[]> {
+    this.#ensureOpen();
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a non-empty claim owner');
+    }
+    if (!(limit > 0)) {
+      return [];
+    }
+    const won: Stored[] = [];
+    const wonIds: string[] = [];
+    while (won.length < limit) {
+      const now = this.#clock();
+      const filter: Document = { ...unfinished(), ...claimableBy(owner, now) };
+      if (wonIds.length > 0) {
+        filter._id = { $nin: wonIds };
+      }
+      let candidates: Stored[];
+      try {
+        candidates = await this.#outbox
+          .find(filter, { sort: { createdAt: 1, seq: 1 }, limit: limit - won.length })
+          .toArray();
+      } catch (error) {
+        throw translate(error);
+      }
+      if (candidates.length === 0) {
+        break;
+      }
+      for (const candidate of candidates) {
+        const at = this.#clock();
+        let claimed: Stored | null;
+        try {
+          claimed = await this.#outbox.findOneAndUpdate(
+            { ...unfinished(), ...claimableBy(owner, at), _id: candidate._id },
+            { $set: { owner, leaseUntil: new Date(at + leaseMs) } },
+            { returnDocument: 'after' },
+          );
+        } catch (error) {
+          throw translate(error);
+        }
+        if (claimed !== null) {
+          won.push(claimed);
+          wonIds.push(String(claimed._id));
+          if (won.length >= limit) {
+            break;
+          }
+        }
+      }
+    }
+    won.sort((left, right) => instantOf(left.createdAt) - instantOf(right.createdAt) || seqOf(left) - seqOf(right));
+    return won.map(readEntry);
+  }
+
+  async #markSent(ids: readonly string[]): Promise<void> {
+    this.#ensureOpen();
+    if (ids.length === 0) {
+      return;
+    }
+    try {
+      await this.#outbox.updateMany({ _id: { $in: [...ids] } }, { $set: { sentAt: new Date(this.#clock()) } });
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  async #markAttemptFailed(id: string, _error: string): Promise<void> {
+    this.#ensureOpen();
+    try {
+      await this.#outbox.updateOne({ _id: id }, { $inc: { attempts: 1 } });
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  async #markFailed(id: string, _error: string): Promise<void> {
+    this.#ensureOpen();
+    try {
+      await this.#outbox.updateOne({ _id: id }, { $inc: { attempts: 1 }, $set: { failedAt: new Date(this.#clock()) } });
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  async #purge(sentBeforeMs: number): Promise<number> {
+    this.#ensureOpen();
+    try {
+      const result = await this.#outbox.deleteMany({ sentAt: { $lt: new Date(sentBeforeMs) } });
+      return countOf(result.deletedCount);
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  async #pending(): Promise<number> {
+    this.#ensureOpen();
+    try {
+      return countOf(await this.#outbox.countDocuments(unfinished()));
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  async #oldestPending(): Promise<number | undefined> {
+    this.#ensureOpen();
+    try {
+      const oldest = await this.#outbox.findOne(unfinished(), {
+        sort: { createdAt: 1, seq: 1 },
+        projection: { createdAt: 1 },
+      });
+      return oldest === null ? undefined : instantOf(oldest.createdAt);
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  /**
+   * Registers `wake` for every append this instance commits, on its own or with its transaction. An
+   * instance cannot see another instance's appends (the store has no change feed), so a relay polls
+   * for those.
+   */
+  #onAppend(wake: () => void): () => void {
+    if (this.#closed) {
+      return () => undefined;
+    }
+    const id = this.#nextListener;
+    this.#nextListener += 1;
+    this.#listeners.set(id, wake);
+    let removed = false;
+    return () => {
+      if (!removed) {
+        removed = true;
+        this.#listeners.delete(id);
+      }
+    };
+  }
+
+  /** Calls every append listener once; one listener's failure neither fails the append nor starves the others. */
+  #wake(): void {
+    const listeners = [...this.#listeners.values()];
+    // No transaction is bound while a wake runs: a task it starts must not inherit the append's.
+    runInTransaction(NO_TRANSACTION, () => {
+      for (const wake of listeners) {
+        try {
+          wake();
+        } catch {
+          // A wake is a nudge: the append committed already, and the relay polls next time.
+        }
+      }
+    });
+  }
+
+  // ---- the processed-event markers --------------------------------------------------------------
+
+  async #record(marker: ProcessedMarker, tx: Tx | undefined): Promise<boolean> {
+    this.#ensureOpen();
+    const document = markerDocument(marker);
+    const state = this.#resolve(tx);
+    try {
+      await this.#processed.insertOne(document, sessionOptions(state));
+      return true;
+    } catch (error) {
+      if (isDuplicateKey(error)) {
+        return false;
+      }
+      throw translate(error);
+    }
+  }
+
+  async #exists(id: string): Promise<boolean> {
+    this.#ensureOpen();
+    checkText('a marker’s id', id);
+    try {
+      const found = await this.#processed.findOne({ _id: id }, { projection: { _id: 1 } });
+      return found !== null;
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  /** Deletes the markers of `processor` in `ranges`, each value encoded as it is stored. Never joins a transaction. */
+  async #deleteMarkers(processor: string, ranges: readonly ReplayRange[]): Promise<number> {
+    this.#ensureOpen();
+    if (ranges.length === 0) {
+      return 0;
+    }
+    let deleted = 0;
+    for (const range of ranges) {
+      try {
+        const result = await this.#processed.deleteMany({
+          processor,
+          topic: range.source,
+          partition: segmentValue(range.segment),
+          offset: { $gte: positionValue(range.start), $lt: positionValue(range.until) },
+        });
+        deleted += countOf(result.deletedCount);
+      } catch (error) {
+        throw translate(error);
+      }
+    }
+    return deleted;
+  }
+
+  async #purgeProcessed(beforeMs: number): Promise<number> {
+    this.#ensureOpen();
+    try {
+      const result = await this.#processed.deleteMany({ processedAt: { $lt: new Date(beforeMs) } });
+      return countOf(result.deletedCount);
+    } catch (error) {
+      throw translate(error);
+    }
+  }
+
+  // ---- transactions ----------------------------------------------------------------------------
+
+  /** The open transaction of this store in `tx`, none for no transaction, or a failure for another store's. */
+  #resolve(tx: Tx | undefined): TransactionState | undefined {
+    const candidate: Tx | undefined = tx === undefined ? currentTransaction() : tx;
+    if (candidate === undefined || candidate.isNone) {
+      return undefined;
+    }
+    const state = this.#transactions.get(candidate);
+    if (state === undefined) {
+      throw new MessageStoreFailedError('the MongoDB message store was given another store’s transaction');
+    }
+    return state.ended ? undefined : state;
+  }
+
+  #ensureOpen(): void {
+    if (this.#closed) {
+      throw new MessageStoreFailedError('the MongoDB message store is closed');
+    }
+  }
+}
+
+/** The MongoDB message store over `config`. It does not connect until the first call. */
+export function mongo(config: MongoConfig): MongoStore {
+  return new MongoStore(config);
+}
+
+/**
+ * The config from the environment: `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both
+ * required (a blank value is refused by `mongo()`, naming the field, never the connection string,
+ * which can hold a password). The pool keeps the driver's default.
+ */
+export function mongoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MongoConfig {
+  return {
+    uri: (env.SNODRA_STORE_MONGO_URI ?? '').trim(),
+    database: (env.SNODRA_STORE_MONGO_DATABASE ?? '').trim(),
+  };
+}
+
+// ---- config ------------------------------------------------------------------------------------
+
+/** The store's normalized settings. */
+interface Settings {
+  readonly uri: string;
+  readonly database: string;
+  readonly maxPoolSize: number | undefined;
+}
+
+/** Reads and refuses `config`, naming the field and never a part of the connection string. */
+function resolveConfig(config: MongoConfig): Settings {
+  const uri = typeof config.uri === 'string' ? config.uri.trim() : '';
+  if (uri === '') {
+    throw configuration('needs a connection string (MongoConfig.uri, SNODRA_STORE_MONGO_URI)');
+  }
+  const database = typeof config.database === 'string' ? config.database.trim() : '';
+  if (database === '') {
+    throw configuration('needs a database (MongoConfig.database, SNODRA_STORE_MONGO_DATABASE)');
+  }
+  const maxPoolSize = config.maxPoolSize;
+  if (maxPoolSize !== undefined && (!Number.isInteger(maxPoolSize) || maxPoolSize < 1)) {
+    throw configuration(`needs a positive whole maxPoolSize, got ${maxPoolSize}`);
+  }
+  return { uri, database, maxPoolSize };
+}
+
+/** A bad setting: the same class the core's own settings reader raises. */
+function configuration(why: string): ConfigurationError {
+  return new ConfigurationError(`the MongoDB message store ${why}`);
+}
+
+// ---- the documents -----------------------------------------------------------------------------
+
+/** The document an outbox entry is appended as: the layout's fields, with the nulls Rust and Go write. */
+function outboxDocument(entry: OutboxEntry): Stored {
+  checkOutboxPayload(entry.type, entry.payload);
+  checkText('an outbox entry’s id', entry.id);
+  checkText('an outbox entry’s type', entry.type);
+  if (entry.key !== undefined) {
+    checkText('an outbox entry’s key', entry.key);
+  }
+  checkInstant('an outbox entry’s createdAtMs', entry.createdAtMs);
+  if (!Number.isSafeInteger(entry.seq) || entry.seq < 0) {
+    throw invalid('keeps an outbox entry’s seq as a signed 64-bit integer a JavaScript number holds exactly');
+  }
+  if (!Number.isInteger(entry.attempts) || entry.attempts < INT32_MIN || entry.attempts > INT32_MAX) {
+    throw invalid('keeps an outbox entry’s attempts in a signed 32-bit integer');
+  }
+  return {
+    _id: entry.id,
+    type: entry.type,
+    // TODO(spec-gap): SG-25
+    key: entry.key ?? null,
+    headers: headersDocument(entry.headers),
+    payload: payloadDocument(entry.type, entry.payload),
+    createdAt: new Date(entry.createdAtMs),
+    seq: BSON.Long.fromNumber(entry.seq),
+    attempts: new BSON.Int32(entry.attempts),
+    sentAt: null,
+    failedAt: null,
+  };
+}
+
+/** The document a processed-event marker is recorded as. */
+function markerDocument(marker: ProcessedMarker): Stored {
+  checkText('a marker’s id', marker.id);
+  checkText('a marker’s type', marker.type);
+  checkInstant('a marker’s processedAtMs', marker.processedAtMs);
+  const document: Stored = {
+    _id: marker.id,
+    type: marker.type,
+    processedAt: new Date(marker.processedAtMs),
+  };
+  if (marker.processor !== undefined && marker.processor !== '') {
+    checkText('a marker’s processor', marker.processor);
+    document.processor = marker.processor;
+  }
+  if (marker.source !== undefined && marker.source !== '') {
+    checkText('a marker’s source', marker.source);
+    document.topic = marker.source;
+  }
+  if (marker.segment !== undefined && marker.segment !== '') {
+    checkText('a marker’s segment', marker.segment);
+    document.partition = segmentValue(marker.segment);
+  }
+  if (marker.position !== undefined && marker.position !== '') {
+    checkText('a marker’s position', marker.position);
+    document.offset = positionValue(marker.position);
+  }
+  return document;
+}
+
+/** The headers as the layout stores them: an object whose values are all strings. */
+function headersDocument(headers: Readonly<Record<string, string>>): Document {
+  const stored: Document = {};
+  for (const [name, value] of Object.entries(headers)) {
+    checkText('a header name', name);
+    if (typeof value !== 'string') {
+      throw invalid(`refuses a header value of '${name}' that is not a string`);
+    }
+    checkText('a header value', value);
+    stored[name] = value;
+  }
+  return stored;
+}
+
+/**
+ * The event's JSON object as the BSON document the layout stores: Extended JSON keywords are
+ * interpreted (as the other add-ons do), an integer becomes an `Int32` or a `Long` and a fraction a
+ * `Double`, so no integer is stored as a double.
+ */
+function payloadDocument(type: string, payload: Uint8Array): Document {
+  checkOutboxPayload(type, payload);
+  let parsed: unknown;
+  try {
+    parsed = BSON.EJSON.parse(decoder.decode(payload), { relaxed: false });
+  } catch (error) {
+    throw invalid(`cannot read the payload of event '${type}' as a BSON document: ${messageOf(error)}`);
+  }
+  const stored = storedValue(parsed, 'payload');
+  if (!isDocument(stored)) {
+    throw invalid(`the payload of event '${type}' is not a BSON document`);
+  }
+  return stored;
+}
+
+/** One value of a payload as it is stored: plain JSON values, BSON wrappers and documents, recursively. */
+function storedValue(value: unknown, where: string): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return numberValue(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((child, index) => storedValue(child, `${where}[${index}]`));
+  }
+  if (value instanceof BSON.Double) {
+    return numberValue(value.value);
+  }
+  if (
+    value instanceof BSON.Long ||
+    value instanceof BSON.Int32 ||
+    value instanceof BSON.Decimal128 ||
+    value instanceof Date ||
+    value instanceof BSON.ObjectId ||
+    value instanceof BSON.Binary ||
+    value instanceof BSON.Timestamp ||
+    value instanceof BSON.BSONRegExp ||
+    value instanceof BSON.Code ||
+    value instanceof BSON.MinKey ||
+    value instanceof BSON.MaxKey ||
+    value instanceof BSON.DBRef ||
+    value instanceof BSON.BSONSymbol
+  ) {
+    return value;
+  }
+  if (isDocument(value)) {
+    const document: Document = {};
+    for (const [name, child] of Object.entries(value)) {
+      document[name] = storedValue(child, `${where}.${name}`);
+    }
+    return document;
+  }
+  throw invalid(`cannot store the ${where} value ${shownValue(value)} as BSON`);
+}
+
+/** A JSON number as the layout stores it: an `Int32` or a `Long` when it is a whole number, else a `Double`. */
+function numberValue(value: number): unknown {
+  if (Number.isSafeInteger(value)) {
+    return value >= INT32_MIN && value <= INT32_MAX ? new BSON.Int32(value) : BSON.Long.fromNumber(value);
+  }
+  return new BSON.Double(value);
+}
+
+/**
+ * The stored payload as compact relaxed Extended JSON, written here rather than by the driver's
+ * `EJSON.stringify`, which turns a `Long` into a JavaScript number and would round an integer above
+ * 2^53 (SG-1). A `Long` keeps its digits.
+ */
+function payloadText(document: Document): string {
+  return relaxedJSON(document, 'payload');
+}
+
+/** One value as compact relaxed Extended JSON. */
+function relaxedJSON(value: unknown, where: string): string {
+  if (value === null || value === undefined) {
+    return 'null';
+  }
+  if (typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false';
+  }
+  if (typeof value === 'number') {
+    return numberText(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((child, index) => relaxedJSON(child, `${where}[${index}]`)).join(',')}]`;
+  }
+  if (value instanceof BSON.Int32) {
+    return String(value.value);
+  }
+  if (value instanceof BSON.Long) {
+    return value.toString();
+  }
+  if (value instanceof BSON.Double) {
+    return numberText(value.value);
+  }
+  if (value instanceof BSON.Decimal128) {
+    return `{"$numberDecimal":${JSON.stringify(value.toString())}}`;
+  }
+  if (value instanceof Date) {
+    return `{"$date":${JSON.stringify(value.toISOString())}}`;
+  }
+  if (value instanceof BSON.ObjectId) {
+    return `{"$oid":${JSON.stringify(value.toHexString())}}`;
+  }
+  if (value instanceof BSON.Binary) {
+    const base64 = Buffer.from(value.value()).toString('base64');
+    const subType = value.sub_type.toString(16).padStart(2, '0');
+    return `{"$binary":{"base64":${JSON.stringify(base64)},"subType":${JSON.stringify(subType)}}}`;
+  }
+  if (value instanceof BSON.Timestamp) {
+    return `{"$timestamp":{"t":${value.t},"i":${value.i}}}`;
+  }
+  if (value instanceof BSON.BSONRegExp) {
+    return `{"$regularExpression":{"pattern":${JSON.stringify(value.pattern)},"options":${JSON.stringify(value.options)}}}`;
+  }
+  if (value instanceof BSON.Code) {
+    const scope =
+      value.scope === null || value.scope === undefined ? '' : `,"$scope":${relaxedJSON(value.scope, where)}`;
+    return `{"$code":${JSON.stringify(value.code)}${scope}}`;
+  }
+  if (value instanceof BSON.BSONSymbol) {
+    return JSON.stringify(value.value);
+  }
+  if (value instanceof BSON.MinKey) {
+    return '{"$minKey":1}';
+  }
+  if (value instanceof BSON.MaxKey) {
+    return '{"$maxKey":1}';
+  }
+  if (value instanceof BSON.DBRef) {
+    const db = value.db === undefined ? '' : `,"$db":${JSON.stringify(value.db)}`;
+    return `{"$ref":${JSON.stringify(value.collection)},"$id":${relaxedJSON(value.oid, where)}${db}}`;
+  }
+  if (isDocument(value)) {
+    const fields = Object.entries(value).map(
+      ([name, child]) => `${JSON.stringify(name)}:${relaxedJSON(child, `${where}.${name}`)}`,
+    );
+    return `{${fields.join(',')}}`;
+  }
+  throw failed(`cannot read the ${where} value ${shownValue(value)} as Extended JSON`);
+}
+
+/** A whole number's JSON text; a number no double holds has no JSON text. */
+function numberText(value: number): string {
+  if (!Number.isFinite(value)) {
+    throw failed('cannot read a stored payload holding a number that no JSON payload holds');
+  }
+  return JSON.stringify(value);
+}
+
+/** One claimed outbox document as the entry it was appended as, a missing optional field read as none. */
+function readEntry(document: Stored): OutboxEntry {
+  const createdAtMs = instantOf(document.createdAt);
+  const payload = document.payload ?? {};
+  if (!isDocument(payload)) {
+    throw failed(`cannot read the payload of outbox entry '${String(document._id)}': it is not a document`);
+  }
+  return {
+    id: textOf(document._id, 'an outbox entry’s id'),
+    type: textOf(document.type, 'an outbox entry’s type'),
+    key:
+      document.key === null || document.key === undefined ? undefined : textOf(document.key, 'an outbox entry’s key'),
+    headers: headersOf(document.headers),
+    payload: encoder.encode(payloadText(payload)),
+    createdAtMs,
+    seq: seqOf(document),
+    attempts: attemptsOf(document),
+  };
+}
+
+/** A stored headers object: a missing one is empty, and a value that is not a string is read as its text. */
+function headersOf(value: unknown): Readonly<Record<string, string>> {
+  if (value === null || value === undefined) {
+    return {};
+  }
+  if (!isDocument(value)) {
+    throw failed('cannot read a stored headers field: it is not an object');
+  }
+  const headers: Record<string, string> = {};
+  for (const [name, header] of Object.entries(value)) {
+    headers[name] = typeof header === 'string' ? header : relaxedJSON(header, `headers.${name}`);
+  }
+  return headers;
+}
+
+/** A stored `seq` as a number, refusing a value a JavaScript number cannot hold rather than rounding it. */
+function seqOf(document: Stored): number {
+  const value = document.seq;
+  if (value instanceof BSON.Long) {
+    const digits = value.toString();
+    const number = Number(digits);
+    if (!Number.isSafeInteger(number) || String(number) !== digits) {
+      throw failed(`cannot read an outbox entry’s seq ${digits}: it is outside the range a JavaScript number holds`);
+    }
+    return number;
+  }
+  if (value instanceof BSON.Int32) {
+    return value.value;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return 0;
+  }
+  throw failed('cannot read an outbox entry’s seq: it is not an integer');
+}
+
+/** A stored `attempts` as a number; a missing one is zero. */
+function attemptsOf(document: Stored): number {
+  const value = document.attempts;
+  if (value instanceof BSON.Int32) {
+    return value.value;
+  }
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return 0;
+  }
+  throw failed('cannot read an outbox entry’s attempts: it is not an integer');
+}
+
+/** A count as a number: `promoteValues: false` hands back an `Int32` or a `Long`. */
+function countOf(value: unknown): number {
+  if (value instanceof BSON.Int32) {
+    return value.value;
+  }
+  if (value instanceof BSON.Long) {
+    return Number(value.toString());
+  }
+  if (value instanceof BSON.Double) {
+    return value.value;
+  }
+  return typeof value === 'number' ? value : Number(String(value));
+}
+
+/** A stored date as epoch milliseconds. */
+function instantOf(value: unknown): number {
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  throw failed('cannot read a stored time: it is not a date');
+}
+
+/** A stored string value. */
+function textOf(value: unknown, field: string): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  throw failed(`cannot read ${field}: it is not a string`);
+}
+
+/** A segment as the layout stores it: an `Int32` when it is a canonical decimal, else the string. */
+function segmentValue(segment: string): unknown {
+  if (!/^(0|-?[1-9][0-9]*)$/.test(segment)) {
+    return segment;
+  }
+  const value = BigInt(segment);
+  if (value < BigInt(INT32_MIN) || value > BigInt(INT32_MAX)) {
+    return segment;
+  }
+  return new BSON.Int32(Number(value));
+}
+
+/** A position as the layout stores it: a `Long` when it is a canonical decimal, else the string. */
+function positionValue(position: string): unknown {
+  if (!/^(0|-?[1-9][0-9]*)$/.test(position)) {
+    return position;
+  }
+  const value = BigInt(position);
+  if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) {
+    return position;
+  }
+  return BSON.Long.fromString(position);
+}
+
+/** The filter of an entry neither sent nor given up on (a missing field is null). */
+function unfinished(): Document {
+  return { sentAt: null, failedAt: null };
+}
+
+/** The filter of an entry `owner` may claim at `nowMs`: nobody's, its own, or one whose lease has passed. */
+function claimableBy(owner: string, nowMs: number): Document {
+  return { $or: [{ owner: null }, { owner }, { leaseUntil: { $lte: new Date(nowMs) } }] };
+}
+
+/** The session option of an operation, or none outside a transaction. */
+function sessionOptions(state: TransactionState | undefined): { session?: ClientSession } {
+  return state === undefined ? {} : { session: state.session };
+}
+
+/** Whether `value` is a plain object or a BSON document, not a wrapper or an array. */
+function isDocument(value: unknown): value is Document {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** Whether two index key lists are the same keys in the same order. */
+function sameKeys(
+  left: readonly (readonly [string, unknown])[],
+  right: readonly (readonly [string, unknown])[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (entry, index) => entry[0] === right[index]?.[0] && directionOf(entry[1]) === directionOf(right[index]?.[1]),
+    )
+  );
+}
+
+/** An index direction as a number or a word: `promoteValues: false` hands back an `Int32`. */
+function directionOf(value: unknown): number | string {
+  if (value instanceof BSON.Int32) {
+    return value.value;
+  }
+  if (value instanceof BSON.Double) {
+    return value.value;
+  }
+  return typeof value === 'number' ? value : String(value);
+}
+
+/** A TTL as a number of seconds: `promoteValues: false` hands back an `Int32` or a `Long`. */
+function ttlOf(value: unknown): number | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (value instanceof BSON.Int32) {
+    return value.value;
+  }
+  if (value instanceof BSON.Long) {
+    return Number(value.toString());
+  }
+  if (value instanceof BSON.Double) {
+    return value.value;
+  }
+  return typeof value === 'number' ? value : Number(String(value));
+}
+
+/** An index key list for a message. */
+function shownKeys(keys: readonly (readonly [string, unknown])[]): string {
+  return `{${keys.map(([name, direction]) => `${name}: ${String(direction)}`).join(', ')}}`;
+}
+
+/** A value for a message, cut so a bad value cannot make the message long. */
+function shownValue(value: unknown): string {
+  const text = typeof value === 'string' ? value : (value as { constructor?: { name?: string } })?.constructor?.name;
+  return typeof text === 'string' ? JSON.stringify(text.slice(0, 64)) : 'of an unknown type';
+}
+
+// ---- values and errors -------------------------------------------------------------------------
+
+/** A refusal of a value no store may hold, naming the field and never the value (it may be personal data). */
+function invalid(why: string): MessageStoreInvalidMessageError {
+  return new MessageStoreInvalidMessageError(`the MongoDB message store ${why}`);
+}
+
+/** A store failure. */
+function failed(why: string): MessageStoreFailedError {
+  return new MessageStoreFailedError(why);
+}
+
+/** Refuses text that is not well-formed Unicode (a BSON string cannot keep a lone surrogate). */
+function checkText(field: string, value: string): void {
+  if (typeof value !== 'string' || !value.isWellFormed()) {
+    throw invalid(`refuses text that is not well-formed Unicode in ${field}`);
+  }
+}
+
+/** Refuses a time that is not a whole number of epoch milliseconds. */
+function checkInstant(field: string, value: number): void {
+  if (!Number.isSafeInteger(value)) {
+    throw invalid(`needs a whole number of epoch milliseconds in ${field}`);
+  }
+}
+
+/** Whether the driver error is a duplicate key (code 11000). */
+function isDuplicateKey(error: unknown): boolean {
+  return error instanceof MongoError && codeOf(error) === 11000;
+}
+
+/** A server error code as a number: `promoteValues: false` hands back an `Int32`. */
+function codeOf(error: unknown): number | undefined {
+  const code = (error as { code?: unknown }).code;
+  if (code instanceof BSON.Int32) {
+    return code.value;
+  }
+  if (code instanceof BSON.Double) {
+    return code.value;
+  }
+  return typeof code === 'number' ? code : undefined;
+}
+
+/** Whether the driver error is a retryable conflict: a write conflict, a duplicate key or a transient transaction error. */
+function isConflict(error: unknown): boolean {
+  if (!(error instanceof MongoError)) {
+    return false;
+  }
+  if (error.hasErrorLabel('TransientTransactionError')) {
+    return true;
+  }
+  const code = codeOf(error);
+  return code === 112 || code === 11000;
+}
+
+/**
+ * A driver error as the store's own: a retryable conflict, or a failure that may succeed later.
+ * Anything else (the caller's own error, or one of this store's) is returned as it is.
+ */
+function translate(error: unknown): unknown {
+  if (error instanceof MessageStoreError) {
+    return error;
+  }
+  if (error instanceof MongoError) {
+    return isConflict(error)
+      ? new MessageStoreConflictError(error.message)
+      : new MessageStoreFailedError(error.message, { cause: error });
+  }
+  return error;
+}
+
+/** `error`'s message, for a refusal. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

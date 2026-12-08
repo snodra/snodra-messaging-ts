@@ -345,3 +345,27 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: should the specification fix the attempts and the waits, so a deployment behaves the same in
   every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.
+
+### SG-24: the MongoDB add-on's TTL retentions have no setting
+
+- **Specification:** [mongodb-layout.md, Retentions](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/)
+  gives the outbox and idempotency retentions as settings of the Kotlin and Rust add-ons (`snodra.messaging.outbox.retention`,
+  `SNODRA_OUTBOX_RETENTION_MS`; `snodra.messaging.idempotency.retention`, `SNODRA_IDEMPOTENCY_RETENTION_MS`), 7 and 30
+  days by default. It does not say what an add-on without such a setting should do.
+- **This library:** the level-2 `MongoConfig` fixed by the API proposal has `uri`, `database` and `maxPoolSize` only.
+  `packages/snodra-messaging-mongo/src/mongo.ts` creates the two TTL indexes with the layout's defaults (7 days and 30
+  days) and marks the constants `// TODO(spec-gap): SG-24`; the later collections' retentions arrive with their levels.
+- **Question:** open: should the add-on read the released `SNODRA_*_RETENTION_MS` variables (or gain config fields),
+  which widens the fixed surface and lets one instance change a shared database's TTLs?
+- **Wire change:** no.
+
+### SG-25: the MongoDB outbox's optional fields without a value
+
+- **Specification:** [mongodb-layout.md, Where the two add-ons differ
+  today](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/) says Rust writes `key: null`, `sentAt:
+  null` and `failedAt: null` for an entry without those values, while Kotlin leaves all three out; every query uses
+  `{field: null}`, which matches both. It says the choice is to be settled before a third add-on copies one side.
+- **This library:** `packages/snodra-messaging-mongo/src/mongo.ts` writes the three fields as `null` (the Rust and Go
+  rule) and reads a document with them absent as one with them `null`, marked `// TODO(spec-gap): SG-25`.
+- **Question:** open: which shape should every add-on write?
+- **Wire change:** no (a stored document's shape, not the bytes on the event store).
