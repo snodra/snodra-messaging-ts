@@ -35,7 +35,6 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import type { PoolConnection as MyCallbackConnection } from 'mysql2';
 import {
   createPool as createMySqlPool,
   type PoolConnection as MySqlConnection,
@@ -120,6 +119,9 @@ const MAX_ID = 255;
 
 /** How much of a free text (an error) the store keeps: 16 KiB of UTF-8, never cut inside a character. */
 const FREE_TEXT_BYTES = 16 * 1024;
+
+/** How many rows one purge statement deletes: the released add-ons' batch, so a purge never holds one long transaction. */
+const PURGE_BATCH = 1000;
 
 /**
  * The schema lock that serialises applying the schema between instances of every Snodra library:
@@ -215,6 +217,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   readonly #postgres: PgPool | undefined;
   readonly #mysql: MySqlPool | undefined;
   readonly #transactions = new WeakMap<Tx, TransactionState>();
+  /** The MySQL connections whose session settings are made: one entry per physical connection. */
+  readonly #prepared = new WeakSet<object>();
   readonly #listeners = new Map<number, () => void>();
   #nextListener = 1;
   #listener: PgListener | undefined;
@@ -245,8 +249,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         uri: settings.url,
         connectionLimit: settings.maxConnections,
         // The handshake names a collation in one byte, so the layout's `utf8mb4_0900_bin` (309)
-        // cannot go there: the connection starts on `utf8mb4` and every new pooled connection sets
-        // the layout's collation before it serves a statement. Without it mysql2 negotiates
+        // cannot go there; the connection starts on `utf8mb4` and `#prepareMySQL` sets the layout's
+        // collation before the connection serves its first statement. Without it mysql2 negotiates
         // utf8mb4_unicode_ci, and a comparison between two parameters would not order by bytes.
         charset: 'utf8mb4',
         // JSON as text (see above), and BIGINT as a decimal string: a `seq` never passes through a
@@ -259,30 +263,6 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         timezone: 'Z',
         waitForConnections: true,
         queueLimit: 0,
-      });
-      pool.on('connection', (connection) => {
-        // The promise pool forwards the core (callback) connection in this event, though its
-        // typings name the promise wrapper; both session settings are made before the connection
-        // serves a statement, and a connection that cannot make them is dropped, never handed out.
-        const core = connection as unknown as MyCallbackConnection;
-        // The handshake names a collation in one byte, so the layout's `utf8mb4_0900_bin` (309)
-        // cannot go there; without this mysql2 negotiates utf8mb4_unicode_ci, and a comparison
-        // between two parameters would not order by bytes.
-        core.query("SET collation_connection = 'utf8mb4_0900_bin'", (collationError) => {
-          if (collationError !== null) {
-            core.destroy();
-            return;
-          }
-          // The shared layout fixes READ COMMITTED for every transaction the store runs on its own
-          // (a claim, a purge), and MySQL's session default is REPEATABLE READ. The session-level
-          // form is the one MySQL 8.4 applies: the unscoped `SET TRANSACTION` did not reach the
-          // next transaction in this machine's runs.
-          core.query('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED', (isolationError) => {
-            if (isolationError !== null) {
-              core.destroy();
-            }
-          });
-        });
       });
       this.#mysql = pool;
     }
@@ -559,12 +539,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async #purge(sentBeforeMs: number): Promise<number> {
-    return this.#own(async (session) => {
-      const result = await session.run('DELETE FROM snodra_outbox WHERE sent_at IS NOT NULL AND sent_at < ?', [
-        new Date(sentBeforeMs),
-      ]);
-      return result.affected;
-    });
+    return this.#purgeTable('snodra_outbox', 'id', 'sent_at IS NOT NULL AND sent_at < ?', new Date(sentBeforeMs));
   }
 
   async #pending(): Promise<number> {
@@ -638,7 +613,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     return this.#with(tx, async (session) => {
       try {
         const result = await session.run(statement, values);
-        return this.#driver === 'postgres' ? result.affected === 1 : true;
+        // On MySQL a duplicate key is an error rather than an affected row of 0, and is read below.
+        return result.affected === 1;
       } catch (error) {
         if (this.#driver === 'mysql' && isUniqueViolation(error)) {
           return false;
@@ -681,12 +657,28 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async #purgeProcessed(beforeMs: number): Promise<number> {
-    return this.#own(async (session) => {
-      const result = await session.run('DELETE FROM snodra_processed_events WHERE processed_at < ?', [
-        new Date(beforeMs),
-      ]);
-      return result.affected;
-    });
+    return this.#purgeTable('snodra_processed_events', 'id_hash', 'processed_at < ?', new Date(beforeMs));
+  }
+
+  /**
+   * Deletes the rows of `table` whose `condition` holds for `bound`, `PURGE_BATCH` at a time, each
+   * batch in a transaction of its own, as the released add-ons do: a large backlog then never holds
+   * one long transaction (and, on MySQL, one long lock range). The table, the key and the condition
+   * are the store's own constants, never a caller's text.
+   */
+  async #purgeTable(table: string, key: string, condition: string, bound: Date): Promise<number> {
+    const statement =
+      this.#driver === 'postgres'
+        ? `DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH})`
+        : `DELETE FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH}`;
+    let deleted = 0;
+    for (;;) {
+      const affected = await this.#own(async (session) => (await session.run(statement, [bound])).affected);
+      deleted += affected;
+      if (affected < PURGE_BATCH) {
+        return deleted;
+      }
+    }
   }
 
   // ---- transactions ----------------------------------------------------------------------------
@@ -767,6 +759,9 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       throw new MessageStoreFailedError('the SQL message store is closed');
     }
     try {
+      // Both session settings are awaited here, before START TRANSACTION: a connection's very first
+      // transaction is READ COMMITTED too, not only the ones after it.
+      await this.#prepareMySQL(connection);
       await connection.beginTransaction();
     } catch (error) {
       connection.release();
@@ -792,6 +787,23 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         }
       },
     };
+  }
+
+  /**
+   * Makes a MySQL connection ready for the store, once per physical connection: the layout's
+   * collation (the handshake cannot name it) and READ COMMITTED (the layout's level for every
+   * transaction the store runs; MySQL's session default is REPEATABLE READ). Both statements are
+   * awaited before the connection's first `START TRANSACTION`, so even that transaction is READ
+   * COMMITTED; a failure surfaces as the store's own error and the connection returns to the pool.
+   */
+  async #prepareMySQL(connection: MySqlConnection): Promise<void> {
+    const physical = connection.connection;
+    if (this.#prepared.has(physical)) {
+      return;
+    }
+    await connection.query("SET collation_connection = 'utf8mb4_0900_bin'");
+    await connection.query('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    this.#prepared.add(physical);
   }
 
   // ---- the schema ------------------------------------------------------------------------------
@@ -900,14 +912,18 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       if ((await this.#schemaVersion(session)) >= SCHEMA_VERSION) {
         return;
       }
-      await session.run('BEGIN');
+      let began = false;
       try {
+        await session.run('BEGIN');
+        began = true;
         for (const statement of statements) {
           await session.run(statement);
         }
         await session.run('COMMIT');
       } catch (error) {
-        await session.run('ROLLBACK').catch(() => undefined);
+        if (began) {
+          await session.run('ROLLBACK').catch(() => undefined);
+        }
         throw refusedSchema('postgresql', error);
       }
     } finally {
@@ -999,14 +1015,24 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
           this.#wake();
         }
       });
-      // A listener that dies leaves the relay polling; a reconnect is the next registration's.
-      client.on('error', () => undefined);
+      // A lost listener leaves the relay polling until the next registration starts a new one.
+      client.on('error', () => this.#listenerLost(client));
+      client.on('end', () => this.#listenerLost(client));
       await client.query('LISTEN snodra_outbox');
     } catch (error) {
       await client.end().catch(() => undefined);
       throw error;
     }
     this.#listener = client;
+  }
+
+  /** Forgets a listener that ended or failed, so a later registration opens a new one instead of reusing it. */
+  #listenerLost(client: PgListener): void {
+    if (this.#listener !== client) {
+      return;
+    }
+    this.#listener = undefined;
+    this.#listenerReady = undefined;
   }
 
   /** Calls every append listener once; one listener's failure neither fails the append nor starves the others. */

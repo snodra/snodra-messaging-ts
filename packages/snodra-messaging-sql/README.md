@@ -51,7 +51,9 @@ should use TLS instead.
   context and hands `body` a `Tx` whose `inner` is the normalized `SqlSession` of one pooled connection: the service's
   own statements (`tx.inner.query(text, values)`, `?` placeholders on both engines) run in the same transaction as the
   outbox entry and the marker, and commit or roll back with them. A nested call joins the bound transaction; a call
-  outside one runs in a short READ COMMITTED transaction of its own.
+  outside one runs in a short READ COMMITTED transaction of its own. On PostgreSQL every `?` of a statement is
+  rewritten to `$n`, so a service statement must not carry a literal question mark inside its SQL: pass one as a
+  parameter (`… WHERE note = ?` with the value `'?'`) instead.
 - **The frozen schema.** `initSchema()` applies the published V1 files, byte for byte and checked against their
   published SHA-256 values, under the database lock the layout fixes — PostgreSQL's session advisory lock
   `pg_try_advisory_lock(6002810473706375245)` (retried, at most 60 s), MySQL's `GET_LOCK('snodra_schema', 60)` — so
@@ -85,7 +87,8 @@ should use TLS instead.
   and `sagas` throw `MessageStoreUnsupportedError`; no dead-letter table is written yet.
 - **No retention task of its own.** `outbox.purge(sentBeforeMs)` and `processed.purge(beforeMs)` are the ports' own
   calls; the level-2 library does not schedule them, so a service that wants retention calls them (or its own
-  scheduler does).
+  scheduler does). A purge deletes 1000 rows per statement, each batch in a transaction of its own, as the released
+  add-ons do, so a large backlog never holds one long transaction.
 - **The schema is V1.** A later change is V2 in the same history; code at version 1 reads a database at version 1 or
   later. `initSchema()` never applies a version it does not know.
 - **One database per logical service.** The tables carry no service name: different services use separate databases or

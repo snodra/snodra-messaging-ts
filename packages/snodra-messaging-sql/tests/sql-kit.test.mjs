@@ -62,6 +62,39 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       await store.initSchema();
       await exerciseRules({ driver: 'mysql', store });
     });
+
+    await t.test('MySQL: a cold connection’s first transaction is READ COMMITTED', async () => {
+      const database = await mysqlServer.createDatabase();
+      // The schema is applied by one store; the store under test then has an empty pool, and its
+      // first operation is a transaction — so the connection it creates has never served a
+      // statement, and the session settings must land before that connection's START TRANSACTION.
+      const setup = open(mysqlServer.url(database), 'mysql');
+      await setup.initSchema();
+      const writer = open(mysqlServer.url(database), 'mysql');
+      const cold = open(mysqlServer.url(database), 'mysql');
+      const rows = async (tx) => Number((await tx.inner.query('SELECT COUNT(*) AS n FROM snodra_outbox'))[0].n);
+      try {
+        const tx = await cold.begin();
+        try {
+          const before = await rows(tx);
+          // Another connection commits a row after the transaction's first read: a READ COMMITTED
+          // transaction sees it, a REPEATABLE READ one keeps its snapshot and does not.
+          await writer.outbox.appendNow(outboxEntry('conformance.Cold'));
+          const after = await rows(tx);
+          assert.equal(
+            after,
+            before + 1,
+            'the first transaction of a cold connection reads a row another connection committed',
+          );
+        } finally {
+          await cold.rollback(tx);
+        }
+      } finally {
+        await cold.close();
+        await writer.close();
+        await setup.close();
+      }
+    });
   } finally {
     for (const store of stores) {
       await store.close().catch(() => undefined);
@@ -279,6 +312,36 @@ async function exerciseRules({ driver, store }) {
     const collation = await store.transaction((tx) => tx.inner.query('SELECT @@collation_connection AS collation'));
     assert.equal(collation[0].collation, 'utf8mb4_0900_bin', 'the session collation');
   }
+
+  // The purge deletes in batches of 1000 like the released add-ons: exactly one full batch makes the
+  // loop ask for a second, empty one, and every sent row goes.
+  await store.outbox.purge(Date.now() + 60_000);
+  const sentAt = Date.now();
+  const batch = 1000;
+  const tuples = Array.from({ length: batch }, () => `(?, ?, ?, CAST(? AS ${json}), CAST(? AS ${json}), ?, ?, 0)`).join(
+    ', ',
+  );
+  const values = [];
+  for (let seq = 0; seq < batch; seq += 1) {
+    values.push(randomUUID(), 'conformance.Purge', null, '{}', '{"n":1}', new Date(sentAt), seq);
+  }
+  await store.transaction((tx) =>
+    tx.inner.query(
+      `INSERT INTO snodra_outbox (id, type, event_key, headers, payload, created_at, seq, attempts) VALUES ${tuples}`,
+      values,
+    ),
+  );
+  await store.transaction((tx) =>
+    tx.inner.query('UPDATE snodra_outbox SET sent_at = ? WHERE type = ?', [
+      new Date(sentAt + 1_000),
+      'conformance.Purge',
+    ]),
+  );
+  assert.equal(
+    await store.outbox.purge(sentAt + 2_000),
+    batch,
+    'the purge removed a full batch and saw the next one empty',
+  );
 }
 
 let sequence = 0;
