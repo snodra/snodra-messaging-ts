@@ -26,5 +26,14 @@
   },
   "devDependencies": {
     "@types/pg": "^8.23.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snodra/snodra-messaging-ts.git",
+    "directory": "packages/snodra-messaging-sql"
+  },
+  "homepage": "https://snodra.damoreira.com/docs/messaging/typescript/",
+  "bugs": {
+    "url": "https://github.com/snodra/snodra-messaging-ts/issues"
   }
 }

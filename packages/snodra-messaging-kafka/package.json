@@ -22,5 +22,14 @@
   "dependencies": {
     "@confluentinc/kafka-javascript": "1.11.1",
     "snodra-messaging": "0.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snodra/snodra-messaging-ts.git",
+    "directory": "packages/snodra-messaging-kafka"
+  },
+  "homepage": "https://snodra.damoreira.com/docs/messaging/typescript/",
+  "bugs": {
+    "url": "https://github.com/snodra/snodra-messaging-ts/issues"
   }
 }

@@ -28,5 +28,14 @@
     "@opentelemetry/sdk-metrics": "^2.12.1",
     "@opentelemetry/sdk-trace-base": "^2.12.1",
     "@opentelemetry/sdk-trace-node": "^2.12.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snodra/snodra-messaging-ts.git",
+    "directory": "packages/snodra-messaging-observability"
+  },
+  "homepage": "https://snodra.damoreira.com/docs/messaging/typescript/",
+  "bugs": {
+    "url": "https://github.com/snodra/snodra-messaging-ts/issues"
   }
 }

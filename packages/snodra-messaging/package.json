@@ -26,5 +26,14 @@
   "dependencies": {
     "@bufbuild/protobuf": "2.14.1",
     "@grpc/grpc-js": "1.14.7"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snodra/snodra-messaging-ts.git",
+    "directory": "packages/snodra-messaging"
+  },
+  "homepage": "https://snodra.damoreira.com/docs/messaging/typescript/",
+  "bugs": {
+    "url": "https://github.com/snodra/snodra-messaging-ts/issues"
   }
 }
