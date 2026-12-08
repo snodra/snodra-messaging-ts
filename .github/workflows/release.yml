@@ -30,6 +30,7 @@ defaults:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       contents: write # create the tag after a successful publish
     steps:
