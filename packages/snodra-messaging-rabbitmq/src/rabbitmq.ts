@@ -41,7 +41,7 @@
  * add-on's own frames.
  */
 
-import { randomUUID } from 'node:crypto';
+import { randomUUID, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   type Client,
@@ -186,7 +186,8 @@ interface ResolvedConfig {
   readonly username: string;
   readonly password: string;
   readonly tls: boolean;
-  readonly tlsCaFile: string | undefined;
+  /** The PEM the nodes are verified against, read and checked at construction. */
+  readonly tlsCa: string | undefined;
   readonly loadBalancer: boolean;
   readonly offsetStoreMessages: number;
   readonly offsetStoreIntervalMs: number;
@@ -224,9 +225,9 @@ export function rabbitmqConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Rab
     username: (env.SNODRA_RABBITMQ_USERNAME ?? '').trim() || DEFAULT_USERNAME,
     password: env.SNODRA_RABBITMQ_PASSWORD ?? DEFAULT_PASSWORD,
     passwordFile: blankToUndefined(env.SNODRA_RABBITMQ_PASSWORD_FILE),
-    tls: booleanFromEnv(env.SNODRA_RABBITMQ_TLS),
+    tls: booleanFromEnv(env.SNODRA_RABBITMQ_TLS, 'SNODRA_RABBITMQ_TLS'),
     tlsCaFile: blankToUndefined(env.SNODRA_RABBITMQ_TLS_CA_FILE),
-    loadBalancer: booleanFromEnv(env.SNODRA_RABBITMQ_LOAD_BALANCER),
+    loadBalancer: booleanFromEnv(env.SNODRA_RABBITMQ_LOAD_BALANCER, 'SNODRA_RABBITMQ_LOAD_BALANCER'),
     offsetStoreMessages: numberFromEnv(env.SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES),
     offsetStoreIntervalMs: numberFromEnv(env.SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS),
     confirmTimeoutMs: numberFromEnv(env.SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS),
@@ -373,6 +374,10 @@ export class RabbitMQEventStore implements EventStore {
       return cached;
     }
     const client = await this.#connected();
+    // A partitions query that fails is not cached: the metadata below then answers "does not
+    // exist" for a super stream, so nothing wrong is remembered and the call fails as `failed`
+    // (the relay and the core retry). A successful layout is kept: the infrastructure creates and
+    // names the streams, and a partition added later is read once the subscription is made again.
     let partitions: string[] = [];
     try {
       partitions = await bounded(
@@ -424,9 +429,7 @@ export class RabbitMQEventStore implements EventStore {
 
   async #connect(): Promise<Client> {
     installClientPatch();
-    const ssl = this.#config.tls
-      ? { ca: readFileSync(this.#config.tlsCaFile as string, 'utf8'), rejectUnauthorized: true }
-      : undefined;
+    const ssl = this.#config.tls ? { ca: this.#config.tlsCa, rejectUnauthorized: true } : undefined;
     let lastError: unknown;
     for (const host of this.#config.hosts) {
       const { hostname, port } = addressOf(host, this.#config.port);
@@ -617,6 +620,9 @@ class RabbitSubscription implements EventStoreSubscription {
           connectionClosedListener: (hadError) =>
             this.#fail(`rabbitmq: the connection to ${stream} closed${hadError ? ' with an error' : ''}`),
         };
+        // The client's default credit policy (one credit, granted when a chunk completes) keeps a
+        // partition to one chunk in flight, so its messages are handled in order and `#enqueue`
+        // never has to drop a record that overtook another (N-4). The add-on sets no policy.
         const consumer = await bounded(
           client.declareConsumer(
             params as DeclareConsumerParams,
@@ -834,10 +840,21 @@ class RabbitSubscription implements EventStoreSubscription {
     }
   }
 
-  /** Answers the broker's consumer update: activate or deactivate, then the offset to read from. */
-  async #answerUpdate(part: Part): Promise<Offset> {
+  /**
+   * Answers the broker's consumer update: activate or deactivate, then the offset to read from.
+   * The updates of one partition are answered one at a time, in the order the broker sent them: the
+   * client emits them without awaiting, so a rapid activation and deactivation could otherwise
+   * interleave around the stored-offset read. Each call takes its own update's flag first.
+   */
+  #answerUpdate(part: Part): Promise<Offset> {
     const active = part.pendingActive;
     part.pendingActive = undefined;
+    const answer = part.answers.then(() => this.#answer(part, active));
+    part.answers = answer.catch(() => undefined);
+    return answer;
+  }
+
+  async #answer(part: Part, active: boolean | undefined): Promise<Offset> {
     let stored: bigint | undefined;
     if (active === undefined || !part.attached) {
       stored = await this.#store.storedOffset(part.stream, this.#spec.name).catch((error: unknown) => {
@@ -1108,6 +1125,8 @@ class Part {
   unstored = 0;
   lastStoreMs = 0;
   lastStored: bigint | undefined;
+  /** The last consumer update answered, so the next waits for it (N-3). */
+  answers: Promise<unknown> = Promise.resolve();
 
   constructor(segment: string, stream: string) {
     this.segment = segment;
@@ -1238,6 +1257,10 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
       'RabbitMQ TLS (SNODRA_RABBITMQ_TLS) needs tlsCaFile (SNODRA_RABBITMQ_TLS_CA_FILE): the nodes are verified against it, never trusted unverified',
     );
   }
+  // Read and check the CA now, as the other official add-ons do: a file that is missing or holds no
+  // certificate is a bad setting, never a raw read error out of publish or subscribe. Without TLS
+  // the file is not read (a CA next to a plaintext connection changes nothing).
+  const tlsCa = tls ? readCertificates(tlsCaFile as string) : undefined;
   const offsetStoreMessages = config.offsetStoreMessages ?? DEFAULT_OFFSET_STORE_MESSAGES;
   if (!Number.isInteger(offsetStoreMessages) || offsetStoreMessages < 1) {
     throw new EventStoreInvalidError(
@@ -1259,14 +1282,17 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
   if (managementUrl !== undefined) {
     checkManagementUrl(managementUrl);
   }
+  const username = blankToUndefined(config.username) ?? DEFAULT_USERNAME;
+  const password =
+    readPassword(config.password, config.passwordFile, 'SNODRA_RABBITMQ_PASSWORD_FILE') ?? DEFAULT_PASSWORD;
   return {
     hosts,
     port,
     virtualHost: blankToUndefined(config.virtualHost) ?? DEFAULT_VIRTUAL_HOST,
-    username: blankToUndefined(config.username) ?? DEFAULT_USERNAME,
-    password: readPassword(config.password, config.passwordFile) ?? DEFAULT_PASSWORD,
+    username,
+    password,
     tls,
-    tlsCaFile,
+    tlsCa,
     loadBalancer: config.loadBalancer ?? false,
     offsetStoreMessages,
     offsetStoreIntervalMs: positive(
@@ -1280,8 +1306,16 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
       'confirm timeout (SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS)',
     ),
     managementUrl,
-    managementUsername: blankToUndefined(config.managementUsername),
-    managementPassword: readPassword(config.managementPassword, config.managementPasswordFile),
+    // The management API's login is the stream user's unless it is given (Go, Python and Rust
+    // default it the same way). Its password file is read only with a URL: at level 2 the
+    // management API is not called, and a missing file must not keep the service from starting.
+    managementUsername: blankToUndefined(config.managementUsername) ?? username,
+    managementPassword:
+      readPassword(
+        config.managementPassword,
+        managementUrl === undefined ? undefined : config.managementPasswordFile,
+        'SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE',
+      ) ?? password,
     managementCaFile: blankToUndefined(config.managementCaFile),
     managementTimeoutMs: positive(config.managementTimeoutMs, DEFAULT_MANAGEMENT_TIMEOUT_MS, 'management timeout'),
     requestTimeoutMs: positive(config.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 'request timeout'),
@@ -1332,13 +1366,51 @@ function addressOf(host: string, fallback: number): { hostname: string; port: nu
   return { hostname: host, port: fallback };
 }
 
-/** The password: the file wins over the value, and is read once. */
-function readPassword(password: string | undefined, file: string | undefined): string | undefined {
+/**
+ * The password: the file wins over the value, and is read once. Its surrounding whitespace is
+ * trimmed, as the other official add-ons trim it, so a file that cannot be read or holds nothing
+ * but whitespace is `EventStoreInvalidError` naming the setting and the path, never its content.
+ */
+function readPassword(password: string | undefined, file: string | undefined, setting: string): string | undefined {
   const path = blankToUndefined(file);
   if (path === undefined) {
     return password;
   }
-  return readFileSync(path, 'utf8').replace(/\r?\n$/, '');
+  const content = readFile(path, setting).trim();
+  if (content === '') {
+    throw new EventStoreInvalidError(`the RabbitMQ password file (${setting}) is empty: ${path}`);
+  }
+  return content;
+}
+
+/** The CA certificates of `file`, read and checked: every certificate in it must parse. */
+function readCertificates(file: string): string {
+  const pem = readFile(file, 'SNODRA_RABBITMQ_TLS_CA_FILE');
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  if (certificates.length === 0) {
+    throw new EventStoreInvalidError(
+      `the RabbitMQ TLS CA file (SNODRA_RABBITMQ_TLS_CA_FILE) holds no certificate: ${file}`,
+    );
+  }
+  for (const certificate of certificates) {
+    try {
+      new X509Certificate(certificate);
+    } catch {
+      throw new EventStoreInvalidError(
+        `the RabbitMQ TLS CA file (SNODRA_RABBITMQ_TLS_CA_FILE) holds a certificate that cannot be read: ${file}`,
+      );
+    }
+  }
+  return pem;
+}
+
+/** `file`'s text, or `EventStoreInvalidError` naming `setting` and the path when it cannot be read. */
+function readFile(file: string, setting: string): string {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    throw new EventStoreInvalidError(`the RabbitMQ file of ${setting} could not be read: ${file}`);
+  }
 }
 
 /** A variable read as a positive integer, or undefined when absent. */
@@ -1347,9 +1419,20 @@ function numberFromEnv(text: string | undefined): number | undefined {
   return trimmed === '' ? undefined : Number(trimmed);
 }
 
-/** A variable read as a boolean (`1`, `true`, `yes`, `on`), false when absent. */
-function booleanFromEnv(text: string | undefined): boolean {
-  return /^(1|true|yes|on)$/i.test((text ?? '').trim());
+/**
+ * A variable read as a boolean: `1`, `true`, `yes` and `on` are true; absent, `0`, `false`, `no`
+ * and `off` are false; anything else is refused, naming the variable (a `maybe` must never connect
+ * in plaintext).
+ */
+function booleanFromEnv(text: string | undefined, name: string): boolean {
+  const value = (text ?? '').trim().toLowerCase();
+  if (value === '' || value === '0' || value === 'false' || value === 'no' || value === 'off') {
+    return false;
+  }
+  if (value === '1' || value === 'true' || value === 'yes' || value === 'on') {
+    return true;
+  }
+  throw new EventStoreInvalidError(`${name} must be a boolean (true/false), was ${JSON.stringify(value)}`);
 }
 
 /** `text` without its surrounding space, or undefined when it is blank. */

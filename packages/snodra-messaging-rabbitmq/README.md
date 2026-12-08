@@ -31,22 +31,29 @@ const app = new App(settingsFromEnv(), {
 | `username` / `password` | `guest` (`SNODRA_RABBITMQ_USERNAME`, `SNODRA_RABBITMQ_PASSWORD`) | the user and its password |
 | `passwordFile` | none (`SNODRA_RABBITMQ_PASSWORD_FILE`) | a file holding the password, read once; it wins |
 | `tls` | `false` (`SNODRA_RABBITMQ_TLS`) | TLS to every node, verified against the CA file |
-| `tlsCaFile` | none (`SNODRA_RABBITMQ_TLS_CA_FILE`) | the PEM CA certificates; required with TLS |
+| `tlsCaFile` | none (`SNODRA_RABBITMQ_TLS_CA_FILE`) | the PEM CA certificates; required with TLS, read and checked when the store is built |
 | `loadBalancer` | `false` (`SNODRA_RABBITMQ_LOAD_BALANCER`) | the hosts are a load balancer; connect through them until the needed node answers |
 | `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
 | `offsetStoreIntervalMs` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`) | or this often, whichever comes first |
 | `confirmTimeoutMs` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`) | the longest a publish waits for the broker's confirm |
 | `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials, read for the level-3 reset only |
-| `managementUsername` / `managementPassword` / `managementPasswordFile` / `managementCaFile` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_*`) | the management API's own login and CA |
+| `managementUsername` / `managementPassword` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_USERNAME`, `SNODRA_RABBITMQ_MANAGEMENT_PASSWORD`) | the management API's own login |
+| `managementPasswordFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE`) | a file holding the management password, read only when a URL is set; it wins |
+| `managementCaFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_CA_FILE`) | the CA an `https` management API is verified against; no default |
 | `managementTimeoutMs` | `5_000` | how long one management call may take |
 | `requestTimeoutMs` | `10_000` | how long one request to a node may take |
 | `statusRefreshMs` | `2_000` | how often `segments()`'s committed offset is refreshed from the broker |
 | `frameMax` | `1_048_576` | the largest frame a node accepts, the client's `connect` option |
 | `heartbeat` | `30` | the heartbeat in seconds, the client's `connect` option |
 
-`rabbitmq()` refuses an empty host list, a port outside 1 to 65535, TLS without a CA file, a non-positive bound, a
+`rabbitmq()` refuses an empty host list, a port outside 1 to 65535, TLS without a CA file, a CA file that cannot be
+read or holds no readable certificate, a password file that cannot be read or is empty, a non-positive bound, a
 negative heartbeat, and a management URL that is not `http(s)://host[:port]` or that carries credentials, with
-`EventStoreInvalidError`.
+`EventStoreInvalidError` — all of them when the store is built, never as a raw error out of `publish` or `subscribe`.
+`rabbitmqConfigFromEnv()` refuses a `SNODRA_RABBITMQ_TLS` or `SNODRA_RABBITMQ_LOAD_BALANCER` value that is not a
+boolean (`1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` are), naming the variable, so a `maybe` never connects in
+plaintext. The management login is the stream user's unless it is given, as the other official add-ons default it; its
+password file is read only with a management URL, so a service at level 2 does not need one.
 
 ## What it guarantees
 
@@ -88,7 +95,9 @@ patched function in its own `dist` (`src/client-patch.ts`, installed on the clie
 connection), so a packed tarball behaves the same with `--ignore-scripts` as without: nothing rewrites `node_modules`
 and there is no `patch-package` postinstall. The same module adds two smaller hooks the client's public API leaves out —
 the `active` flag of a consumer update, which tells an assignment from a revocation, and a reader that accepts an empty
-header value (see the limits below).
+header value (see the limits below). Because the copy is the client's own function, the install refuses any client
+version but the pinned `1.1.0` and checks that the three members it replaces exist: a bumped or de-duplicated client
+fails with `EventStoreUnsupportedError` naming the version instead of being mis-patched.
 
 ## Limits
 
@@ -112,13 +121,14 @@ header value (see the limits below).
 ## Testing
 
 `tests/routing.test.mjs` pins murmur3 against the stream clients' vectors, the pinned partitions over six partitions,
-and the segment and position helpers without a broker. `tests/config.test.mjs` pins the `SNODRA_RABBITMQ_*` settings and
-the refusals. `tests/rabbitmq-kit.test.mjs` starts
+and the segment and position helpers without a broker. `tests/config.test.mjs` pins the `SNODRA_RABBITMQ_*` settings,
+the refusals (the boolean values, the CA file read at construction, the password files) and the management login's
+fallback to the stream user's. `tests/rabbitmq-kit.test.mjs` starts
 `rabbitmq@sha256:753099a19b577c322117f793f864b3129cbba96d40317221a69d73976e3c843c` (RabbitMQ 4.4.0 with the stream,
 stream-management and management plugins) through `tests/support/containers.mjs`, creates a super stream with six
 partitions and its dead-letter stream, and runs the event-store conformance kit (all nine checks); it also pins the
 message layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored
-offset, the 5 s offset store, the crash redelivery and the oversized frame. It skips without Docker locally and fails
+offset, the 5 s and every-N-acknowledgements offset stores, the crash redelivery and the oversized frame. It skips without Docker locally and fails
 instead in CI.
 
 From the workspace root:

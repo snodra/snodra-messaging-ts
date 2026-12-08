@@ -12,7 +12,10 @@
  * installed on the client's prototype before any client is created, so the packed tarball carries
  * the patch in its `dist`: nothing rewrites `node_modules`, and an install with `--ignore-scripts`
  * gets the same behaviour as any other. It is process-wide: a host application that also uses the
- * client directly gets the same `properties` parameter and the same tolerant reader.
+ * client directly gets the same `properties` parameter and the same tolerant reader. Because the
+ * copy is the client's own function, {@link installClientPatch} refuses any installed version but
+ * {@link PINNED_CLIENT} and checks that the three members it replaces are there, so a bumped or
+ * de-duplicated client fails loudly instead of being mis-patched.
  *
  * The second, smaller hook exists because the client's public `consumerUpdateListener` is called for
  * an activation and a deactivation alike and carries no flag, while the add-on must report the
@@ -28,6 +31,7 @@
  * value, which is what the publishing libraries mean by them.
  */
 
+import { createRequire } from 'node:module';
 import { Client, type DeclareConsumerParams } from 'rabbitmq-stream-js-client';
 import { ApplicationProperties } from 'rabbitmq-stream-js-client/dist/amqp10/applicationProperties.js';
 import { type Connection, errorMessageOf } from 'rabbitmq-stream-js-client/dist/connection.js';
@@ -38,6 +42,7 @@ import { decodeFormatCode, readUTF8String } from 'rabbitmq-stream-js-client/dist
 import type { ConsumerUpdateQuery } from 'rabbitmq-stream-js-client/dist/responses/consumer_update_query.js';
 import type { DataReader } from 'rabbitmq-stream-js-client/dist/responses/raw_response.js';
 import type { SubscribeResponse } from 'rabbitmq-stream-js-client/dist/responses/subscribe_response.js';
+import { EventStoreUnsupportedError } from 'snodra-messaging';
 
 /** The client's consumer parameters, plus the subscribe properties the patch merges. */
 export type PatchedDeclareConsumerParams = DeclareConsumerParams & {
@@ -61,6 +66,10 @@ export interface ConsumerUpdate {
 /** The observer a store registers for its client's consumer updates. */
 export type ConsumerUpdateObserver = (update: ConsumerUpdate) => void;
 
+/** The one client version the vendored functions are a copy of. */
+export const PINNED_CLIENT = '1.1.0';
+
+const require = createRequire(import.meta.url);
 const observers = new WeakMap<Client, ConsumerUpdateObserver>();
 let installed = false;
 
@@ -72,8 +81,19 @@ export function installClientPatch(): void {
   if (installed) {
     return;
   }
-  installed = true;
+  const version = installedClientVersion();
   const prototype = Client.prototype as unknown as Record<string, unknown>;
+  const present =
+    typeof prototype.declareConsumerOnConnection === 'function' &&
+    typeof prototype.getConsumerUpdateCallback === 'function' &&
+    typeof (ApplicationProperties as unknown as Record<string, unknown>).parse === 'function';
+  if (version !== PINNED_CLIENT || !present) {
+    throw new EventStoreUnsupportedError(
+      `rabbitmq-stream-js-client ${PINNED_CLIENT} (installed: ${version ?? 'unknown'}, ` +
+        `patched members ${present ? 'present' : 'missing'})`,
+    );
+  }
+  installed = true;
   prototype.declareConsumerOnConnection = declareConsumerOnConnection;
 
   const original = prototype.getConsumerUpdateCallback as (
@@ -97,6 +117,16 @@ export function installClientPatch(): void {
 
   // `ApplicationProperties.parse` is static: the client's decoder calls it on the class.
   (ApplicationProperties as unknown as Record<string, unknown>).parse = parseApplicationProperties;
+}
+
+/** The version of the installed client, from its own manifest, or undefined when it cannot be read. */
+function installedClientVersion(): string | undefined {
+  try {
+    const manifest = require('rabbitmq-stream-js-client/package.json') as { version?: unknown };
+    return typeof manifest.version === 'string' ? manifest.version : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Registers the store's observer for `client`'s consumer updates; one per client. */

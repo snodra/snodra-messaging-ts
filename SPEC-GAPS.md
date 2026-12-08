@@ -378,9 +378,11 @@ is settled; where an entry is settled its behaviour is the specification. The co
   empty when there is no verified user — the common case.
 - **This library:** `packages/snodra-messaging-rabbitmq/src/client-patch.ts` keeps the client's AMQP 1.0 writer, which
   writes an empty string as an AMQP **null** (`amqpWriteString` has no empty-string form), and replaces its reader,
-  which refuses both a null and an empty string with `invalid nextByteType` and ends the connection. The patched reader
-  reads both as the empty value the header means, so a TypeScript subscriber survives an event every official library
-  publishes. A reader that refuses nulls sees no value for that header.
+  which refuses both a null and an empty string with `invalid nextByteType`. That throw happens inside the decoder,
+  called from the socket's `data` handler with no `try`, so it is an **uncaught exception that ends the process**
+  (unless the host installs an `uncaughtException` handler) — not just the connection. The patched reader reads both as
+  the empty value the header means, so a TypeScript subscriber survives an event every official library publishes. A
+  reader that refuses nulls sees no value for that header.
 - **Question:** open: should the wire rule name the encoding of an empty header value (null or an empty string), so a
   client that can only write one of them is conforming or not?
 - **Wire change:** yes, for an empty header value only.
@@ -402,10 +404,11 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 - **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
   says "an event's time is its chunk's timestamp", and `Delivery.timestampMs` is "the event store's append time".
-- **This library:** `rabbitmq-stream-js-client` 1.1.0 discards a delivered chunk's timestamp while decoding it (only
-  the messages reach a consumer), so `packages/snodra-messaging-rabbitmq/src/rabbitmq.ts` reports the event's
-  `timestamp` header as `timestampMs`, falling back to the delivery time when it is absent or unreadable. For an event
-  this library publishes that is the record time to the millisecond; it does not move when the event comes again.
+- **This library:** `rabbitmq-stream-js-client` 1.1.0 parses a delivered chunk's timestamp into the chunk descriptor
+  and then drops it before the handler (only the messages reach a consumer), so
+  `packages/snodra-messaging-rabbitmq/src/rabbitmq.ts` reports the event's `timestamp` header as `timestampMs`, falling
+  back to the delivery time when it is absent or unreadable. For an event this library publishes that is the record
+  time to the millisecond; it does not move when the event comes again.
 - **Question:** open: should a delivery's time be allowed to be the publisher's record time where a client cannot read
   the chunk's, or must the add-on write the frames itself (the spike's fallback) to read it?
 - **Wire change:** no (a delivery's value, not the bytes on the store).
@@ -422,3 +425,22 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: does an offset read answered by a replica give the same value and the same failure modes as one
   answered by the leader, or must a client that cannot pin the leader be replaced?
 - **Wire change:** no.
+
+### SG-30: a position above 2^63 orders differently in Go
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says a position is the stream offset in decimal and the order of two positions of a segment is a contract
+  (`EventStore.compare`), but does not fix the range an add-on parses: the protocol's offset is a uint64.
+- **The released libraries:** Go (`rabbitmq/routing.go:88-90`, `strconv.ParseInt(…, 10, 64)`) reads a position as a
+  signed 64-bit integer, so a value above `2^63 - 1` is not an offset there and sorts as text after every offset. Kotlin
+  (`RabbitEventStore.kt:114-119`, `toLongOrNull() ?: throw EventStoreException.Invalid`) reads one the same way but
+  **refuses** it as invalid. Rust (`snodra-messaging-rabbitmq/src/lib.rs:346`, `parse::<u64>()`) and Python
+  (`routing.py:28,97`, `MAX_OFFSET = 2**64 - 1`) read the full uint64. This library reads the full uint64 like Rust and
+  Python, so a position above `2^63 - 1` orders by value here where Go sorts it as text and Kotlin refuses it.
+  Unreachable in practice (9.2e18 records on one partition), and the full-range behaviour is the more correct one for a
+  uint64 offset, so it is recorded rather than changed.
+- **This library:** `packages/snodra-messaging-rabbitmq/src/routing.ts` (`offsetOrUndefined`, `MAX_OFFSET`) accepts
+  `0` to `2^64 - 1`; `routing.test.mjs` pins `18446744073709551615` as an offset that sorts above `9`.
+- **Question:** open: should the specification fix the parsed range (uint64, as the protocol has it) so Go can be
+  corrected, or is an add-on free to read only what its language's integer holds?
+- **Wire change:** no (an ordering rule, not bytes).

@@ -332,6 +332,38 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
       }
     });
 
+    await t.test('a position is stored every offset-store-messages acknowledgements', async () => {
+      const source = await create(1);
+      const name = `orders.count.${suffix}`;
+      // The interval is ten minutes away, so only the acknowledgement count can write the offset.
+      const events = store({ offsetStoreMessages: 2, offsetStoreIntervalMs: 600_000 });
+      const sent = [event(source, 'order-1'), event(source, 'order-1'), event(source, 'order-1')];
+      for (const outgoing of sent) {
+        await events.publish(outgoing);
+      }
+      const subscription = await events.subscribe({ name, source });
+      const reader = await client();
+      try {
+        const first = await delivery(subscription);
+        await subscription.ack(first.segment, first.position);
+        assert.equal(
+          await reader.queryOffset({ reference: name, stream: `${source}-0` }).catch(() => undefined),
+          undefined,
+          'one acknowledgement of two stores nothing yet',
+        );
+        const second = await delivery(subscription);
+        await subscription.ack(second.segment, second.position);
+        const stored = await eventually(
+          () => reader.queryOffset({ reference: name, stream: `${source}-0` }).catch(() => undefined),
+          (value) => value !== undefined,
+          5_000,
+        );
+        assert.equal(stored, BigInt(second.position) + 1n, 'the second acknowledgement writes the position');
+      } finally {
+        await subscription.close();
+      }
+    });
+
     await t.test('the pinned partitions hold against the broker', async () => {
       const source = await create(PARTITIONS);
       const events = store();
