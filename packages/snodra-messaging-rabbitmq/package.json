@@ -1,0 +1,35 @@
+{
+  "name": "snodra-messaging-rabbitmq",
+  "version": "0.0.0",
+  "private": true,
+  "description": "RabbitMQ Streams event store for Snodra Messaging for TypeScript",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "rabbitmq-stream-js-client": "1.1.0",
+    "snodra-messaging": "0.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/snodra/snodra-messaging-ts.git",
+    "directory": "packages/snodra-messaging-rabbitmq"
+  },
+  "homepage": "https://snodra.damoreira.com/docs/messaging/typescript/",
+  "bugs": {
+    "url": "https://github.com/snodra/snodra-messaging-ts/issues"
+  }
+}

@@ -46,7 +46,7 @@ done
 npm --prefix "$root" run build >/dev/null
 
 tarballs=()
-for package in snodra-messaging snodra-messaging-observability snodra-messaging-kafka snodra-messaging-sql snodra-messaging-mongo; do
+for package in snodra-messaging snodra-messaging-observability snodra-messaging-kafka snodra-messaging-sql snodra-messaging-mongo snodra-messaging-rabbitmq; do
   directory="$root/packages/$package"
   version="$(node -p "require('$directory/package.json').version")"
   tarball="$work/$package-$version.tgz"
@@ -103,6 +103,7 @@ import {
 import { Observability, observability, SCOPE_NAME } from "snodra-messaging-observability";
 import { SCHEMA_VERSION, sql, SqlStore } from "snodra-messaging-sql";
 import { COLLECTIONS, LEVEL2_COLLECTIONS, mongo, MongoStore } from "snodra-messaging-mongo";
+import { partitionFor, rabbitmq, RabbitMQEventStore, routingKey } from "snodra-messaging-rabbitmq";
 
 const Ping = message("pkg.Ping", { shape: t.object({ id: t.string() }) });
 assert.equal(Ping({ id: "x" }).id, "x");
@@ -122,4 +123,8 @@ assert.equal(COLLECTIONS.length, 10);
 assert.deepEqual(LEVEL2_COLLECTIONS, ["outbox", "processed_events"]);
 assert.equal(typeof MongoStore, "function");
 assert.equal(typeof mongo, "function");
+assert.equal(typeof RabbitMQEventStore, "function");
+assert.equal(typeof rabbitmq, "function");
+assert.equal(partitionFor("order-1", 6), 0);
+assert.equal(routingKey(undefined, "e-1"), "e-1");
 '

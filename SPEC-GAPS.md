@@ -369,3 +369,56 @@ is settled; where an entry is settled its behaviour is the specification. The co
   rule) and reads a document with them absent as one with them `null`, marked `// TODO(spec-gap): SG-25`.
 - **Question:** open: which shape should every add-on write?
 - **Wire change:** no (a stored document's shape, not the bytes on the event store).
+
+### SG-26: an empty header value on the RabbitMQ Streams wire
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says every header is an application property "with an AMQP string value", and
+  [messages.md, Event headers](https://snodra.damoreira.com/docs/library-authors/messages/) says the `userId` header is
+  empty when there is no verified user — the common case.
+- **This library:** `packages/snodra-messaging-rabbitmq/src/client-patch.ts` keeps the client's AMQP 1.0 writer, which
+  writes an empty string as an AMQP **null** (`amqpWriteString` has no empty-string form), and replaces its reader,
+  which refuses both a null and an empty string with `invalid nextByteType` and ends the connection. The patched reader
+  reads both as the empty value the header means, so a TypeScript subscriber survives an event every official library
+  publishes. A reader that refuses nulls sees no value for that header.
+- **Question:** open: should the wire rule name the encoding of an empty header value (null or an empty string), so a
+  client that can only write one of them is conforming or not?
+- **Wire change:** yes, for an empty header value only.
+
+### SG-27: an empty event key on the RabbitMQ Streams wire
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says the message annotation `x-routing-key` holds "the event key as a string, absent for an unkeyed event", and that
+  an empty key is a key, hashed like any other.
+- **This library:** the client writes an empty string as an AMQP null, which every reader takes as an absent annotation,
+  so `packages/snodra-messaging-rabbitmq/src/rabbitmq.ts` leaves the annotation out for an event whose key is empty
+  rather than writing a null one. The routing still uses the empty key, so such an event lands on the partition every
+  library puts it on; a reader of a TypeScript-published event sees no key.
+- **Question:** open: should the annotation carry an empty string (as the Kotlin, Rust, Go and Python add-ons write it),
+  which needs a client that can write one, or is an absent annotation for an empty key the agreed shape?
+- **Wire change:** yes, for an empty event key only.
+
+### SG-28: a delivery's time on RabbitMQ Streams
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says "an event's time is its chunk's timestamp", and `Delivery.timestampMs` is "the event store's append time".
+- **This library:** `rabbitmq-stream-js-client` 1.1.0 discards a delivered chunk's timestamp while decoding it (only
+  the messages reach a consumer), so `packages/snodra-messaging-rabbitmq/src/rabbitmq.ts` reports the event's
+  `timestamp` header as `timestampMs`, falling back to the delivery time when it is absent or unreadable. For an event
+  this library publishes that is the record time to the millisecond; it does not move when the event comes again.
+- **Question:** open: should a delivery's time be allowed to be the publisher's record time where a client cannot read
+  the chunk's, or must the add-on write the frames itself (the spike's fallback) to read it?
+- **Wire change:** no (a delivery's value, not the bytes on the store).
+
+### SG-29: the node a RabbitMQ Streams subscription sits on
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says both official add-ons subscribe to each partition on its leader's connection, and that "offset reads, read-backs
+  and a reset's stores go to each stream's leader".
+- **This library:** `rabbitmq-stream-js-client` 1.1.0 chooses a replica for a consumer (its producer chooses the
+  leader), so `packages/snodra-messaging-rabbitmq/src/rabbitmq.ts` reads and writes a subscription's offsets on the
+  connection the consumer holds, whichever node that is. On one node the two are the same; on a cluster the read is
+  answered by a replica.
+- **Question:** open: does an offset read answered by a replica give the same value and the same failure modes as one
+  answered by the leader, or must a client that cannot pin the leader be replaced?
+- **Wire change:** no.

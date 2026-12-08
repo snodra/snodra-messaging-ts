@@ -1,0 +1,133 @@
+# snodra-messaging-rabbitmq
+
+> Work in progress. This package is not published, and its API is not fixed.
+
+The RabbitMQ Streams event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
+`EventStore` on RabbitMQ 3.13 or later with the stream plugin, on
+[`rabbitmq-stream-js-client`](https://github.com/coders51/rabbitmq-stream-js-client) 1.1.0. That client is the only
+runtime dependency of this package besides `snodra-messaging`, and the core never loads it. It is pure JavaScript and
+runs on Node 24 and Node 26.
+
+## Use
+
+```ts
+import { App, settingsFromEnv } from 'snodra-messaging';
+import { rabbitmq, rabbitmqConfigFromEnv } from 'snodra-messaging-rabbitmq';
+
+const app = new App(settingsFromEnv(), {
+  store: yourMessageStore, // the outbox the relay publishes from
+  eventStore: rabbitmq(rabbitmqConfigFromEnv()),
+});
+```
+
+`rabbitmqConfigFromEnv()` reads the `SNODRA_RABBITMQ_*` settings every official add-on reads; a field passed to
+`rabbitmq()` wins over the default. The store connects on its first call; it never creates or changes a stream.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `hosts` | `rabbitmq` (`SNODRA_RABBITMQ_HOSTS`) | the nodes as `host` or `host:port`, comma separated, tried in order |
+| `port` | `5552`, `5551` with TLS (`SNODRA_RABBITMQ_PORT`) | the port of a host given without one |
+| `virtualHost` | `/` (`SNODRA_RABBITMQ_VIRTUAL_HOST`) | the virtual host |
+| `username` / `password` | `guest` (`SNODRA_RABBITMQ_USERNAME`, `SNODRA_RABBITMQ_PASSWORD`) | the user and its password |
+| `passwordFile` | none (`SNODRA_RABBITMQ_PASSWORD_FILE`) | a file holding the password, read once; it wins |
+| `tls` | `false` (`SNODRA_RABBITMQ_TLS`) | TLS to every node, verified against the CA file |
+| `tlsCaFile` | none (`SNODRA_RABBITMQ_TLS_CA_FILE`) | the PEM CA certificates; required with TLS |
+| `loadBalancer` | `false` (`SNODRA_RABBITMQ_LOAD_BALANCER`) | the hosts are a load balancer; connect through them until the needed node answers |
+| `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
+| `offsetStoreIntervalMs` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`) | or this often, whichever comes first |
+| `confirmTimeoutMs` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`) | the longest a publish waits for the broker's confirm |
+| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials, read for the level-3 reset only |
+| `managementUsername` / `managementPassword` / `managementPasswordFile` / `managementCaFile` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_*`) | the management API's own login and CA |
+| `managementTimeoutMs` | `5_000` | how long one management call may take |
+| `requestTimeoutMs` | `10_000` | how long one request to a node may take |
+| `statusRefreshMs` | `2_000` | how often `segments()`'s committed offset is refreshed from the broker |
+| `frameMax` | `1_048_576` | the largest frame a node accepts, the client's `connect` option |
+| `heartbeat` | `30` | the heartbeat in seconds, the client's `connect` option |
+
+`rabbitmq()` refuses an empty host list, a port outside 1 to 65535, TLS without a CA file, a non-positive bound, a
+negative heartbeat, and a management URL that is not `http(s)://host[:port]` or that carries credentials, with
+`EventStoreInvalidError`.
+
+## What it guarantees
+
+The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
+`browse`; the reset side (`replay`) arrives with the level-3 phase, so `admin()` throws
+`EventStoreUnsupportedError('replay')` and nothing declares a capability the store does not honour.
+
+- **Publish**: the outbox relay hands it one event; it returns once the broker confirmed it, one event at a time. A
+  message over the frame limit, a refused authorization (`access_refused`) or an oversized frame (`frame_too_large`) is
+  `EventStoreRejectedError` (the relay gives it up at once); any other failure is `EventStoreFailedError`.
+- **One subscription per processor**: the subscription name is the consumer name (`<service>.<processor>`) on every
+  partition stream, with `single-active-consumer=true`, `name`, `super-stream=<source>` (absent on a plain stream) and
+  `snodra-member=<a random id per instance>`. Every name reads the whole source from the first offset of a name that
+  stored none.
+- **Competing instances**: the single active consumers of one name share the partitions; the broker activates one
+  consumer per partition and hands a partition over when its instance leaves.
+- **Order per key**: one AMQP 1.0 message per event, the event's key as the `x-routing-key` annotation, placed by the
+  stream clients' hash routing (murmur3 x86_32 of the key's UTF-8 bytes, seed `104729`, unsigned, modulo the partitions
+  in the broker's order), so one key lands on one partition whatever library published it.
+- **At-least-once with acknowledgement**: the offset stored per partition under the consumer name is the next one to
+  read (the acknowledged one plus one), written every 10 000 acknowledgements, every 5 s and at close; on activation the
+  consumer answers the broker's consumer update with it, so a record not acknowledged comes again to the next instance
+  of the name, and `redeliver` hands the unacknowledged ones out again in place.
+- **Pause and resume**: the subscription stops handing deliveries out without losing its place, and stops the
+  client's read as its buffer fills.
+- **The headers**: every header an application property, read back by name; the seven standard headers,
+  `snodra-schema-version` and any other travel as given.
+- **Segments and positions**: the segment is the partition stream's suffix after `<source>-` (`3`), `0` for a plain
+  stream; the position the offset in decimal. `compare` orders decimal positions by value of any length and puts any
+  other text after them.
+
+The dead-letter source is the plain stream `<source>.dlt`; the store publishes to it like any other source.
+
+## The client patch
+
+`rabbitmq-stream-js-client` 1.1.0 cannot set the `snodra-member` subscribe property: it builds the properties from
+`singleActive`, `consumerRef`, `filter` and `consumerTag` and offers no parameter for another. The package carries the
+patched function in its own `dist` (`src/client-patch.ts`, installed on the client's prototype before the first
+connection), so a packed tarball behaves the same with `--ignore-scripts` as without: nothing rewrites `node_modules`
+and there is no `patch-package` postinstall. The same module adds two smaller hooks the client's public API leaves out —
+the `active` flag of a consumer update, which tells an assignment from a revocation, and a reader that accepts an empty
+header value (see the limits below).
+
+## Limits
+
+- **No replay, no browse, no admin reads at level 2.** `admin()` throws; `members()`/`plan()`/`apply()` are the
+  level-3 reset's. The management URL is read and stored, not called.
+- **A delivery's time is the event's `timestamp` header, not the chunk's.** The client discards a delivered chunk's
+  timestamp, so the add-on reports the publishing record's time: it is the append time to the millisecond for an event
+  this library publishes, and it does not move when the event is delivered again (SG-28).
+- **An empty header value is an AMQP null on the wire.** The client writes an empty string as null, and reads both as
+  the empty value the header means; a reader that refuses nulls (the stock client does) sees no value (SG-26).
+- **An empty key carries no `x-routing-key` annotation.** The client has no way to write an empty AMQP string, so the
+  annotation is left out; the routing still uses the empty key (SG-27).
+- **The consumer's connection may be a replica.** The client picks a replica for a consumer, so an offset read or a
+  read-back goes to whichever node the consumer sits on rather than to the partition's leader (SG-29). On one node the
+  two are the same.
+- **`lag` is a lower bound until a partition delivered something.** The add-on knows a partition's head from the
+  records it saw; before the first delivery it counts the records it holds, not the ones the stream has.
+- **No stream is created.** The infrastructure does (`rabbitmq-streams add_super_stream snodra.events --partitions 6`,
+  and `rabbitmqadmin declare queue --name snodra.events.dlt --type stream --durable true`).
+
+## Testing
+
+`tests/routing.test.mjs` pins murmur3 against the stream clients' vectors, the pinned partitions over six partitions,
+and the segment and position helpers without a broker. `tests/config.test.mjs` pins the `SNODRA_RABBITMQ_*` settings and
+the refusals. `tests/rabbitmq-kit.test.mjs` starts
+`rabbitmq@sha256:753099a19b577c322117f793f864b3129cbba96d40317221a69d73976e3c843c` (RabbitMQ 4.4.0 with the stream,
+stream-management and management plugins) through `tests/support/containers.mjs`, creates a super stream with six
+partitions and its dead-letter stream, and runs the event-store conformance kit (all nine checks); it also pins the
+message layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored
+offset, the 5 s offset store, the crash redelivery and the oversized frame. It skips without Docker locally and fails
+instead in CI.
+
+From the workspace root:
+
+```sh
+npm ci --offline
+npm run build
+node --test packages/snodra-messaging-rabbitmq/tests/routing.test.mjs
+node --test packages/snodra-messaging-rabbitmq/tests/config.test.mjs
+node --test packages/snodra-messaging-rabbitmq/tests/rabbitmq-kit.test.mjs   # needs Docker
+npm run check
+```
