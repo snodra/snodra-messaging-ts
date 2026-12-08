@@ -24,9 +24,10 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required; a field passed to
-`mongo()` wins over the environment. The store connects on its first call. `App.start` creates or checks the indexes
-(`SNODRA_STORE_INIT_SCHEMA`, true by default), hands the store the application's clock and starts its background work.
+`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required; pass your own
+`MongoConfig` to `mongo()` instead of the environment reader when the settings come from somewhere else. The store
+connects on its first call. `App.start` creates or checks the indexes (`SNODRA_STORE_INIT_SCHEMA`, true by default),
+hands the store the application's clock and starts its background work.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -62,13 +63,15 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   leaves the three fields out) and ignores a field it does not know, `_class` included. A marker is `{_id, type,
   processedAt}`, plus `processor`, `topic`, `partition` and `offset` on a stage-1 marker of a delivered record; a
   canonical segment is stored as an `Int32` and a canonical position as a `Long`, anything else as its string.
-- **The payload keeps its digits (SG-1).** The client is opened with `promoteValues: false`, so the store reads the
-  stored BSON types rather than the driver's promoted JavaScript values, and it re-encodes the payload to compact
-  relaxed Extended JSON itself instead of using `EJSON.stringify`, which turns a `Long` into a JavaScript number. A
-  `Long` keeps its digits: a payload another library wrote with an integer above 2^53 comes back exactly and the
-  library's strict decoder refuses it, rather than publishing a rounded number. On write, Extended JSON keywords in the
-  payload are interpreted (as the other add-ons do), an integer becomes an `Int32` or a `Long` and a fraction a
-  `Double`, so no integer is stored as a double.
+- **The payload keeps its digits and its form (SG-1).** The client is opened with `promoteValues: false`, so the store
+  reads the stored BSON types rather than the driver's promoted JavaScript values, and it re-encodes the payload to
+  compact relaxed Extended JSON itself instead of using `EJSON.stringify`, which turns a `Long` into a JavaScript
+  number. A `Long` keeps its digits: a payload another library wrote with an integer above 2^53 comes back exactly and
+  the library's strict decoder refuses it, rather than publishing a rounded number. A stored `Double` keeps its float
+  form (`12.0`, `10000000000.0`), as every other add-on writes one, so a typed consumer in another language reads a
+  float and not an integer. On write, the number's own form decides its type — a number written with a fraction or an
+  exponent is a `Double`, an integer an `Int32` or a `Long` — and Extended JSON keywords in the payload are
+  interpreted (as Kotlin and Go do).
 - **Safe competing relays.** A claim finds the pending, claimable entries in `(createdAt, seq)` order and takes each
   with its own conditional `findOneAndUpdate` — the filter names the one entry and matches it only while it is still
   unsent, unfailed and claimable (nobody's, the claimer's, or its holder's lease has passed). Of two relays racing for

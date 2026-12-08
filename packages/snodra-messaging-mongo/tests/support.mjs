@@ -53,16 +53,6 @@ export async function startMongo() {
       await client.connect();
       return client;
     },
-    /** Drops a database the test created, through a client of its own. */
-    async drop(database) {
-      const client = new MongoClient(uri, { serverSelectionTimeoutMS: SERVER_SELECTION_MS });
-      try {
-        await client.connect();
-        await client.db(database).dropDatabase();
-      } finally {
-        await client.close();
-      }
-    },
   };
 }
 

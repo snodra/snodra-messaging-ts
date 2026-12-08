@@ -12,14 +12,20 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
-import { ConfigurationError, MessageStoreUnsupportedError } from 'snodra-messaging';
+import {
+  ConfigurationError,
+  checkOutboxPayload,
+  MessageStoreInvalidMessageError,
+  MessageStoreUnsupportedError,
+} from 'snodra-messaging';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { COLLECTIONS, LEVEL2_COLLECTIONS, mongo, mongoConfigFromEnv } from '../dist/index.js';
 import { startMongo } from './support.mjs';
 
-const { Int32, Long } = BSON;
+const { Double, Int32, Long } = BSON;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: false });
 
 test('the ten collections are the published layout’s, in its order', () => {
   assert.deepEqual(
@@ -89,6 +95,19 @@ test('the later ports are unsupported until their levels', async () => {
         return true;
       },
       `${port} is unsupported at level 2`,
+    );
+  }
+  // A claim's lease is refused before any connection: a zero or negative one would let the next relay
+  // take the entry at once, which is a double publish.
+  for (const leaseMs of [0, -1, Number.NaN]) {
+    await assert.rejects(
+      store.outbox.claim('relay-a', leaseMs, 10),
+      (error) => {
+        assert.ok(error instanceof MessageStoreInvalidMessageError, `a refusal, got ${error?.constructor?.name}`);
+        assert.match(error.message, /positive lease/);
+        return true;
+      },
+      `a lease of ${leaseMs} is refused`,
     );
   }
   await store.close();
@@ -188,6 +207,124 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
       }
     });
 
+    await t.test('a payload number keeps the form it was written with', async () => {
+      const database = server.database();
+      const store = await open(database);
+      const client = await server.client();
+      try {
+        const outbox = client.db(database).collection('outbox');
+        // A number written with a fraction or an exponent is a double; an integer an int or a long.
+        const written = {
+          ...entry('orders.Priced'),
+          payload: encoder.encode(
+            '{"total":12.0,"rate":1e10,"count":12,"big":1e30,"exact":12.3,"zero":-0.0,"half":2.5}',
+          ),
+        };
+        await store.outbox.appendNow(written);
+        assert.deepEqual(
+          await typesOf(outbox, written.id, {
+            total: '$payload.total',
+            rate: '$payload.rate',
+            count: '$payload.count',
+            big: '$payload.big',
+            exact: '$payload.exact',
+            zero: '$payload.zero',
+            half: '$payload.half',
+          }),
+          {
+            total: 'double',
+            rate: 'double',
+            count: 'int',
+            big: 'double',
+            exact: 'double',
+            zero: 'double',
+            half: 'double',
+          },
+          'the write keeps the float form: a fraction or an exponent is stored as a double',
+        );
+
+        // Another library wrote these two as doubles; the relay must not print them as integers.
+        const foreign = {
+          _id: randomUUID(),
+          type: 'orders.Priced',
+          key: null,
+          headers: {},
+          payload: { total: new Double(12), rate: new Double(1e10), count: new Int32(12), exact: new Double(12.3) },
+          createdAt: new Date(),
+          seq: Long.fromNumber(1),
+          attempts: new Int32(0),
+          sentAt: null,
+          failedAt: null,
+        };
+        await outbox.insertOne(foreign);
+
+        const claimed = await store.outbox.claim('relay-a', 60_000, 10);
+        const relayed = (id) => {
+          const found = claimed.find((got) => got.id === id);
+          assert.ok(found !== undefined, `entry ${id} is claimed`);
+          return decoder.decode(found.payload);
+        };
+        const writtenText = relayed(written.id);
+        for (const literal of [
+          '"total":12.0',
+          '"rate":10000000000.0',
+          '"count":12,',
+          '"big":1e+30',
+          '"exact":12.3',
+          '"zero":-0.0',
+          '"half":2.5',
+        ]) {
+          assert.ok(writtenText.includes(literal), `the relayed payload keeps ${literal}: ${writtenText}`);
+        }
+        assert.deepEqual(
+          JSON.parse(writtenText),
+          { total: 12, rate: 1e10, count: 12, big: 1e30, exact: 12.3, zero: -0, half: 2.5 },
+          'the value is the same',
+        );
+        assert.doesNotThrow(
+          () => checkOutboxPayload(written.type, encoder.encode(writtenText)),
+          'the relayed text is a payload the contract keeps',
+        );
+
+        const foreignText = relayed(foreign._id);
+        for (const literal of ['"total":12.0', '"rate":10000000000.0', '"count":12,', '"exact":12.3']) {
+          assert.ok(
+            foreignText.includes(literal),
+            `a double another library wrote is relayed as ${literal}: ${foreignText}`,
+          );
+        }
+        await store.outbox.markSent([written.id, foreign._id]);
+
+        // Extended JSON keywords are still interpreted on write, and a `$`-named field that is not one
+        // stays a document.
+        const keyword = {
+          ...entry('orders.Priced'),
+          payload: encoder.encode('{"n":{"$numberInt":"5"},"at":{"$date":"2026-11-03T10:00:00Z"},"plain":{"$foo":1}}'),
+        };
+        await store.outbox.appendNow(keyword);
+        assert.deepEqual(
+          await typesOf(outbox, keyword.id, { n: '$payload.n', at: '$payload.at', plain: '$payload.plain' }),
+          { n: 'int', at: 'date', plain: 'object' },
+          'an Extended JSON keyword object becomes the BSON value it names',
+        );
+        const keywordClaimed = (await store.outbox.claim('relay-a', 60_000, 10)).find((got) => got.id === keyword.id);
+        assert.ok(keywordClaimed !== undefined, 'the keyword entry is claimed');
+        const keywordText = decoder.decode(keywordClaimed.payload);
+        assert.ok(keywordText.includes('"n":5'), `a $numberInt is relayed as its number: ${keywordText}`);
+        assert.ok(
+          keywordText.includes('"at":{"$date":"2026-11-03T10:00:00.000Z"}'),
+          `a $date is relayed as relaxed Extended JSON: ${keywordText}`,
+        );
+        assert.ok(
+          keywordText.includes('"plain":{"$foo":1}'),
+          `a $ field that is not a keyword stays a document: ${keywordText}`,
+        );
+        await store.outbox.markSent([keyword.id]);
+      } finally {
+        await client.close();
+      }
+    });
+
     await t.test('a processed marker is the layout’s document', async () => {
       const database = server.database();
       const store = await open(database);
@@ -237,6 +374,17 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
           await typesOf(markers, textual.id, { partition: '$partition', offset: '$offset' }),
           { partition: 'string', offset: 'string' },
           'anything but a canonical decimal stays the string itself',
+        );
+
+        // The four stage-1 fields are written together or not at all.
+        await assert.rejects(
+          store.processed.record({ ...stageOne, id: `processor:orders:${randomUUID()}`, source: undefined }),
+          (error) => {
+            assert.ok(error instanceof MessageStoreInvalidMessageError, `a refusal, got ${error?.constructor?.name}`);
+            assert.match(error.message, /processor, source, segment and position together/);
+            return true;
+          },
+          'a marker with only some of the four stage-1 fields is refused',
         );
       } finally {
         await client.close();

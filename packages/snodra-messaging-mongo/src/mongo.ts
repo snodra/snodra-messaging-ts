@@ -462,6 +462,9 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     if (!(limit > 0)) {
       return [];
     }
+    if (!Number.isFinite(leaseMs) || leaseMs <= 0) {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a positive lease in milliseconds');
+    }
     const won: Stored[] = [];
     const wonIds: string[] = [];
     while (won.length < limit) {
@@ -777,21 +780,25 @@ function markerDocument(marker: ProcessedMarker): Stored {
     type: marker.type,
     processedAt: new Date(marker.processedAtMs),
   };
-  if (marker.processor !== undefined && marker.processor !== '') {
-    checkText('a marker’s processor', marker.processor);
-    document.processor = marker.processor;
+  // The four stage-1 fields are written together on a delivered event's marker, or none of them:
+  // a marker with only some of them is no marker the layout describes.
+  const processor = marker.processor ?? '';
+  const source = marker.source ?? '';
+  const segment = marker.segment ?? '';
+  const position = marker.position ?? '';
+  const present = [processor, source, segment, position].filter((value) => value !== '').length;
+  if (present !== 0 && present !== 4) {
+    throw invalid('writes a marker’s processor, source, segment and position together, or none of them');
   }
-  if (marker.source !== undefined && marker.source !== '') {
-    checkText('a marker’s source', marker.source);
-    document.topic = marker.source;
-  }
-  if (marker.segment !== undefined && marker.segment !== '') {
-    checkText('a marker’s segment', marker.segment);
-    document.partition = segmentValue(marker.segment);
-  }
-  if (marker.position !== undefined && marker.position !== '') {
-    checkText('a marker’s position', marker.position);
-    document.offset = positionValue(marker.position);
+  if (present === 4) {
+    checkText('a marker’s processor', processor);
+    checkText('a marker’s source', source);
+    checkText('a marker’s segment', segment);
+    checkText('a marker’s position', position);
+    document.processor = processor;
+    document.topic = source;
+    document.partition = segmentValue(segment);
+    document.offset = positionValue(position);
   }
   return document;
 }
@@ -811,17 +818,23 @@ function headersDocument(headers: Readonly<Record<string, string>>): Document {
 }
 
 /**
- * The event's JSON object as the BSON document the layout stores: Extended JSON keywords are
- * interpreted (as the other add-ons do), an integer becomes an `Int32` or a `Long` and a fraction a
- * `Double`, so no integer is stored as a double.
+ * The event's JSON object as the BSON document the layout stores. The number's own form decides its
+ * BSON type: a number written with a fraction or an exponent is a `Double`, an integer an `Int32` or
+ * a `Long`, so a payload that says "float" keeps its float form. Extended JSON keywords are
+ * interpreted as the other add-ons do. The outbox payload contract is checked by the caller.
  */
 function payloadDocument(type: string, payload: Uint8Array): Document {
-  checkOutboxPayload(type, payload);
   let parsed: unknown;
   try {
-    parsed = BSON.EJSON.parse(decoder.decode(payload), { relaxed: false });
+    // The source-text access of JSON.parse is the only place a number's form survives the parse: a
+    // reviver alone sees `1` for both `1` and `1.0`, and a number is stored as the type it was written as.
+    parsed = JSON.parse(
+      decoder.decode(payload),
+      (_key: string, value: unknown, context?: { readonly source?: string }) =>
+        typeof value === 'number' ? new JsonNumber(context?.source ?? String(value), value) : value,
+    ) as unknown;
   } catch (error) {
-    throw invalid(`cannot read the payload of event '${type}' as a BSON document: ${messageOf(error)}`);
+    throw invalid(`cannot read the payload of event '${type}' as JSON: ${messageOf(error)}`);
   }
   const stored = storedValue(parsed, 'payload');
   if (!isDocument(stored)) {
@@ -830,38 +843,37 @@ function payloadDocument(type: string, payload: Uint8Array): Document {
   return stored;
 }
 
-/** One value of a payload as it is stored: plain JSON values, BSON wrappers and documents, recursively. */
+/** One number of the payload text with the lexeme it was written with: the only place its form survives. */
+class JsonNumber {
+  /** The number exactly as the payload wrote it (`1`, `1.0`, `1e10`). */
+  readonly source: string;
+  /** Its value, as the JSON parser read it. */
+  readonly value: number;
+
+  constructor(source: string, value: number) {
+    this.source = source;
+    this.value = value;
+  }
+}
+
+/** One value of a payload as it is stored: JSON values, numbers by their form, documents and keywords. */
 function storedValue(value: unknown, where: string): unknown {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return value;
   }
-  if (typeof value === 'number') {
+  if (value instanceof JsonNumber) {
     return numberValue(value);
   }
   if (Array.isArray(value)) {
     return value.map((child, index) => storedValue(child, `${where}[${index}]`));
   }
-  if (value instanceof BSON.Double) {
-    return numberValue(value.value);
-  }
-  if (
-    value instanceof BSON.Long ||
-    value instanceof BSON.Int32 ||
-    value instanceof BSON.Decimal128 ||
-    value instanceof Date ||
-    value instanceof BSON.ObjectId ||
-    value instanceof BSON.Binary ||
-    value instanceof BSON.Timestamp ||
-    value instanceof BSON.BSONRegExp ||
-    value instanceof BSON.Code ||
-    value instanceof BSON.MinKey ||
-    value instanceof BSON.MaxKey ||
-    value instanceof BSON.DBRef ||
-    value instanceof BSON.BSONSymbol
-  ) {
-    return value;
-  }
   if (isDocument(value)) {
+    // An Extended JSON keyword object (`{"$numberLong":"5"}`, `{"$date":"…"}`) becomes the BSON value
+    // it names; any other object, a `$`-named field included, is a document.
+    const collapsed = collapsedKeyword(value);
+    if (collapsed !== undefined) {
+      return collapsed.value;
+    }
     const document: Document = {};
     for (const [name, child] of Object.entries(value)) {
       document[name] = storedValue(child, `${where}.${name}`);
@@ -871,12 +883,57 @@ function storedValue(value: unknown, where: string): unknown {
   throw invalid(`cannot store the ${where} value ${shownValue(value)} as BSON`);
 }
 
-/** A JSON number as the layout stores it: an `Int32` or a `Long` when it is a whole number, else a `Double`. */
-function numberValue(value: number): unknown {
-  if (Number.isSafeInteger(value)) {
-    return value >= INT32_MIN && value <= INT32_MAX ? new BSON.Int32(value) : BSON.Long.fromNumber(value);
+/** The BSON value an Extended JSON keyword object names, or `undefined` when the object is a document. */
+function collapsedKeyword(value: Document): { readonly value: unknown } | undefined {
+  if (!Object.keys(value).some((name) => name.startsWith('$'))) {
+    return undefined;
   }
-  return new BSON.Double(value);
+  let collapsed: unknown;
+  try {
+    collapsed = BSON.EJSON.parse(jsonText(value), { relaxed: false });
+  } catch {
+    return undefined;
+  }
+  return isDocument(collapsed) ? undefined : { value: collapsed };
+}
+
+/** The JSON text of a payload tree with every number as it was written: what a keyword object is read from. */
+function jsonText(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+  if (value instanceof JsonNumber) {
+    return value.source;
+  }
+  if (typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((child) => jsonText(child)).join(',')}]`;
+  }
+  if (isDocument(value)) {
+    return `{${Object.entries(value)
+      .map(([name, child]) => `${JSON.stringify(name)}:${jsonText(child)}`)
+      .join(',')}}`;
+  }
+  throw invalid('cannot read a payload value as JSON');
+}
+
+/** A payload number as the layout stores it: a number with a fraction or an exponent is a `Double`. */
+function numberValue(number: JsonNumber): unknown {
+  if (/[.eE]/.test(number.source)) {
+    return new BSON.Double(number.value);
+  }
+  if (!Number.isSafeInteger(number.value)) {
+    // The payload contract refuses an integer outside ±(2^53 - 1) before this runs.
+    throw invalid('cannot store a payload integer a JavaScript number cannot hold exactly');
+  }
+  return number.value >= INT32_MIN && number.value <= INT32_MAX
+    ? new BSON.Int32(number.value)
+    : BSON.Long.fromNumber(number.value);
 }
 
 /**
@@ -912,7 +969,7 @@ function relaxedJSON(value: unknown, where: string): string {
     return value.toString();
   }
   if (value instanceof BSON.Double) {
-    return numberText(value.value);
+    return doubleText(value.value);
   }
   if (value instanceof BSON.Decimal128) {
     return `{"$numberDecimal":${JSON.stringify(value.toString())}}`;
@@ -961,12 +1018,29 @@ function relaxedJSON(value: unknown, where: string): string {
   throw failed(`cannot read the ${where} value ${shownValue(value)} as Extended JSON`);
 }
 
-/** A whole number's JSON text; a number no double holds has no JSON text. */
+/** A plain number's JSON text (a stored BSON value is an `Int32`, a `Long` or a `Double`, never this). */
 function numberText(value: number): string {
   if (!Number.isFinite(value)) {
     throw failed('cannot read a stored payload holding a number that no JSON payload holds');
   }
   return JSON.stringify(value);
+}
+
+/**
+ * A stored `Double` as a float literal: `12.0`, never `12`. The layout's relayed text is relaxed
+ * Extended JSON, and every other add-on writes a double with a decimal point (Rust
+ * `10000000000.0`, Kotlin `1.0E+10`), so a typed consumer in another language reads a float; a bare
+ * `JSON.stringify` drops the point of an integral double, and Rust's `f64` then refuses the integer.
+ */
+function doubleText(value: number): string {
+  if (!Number.isFinite(value)) {
+    throw failed('cannot read a stored payload holding a number that no JSON payload holds');
+  }
+  if (Object.is(value, -0)) {
+    return '-0.0';
+  }
+  const text = JSON.stringify(value);
+  return /[.eE]/.test(text) ? text : `${text}.0`;
 }
 
 /** One claimed outbox document as the entry it was appended as, a missing optional field read as none. */
