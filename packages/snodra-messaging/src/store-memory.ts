@@ -12,11 +12,14 @@
  * - **The outbox and the processed events** implement their level-2 contract: atomic claims under a
  *   lease in `(createdAtMs, seq)` order, the pending counts, the purge of what was sent, the payload
  *   refusal and one marker per id, and the relay's wake-up after every committed append.
- * - **The later ports** (the dead letters, the processor control, the external calls and the sagas)
- *   are declared in the port and refused here until the level that gives them behaviour.
- * - **Times** the store stamps itself (an entry's sending, a claim's lease) are the application's
- *   clock in epoch milliseconds: the `clock` option, replaced by `useClock`. Nothing else in the
- *   store reads a clock.
+ * - **The dead letters and the processor control** implement their level-3 contract: the letters
+ *   sequenced per `(processor, key)` and gone once their retention passed, each write its own
+ *   except a retry's delete; the pause, the reset lock and the replay ranges, each write its own.
+ * - **The later ports** (the external calls and the sagas) are declared in the port and refused
+ *   here until the level that gives them behaviour.
+ * - **Times** the store stamps itself (an entry's sending, a claim's lease) and the instant a dead
+ *   letter's retention passes are the application's clock in epoch milliseconds: the `clock` option,
+ *   replaced by `useClock`. Nothing else in the store reads a clock.
  * - **Not durable**: one process, and everything is lost when it ends.
  *
  * Every operation does its work without waiting, so each claim and each transaction step is atomic
@@ -27,8 +30,12 @@ import { type ProcessedMarker, type ReplayRange, segmentOrder } from './eventsto
 import { checkOutboxPayload } from './internal/outbox-payload.js';
 import { currentTransaction, runInTransaction } from './internal/transaction.js';
 import {
+  type DeadLetter,
+  type DeadLetterError,
   type DeadLetterStore,
+  type DeadLetterSummary,
   type ExternalCallStore,
+  type Locked,
   type MessageStore,
   MessageStoreConflictError,
   MessageStoreFailedError,
@@ -37,8 +44,11 @@ import {
   NO_TRANSACTION,
   type OutboxEntry,
   type OutboxStore,
+  type Parked,
   type ProcessedStore,
+  type ProcessorControlState,
   type ProcessorControlStore,
+  RESET_KIND,
   type SagaStores,
   type StoreLifecycle,
   type Tx,
@@ -99,6 +109,7 @@ interface Transaction {
   readonly reserved: Array<[string, string]>;
   readonly outbox: Overlay<OutboxRow>;
   readonly processed: Overlay<ProcessedMarker>;
+  readonly deadLetters: Overlay<DeadLetter>;
 }
 
 /** Everything the store holds, committed, and the reservations of its live transactions. */
@@ -108,6 +119,8 @@ class Data {
   nextTx = 1;
   readonly outbox = new Table<OutboxRow>();
   readonly processed = new Table<ProcessedMarker>();
+  readonly deadLetters = new Table<DeadLetter>();
+  readonly control = new Table<ProcessorControlState>();
   /** The records a live transaction wrote: collection name, then id, to the transaction's number. */
   readonly reserved = new Map<string, Map<string, number>>();
 }
@@ -150,6 +163,7 @@ class Memory {
       reserved: [],
       outbox: new Overlay(),
       processed: new Overlay(),
+      deadLetters: new Overlay(),
     };
     this.data.nextTx += 1;
     const handle: Tx<Inner> = Object.freeze({ inner: undefined, isNone: false });
@@ -221,6 +235,7 @@ class Memory {
     this.abandoned.unregister(tx);
     state.outbox.writes.clear();
     state.processed.writes.clear();
+    state.deadLetters.writes.clear();
     this.release(state);
   }
 
@@ -434,6 +449,13 @@ class Memory {
         );
       }
     }
+    for (const [id, write] of state.deadLetters.writes) {
+      if (this.data.deadLetters.rows.get(id)?.version !== write.base) {
+        throw new MessageStoreConflictError(
+          `write conflict: dead letter '${id}' changed since the transaction read it`,
+        );
+      }
+    }
   }
 
   /** Commits the transaction's writes, each with a fresh version. */
@@ -443,6 +465,9 @@ class Memory {
     }
     for (const [id, write] of state.processed.writes) {
       this.write(this.data.processed, 'processed', undefined, undefined, id, write.value);
+    }
+    for (const [id, write] of state.deadLetters.writes) {
+      this.write(this.data.deadLetters, 'deadLetters', undefined, undefined, id, write.value);
     }
   }
 }
@@ -584,11 +609,322 @@ class MemoryProcessed implements ProcessedStore {
   }
 }
 
+/** A copy of a letter and everything a caller could change behind the store's back. */
+function copyLetter(letter: DeadLetter): DeadLetter {
+  return { ...letter, headers: { ...letter.headers }, payload: letter.payload.slice(), error: { ...letter.error } };
+}
+
+/** One processor's control state, copied so a caller cannot change the store's. */
+function copyControl(state: ProcessorControlState): ProcessorControlState {
+  return {
+    ...state,
+    operation: state.operation === undefined ? undefined : { ...state.operation },
+    replay: state.replay.map((range) => ({ ...range })),
+  };
+}
+
+/** The state of a processor the store has none of: not paused, not locked, nothing replaying. */
+function zeroControl(processor: string): ProcessorControlState {
+  return {
+    processor,
+    paused: false,
+    pausedAtMs: undefined,
+    pausedBy: undefined,
+    operation: undefined,
+    replay: [],
+    updatedAtMs: undefined,
+  };
+}
+
+/** The order of two ids. */
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** The order of two letters as a key's letters are headed: by position, then id. */
+function byPosition(
+  a: { readonly position: string; readonly id: string },
+  b: { readonly position: string; readonly id: string },
+): number {
+  return segmentOrder(a.position, b.position) || compareIds(a.id, b.id);
+}
+
+/** The order of two letters as `list` reads them: by parked time, then id. */
+function byParkedAt(a: DeadLetter, b: DeadLetter): number {
+  return a.parkedAtMs - b.parkedAtMs || compareIds(a.id, b.id);
+}
+
+/** Whether two positions are of the same kind: both decimal names, or both other names. */
+function sameKind(a: string, b: string): boolean {
+  return isDecimal(a) === isDecimal(b);
+}
+
+/** Whether `position` is a decimal name: ASCII digits, as the event store's order reads one. */
+function isDecimal(position: string): boolean {
+  return /^[0-9]+$/.test(position);
+}
+
+/** The dead letters of the in-memory store. */
+class MemoryDeadLetters implements DeadLetterStore {
+  readonly #memory: Memory;
+
+  constructor(memory: Memory) {
+    this.#memory = memory;
+  }
+
+  async park(letter: DeadLetter): Promise<Parked> {
+    const memory = this.#memory;
+    const existing = memory.data.deadLetters.rows.get(letter.id)?.value;
+    if (existing !== undefined && !this.#expired(existing, memory.now())) {
+      return 'already';
+    }
+    memory.write(memory.data.deadLetters, 'deadLetters', undefined, undefined, letter.id, copyLetter(letter));
+    return 'new';
+  }
+
+  async head(processor: string, key: string): Promise<string | undefined> {
+    return this.#first(processor, key)?.id;
+  }
+
+  async earlier(processor: string, key: string, position: string): Promise<string | undefined> {
+    return this.#first(processor, key, position)?.id;
+  }
+
+  async parkedKeys(processor: string, source: string, segments: readonly string[]): Promise<ReadonlySet<string>> {
+    const wanted = new Set(segments);
+    const keys = new Set<string>();
+    if (wanted.size === 0) {
+      return keys;
+    }
+    for (const letter of this.#letters()) {
+      if (
+        letter.processor === processor &&
+        letter.source === source &&
+        letter.key !== undefined &&
+        letter.reason !== 'INVALID' &&
+        wanted.has(letter.segment)
+      ) {
+        keys.add(letter.key);
+      }
+    }
+    return keys;
+  }
+
+  async get(id: string): Promise<DeadLetter | undefined> {
+    const letter = this.#memory.data.deadLetters.rows.get(id)?.value;
+    return letter === undefined || this.#expired(letter, this.#memory.now()) ? undefined : copyLetter(letter);
+  }
+
+  async list(processor?: string, limit?: number): Promise<readonly DeadLetter[]> {
+    const letters = this.#letters()
+      .filter((letter) => processor === undefined || letter.processor === processor)
+      .sort(byParkedAt);
+    return (limit === undefined ? letters : letters.slice(0, limit)).map(copyLetter);
+  }
+
+  async summaries(processor: string): Promise<readonly DeadLetterSummary[]> {
+    return this.#letters()
+      .filter((letter) => letter.processor === processor)
+      .sort(byPosition)
+      .map((letter) => ({
+        id: letter.id,
+        key: letter.key,
+        position: letter.position,
+        reason: letter.reason,
+        parkedAtMs: letter.parkedAtMs,
+      }));
+  }
+
+  async count(processor?: string): Promise<number> {
+    return this.#letters().filter((letter) => processor === undefined || letter.processor === processor).length;
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const memory = this.#memory;
+    const letter = memory.data.deadLetters.rows.get(id)?.value;
+    if (letter === undefined || this.#expired(letter, memory.now())) {
+      return false;
+    }
+    memory.write(memory.data.deadLetters, 'deadLetters', undefined, undefined, id, undefined);
+    return true;
+  }
+
+  async deleteIn(id: string, tx?: Tx): Promise<boolean> {
+    const memory = this.#memory;
+    const state = memory.resolve(tx);
+    const overlay = state?.deadLetters;
+    const letter = memory.data.deadLetters.get(overlay, id);
+    if (letter === undefined || this.#expired(letter, memory.now())) {
+      return false;
+    }
+    memory.write(memory.data.deadLetters, 'deadLetters', overlay, state, id, undefined);
+    return true;
+  }
+
+  async recordFailure(id: string, error: DeadLetterError, nowMs: number): Promise<boolean> {
+    const memory = this.#memory;
+    const letter = memory.data.deadLetters.rows.get(id)?.value;
+    if (letter === undefined || this.#expired(letter, memory.now())) {
+      return false;
+    }
+    memory.write(memory.data.deadLetters, 'deadLetters', undefined, undefined, id, {
+      ...letter,
+      attempts: letter.attempts + 1,
+      error: { ...error },
+      lastAttemptAtMs: nowMs,
+      reason: 'HANDLER_FAILED',
+      blockedBy: undefined,
+    });
+    return true;
+  }
+
+  /**
+   * The head of `(processor, key)`: the earliest position among its letters that are not
+   * `INVALID`, then the lowest id; only at a position before `before`, of the same kind, when given.
+   */
+  #first(processor: string, key: string, before?: string): DeadLetter | undefined {
+    const candidates = this.#letters().filter(
+      (letter) =>
+        letter.processor === processor &&
+        letter.key === key &&
+        letter.reason !== 'INVALID' &&
+        (before === undefined || (sameKind(letter.position, before) && segmentOrder(letter.position, before) < 0)),
+    );
+    candidates.sort(byPosition);
+    return candidates[0];
+  }
+
+  /** The committed letters that have not expired at the store's clock. */
+  #letters(): DeadLetter[] {
+    const now = this.#memory.now();
+    const live: DeadLetter[] = [];
+    for (const row of this.#memory.data.deadLetters.rows.values()) {
+      if (!this.#expired(row.value, now)) {
+        live.push(row.value);
+      }
+    }
+    return live;
+  }
+
+  /** Whether the letter's retention passed at `nowMs`: `expireAtMs` is the first instant it is gone. */
+  #expired(letter: DeadLetter, nowMs: number): boolean {
+    return letter.expireAtMs <= nowMs;
+  }
+}
+
+/** The processors' control state of the in-memory store. */
+class MemoryProcessorControl implements ProcessorControlStore {
+  readonly #memory: Memory;
+
+  constructor(memory: Memory) {
+    this.#memory = memory;
+  }
+
+  async get(processor: string): Promise<ProcessorControlState> {
+    return copyControl(this.#read(processor));
+  }
+
+  async setPaused(processor: string, paused: boolean, by: string, nowMs: number): Promise<void> {
+    const current = this.#read(processor);
+    this.#write({
+      ...current,
+      paused,
+      pausedAtMs: paused ? nowMs : undefined,
+      pausedBy: paused ? by : undefined,
+      updatedAtMs: nowMs,
+    });
+  }
+
+  async lock(processor: string, operation: string, leaseUntilMs: number, nowMs: number): Promise<Locked> {
+    const current = this.#read(processor);
+    const held = current.operation;
+    if (held !== undefined && held.id === operation) {
+      this.#write({ ...current, operation: { ...held, leaseUntilMs }, updatedAtMs: nowMs });
+      return { taken: true, holder: undefined };
+    }
+    if (held !== undefined && held.leaseUntilMs > nowMs) {
+      return { taken: false, holder: { ...held } };
+    }
+    this.#write({
+      ...current,
+      operation: { id: operation, kind: RESET_KIND, leaseUntilMs, preparedAtMs: nowMs },
+      updatedAtMs: nowMs,
+    });
+    return { taken: true, holder: undefined };
+  }
+
+  async extend(processor: string, operation: string, leaseUntilMs: number, nowMs: number): Promise<boolean> {
+    const current = this.#read(processor);
+    const held = current.operation;
+    if (held === undefined || held.id !== operation) {
+      return false;
+    }
+    this.#write({ ...current, operation: { ...held, leaseUntilMs }, updatedAtMs: nowMs });
+    return true;
+  }
+
+  async release(processor: string, operation: string, nowMs: number): Promise<boolean> {
+    const current = this.#read(processor);
+    const held = current.operation;
+    if (held === undefined || held.id !== operation) {
+      return false;
+    }
+    this.#write({ ...current, operation: undefined, updatedAtMs: nowMs });
+    return true;
+  }
+
+  async expire(processor: string, operation: string, nowMs: number): Promise<boolean> {
+    const current = this.#read(processor);
+    const held = current.operation;
+    if (held === undefined || held.id !== operation || held.leaseUntilMs > nowMs) {
+      return false;
+    }
+    this.#write({ ...current, operation: undefined, updatedAtMs: nowMs });
+    return true;
+  }
+
+  async setReplay(processor: string, ranges: readonly ReplayRange[], nowMs: number): Promise<void> {
+    const current = this.#read(processor);
+    this.#write({ ...current, replay: ranges.map((range) => ({ ...range })), updatedAtMs: nowMs });
+  }
+
+  async removeRange(processor: string, replayRange: ReplayRange, nowMs: number): Promise<boolean> {
+    const current = this.#read(processor);
+    const index = current.replay.findIndex(
+      (range) =>
+        range.source === replayRange.source &&
+        range.segment === replayRange.segment &&
+        range.start === replayRange.start &&
+        range.until === replayRange.until,
+    );
+    if (index < 0) {
+      return false;
+    }
+    const replay = [...current.replay];
+    replay.splice(index, 1);
+    this.#write({ ...current, replay, updatedAtMs: nowMs });
+    return true;
+  }
+
+  /** The committed state of `processor`; the zero state when the store has none. */
+  #read(processor: string): ProcessorControlState {
+    return this.#memory.data.control.rows.get(processor)?.value ?? zeroControl(processor);
+  }
+
+  /** Commits `state` as its processor's, outside any transaction. */
+  #write(state: ProcessorControlState): void {
+    const memory = this.#memory;
+    memory.write(memory.data.control, 'control', undefined, undefined, state.processor, copyControl(state));
+  }
+}
+
 /** The in-memory message store: see the module comment. */
 export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLifecycle {
   readonly name = NAME;
   readonly outbox: OutboxStore;
   readonly processed: ProcessedStore;
+  readonly deadLetters: DeadLetterStore;
+  readonly control: ProcessorControlStore;
   readonly #memory: Memory;
 
   /** `clock` is the application's clock in epoch milliseconds (the wall clock by default). */
@@ -596,16 +932,8 @@ export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLif
     this.#memory = new Memory(options.clock);
     this.outbox = new MemoryOutbox(this.#memory);
     this.processed = new MemoryProcessed(this.#memory);
-  }
-
-  /** The dead letters are level 3's. */
-  get deadLetters(): DeadLetterStore {
-    throw new MessageStoreUnsupportedError('deadLetters');
-  }
-
-  /** The processors' control state is level 3's. */
-  get control(): ProcessorControlStore {
-    throw new MessageStoreUnsupportedError('control');
+    this.deadLetters = new MemoryDeadLetters(this.#memory);
+    this.control = new MemoryProcessorControl(this.#memory);
   }
 
   /** The external-call records are level 4's. */

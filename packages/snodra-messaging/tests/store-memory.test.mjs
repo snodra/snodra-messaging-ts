@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   currentTransaction,
   isStoreLifecycle,
+  letterId,
   MemoryStore,
   MessageStoreConflictError,
   MessageStoreFailedError,
@@ -58,14 +59,46 @@ function clock(start = BASE) {
 
 const ids = (entries) => entries.map((one) => one.id);
 
-test('the store is the memory store, and the level-3 and level-4 ports refuse until their level', async () => {
+/** A dead letter with every field set, as the store receives one. */
+function letter(
+  processor,
+  segment,
+  position,
+  key,
+  { parkedAtMs = BASE, expireAtMs = parkedAtMs + 60_000, reason = 'HANDLER_FAILED' } = {},
+) {
+  return {
+    id: letterId(processor, 'snodra.events', segment, position),
+    processor,
+    source: 'snodra.events',
+    segment,
+    position,
+    key,
+    eventId: `event-${segment}-${position}`,
+    eventType: 'conformance.Happened',
+    headers: { type: 'conformance.Happened' },
+    payload: encoder.encode('{"x":1}'),
+    reason,
+    error: { type: 'RemoteHandler', message: 'boom' },
+    blockedBy: undefined,
+    attempts: 1,
+    parkedAtMs,
+    lastAttemptAtMs: parkedAtMs,
+    expireAtMs,
+    replay: false,
+  };
+}
+
+test('the store is the memory store, with its level-3 ports, and the level-4 ones refuse', async () => {
   const store = new MemoryStore();
   assert.equal(store.name, 'memory');
   assert.equal(isStoreLifecycle(store), true);
   assert.equal(store.plain().isNone, true);
   await store.initSchema();
   await store.checkSchema();
-  for (const port of ['deadLetters', 'control', 'external', 'sagas']) {
+  assert.deepEqual(await store.deadLetters.list(), [], 'no dead letter at the start');
+  assert.equal((await store.control.get('orders.projector')).paused, false, 'no processor is paused at the start');
+  for (const port of ['external', 'sagas']) {
     assert.throws(
       () => store[port],
       (error) => error instanceof MessageStoreUnsupportedError && error.feature === port,
@@ -491,6 +524,56 @@ test('deleteMarkers removes the markers of its processor in its ranges and nothi
     assert.equal(await store.processed.exists(one.id), true, `${one.id} is kept`);
   }
   assert.equal(await store.processed.deleteMarkers(processor, ranges), 0, 'deleted once');
+});
+
+test('a dead letter is gone once its retention passed, on every read', async () => {
+  const time = clock();
+  const store = new MemoryStore({ clock: time.now });
+  const processor = 'orders.projector';
+  const parked = letter(processor, '0', '1', 'order-1');
+  assert.equal(await store.deadLetters.park(parked), 'new');
+  time.set(parked.expireAtMs - 1);
+  assert.deepEqual(await store.deadLetters.get(parked.id), parked, 'a letter just before its expiry');
+  time.set(parked.expireAtMs);
+  assert.equal(await store.deadLetters.get(parked.id), undefined, 'a letter at its expiry');
+  assert.equal(await store.deadLetters.head(processor, 'order-1'), undefined, 'the head of an expired letter');
+  assert.equal(await store.deadLetters.earlier(processor, 'order-1', '2'), undefined, 'an earlier expired letter');
+  assert.deepEqual(
+    await store.deadLetters.parkedKeys(processor, 'snodra.events', ['0']),
+    new Set(),
+    'the keys of an expired letter',
+  );
+  assert.deepEqual(await store.deadLetters.list(), [], 'the listing of an expired letter');
+  assert.deepEqual(await store.deadLetters.summaries(processor), [], 'the summaries of an expired letter');
+  assert.equal(await store.deadLetters.count(), 0, 'the count of an expired letter');
+  assert.equal(await store.deadLetters.delete(parked.id), false, 'a delete of an expired letter');
+  assert.equal(await store.deadLetters.deleteIn(parked.id), false, 'a transactional delete of an expired letter');
+  assert.equal(
+    await store.deadLetters.recordFailure(parked.id, { type: 'Boom', message: 'boom' }, BASE),
+    false,
+    'a failure of an expired letter',
+  );
+  assert.equal(await store.deadLetters.park(parked), 'new', 'a new park of an expired id');
+});
+
+test('the store keeps its own copy of a dead letter, in and out', async () => {
+  const store = new MemoryStore({ clock: () => BASE });
+  const parked = letter('orders.projector', '0', '1', 'order-1');
+  const original = {
+    ...parked,
+    headers: { ...parked.headers },
+    payload: parked.payload.slice(),
+    error: { ...parked.error },
+  };
+  assert.equal(await store.deadLetters.park(parked), 'new');
+  parked.headers.type = 'changed';
+  parked.payload[0] = 0xff;
+  parked.error.message = 'changed';
+  assert.deepEqual(await store.deadLetters.get(parked.id), original, 'a caller changed what it parked');
+  const read = await store.deadLetters.get(parked.id);
+  read.headers.type = 'changed';
+  read.payload[0] = 0xff;
+  assert.deepEqual(await store.deadLetters.get(parked.id), original, 'a caller changed what it read');
 });
 
 test('a payload the outbox refuses is not appended, in a transaction or not', async () => {
