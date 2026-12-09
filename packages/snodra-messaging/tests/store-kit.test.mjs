@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { MemoryStore } from '../dist/index.js';
-import { MESSAGE_STORE_CHECKS, runStoreConformance } from '../dist/testing/index.js';
+import { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } from '../dist/testing/index.js';
 
-// The message-store conformance kit: its nine ids, its run against the in-memory message store, and
-// its failure naming a broken store and the check that caught it. Every check also gets a store
-// that breaks exactly what it asserts, so a check whose body was gutted cannot stay green.
+// The message-store conformance kit: its nine level-2 ids and its eight level-3 ids, its runs against
+// the in-memory message store, and its failure naming a broken store and the check that caught it.
+// Every level-2 check also gets a store that breaks exactly what it asserts, so a check whose body
+// was gutted cannot stay green.
 
 // The specification's nine level-2 message-store check ids (`L2-STORE-KIT`), in its order: the
 // reference kit's list without `delete_markers_removes_only_the_range`, its first level-3 check. A
@@ -21,6 +22,19 @@ const REFERENCE_CHECKS = [
   'concurrent_relays_publish_each_entry_once',
   'expired_lease_is_reclaimed',
   'purge_removes_only_sent_before',
+];
+
+// The specification's eight level-3 message-store check ids (`L3-STORE-KIT`), in the Rust kit's
+// order. A missing, renamed or reordered check fails this test.
+const REFERENCE_CHECKS_L3 = [
+  'delete_markers_removes_only_the_range',
+  'dead_letters_sequence_per_key',
+  'dead_letter_parked_inside_rolled_back_transaction_is_kept',
+  'dead_letter_deleted_in_a_transaction_goes_with_it',
+  'control_lock_is_exclusive_until_lease_expires',
+  'pause_state_round_trips',
+  'replay_ranges_round_trip',
+  'processor_control_write_inside_rolled_back_transaction_is_kept',
 ];
 
 /** A port that delegates to `inner` and takes `overrides` in place of what it names. */
@@ -193,6 +207,23 @@ test('the kit runs every check against the in-memory message store', async () =>
   await runStoreConformance(() => new MemoryStore());
 });
 
+test('the eight level-3 check ids are the specification list, in order, and store-checks-l3.txt holds them', () => {
+  const ids = MESSAGE_STORE_L3_CHECKS.map((one) => one.id);
+  assert.deepEqual(ids, REFERENCE_CHECKS_L3);
+  assert.equal(new Set(ids).size, ids.length, 'each id once');
+  const listed = readFileSync(new URL('../src/testing/store-checks-l3.txt', import.meta.url), 'utf8')
+    .trimEnd()
+    .split('\n');
+  assert.deepEqual(listed, REFERENCE_CHECKS_L3, 'store-checks-l3.txt is the same list');
+  for (const one of MESSAGE_STORE_L3_CHECKS) {
+    assert.equal(typeof one.run, 'function', `${one.id} runs`);
+  }
+});
+
+test('the kit runs every level-3 check against the in-memory message store', async () => {
+  await runStoreConformance(() => new MemoryStore(), { level: 3 });
+});
+
 test('a check can be run by itself on a store', async () => {
   await check('appended_entry_is_claimed_in_created_seq_order').run(new MemoryStore());
 });
@@ -242,8 +273,8 @@ test('a store that breaks what a check asserts fails that check, never another',
 
 test('the kit refuses a level it does not run', async () => {
   await assert.rejects(
-    runStoreConformance(() => new MemoryStore(), { level: 3 }),
-    /the message-store kit runs level 2, not 3/,
+    runStoreConformance(() => new MemoryStore(), { level: 4 }),
+    /the message-store kit runs level 2 or 3, not 4/,
   );
 });
 
@@ -254,8 +285,13 @@ test('the package subpath exports the kit, and the core entry point does not', a
     testing.MESSAGE_STORE_CHECKS.map((one) => one.id),
     REFERENCE_CHECKS,
   );
+  assert.deepEqual(
+    testing.MESSAGE_STORE_L3_CHECKS.map((one) => one.id),
+    REFERENCE_CHECKS_L3,
+  );
   // The kit stays off the core entry point: it imports `node:assert/strict`, which a service does not.
   const core = await import('snodra-messaging');
   assert.equal('MESSAGE_STORE_CHECKS' in core, false);
+  assert.equal('MESSAGE_STORE_L3_CHECKS' in core, false);
   assert.equal('runStoreConformance' in core, false);
 });

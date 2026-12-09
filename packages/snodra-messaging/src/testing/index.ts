@@ -11,3 +11,4 @@ export {
   runEventStoreConformance,
 } from './eventstore.js';
 export { MESSAGE_STORE_CHECKS, runStoreConformance, type StoreCheck } from './store.js';
+export { MESSAGE_STORE_L3_CHECKS } from './store-l3.js';
