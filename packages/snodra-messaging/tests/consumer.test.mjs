@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
-import { App, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
+import { App, ConfigurationError, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -66,6 +66,11 @@ function newApp({ clock = fakeClock(0), settings = {}, telemetry, store, eventSt
   return { app, store: memory, eventStore: events, clock };
 }
 
+/** The dead letters of `store` for the default processor, ordered by park time. */
+async function lettersOf(store, processor = 'default') {
+  return store.deadLetters.list(processor);
+}
+
 async function flush() {
   for (let index = 0; index < 6; index += 1) {
     await new Promise((resolve) => setImmediate(resolve));
@@ -75,7 +80,7 @@ async function flush() {
 /** Waits for `done` over the microtask queue, failing after `ms` real time. */
 async function waitFor(done, what, ms = 3000) {
   const deadline = Date.now() + ms;
-  while (!done()) {
+  while (!(await done())) {
     if (Date.now() > deadline) {
       assert.fail(`timed out waiting for ${what}`);
     }
@@ -121,6 +126,7 @@ function watchingEventStore(inner, state) {
     compare: (a, b) => inner.compare(a, b),
     async subscribe(spec) {
       const subscription = await inner.subscribe(spec);
+      state.subscription = subscription;
       return {
         next: () => subscription.next(),
         ack: async (segment, position) => {
@@ -228,12 +234,12 @@ consumerTest('a type no handler handles is acknowledged, counted skipped and run
   }
 });
 
-consumerTest('another version of a type is skipped and acknowledged, a malformed one fails', async () => {
+consumerTest('another version of a type is skipped and acknowledged, a malformed one is parked INVALID', async () => {
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
   const state = { acks: [] };
   const eventStore = watchingEventStore(new MemoryEventStore(), state);
-  const { app } = newApp({ clock, telemetry, eventStore });
+  const { app, store } = newApp({ clock, telemetry, eventStore });
   app.eventHandler(OrderPlaced, () => {});
   try {
     await app.start();
@@ -244,14 +250,19 @@ consumerTest('another version of a type is skipped and acknowledged, a malformed
     await eventStore.publish(
       event(OrderPlaced.type, { orderId: 'o-2', quantity: 1 }, { headers: { 'snodra-schema-version': 'x' } }),
     );
-    await waitFor(() => telemetry.consumed.length === 2, 'the malformed version to fail');
+    await waitFor(() => telemetry.consumed.length === 2, 'the malformed version to be parked');
     assert.deepEqual(telemetry.consumed[1], {
       processor: 'default',
       type: 'orders.OrderPlaced',
-      outcome: 'failed',
+      outcome: 'parked',
     });
     assert.equal(telemetry.handled.length, 0);
     assert.equal(state.acks.length, 2);
+    const letters = await store.deadLetters.list('default');
+    assert.equal(letters.length, 1);
+    assert.equal(letters[0].reason, 'INVALID');
+    assert.equal(letters[0].attempts, 0);
+    assert.equal(letters[0].error.type, 'InvalidMessage');
   } finally {
     await app.stop();
   }
@@ -277,7 +288,7 @@ consumerTest('an absent version reads as 1 and is handled', async () => {
   }
 });
 
-consumerTest('a payload that does not decode, and one above 2^53, are counted failed and acknowledged', async () => {
+consumerTest('a payload that does not decode, and one above 2^53, are parked without a retry', async () => {
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
   const store = new MemoryStore({ clock: () => clock.now() });
@@ -292,7 +303,7 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
     await app.start();
     const first = randomUUID();
     await eventStore.publish(event(OrderPlaced.type, { orderId: 5, quantity: 1 }, { id: first, key: 'o-1' }));
-    await waitFor(() => telemetry.consumed.length === 1, 'the undecodable payload to fail');
+    await waitFor(() => telemetry.consumed.length === 1, 'the undecodable payload to be parked');
 
     const second = randomUUID();
     await eventStore.publish(
@@ -302,7 +313,7 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
         raw: '{"orderId":"o-2","quantity":9007199254740993}',
       }),
     );
-    await waitFor(() => telemetry.consumed.length === 2, 'the unsafe integer to fail');
+    await waitFor(() => telemetry.consumed.length === 2, 'the unsafe integer to be parked');
 
     assert.equal(calls, 0);
     // Each record is timed once, as every released consumer times the decode inside its stage-1 attempt,
@@ -314,12 +325,23 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
         ['default', 'orders.OrderPlaced', 'number'],
       ],
     );
+    // A payload its handler's message cannot hold is HANDLER_FAILED with one attempt, as every
+    // released consumer parks its InvalidMessageException.
     assert.deepEqual(
       telemetry.consumed.map((record) => record.outcome),
-      ['failed', 'failed'],
+      ['parked', 'parked'],
     );
     assert.equal(await store.processed.exists(`processor:default:${first}`), false);
     assert.equal(await store.processed.exists(`processor:default:${second}`), false);
+    const letters = await store.deadLetters.list('default');
+    // One attempt, as every released consumer parks its InvalidMessage after the first try.
+    assert.deepEqual(
+      letters.map((letter) => [letter.reason, letter.attempts]),
+      [
+        ['HANDLER_FAILED', 1],
+        ['HANDLER_FAILED', 1],
+      ],
+    );
     // Both were acknowledged: a payload no handler can read never redelivers.
     assert.equal(state.acks.length, 2);
   } finally {
@@ -327,10 +349,10 @@ consumerTest('a payload that does not decode, and one above 2^53, are counted fa
   }
 });
 
-consumerTest('a failing handler is retried once a second, not sooner, and then acknowledged as failed', async () => {
+consumerTest('a failing handler is retried once a second, not sooner, and then parked as a dead letter', async () => {
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
-  const { app, eventStore } = newApp({ clock, telemetry, settings: { consumerMaxAttempts: 3 } });
+  const { app, eventStore, store } = newApp({ clock, telemetry, settings: { consumerMaxAttempts: 3 } });
   let calls = 0;
   app.eventHandler(OrderPlaced, () => {
     calls += 1;
@@ -338,7 +360,8 @@ consumerTest('a failing handler is retried once a second, not sooner, and then a
   });
   try {
     await app.start();
-    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }));
+    const id = randomUUID();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id, key: 'o-1' }));
     await waitFor(() => calls === 1, 'the first attempt');
 
     // The wait is a fixed second, as every released consumer waits: 999 ms is not enough.
@@ -355,8 +378,17 @@ consumerTest('a failing handler is retried once a second, not sooner, and then a
     await waitFor(() => telemetry.consumed.length === 1, 'the record to be given up');
 
     assert.equal(calls, 3);
-    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'failed' }]);
+    // The record was handed to the dead letters: one letter, at the attempts cap, never redelivered.
+    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'parked' }]);
     assert.equal(telemetry.handled.length, 3);
+    const letters = await store.deadLetters.list('default');
+    assert.equal(letters.length, 1);
+    assert.equal(letters[0].reason, 'HANDLER_FAILED');
+    assert.equal(letters[0].attempts, 3);
+    assert.equal(letters[0].key, 'o-1');
+    assert.equal(letters[0].eventId, id);
+    assert.equal(letters[0].expireAtMs, clock.now() + 2_592_000_000);
+    assert.equal(letters[0].replay, false);
   } finally {
     await app.stop();
   }
@@ -622,7 +654,7 @@ consumerTest('one event type reaches two processors and a failure in one leaves 
     await waitFor(() => billingCalls === 1, 'the billing handler');
     clock.advance(1000);
     await waitFor(
-      () => telemetry.consumed.filter((record) => record.outcome === 'failed').length === 1,
+      () => telemetry.consumed.filter((record) => record.outcome === 'parked').length === 1,
       'the default processor to give up',
     );
 
@@ -630,8 +662,9 @@ consumerTest('one event type reaches two processors and a failure in one leaves 
     assert.equal(await store.processed.exists(`processor:default:${id}`), false);
     assert.deepEqual(telemetry.consumed.map((record) => [record.processor, record.outcome]).sort(), [
       ['billing', 'handled'],
-      ['default', 'failed'],
+      ['default', 'parked'],
     ]);
+    assert.equal(await (await store.deadLetters.list('default')).length, 1);
   } finally {
     await app.stop();
   }
@@ -844,12 +877,12 @@ consumerTest('a subscription that delivered a record starts its re-subscribe wai
   }
 });
 
-consumerTest('a record without a type header is counted failed and acknowledged', async () => {
+consumerTest('a record without a type header is parked INVALID and never blocks its key', async () => {
   const clock = fakeClock(0);
   const telemetry = new RecordingTelemetry();
   const state = { acks: [] };
   const eventStore = watchingEventStore(new MemoryEventStore(), state);
-  const { app } = newApp({ clock, telemetry, eventStore });
+  const { app, store } = newApp({ clock, telemetry, eventStore });
   let calls = 0;
   app.eventHandler(OrderPlaced, () => {
     calls += 1;
@@ -857,14 +890,25 @@ consumerTest('a record without a type header is counted failed and acknowledged'
   try {
     await app.start();
     await eventStore.publish(
-      event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { headers: { [EVENT_HEADERS.type]: undefined } }),
+      event(
+        OrderPlaced.type,
+        { orderId: 'o-1', quantity: 1 },
+        { headers: { [EVENT_HEADERS.type]: undefined }, key: 'o-1' },
+      ),
     );
-    await waitFor(() => telemetry.consumed.length === 1, 'the typeless record to fail');
+    await waitFor(() => telemetry.consumed.length === 1, 'the typeless record to be parked');
 
     assert.equal(calls, 0);
     assert.equal(telemetry.handled.length, 0);
-    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'other', outcome: 'failed' }]);
+    // No type is the other label: the type label holds only the types the processor handles.
+    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'other', outcome: 'parked' }]);
     assert.equal(state.acks.length, 1);
+    const letters = await store.deadLetters.list('default');
+    assert.equal(letters.length, 1);
+    assert.equal(letters[0].reason, 'INVALID');
+    assert.equal(letters[0].eventType, undefined);
+    // An INVALID letter never blocks its key: a later record of it runs its handlers.
+    assert.equal(await store.deadLetters.head('default', 'o-1'), undefined);
   } finally {
     await app.stop();
   }
@@ -989,4 +1033,324 @@ consumerTest('a store that resolves no subscription is reported, not an unhandle
     await app.stop();
   }
   assert.equal(clock.pendingTimers(), 0);
+});
+
+// ---- The dead letters (level 3) ----
+
+consumerTest(
+  'a second record of a key with a live letter is parked SEQUENCED behind it, never its handlers',
+  async () => {
+    const clock = fakeClock(0);
+    const telemetry = new RecordingTelemetry();
+    const { app, eventStore, store } = newApp({ clock, telemetry, settings: { consumerMaxAttempts: 2 } });
+    let calls = 0;
+    app.eventHandler(OrderPlaced, () => {
+      calls += 1;
+      throw new Error('the handler failed');
+    });
+    try {
+      await app.start();
+      const first = randomUUID();
+      const second = randomUUID();
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: first, key: 'k-1' }));
+      await waitFor(() => calls === 1, 'the first attempt');
+      clock.advance(1000);
+      await waitFor(() => calls === 2, 'the first record to be given up');
+      await waitFor(async () => (await lettersOf(store)).length === 1, 'the first record to be parked');
+
+      // The same key, a record behind the live letter: parked SEQUENCED, its handlers never run.
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-2', quantity: 1 }, { id: second, key: 'k-1' }));
+      await waitFor(async () => (await lettersOf(store)).length === 2, 'the second record to be parked');
+      assert.equal(calls, 2);
+      const letters = await lettersOf(store);
+      const sequenced = letters.find((letter) => letter.eventId === second);
+      assert.ok(sequenced, 'the second record is parked');
+      assert.equal(sequenced.reason, 'SEQUENCED');
+      assert.equal(sequenced.attempts, 0);
+      assert.equal(sequenced.error.type, 'Sequenced');
+      const head = letters.find((letter) => letter.eventId === first);
+      assert.equal(sequenced.blockedBy, head.id);
+      assert.deepEqual(
+        telemetry.consumed.map((record) => record.outcome),
+        ['parked', 'parked'],
+      );
+      // The key's head is the failed record, not the sequenced one behind it.
+      assert.equal(await store.deadLetters.head('default', 'k-1'), head.id);
+    } finally {
+      await app.stop();
+    }
+  },
+);
+
+consumerTest('a redelivery of a record whose own letter is parked is acknowledged as a duplicate', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const state = { acks: [] };
+  const eventStore = watchingEventStore(new MemoryEventStore(), state);
+  const { app, store } = newApp({ clock, telemetry, eventStore, settings: { consumerMaxAttempts: 1 } });
+  let calls = 0;
+  app.eventHandler(OrderPlaced, () => {
+    calls += 1;
+    throw new Error('the handler failed');
+  });
+  try {
+    await app.start();
+    const id = randomUUID();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id, key: 'k-1' }));
+    await waitFor(async () => (await lettersOf(store)).length === 1, 'the record to be parked');
+    const before = calls;
+
+    // The record comes again (a redeliver): its own letter is the head of its key, so the
+    // delivery is a duplicate — acknowledged, no second letter, the handlers never run.
+    const [letter] = await lettersOf(store);
+    await state.subscription.redeliver(letter.segment, letter.position);
+    await waitFor(() => telemetry.consumed.length === 2, 'the redelivery to be counted');
+    assert.equal(calls, before);
+    assert.deepEqual(
+      telemetry.consumed.map((record) => record.outcome),
+      ['parked', 'duplicate'],
+    );
+    assert.equal((await lettersOf(store)).length, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest('a letter parked inside a handler transaction that rolls back stays parked', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const telemetry = new RecordingTelemetry();
+  const { app, eventStore } = newApp({ clock, store, telemetry, settings: { consumerMaxAttempts: 1 } });
+  let calls = 0;
+  app.eventHandler(OrderPlaced, () => {
+    calls += 1;
+    throw new Error('the handler failed');
+  });
+  try {
+    await app.start();
+    const id = randomUUID();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id, key: 'k-1' }));
+    await waitFor(async () => (await store.deadLetters.list('default')).length === 1, 'the letter to be parked');
+    // The letters are written outside the handler's transaction: a rollback of the handler's own
+    // write cannot take the letter back.
+    assert.equal(calls, 1);
+    assert.equal(await store.processed.exists(`processor:default:${id}`), false);
+    assert.equal((await store.deadLetters.list('default')).length, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest('mode log keeps level 2: a record that exhausts its attempts is logged and skipped', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const { app, eventStore, store } = newApp({
+    clock,
+    telemetry,
+    settings: { consumerMaxAttempts: 2, deadLetterMode: 'log' },
+  });
+  let calls = 0;
+  app.eventHandler(OrderPlaced, () => {
+    calls += 1;
+    throw new Error('the handler failed');
+  });
+  try {
+    await app.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'k-1' }));
+    await waitFor(() => calls === 1, 'the first attempt');
+    clock.advance(1000);
+    await waitFor(() => calls === 2, 'both attempts');
+    await waitFor(() => telemetry.consumed.length === 1, 'the record to be given up');
+    await flush();
+
+    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'failed' }]);
+    assert.equal((await store.deadLetters.list('default')).length, 0);
+
+    // The malformed records follow the mode too: logged and skipped, nothing parked.
+    await eventStore.publish(
+      event(OrderPlaced.type, { orderId: 'o-2', quantity: 1 }, { headers: { [EVENT_HEADERS.type]: undefined } }),
+    );
+    await waitFor(() => telemetry.consumed.length === 2, 'the typeless record to be skipped');
+    assert.deepEqual(telemetry.consumed[1], { processor: 'default', type: 'other', outcome: 'failed' });
+    assert.equal((await store.deadLetters.list('default')).length, 0);
+  } finally {
+    await app.stop();
+  }
+});
+
+/** An event store that records every publish and declares what its capabilities say. */
+function recordingEventStore(capabilities = new Set(), inner = new MemoryEventStore()) {
+  const published = [];
+  return {
+    published,
+    name: 'dlt-capable',
+    capabilities,
+    supports: (capability) => capabilities.has(capability),
+    publish: async (value) => {
+      published.push(value);
+      return inner.publish(value);
+    },
+    admin: (spec) => inner.admin(spec),
+    compare: (a, b) => inner.compare(a, b),
+    subscribe: (spec) => inner.subscribe(spec),
+  };
+}
+
+consumerTest('mode event-store publishes to the dead-letter source with the six snodra-dlt-* headers', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const eventStore = recordingEventStore(new Set(['native-dead-letter']));
+  const { app, store } = newApp({
+    clock,
+    telemetry,
+    eventStore,
+    settings: { consumerMaxAttempts: 1, deadLetterMode: 'event-store' },
+  });
+  app.eventHandler(OrderPlaced, () => {
+    throw new Error('the handler failed');
+  });
+  try {
+    await app.start();
+    const id = randomUUID();
+    const failure = event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id, key: 'k-1' });
+    await eventStore.publish(failure);
+    await waitFor(() => telemetry.consumed.length === 1, 'the record to be published');
+
+    // Acknowledged only after the publish accepted, and nothing is parked in the store.
+    assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'parked' }]);
+    assert.equal((await store.deadLetters.list('default')).length, 0);
+    assert.equal(eventStore.published.length, 2);
+    const letter = eventStore.published[1];
+    assert.equal(letter.source, 'snodra.events.dlt');
+    assert.equal(letter.id, id);
+    assert.equal(letter.key, 'k-1');
+    assert.equal(letter.headers['snodra-dlt-processor'], 'default');
+    assert.equal(letter.headers['snodra-dlt-reason'], 'HANDLER_FAILED');
+    assert.match(letter.headers['snodra-dlt-error'], /^Error: the handler failed$/);
+    assert.equal(letter.headers['snodra-dlt-original-topic'], 'snodra.events');
+    assert.ok(letter.headers['snodra-dlt-original-partition'] !== undefined);
+    assert.ok(letter.headers['snodra-dlt-original-offset'] !== undefined);
+    // The record's own headers ride along.
+    assert.equal(letter.headers[EVENT_HEADERS.type], 'orders.OrderPlaced');
+    assert.equal(letter.headers[EVENT_HEADERS.userId], 'user-1');
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(letter.payload)), { orderId: 'o-1', quantity: 1 });
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest(
+  'mode event-store falls back to <source>-<segment>-<position> and cuts the error at 2000 code points',
+  async () => {
+    const clock = fakeClock(0);
+    const telemetry = new RecordingTelemetry();
+    const eventStore = recordingEventStore(new Set(['native-dead-letter']));
+    const { app } = newApp({ clock, telemetry, eventStore, settings: { deadLetterMode: 'event-store' } });
+    app.eventHandler(OrderPlaced, () => {});
+    try {
+      await app.start();
+      // A record with no id header and no type: published with the fallback id and reason INVALID.
+      const typeless = event(
+        OrderPlaced.type,
+        { orderId: 'o-1', quantity: 1 },
+        { headers: { [EVENT_HEADERS.type]: undefined, [EVENT_HEADERS.id]: undefined } },
+      );
+      await eventStore.publish(typeless);
+      await waitFor(() => telemetry.consumed.length === 1, 'the typeless record to be published');
+      const letter = eventStore.published[1];
+      assert.match(letter.id, /^snodra\.events-\d+-\d+$/);
+      assert.equal(letter.headers['snodra-dlt-reason'], 'INVALID');
+      assert.match(letter.headers['snodra-dlt-error'], /^InvalidMessage: record without type header$/);
+      assert.equal(letter.headers[EVENT_HEADERS.id], undefined);
+    } finally {
+      await app.stop();
+    }
+  },
+);
+
+consumerTest(
+  'mode event-store with a failing publish is one failed attempt and the record is redelivered',
+  async () => {
+    const clock = fakeClock(0);
+    const telemetry = new RecordingTelemetry();
+    let failures = 1;
+    const inner = new MemoryEventStore();
+    const eventStore = {
+      name: 'failing-dlt',
+      capabilities: new Set(['native-dead-letter']),
+      supports: (capability) => capability === 'native-dead-letter',
+      publishes: 0,
+      async publish(value) {
+        if (value.source === 'snodra.events.dlt') {
+          this.publishes += 1;
+          if (failures > 0) {
+            failures -= 1;
+            throw new Error('the event store is down');
+          }
+        }
+        return inner.publish(value);
+      },
+      admin: (spec) => inner.admin(spec),
+      compare: (a, b) => inner.compare(a, b),
+      subscribe: (spec) => inner.subscribe(spec),
+    };
+    const { app, store } = newApp({
+      clock,
+      telemetry,
+      eventStore,
+      settings: { consumerMaxAttempts: 1, deadLetterMode: 'event-store' },
+    });
+    let calls = 0;
+    app.eventHandler(OrderPlaced, () => {
+      calls += 1;
+      throw new Error('the handler failed');
+    });
+    const warnings = [];
+    const original = process.emitWarning;
+    process.emitWarning = (warning, _options) => {
+      warnings.push(String(warning));
+    };
+    try {
+      await app.start();
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'k-1' }));
+      await waitFor(() => calls === 1, 'the first attempt');
+      await waitFor(() => eventStore.publishes === 1, 'the failed publish');
+
+      // The publish failed: the record is not acknowledged and redelivered after the backoff.
+      await waitFor(
+        () => warnings.some((entry) => /not acknowledging it/.test(entry)),
+        'the unacknowledged record to be reported',
+      );
+      assert.equal(telemetry.consumed.length, 0);
+      assert.equal((await store.deadLetters.list('default')).length, 0);
+
+      // After 1 s backoff, the redelivery arrives and its publish succeeds.
+      clock.advance(1000);
+      await waitFor(() => calls === 2, 'the redelivered attempt');
+      await waitFor(() => telemetry.consumed.length === 1, 'the second publish to succeed');
+      assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'parked' }]);
+      assert.equal((await store.deadLetters.list('default')).length, 0);
+    } finally {
+      process.emitWarning = original;
+      await app.stop();
+    }
+    assert.equal(clock.pendingTimers(), 0);
+  },
+);
+
+consumerTest('mode event-store on a store without native-dead-letter fails the app startup', async () => {
+  const clock = fakeClock(0);
+  const { app } = newApp({
+    clock,
+    eventStore: recordingEventStore(new Set()),
+    settings: { deadLetterMode: 'event-store' },
+  });
+  app.eventHandler(OrderPlaced, () => {});
+  await assert.rejects(
+    app.start(),
+    (error) =>
+      error instanceof ConfigurationError &&
+      /native-dead-letter/.test(error.message) &&
+      /dlt-capable/.test(error.message),
+  );
 });

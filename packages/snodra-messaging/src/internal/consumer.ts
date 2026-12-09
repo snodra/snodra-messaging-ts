@@ -19,8 +19,24 @@
  *   after the commit. An existing marker makes the delivery a duplicate: the handlers are skipped
  *   and the record is acknowledged.
  * - **A failing handler** is retried up to `maxAttempts`, one fixed second apart as every released
- *   consumer waits; a record that exhausts them is logged, counted `failed` and acknowledged (level
- *   2 has no dead letters, SG-23).
+ *   consumer waits. A record that exhausts them goes where `SNODRA_EVENTS_DEAD_LETTER_MODE` says:
+ *   `collection` (the default) parks it `HANDLER_FAILED` in the message store's dead letters,
+ *   `event-store` publishes it to `deadLetterSource(source)` with the six `snodra-dlt-*` headers,
+ *   and `log` logs it, counts it `failed` and acknowledges it as level 2 did. A record handed to
+ *   the dead letters is counted `parked`, or `duplicate` when its own letter was parked already;
+ *   every letter commits on its own, so a handler's rolled-back transaction never takes one back.
+ * - **A record that cannot be handled** — no `type` header, a payload that is not a JSON object, or
+ *   a malformed `snodra-schema-version` — goes to the same sink as an `INVALID` letter (`attempts`
+ *   0), and an `INVALID` letter never blocks its key. A payload that is a JSON object whose value
+ *   no handler's message can hold is parked `HANDLER_FAILED` with one attempt, as the references
+ *   park their `InvalidMessageException`: no retry can change it.
+ *
+ * The collection mode sequences a key: while a letter of a key is live, a later record of that key
+ * is parked `SEQUENCED` behind the head letter without running its handlers, and a redelivery of a
+ * record whose own letter exists is acknowledged as a `duplicate`. The keys with a live letter are
+ * loaded per segment when the subscription is assigned the segment (`parkedKeys`), so a record of
+ * a key with no letter goes straight to the handlers; a load that failed makes every keyed record
+ * of those segments confirm the head, and a revoked segment's table is dropped.
  *
  * A record is never acknowledged before its handling committed: a crash in between leaves the
  * record to the next subscription of the same name, whose marker skips what was handled already. A
@@ -34,28 +50,33 @@
  * not acknowledged, so it comes again to the next subscription of the name (Review Focus 2).
  *
  * Every record's final outcome in the processor goes to the telemetry once (`handled`, `duplicate`,
- * `skipped` or `failed`), under its type when the processor handles it, else `other`; each stage-1
- * attempt is timed, whether the handlers ran, failed or found the marker, and a payload its
- * handler's message cannot hold is timed once too, for the decode attempt no retry can change.
+ * `skipped`, `failed` or `parked`), under its type when the processor handles it, else `other`;
+ * each stage-1 attempt is timed, whether the handlers ran, failed or found the marker, and a payload
+ * its handler's message cannot hold is timed once too, for the decode attempt no retry can change.
  *
  * `library-authors/writing-a-library.md`, "Level 2: Events".
  */
 
 import type { HandlerContext } from '../context.js';
 import {
+  type Assigned,
   type Delivery,
+  deadLetterSource,
   EVENT_HEADERS,
   type EventStore,
   type EventStoreSubscription,
   type ProcessedMarker,
+  type Revoked,
   type SubscriptionEvent,
 } from '../eventstore.js';
 import type { MessageDefinition } from '../message.js';
-import type { MessageStore } from '../store.js';
+import type { DeadLetterMode } from '../settings.js';
+import { type DeadLetter, letterId, type MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
 import { nextBackoff } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type EventRegistry, processorMarker, processorSubscription, type RegisteredEvent } from './event-registry.js';
+import { deadLetterFailure, invalidError, LetterRuntime } from './letters.js';
 import { runInEventHandler } from './scope.js';
 import { headerVersion, malformed } from './versions.js';
 
@@ -114,6 +135,10 @@ export interface EventConsumerDeps {
   readonly registry: EventRegistry;
   /** The attempts one record's handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
   readonly maxAttempts: number;
+  /** Where a record the processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`, `collection`). */
+  readonly deadLetterMode: DeadLetterMode;
+  /** How long a parked letter is kept (`SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS`, 30 days). */
+  readonly deadLetterRetentionMs: number;
   readonly backoff: BackoffSettings;
   readonly clock: Clock;
   readonly telemetry: Telemetry;
@@ -142,6 +167,8 @@ export class EventConsumer {
   private readonly events: EventStore;
   private readonly registry: EventRegistry;
   private readonly maxAttempts: number;
+  private readonly deadLetterMode: DeadLetterMode;
+  private readonly letters: LetterRuntime;
   private readonly backoff: BackoffSettings;
   private readonly clock: Clock;
   private readonly telemetry: Telemetry;
@@ -161,6 +188,10 @@ export class EventConsumer {
   private readonly skippedVersions = new Set<string>();
   /** The table reached its cap: the "too many distinct skipped versions" sentence was reported. */
   private skippedVersionsFull = false;
+  /** Per assigned segment, the keys with a live letter of this processor (mode collection). */
+  private readonly parkedKeys = new Map<string, Set<string>>();
+  /** The segments whose parked keys could not be loaded: every keyed record there confirms the head. */
+  private readonly keysUnknown = new Set<string>();
 
   constructor(deps: EventConsumerDeps) {
     if (!Number.isInteger(deps.maxAttempts) || deps.maxAttempts < 1) {
@@ -173,6 +204,13 @@ export class EventConsumer {
     this.events = deps.events;
     this.registry = deps.registry;
     this.maxAttempts = deps.maxAttempts;
+    this.deadLetterMode = deps.deadLetterMode;
+    this.letters = new LetterRuntime({
+      processor: deps.processor,
+      source: deps.source,
+      retentionMs: deps.deadLetterRetentionMs,
+      clock: deps.clock,
+    });
     this.backoff = deps.backoff;
     this.clock = deps.clock;
     this.telemetry = deps.telemetry;
@@ -318,6 +356,7 @@ export class EventConsumer {
         return undefined;
       }
       if (event.kind !== 'delivery') {
+        this.assignment(event);
         continue;
       }
       read.delivered = true;
@@ -368,7 +407,53 @@ export class EventConsumer {
     }
   }
 
-  /** The read's outcome, or `slice` when the read slice ended first, or `stop` when a stop did. */
+  /**
+   * Keeps the parked-key table of the assigned segments current (mode collection): the new segments
+   * load their keys and the revoked ones drop theirs, so a revoked segment's stale key never skips
+   * a record and a reassigned segment confirms the head directly until its load succeeds.
+   */
+  private async assignment(change: Assigned | Revoked): Promise<void> {
+    if (this.deadLetterMode !== 'collection') {
+      return;
+    }
+    if (change.kind === 'revoked') {
+      for (const segment of change.segments) {
+        this.keysUnknown.delete(segment);
+        this.parkedKeys.delete(segment);
+      }
+      return;
+    }
+    if (change.segments.length === 0) {
+      return;
+    }
+    try {
+      const keys = await this.store.deadLetters.parkedKeys(this.processor, this.source, change.segments);
+      for (const segment of change.segments) {
+        this.parkedKeys.set(segment, new Set());
+        this.keysUnknown.delete(segment);
+      }
+      for (const key of keys) {
+        this.rememberKey(key);
+      }
+    } catch {
+      // The store could not answer: every keyed record of these segments confirms the head
+      // directly, as the references' "keys unknown" rule, until a load succeeds.
+      for (const segment of change.segments) {
+        this.keysUnknown.add(segment);
+      }
+      warn(
+        `the event processor ${this.processor} could not load the keys of its dead letters for segments ${change.segments.join(', ')}; every keyed record will confirm`,
+      );
+    }
+  }
+
+  /** A key of a live letter: one record of it confirms the head before its handlers run. */
+  private rememberKey(key: string): void {
+    for (const keys of this.parkedKeys.values()) {
+      keys.add(key);
+    }
+  }
+
   private raceRead(pending: Promise<SubscriptionEvent>): Promise<ReadOutcome> {
     return new Promise((resolve) => {
       let settled = false;
@@ -403,8 +488,7 @@ export class EventConsumer {
     const type = delivery.headers[EVENT_HEADERS.type]?.trim();
     const eventId = eventIdOf(delivery, this.source);
     if (type === undefined || type === '') {
-      this.invalid(delivery, OTHER_TYPE, 'record without type header');
-      await this.ack(subscription, delivery);
+      await this.cannotHandle(subscription, delivery, OTHER_TYPE, 'record without type header');
       return;
     }
     const handlers = this.registry.handlers(this.processor, type);
@@ -415,8 +499,7 @@ export class EventConsumer {
     }
     const version = headerVersion(delivery.headers);
     if (version === undefined) {
-      this.invalid(delivery, type, malformed(delivery.headers));
-      await this.ack(subscription, delivery);
+      await this.cannotHandle(subscription, delivery, type, malformed(delivery.headers));
       return;
     }
     const registered = this.registry.version(this.processor, type);
@@ -427,8 +510,7 @@ export class EventConsumer {
       return;
     }
     if (!isJsonObject(delivery.payload)) {
-      this.invalid(delivery, type, 'payload is not a JSON object');
-      await this.ack(subscription, delivery);
+      await this.cannotHandle(subscription, delivery, type, 'payload is not a JSON object');
       return;
     }
     let payloads: unknown[];
@@ -437,13 +519,27 @@ export class EventConsumer {
       payloads = handlers.map((handler) => this.decode(handler.definition, delivery.payload));
     } catch (error) {
       // A payload no handler's message can hold (a shape mismatch, an integer above 2^53): another
-      // attempt cannot change it, so it is counted failed and acknowledged (Review Focus 3, SG-1).
-      // The decode is timed like a stage-1 attempt: every released consumer records one handler
-      // duration for a record it cannot decode, so the histogram sees the attempt, not only the count.
+      // attempt cannot change it, so it is parked HANDLER_FAILED with one attempt, as every
+      // released consumer parks its InvalidMessageException. The decode is timed like a stage-1
+      // attempt: every released consumer records one handler duration for a record it cannot
+      // decode, so the histogram sees the attempt, not only the count.
       this.telemetry.eventHandled(this.processor, type, (performance.now() - decodeStartedAt) / 1000);
-      this.invalid(delivery, type, detail(error));
-      await this.ack(subscription, delivery);
+      const letter = this.letters.park(delivery, deadLetterFailure(error), 1);
+      warn(
+        `the payload of the ${type} record at ${this.source}-${delivery.segment}@${delivery.position} cannot be read by its handlers in processor ${this.processor}; parked as dead letter ${letter.id}`,
+        detail(error),
+      );
+      await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
       return;
+    }
+    // The collection mode sequences a key: while a live letter of the record's key is parked, the
+    // record waits behind it without running its handlers.
+    if (this.deadLetterMode === 'collection' && delivery.key !== undefined) {
+      const sequenced = await this.sequenced(subscription, delivery, type);
+      if (sequenced !== undefined) {
+        await sequenced();
+        return;
+      }
     }
     await this.attempt(subscription, delivery, type, eventId, handlers, payloads);
   }
@@ -471,12 +567,7 @@ export class EventConsumer {
           return;
         }
         if (attempt >= this.maxAttempts) {
-          this.consumed(type, 'failed');
-          warn(
-            `the ${type} event ${eventId} failed on every one of its ${attempt} attempts in processor ${this.processor}; it is acknowledged and skipped (level 2 has no dead letters)`,
-            detail(error),
-          );
-          await this.ack(subscription, delivery);
+          await this.exhausted(subscription, delivery, type, error, attempt);
           return;
         }
         warn(
@@ -563,11 +654,172 @@ export class EventConsumer {
     );
   }
 
-  private invalid(delivery: Delivery, type: string, why: string): void {
-    this.consumed(type, 'failed');
+  /**
+   * A record that exhausted its attempts goes where the dead-letter mode says: `collection` parks
+   * a `HANDLER_FAILED` letter, `event-store` publishes to the dead-letter source, `log` keeps
+   * level 2's path. The log mode acknowledges at once; the other two only once their sink took it.
+   */
+  private async exhausted(
+    subscription: EventStoreSubscription,
+    delivery: Delivery,
+    type: string,
+    failure: unknown,
+    attempts: number,
+  ): Promise<void> {
+    const eventId = eventIdOf(delivery, this.source);
+    if (this.deadLetterMode === 'log') {
+      this.consumed(type, 'failed');
+      warn(
+        `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; it is acknowledged and skipped (the dead-letter mode is log)`,
+        detail(failure),
+      );
+      await this.ack(subscription, delivery);
+      return;
+    }
+    if (this.deadLetterMode === 'event-store') {
+      warn(
+        `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; sending it to ${deadLetterSource(this.source)}`,
+        detail(failure),
+      );
+      await this.sink(subscription, delivery, type, async () => {
+        await this.letters.publishDlt(this.events, delivery, 'HANDLER_FAILED', deadLetterFailure(failure));
+        return 'parked';
+      });
+      return;
+    }
+    const letter = this.letters.park(delivery, deadLetterFailure(failure), attempts);
     warn(
-      `the record at ${this.source}-${delivery.segment}@${delivery.position} of type ${type} cannot be handled (${why}); it is acknowledged and skipped`,
+      `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; parked as dead letter ${letter.id}`,
+      detail(failure),
     );
+    await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
+  }
+
+  /**
+   * A record that can never be handled (INVALID, attempts 0): the same sinks, with a warning that
+   * names why. An `INVALID` letter never blocks its key, so a later record of the same key is not
+   * sequenced behind it.
+   */
+  private async cannotHandle(
+    subscription: EventStoreSubscription,
+    delivery: Delivery,
+    type: string,
+    why: string,
+  ): Promise<void> {
+    const where = `${this.source}-${delivery.segment}@${delivery.position}`;
+    if (this.deadLetterMode === 'log') {
+      this.consumed(type, 'failed');
+      warn(`the record at ${where} of type ${type} cannot be handled (${why}); it is acknowledged and skipped`);
+      await this.ack(subscription, delivery);
+      return;
+    }
+    if (this.deadLetterMode === 'event-store') {
+      warn(
+        `the record at ${where} of type ${type} cannot be handled (${why}); sending it to ${deadLetterSource(this.source)}`,
+      );
+      await this.sink(subscription, delivery, type, async () => {
+        await this.letters.publishDlt(this.events, delivery, 'INVALID', invalidError(why));
+        return 'parked';
+      });
+      return;
+    }
+    const letter = this.letters.parkInvalid(delivery, why);
+    warn(`the record at ${where} of type ${type} cannot be handled (${why}); parked as dead letter ${letter.id}`);
+    await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
+  }
+
+  /** The sink work of a letter: its store's park, once, and the outcome the record ends as. */
+  private parkWork(_delivery: Delivery, letter: DeadLetter): () => Promise<EventConsumeOutcome> {
+    return async () => {
+      const parked = await this.store.deadLetters.park(letter);
+      if (letter.key !== undefined && letter.reason !== 'INVALID') {
+        // An INVALID letter blocks no key: adding one would only cost a useless head check on
+        // every later record of that key.
+        this.rememberKey(letter.key);
+      }
+      return parked === 'new' ? 'parked' : 'duplicate';
+    };
+  }
+
+  /**
+   * Hands one record to its dead-letter sink and acknowledges it once the sink took it, counting
+   * the outcome `work` returns; a sink that fails is one failed attempt, and the record is left
+   * unacknowledged so the redelivery runs the sink again without the handlers.
+   */
+  private async sink(
+    subscription: EventStoreSubscription,
+    delivery: Delivery,
+    type: string,
+    work: () => Promise<EventConsumeOutcome>,
+  ): Promise<void> {
+    let outcome: EventConsumeOutcome;
+    try {
+      outcome = await work();
+    } catch (error) {
+      warn(
+        `could not hand the record at ${this.source}-${delivery.segment}@${delivery.position} of processor ${this.processor} to the dead letters (${this.deadLetterMode}): ${detail(error)}; not acknowledging it`,
+        detail(error),
+      );
+      try {
+        await subscription.redeliver(delivery.segment, delivery.position);
+      } catch (redeliverError) {
+        warn(
+          `could not redeliver the record at ${this.source}-${delivery.segment}@${delivery.position} of processor ${this.processor}`,
+          detail(redeliverError),
+        );
+      }
+      await this.sleep(this.backoff.attemptMs);
+      return;
+    }
+    this.consumed(type, outcome);
+    await this.ack(subscription, delivery);
+  }
+
+  /**
+   * The collection mode's sequencing check of one keyed record: `undefined` when its key has no
+   * live letter (its handlers run), else the acknowledgement of the record parked `SEQUENCED`
+   * behind the head, or of a duplicate whose own letter was parked already.
+   */
+  private async sequenced(
+    subscription: EventStoreSubscription,
+    delivery: Delivery,
+    type: string,
+  ): Promise<(() => Promise<void>) | undefined> {
+    const key = delivery.key as string;
+    const known = !this.keysUnknown.has(delivery.segment);
+    if (known && !(this.parkedKeys.get(delivery.segment)?.has(key) === true)) {
+      return undefined;
+    }
+    let head: string | undefined;
+    try {
+      head = await this.store.deadLetters.head(this.processor, key);
+    } catch (error) {
+      warn(
+        `could not check the dead letters of key at ${this.source}-${delivery.segment}@${delivery.position} in processor ${this.processor}; the record is not acknowledged and comes again`,
+        detail(error),
+      );
+      throw error;
+    }
+    if (head === undefined) {
+      // Retied, discarded or expired, here or on another instance: the key is free again.
+      for (const keys of this.parkedKeys.values()) {
+        keys.delete(key);
+      }
+      return undefined;
+    }
+    const own = letterId(this.processor, this.source, delivery.segment, delivery.position);
+    if (head === own || (await this.store.deadLetters.get(own)) !== undefined) {
+      // Its own letter is parked already: this delivery is a duplicate.
+      return async () => {
+        this.consumed(type, 'duplicate');
+        await this.ack(subscription, delivery);
+      };
+    }
+    const letter = this.letters.parkSequenced(delivery, head);
+    warn(
+      `the record at ${this.source}-${delivery.segment}@${delivery.position} of type ${type} is parked SEQUENCED in processor ${this.processor} behind ${head}`,
+    );
+    return () => this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
   }
 
   private consumed(type: string, outcome: EventConsumeOutcome): void {

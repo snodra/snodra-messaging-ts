@@ -2067,6 +2067,17 @@ export class App {
         `the event handler for ${first ?? '<unknown>'} needs an event store: pass eventStore in AppOptions (MemoryEventStore runs the in-memory one, not durable: tests and local runs)`,
       );
     }
+    // The event-store dead-letter mode needs an event store that takes its records into a
+    // dead-letter source; the startup names the capability the store lacks before anything dials.
+    if (
+      this.settings.deadLetterMode === 'event-store' &&
+      this.eventStore !== undefined &&
+      !this.eventStore.supports('native-dead-letter')
+    ) {
+      throw new ConfigurationError(
+        `the dead-letter mode event-store (SNODRA_EVENTS_DEAD_LETTER_MODE) needs an event store with the capability native-dead-letter: ${this.eventStore.name} does not declare it`,
+      );
+    }
   }
 
   /** Hands the store its clock, then prepares or checks its schema, when it implements the lifecycle. */
@@ -2108,6 +2119,8 @@ export class App {
         events: eventStore,
         registry: this.events,
         maxAttempts: this.settings.consumerMaxAttempts,
+        deadLetterMode: this.settings.deadLetterMode,
+        deadLetterRetentionMs: this.settings.deadLetterRetentionMs,
         backoff: DEFAULT_EVENT_BACKOFF,
         clock: this.clock,
         telemetry: this.telemetry,

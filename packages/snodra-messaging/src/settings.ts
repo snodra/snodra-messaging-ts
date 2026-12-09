@@ -44,6 +44,18 @@ export const DEFAULT_OUTBOX_LEASE_MS = 120_000;
 /** The attempts one record's event handlers get in all unless `SNODRA_CONSUMER_MAX_ATTEMPTS` says otherwise. */
 export const DEFAULT_CONSUMER_MAX_ATTEMPTS = 5;
 
+/** Where a record its processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`). */
+export type DeadLetterMode = 'collection' | 'event-store' | 'log';
+
+/** The dead-letter mode unless `SNODRA_EVENTS_DEAD_LETTER_MODE` names another. */
+export const DEFAULT_DEAD_LETTER_MODE: DeadLetterMode = 'collection';
+
+/** How long a parked letter is kept unless `SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS` says otherwise: 30 days. */
+export const DEFAULT_DEAD_LETTER_RETENTION_MS = 2_592_000_000;
+
+/** The shortest dead-letter retention, as the references require (`snodra-dlt-*` letters stay parked at least 1 s). */
+export const MIN_DEAD_LETTER_RETENTION_MS = 1000;
+
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
 
@@ -189,6 +201,17 @@ export interface AppSettings {
   readonly consumerEnabled?: boolean;
   /** The attempts one record's event handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
   readonly consumerMaxAttempts?: number;
+  /**
+   * Where a record its processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`): its
+   * message store's dead letters (`collection`, the default), the event store's dead-letter
+   * source (`event-store`, which needs `native-dead-letter`), or the log (`log`).
+   */
+  readonly deadLetterMode?: DeadLetterMode;
+  /**
+   * How long a letter parked in the message store's dead letters is kept
+   * (`SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS`, 30 days = 2592000000 ms); at least 1000 ms.
+   */
+  readonly deadLetterRetentionMs?: number;
 }
 
 /** The OAuth2 client-credentials grant after defaults and validation. */
@@ -245,6 +268,8 @@ export interface ResolvedSettings {
   readonly storeInitSchema: boolean;
   readonly consumerEnabled: boolean;
   readonly consumerMaxAttempts: number;
+  readonly deadLetterMode: DeadLetterMode;
+  readonly deadLetterRetentionMs: number;
 }
 
 /**
@@ -300,6 +325,19 @@ function checkedInt(name: string, value: number, min: number, max: number): numb
     throw new ConfigurationError(`${name} must be an integer from ${min} to ${max}, got ${String(value)}`);
   }
   return value;
+}
+
+/** The dead-letter mode one value names; any other value is refused. */
+function deadLetterModeOf(name: string, value: string): DeadLetterMode {
+  const mode = typeof value === 'string' ? value.trim().toLowerCase() : value;
+  switch (mode) {
+    case 'collection':
+    case 'event-store':
+    case 'log':
+      return mode;
+    default:
+      throw new ConfigurationError(`${name} must be collection, event-store or log, got ${JSON.stringify(value)}`);
+  }
 }
 
 /**
@@ -591,6 +629,16 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     1,
     UINT32_MAX,
   );
+  const deadLetterMode =
+    input.deadLetterMode === undefined
+      ? DEFAULT_DEAD_LETTER_MODE
+      : deadLetterModeOf('deadLetterMode (SNODRA_EVENTS_DEAD_LETTER_MODE)', input.deadLetterMode);
+  const deadLetterRetentionMs = input.deadLetterRetentionMs ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
+  if (!Number.isSafeInteger(deadLetterRetentionMs) || deadLetterRetentionMs < MIN_DEAD_LETTER_RETENTION_MS) {
+    throw new ConfigurationError(
+      `deadLetterRetentionMs (SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS) must be a whole number of milliseconds of at least ${MIN_DEAD_LETTER_RETENTION_MS}, got ${String(input.deadLetterRetentionMs)}`,
+    );
+  }
 
   return {
     service,
@@ -630,6 +678,8 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     storeInitSchema,
     consumerEnabled,
     consumerMaxAttempts,
+    deadLetterMode,
+    deadLetterRetentionMs,
   };
 }
 
@@ -723,6 +773,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
   const storeInitSchema = read(env, 'SNODRA_STORE_INIT_SCHEMA');
   const consumerEnabled = read(env, 'SNODRA_CONSUMER_ENABLED');
   const consumerMaxAttempts = read(env, 'SNODRA_CONSUMER_MAX_ATTEMPTS');
+  const deadLetterMode = read(env, 'SNODRA_EVENTS_DEAD_LETTER_MODE');
+  const deadLetterRetention = read(env, 'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS');
 
   // The policy's variables are checked even while retry is off, as the references do; retry
   // itself is opt-in, so an absent or false SNODRA_SERVER_RETRY_ENABLED is no policy at all.
@@ -822,6 +874,19 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
       consumerMaxAttempts === undefined
         ? DEFAULT_CONSUMER_MAX_ATTEMPTS
         : envUint('SNODRA_CONSUMER_MAX_ATTEMPTS', consumerMaxAttempts, 1, UINT32_MAX),
+    deadLetterMode:
+      deadLetterMode === undefined
+        ? DEFAULT_DEAD_LETTER_MODE
+        : deadLetterModeOf('SNODRA_EVENTS_DEAD_LETTER_MODE', deadLetterMode),
+    deadLetterRetentionMs:
+      deadLetterRetention === undefined
+        ? DEFAULT_DEAD_LETTER_RETENTION_MS
+        : envUint(
+            'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS',
+            deadLetterRetention,
+            MIN_DEAD_LETTER_RETENTION_MS,
+            Number.MAX_SAFE_INTEGER,
+          ),
   };
 
   const resolved = resolveSettings(input);
@@ -866,5 +931,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     storeInitSchema: resolved.storeInitSchema,
     consumerEnabled: resolved.consumerEnabled,
     consumerMaxAttempts: resolved.consumerMaxAttempts,
+    deadLetterMode: resolved.deadLetterMode,
+    deadLetterRetentionMs: resolved.deadLetterRetentionMs,
   };
 }

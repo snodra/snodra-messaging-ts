@@ -350,8 +350,9 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** `packages/snodra-messaging/src/settings.ts` defaults `consumerMaxAttempts` to 5
   (`SNODRA_CONSUMER_MAX_ATTEMPTS`). `packages/snodra-messaging/src/internal/consumer.ts` waits a fixed
   `attemptMs` of 1000 between two attempts of one record (`DEFAULT_EVENT_BACKOFF`), matching the four references, and
-  joins a failed subscription again on their 1 s→30 s schedule with the same reset rule. Level 2 has no dead letters: a
-  record that exhausts its attempts is counted `failed` and acknowledged.
+  joins a failed subscription again on their 1 s→30 s schedule with the same reset rule. Level 3 adds the dead
+  letters: a record that exhausts its attempts goes to `SNODRA_EVENTS_DEAD_LETTER_MODE`'s sink, counted `parked`
+  (`collection`, `event-store`) or `failed` (`log`).
 - **Question:** open: should the specification fix the attempts and the waits, so a deployment behaves the same in
   every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.
@@ -473,3 +474,48 @@ is settled; where an entry is settled its behaviour is the specification. The co
   must accept every encoding AMQP 1.0 allows for a `properties` field (the wire rules say what an add-on writes, not
   what it must read from another language)?
 - **Wire change:** no (a reader fix; the bytes are valid AMQP 1.0).
+
+### SG-32: no replay on RabbitMQ Streams at level 3
+
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams)
+  describes offset management and stream replay for add-ons declaring `Capability.replay`.
+- **This library:** `packages/snodra-messaging-rabbitmq` declares no `replay` at level 3: the pinned client cannot read
+  a chunk's timestamp or a stream's bounds (the level-2 spikes' SG-28 root cause). It keeps `lag` and `native-dead-letter`;
+  the management settings stay accepted and unread; `admin()` throws `EventStoreUnsupportedError('replay')`.
+- **Question:** settled (D-32b): the RabbitMQ Streams add-on declares no replay until a client upgrade allows bounds
+  and timestamps to be read reliably.
+- **Wire change:** no.
+
+### SG-33: dead-letter expiry at expireAtMs inclusive
+
+- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+  says a letter is removed once its retention has elapsed, which also unblocks its key. It is silent on whether the
+  expiry instant is inclusive or exclusive.
+- **The released libraries:** Kotlin and the Go SQL store treat `expireAtMs` as inclusive (`expire_at > ?` keeps only
+  strictly later); Go's memory store compares strictly before (`Before`).
+- **This library:** `packages/snodra-messaging/src/store-memory.ts` and the consumer filter expired letters at
+  `expireAtMs <= nowMs` (inclusive: at `expireAtMs` the letter is gone).
+- **Question:** settled: expiry at `expireAtMs` is inclusive.
+- **Wire change:** no.
+
+### SG-34: dead-letter earlier comparison within position kind
+
+- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+  defines `earlier(processor, key, position)` as returning the earliest letter before `position`.
+- **The released libraries:** Kotlin (`MemoryStores.kt:207`) compares only positions of the same kind
+  (`sameKind(it.position, position)`), so a decimal position is not ordered against a hash or opaque string.
+- **This library:** `packages/snodra-messaging/src/store.ts` documents that positions are compared within their kind,
+  and `packages/snodra-messaging/src/store-memory.ts` enforces `sameKind(letter.position, before)` before ordering.
+- **Question:** settled: earlier compares only same-kind positions.
+- **Wire change:** no.
+
+### SG-35: reset target naming a segment twice is refused
+
+- **Specification:** [event-store-add-ons.md, Event store admin](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#event-store-admin)
+  defines `plan(target)` for a `positions` target. It is silent on a target listing the same segment multiple times.
+- **The released libraries:** the Go control plane and the hub's parser refuse duplicate segments as invalid; the
+  reference stores map permissively.
+- **This library:** `packages/snodra-messaging/src/eventstore-memory.ts` refuses duplicate segments in a positions target
+  with `EventStoreInvalidError`.
+- **Question:** settled: a positions reset target naming a segment twice is refused INVALID.
+- **Wire change:** no.

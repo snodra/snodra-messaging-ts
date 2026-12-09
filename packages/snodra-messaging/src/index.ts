@@ -79,7 +79,7 @@ export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
 export type { RetryPolicyOptions } from './retry.js';
 export { RetryPolicy } from './retry.js';
-export type { AppSettings, AppSettingsInput } from './settings.js';
+export type { AppSettings, AppSettingsInput, DeadLetterMode } from './settings.js';
 export { settingsFromEnv } from './settings.js';
 export { t } from './shape.js';
 export type {

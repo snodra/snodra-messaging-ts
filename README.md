@@ -105,9 +105,10 @@ What level 2 gives here:
 
 **Partly implemented: level 3.** The level-3 pieces landed so far are the two kits' level-3 checks and the in-memory
 stores' level-3 ports: `runEventStoreConformance(kit, { level: 3 })` (the nine plus the capability checks, the
-in-memory store passing them through its `admin`) and `runStoreConformance(open, { level: 3 })` (the nine plus the
-eight message-store ones). **Not implemented: the rest of levels 3–4** — named processors' status and control, the
-reset and replay that drive `EventStoreAdmin`, dead letters in the consumer, sagas, deadlines and idempotent
+in-memory store passing them through its `admin`), `runStoreConformance(open, { level: 3 })` (the nine plus the
+eight message-store ones), and the consumer's dead letters (mode `collection`, `event-store` and `log`, with sequenced
+parking). **Not implemented: the rest of levels 3–4** — named processors' status and control, the
+reset and replay that drive `EventStoreAdmin`, sagas, deadlines and idempotent
 external calls. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -769,11 +770,12 @@ the service name when absent; `SNODRA_CONSUMER_ENABLED`, true by default). For e
 - treats an existing marker as a duplicate: the handlers are skipped and the record is acknowledged;
 - skips (and acknowledges) a record of another `snodra-schema-version` than the one this processor consumes, logging
   the first skip per type and version;
-- retries a failing handler `SNODRA_CONSUMER_MAX_ATTEMPTS` times in all (5), one fixed second apart, then counts the
-  record `failed` and acknowledges it — level 2 has no dead letters (`SPEC-GAPS.md`, SG-23);
-- logs, counts `failed` and acknowledges — never retrying — a record it cannot read: no `type` header, a payload that is
-  not a JSON object, or one whose value the handler's message cannot hold (a shape mismatch, an integer above
-  `2^53 - 1`; `SPEC-GAPS.md`, SG-1).
+- retries a failing handler `SNODRA_CONSUMER_MAX_ATTEMPTS` times in all (5), one fixed second apart, then hands the
+  record to its dead-letter sink (`SNODRA_EVENTS_DEAD_LETTER_MODE`: `collection` parks it in the message store,
+  `event-store` publishes it to the dead-letter source, `log` skips it; `SPEC-GAPS.md`, SG-23);
+- hands a record that cannot be read — no `type` header, a payload that is not a JSON object, or one whose value the
+  handler's message cannot hold (a shape mismatch, an integer above `2^53 - 1`; `SPEC-GAPS.md`, SG-1) — to the dead-letter
+  sink with reason `INVALID` (or `HANDLER_FAILED` for an unreadable payload) and acknowledges it without retrying.
 
 A record is never acknowledged before its handling committed, so a crash in between leaves it to the next subscription
 of the same name. A subscription that fails is closed and joined again on 1 s doubling to 30 s. The consumer's handlers
@@ -882,11 +884,13 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `storeInitSchema` | `SNODRA_STORE_INIT_SCHEMA` | `true` (apply the message store's schema at start; off checks it) |
 | `consumerEnabled` | `SNODRA_CONSUMER_ENABLED` | `true` (this instance reads its processors' subscriptions) |
 | `consumerMaxAttempts` | `SNODRA_CONSUMER_MAX_ATTEMPTS` | `5` (one record's handler attempts in all) |
+| `deadLetterMode` | `SNODRA_EVENTS_DEAD_LETTER_MODE` | `collection` (where unhandleable records go: `collection`, `event-store` or `log`) |
+| `deadLetterRetentionMs` | `SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS` | `2592000000` (30 days; retention before unblocking its key) |
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
-`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the dead-letter, processor-control,
+`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the processor-control,
 saga and external-call settings. The store add-ons read their own variables (`SNODRA_KAFKA_*`, `SNODRA_RABBITMQ_*`,
 `SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. No `SNODRA_*` variable configures the
 shutdown: the reference libraries use the protocol's own bounds, and so does `stop()`.
@@ -971,7 +975,7 @@ dead-letter and saga instruments are not implemented. A request the hub routes b
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
 add-ons implement the ports against real brokers and databases and are published on npm, and the
-processors' level-3 controls, dead letters, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
+processors' level-3 controls, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the

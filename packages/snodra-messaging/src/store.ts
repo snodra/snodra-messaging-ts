@@ -251,7 +251,10 @@ export interface DeadLetterStore {
    * are not `INVALID` (then the lowest id); `undefined` when there is none.
    */
   head(processor: string, key: string): Promise<string | undefined>;
-  /** The id of the earliest letter of `(processor, key)` at a position before `position` that is not `INVALID`. */
+  /**
+   * The id of the earliest letter of `(processor, key)` at a position before `position` that is not
+   * `INVALID`. Positions are compared within their kind.
+   */
   earlier(processor: string, key: string, position: string): Promise<string | undefined>;
   /** The keys with a letter (not `INVALID`) of `processor` on the given segments of `source`; each key once. */
   parkedKeys(processor: string, source: string, segments: readonly string[]): Promise<ReadonlySet<string>>;

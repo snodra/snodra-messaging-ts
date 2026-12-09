@@ -60,10 +60,12 @@ export type TokenResult = 'ok' | 'http_error' | 'oauth_error' | 'io_error' | 'ba
 /**
  * How one consumed event ended, the `outcome` label of `eventConsumed`: `handled` when its handlers
  * ran, `duplicate` when its processed-event marker was recorded already, `skipped` when no handler
- * of its type (or of its version) is registered, and `failed` when its handlers failed every
- * attempt or its payload was refused. `parked` arrives with the level-3 dead letters.
+ * of its type (or of its version) is registered, `failed` when its handlers failed every attempt
+ * and the dead-letter mode is `log`, and `parked` when the record was handed to the dead letters
+ * (parked in the message store, published to the event store's dead-letter source, or found there
+ * already as `duplicate`).
  */
-export type EventConsumeOutcome = 'handled' | 'duplicate' | 'skipped' | 'failed';
+export type EventConsumeOutcome = 'handled' | 'duplicate' | 'skipped' | 'failed' | 'parked';
 
 /** The gauges of an app at one moment, read from memory only. */
 export interface Gauges {
@@ -141,7 +143,7 @@ export interface Telemetry {
 
   /**
    * One consumed event, once per record: its processor, its type and the outcome (`handled`,
-   * `duplicate`, `skipped` or `failed`).
+   * `duplicate`, `skipped`, `failed` or `parked`).
    */
   eventConsumed(processor: string, type: string, outcome: EventConsumeOutcome): void;
 

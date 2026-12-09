@@ -21,6 +21,8 @@ test('reads the released libraries SNODRA_* names with their defaults', () => {
   assert.equal(settings.forwardJwt, true);
   assert.equal(settings.consumerEnabled, true);
   assert.equal(settings.consumerMaxAttempts, 5);
+  assert.equal(settings.deadLetterMode, 'collection');
+  assert.equal(settings.deadLetterRetentionMs, 2_592_000_000);
 });
 
 test('reads every variable this slice knows', () => {
@@ -44,6 +46,8 @@ test('reads every variable this slice knows', () => {
     SNODRA_FORWARD_JWT: 'false',
     SNODRA_CONSUMER_ENABLED: 'false',
     SNODRA_CONSUMER_MAX_ATTEMPTS: '7',
+    SNODRA_EVENTS_DEAD_LETTER_MODE: 'event-store',
+    SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '3600000',
   });
   assert.deepEqual(
     { ...settings },
@@ -88,6 +92,8 @@ test('reads every variable this slice knows', () => {
       storeInitSchema: true,
       consumerEnabled: false,
       consumerMaxAttempts: 7,
+      deadLetterMode: 'event-store',
+      deadLetterRetentionMs: 3_600_000,
     },
   );
 });
@@ -105,6 +111,34 @@ test('a blank variable changes nothing and a zero request timeout means none', (
   assert.equal(settings.address, 'static://snodra-server:7000');
   assert.equal(settings.requestTimeoutMs, undefined);
   assert.equal(settings.hubEnabled, true);
+});
+
+test('the dead-letter mode accepts collection, event-store and log only, and the retention has a floor', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  for (const mode of ['collection', 'event-store', 'log']) {
+    assert.equal(settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_MODE: mode }).deadLetterMode, mode);
+  }
+  assert.equal(
+    settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_MODE: 'EVENT-STORE' }).deadLetterMode,
+    'event-store',
+  );
+  assert.throws(
+    () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_MODE: 'parking-lot' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_MODE/.test(error.message),
+  );
+  // The retention is a whole number of milliseconds with a 1000 ms floor, the references' 1 s.
+  assert.equal(
+    settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '1000' }).deadLetterRetentionMs,
+    1000,
+  );
+  assert.throws(
+    () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '999' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: 'soon' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message),
+  );
 });
 
 test('retries are opt-in: SNODRA_SERVER_RETRY_ENABLED builds the policy of SNODRA_SERVER_RETRY_*', () => {
@@ -165,6 +199,17 @@ test('refuses a missing service name, a bad flag and a bad number, naming the va
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_STATUS_INTERVAL_MS: 'soon' }),
     (error) => error instanceof ConfigurationError && /SNODRA_SERVER_STATUS_INTERVAL_MS/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_DEAD_LETTER_MODE: 'parking-lot' }),
+    (error) =>
+      error instanceof ConfigurationError &&
+      /SNODRA_EVENTS_DEAD_LETTER_MODE/.test(error.message) &&
+      /collection, event-store or log/.test(error.message),
+  );
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '999' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message),
   );
   assert.throws(
     () =>
