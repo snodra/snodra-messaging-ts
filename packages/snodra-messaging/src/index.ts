@@ -64,6 +64,7 @@ export {
   EventStoreFailedError,
   EventStoreInvalidError,
   EventStoreRejectedError,
+  EventStoreSubscribersActiveError,
   EventStoreUnsupportedError,
   MAX_POSITION_BYTES,
   MAX_SEGMENT_BYTES,

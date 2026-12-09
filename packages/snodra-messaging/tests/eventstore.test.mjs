@@ -8,6 +8,7 @@ import {
   EventStoreFailedError,
   EventStoreInvalidError,
   EventStoreRejectedError,
+  EventStoreSubscribersActiveError,
   EventStoreUnsupportedError,
   MAX_POSITION_BYTES,
   MAX_SEGMENT_BYTES,
@@ -221,26 +222,39 @@ test('the event-store errors carry their stable codes and messages', () => {
   assert.equal(unsupported.feature, 'replay');
   assert.equal(unsupported.message, 'unsupported: replay');
 
-  for (const error of [rejected, failed, invalid, unsupported]) {
+  const active = new EventStoreSubscribersActiveError(['memory-1', 'memory-2']);
+  assert.equal(active.code, 'EVENT_STORE_SUBSCRIBERS_ACTIVE');
+  assert.deepEqual(active.members, ['memory-1', 'memory-2']);
+  assert.equal(active.message, 'subscribers are active: memory-1, memory-2');
+
+  for (const error of [rejected, failed, invalid, unsupported, active]) {
     assert.ok(error instanceof EventStoreError);
     assert.ok(error instanceof Error);
   }
 });
 
-test('the memory store declares lag only and refuses the level-3 reset', () => {
+test('the memory store declares lag and replay, and refuses an admin without a name or source', () => {
   const store = new MemoryEventStore();
   assert.equal(store.name, 'memory');
-  assert.deepEqual([...store.capabilities], ['lag']);
+  assert.deepEqual([...store.capabilities], ['lag', 'replay']);
   assert.equal(store.supports('lag'), true);
-  assert.equal(store.supports('replay'), false);
+  assert.equal(store.supports('replay'), true);
   assert.equal(store.supports('browse'), false);
   assert.equal(store.supports('native-dead-letter'), false);
-  assert.throws(() => store.admin(SPEC), {
-    name: 'EventStoreUnsupportedError',
-    code: 'EVENT_STORE_UNSUPPORTED',
-    feature: 'replay',
-    message: 'unsupported: replay',
-  });
+  const admin = store.admin(SPEC);
+  assert.equal(typeof admin.members, 'function');
+  assert.equal(typeof admin.plan, 'function');
+  assert.equal(typeof admin.apply, 'function');
+  for (const spec of [
+    { name: '', source: 'orders.events' },
+    { name: 'orders.projector', source: '' },
+  ]) {
+    assert.throws(() => store.admin(spec), {
+      name: 'EventStoreInvalidError',
+      code: 'EVENT_STORE_INVALID',
+      message: 'invalid: a subscription needs a name and a source',
+    });
+  }
 });
 
 test('the store takes 1 to 1024 segments, four by default', () => {
@@ -646,6 +660,183 @@ storeTest('publish refuses an event without a source and subscribe a spec withou
       name: 'EventStoreInvalidError',
       code: 'EVENT_STORE_INVALID',
       message: 'invalid: a subscription needs a name and a source',
+    });
+  }
+});
+
+storeTest('the admin lists the members, empty once none reads', async () => {
+  const store = new MemoryEventStore({ segments: 1 });
+  const admin = store.admin(SPEC);
+  assert.deepEqual(await within(admin.members()), []);
+
+  const first = await store.subscribe(SPEC);
+  try {
+    assert.deepEqual(await within(first.next()), { kind: 'assigned', segments: ['0'] });
+    const second = await store.subscribe(SPEC);
+    try {
+      assert.deepEqual(await within(second.next()), { kind: 'assigned', segments: [] });
+      const members = await within(admin.members());
+      assert.equal(members.length, 2, `two members: ${members.join(', ')}`);
+      assert.ok(
+        members.every((member) => /^memory-[1-9][0-9]*$/.test(member)),
+        'member ids',
+      );
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await first.close();
+  }
+  assert.deepEqual(await within(admin.members()), [], 'empty once none reads');
+});
+
+storeTest('the plan of every target maps the segments with the committed position as until', async () => {
+  const store = new MemoryEventStore({ segments: 2 });
+  // A keyed event to segment 1 and two unkeyed ones to segments 0 and 1: the log's order is not the
+  // plan's segment order.
+  await store.publish(outgoing('event-0', { key: 'order-1' })); // segment 1
+  await store.publish(outgoing('event-1')); // segment 0
+  await store.publish(outgoing('event-2')); // segment 1
+  const deliveries = await drain(store, SPEC, 3);
+  const committed = new Map(deliveries.map((delivery) => [delivery.segment, Number(delivery.position) + 1]));
+  const admin = store.admin(SPEC);
+
+  const earliest = await within(admin.plan({ kind: 'earliest' }));
+  assert.deepEqual(
+    earliest,
+    [
+      { source: 'orders.events', segment: '0', start: '0', until: String(committed.get('0')) },
+      { source: 'orders.events', segment: '1', start: '0', until: String(committed.get('1')) },
+    ],
+    'earliest moves every segment to its first position',
+  );
+
+  const latest = await within(admin.plan({ kind: 'latest' }));
+  assert.deepEqual(
+    latest,
+    [
+      { source: 'orders.events', segment: '0', start: '1', until: String(committed.get('0')) },
+      { source: 'orders.events', segment: '1', start: '2', until: String(committed.get('1')) },
+    ],
+    'latest moves every segment to its head',
+  );
+  for (const replay of latest) {
+    assert.ok(
+      replay.until === '' || store.compare(replay.start, replay.until) >= 0,
+      `latest replays nothing: ${JSON.stringify(replay)}`,
+    );
+  }
+
+  // A time at the oldest delivery moves its segment to it; a time after every event moves past them.
+  const oldest = deliveries[0];
+  const at = await within(admin.plan({ kind: 'timestamp', timestampMs: oldest.timestampMs }));
+  const oldestRange = at.find((replay) => replay.segment === oldest.segment);
+  assert.ok(oldestRange, `the oldest delivery's segment is listed: ${JSON.stringify(at)}`);
+  assert.ok(store.compare(oldest.position, oldestRange.start) >= 0, 'a time moves to it or before it');
+  const newest = Math.max(...deliveries.map((delivery) => delivery.timestampMs));
+  const past = await within(admin.plan({ kind: 'timestamp', timestampMs: newest + 1 }));
+  for (const delivery of deliveries) {
+    const range = past.find((replay) => replay.segment === delivery.segment);
+    assert.ok(range, `segment ${delivery.segment} is listed: ${JSON.stringify(past)}`);
+    assert.ok(
+      store.compare(delivery.position, range.start) < 0,
+      `a time after every event moves past ${delivery.position}: ${JSON.stringify(range)}`,
+    );
+  }
+
+  const positions = await within(
+    admin.plan({
+      kind: 'positions',
+      positions: [{ segment: '1', position: deliveries[0].position }],
+    }),
+  );
+  assert.deepEqual(
+    positions,
+    [{ source: 'orders.events', segment: '1', start: deliveries[0].position, until: String(committed.get('1')) }],
+    'positions move the listed segments only',
+  );
+
+  // A group that never subscribed: until is empty everywhere.
+  const fresh = { name: 'orders.fresh', source: 'orders.events' };
+  assert.deepEqual(
+    (await within(store.admin(fresh).plan({ kind: 'earliest' }))).map((replay) => replay.until),
+    ['', ''],
+    'until is empty when the group never committed',
+  );
+});
+
+storeTest(
+  'the plan of a bad target is invalid: an unknown segment, a position past the head, a segment twice',
+  async () => {
+    const store = new MemoryEventStore({ segments: 2 });
+    await store.publish(outgoing('event-0'));
+    await drain(store, SPEC, 1);
+    const admin = store.admin(SPEC);
+    for (const target of [
+      { kind: 'positions', positions: [{ segment: '9', position: '0' }] },
+      { kind: 'positions', positions: [{ segment: 'nope', position: '0' }] },
+      { kind: 'positions', positions: [{ segment: '0', position: '9223372036854775807' }] },
+      { kind: 'positions', positions: [{ segment: '0', position: '07' }] },
+      {
+        kind: 'positions',
+        positions: [
+          { segment: '0', position: '0' },
+          { segment: '0', position: '0' },
+        ],
+      },
+    ]) {
+      await assert.rejects(within(admin.plan(target)), {
+        name: 'EventStoreInvalidError',
+        code: 'EVENT_STORE_INVALID',
+      });
+    }
+  },
+);
+
+storeTest('apply refuses while a member reads, then moves the committed positions and replays', async () => {
+  const store = new MemoryEventStore({ segments: 1 });
+  for (let index = 0; index < 3; index += 1) {
+    await store.publish(outgoing(`event-${index}`));
+  }
+  const admin = store.admin(SPEC);
+
+  // A live reader: the apply is refused, naming it.
+  const reader = await store.subscribe(SPEC);
+  try {
+    await nextDelivery(reader);
+    const earliest = await within(admin.plan({ kind: 'earliest' }));
+    await assert.rejects(within(admin.apply(earliest)), (error) => {
+      assert.ok(error instanceof EventStoreSubscribersActiveError, `the refusal: ${error?.message}`);
+      assert.equal(error.code, 'EVENT_STORE_SUBSCRIBERS_ACTIVE');
+      assert.match(error.message, /subscribers are active: memory-[0-9]/);
+      assert.equal(error.members.length, 1, 'the reading member is named');
+      return true;
+    });
+  } finally {
+    await reader.close();
+  }
+
+  // With none reading, the apply moves the committed position and a new subscription replays.
+  await drain(store, SPEC, 3); // acknowledged at 3
+  const earliest = await within(admin.plan({ kind: 'earliest' }));
+  await within(admin.apply(earliest));
+  const replayed = await drain(store, { name: 'orders.replayer', source: 'orders.events' }, 3);
+  assert.deepEqual(
+    replayed.map((delivery) => delivery.position),
+    ['0', '1', '2'],
+    'a new subscription replays from the reset position',
+  );
+
+  // A range of another source, an unknown segment and a position past the head are invalid.
+  for (const ranges of [
+    [{ source: 'other.events', segment: '0', start: '0', until: '' }],
+    [{ source: 'orders.events', segment: '9', start: '0', until: '' }],
+    [{ source: 'orders.events', segment: '0', start: '9223372036854775807', until: '' }],
+    [{ source: 'orders.events', segment: '0', start: '07', until: '' }],
+  ]) {
+    await assert.rejects(within(admin.apply(ranges)), {
+      name: 'EventStoreInvalidError',
+      code: 'EVENT_STORE_INVALID',
     });
   }
 });

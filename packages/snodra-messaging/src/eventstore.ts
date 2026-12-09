@@ -373,7 +373,8 @@ export interface EventStoreAdmin {
   plan(target: ResetTarget): Promise<readonly ReplayRange[]>;
   /**
    * Moves the committed position of each range's segment to its `start` (`until` is not read), all
-   * or nothing.
+   * or nothing; `EventStoreSubscribersActiveError` naming the members while an instance reads the
+   * subscription.
    */
   apply(ranges: readonly ReplayRange[]): Promise<void>;
 }
@@ -403,7 +404,8 @@ export interface EventStore {
   subscribe(spec: SubscriptionSpec): Promise<EventStoreSubscription>;
   /**
    * The reset side of the subscription `spec`, for a reset run while no instance reads it;
-   * `EventStoreUnsupportedError('replay')` without `Capability.replay`.
+   * `EventStoreUnsupportedError('replay')` without `Capability.replay`. Never blocking: the calls
+   * of the returned admin block.
    */
   admin(spec: SubscriptionSpec): EventStoreAdmin;
   /**
@@ -464,5 +466,23 @@ export class EventStoreUnsupportedError extends EventStoreError {
   constructor(feature: Capability | string) {
     super(`unsupported: ${feature}`, { code: 'EVENT_STORE_UNSUPPORTED' });
     this.feature = feature;
+  }
+}
+
+/**
+ * A reset was refused: instances still read the subscription, so its positions cannot move
+ * (`CONTROL_REFUSAL_SUBSCRIBERS_ACTIVE`). The members are the event store's ids for them; close
+ * them and apply again.
+ */
+export class EventStoreSubscribersActiveError extends EventStoreError {
+  override readonly code = 'EVENT_STORE_SUBSCRIBERS_ACTIVE' as const;
+
+  /** The instances reading the subscription, as the event store names them. */
+  readonly members: readonly string[];
+
+  /** `subscribers are active: <members>` — the refusal names them. */
+  constructor(members: readonly string[]) {
+    super(`subscribers are active: ${members.join(', ')}`, { code: 'EVENT_STORE_SUBSCRIBERS_ACTIVE' });
+    this.members = [...members];
   }
 }

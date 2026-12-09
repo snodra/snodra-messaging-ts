@@ -28,7 +28,8 @@
  *   assignment, a delivery); a publish, subscribe, acknowledge, redeliver or close that does not
  *   answer fails the check naming the step.
  *
- * The ids are the specification's, one to one, in the order `checks.txt` lists them:
+ * The ids are the specification's, one to one, in the order `checks.txt` lists them (and, for the
+ * six level-3 ones, `checks-l3.txt`):
  * <https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#the-conformance-kit>.
  */
 
@@ -45,11 +46,13 @@ import {
   type OutgoingEvent,
   type ProcessedMarker,
   type Revoked,
+  type SegmentStatus,
   STANDARD_EVENT_HEADERS,
   type SubscriptionEvent,
   type SubscriptionSpec,
 } from '../eventstore.js';
 import type { ProcessedEvents } from '../store.js';
+import { EVENT_STORE_L3_CHECKS } from './eventstore-l3.js';
 
 /** The longest a check waits for what the event store does in the background. */
 const WAIT_MS = 60_000;
@@ -105,18 +108,24 @@ export const EVENT_STORE_CHECKS: readonly EventStoreCheck[] = Object.freeze([
 
 /**
  * Runs every check in order; the first failing one rejects naming itself and the event store, with
- * the check's own failure as the cause. `level` is 2: the checks here are the level-2 ones.
+ * the check's own failure as the cause. `level` is 2 (the nine level-2 checks, the default) or 3
+ * (those nine, then the level-3 checks the store's declared capabilities pick: one of each of the
+ * replay and lag pairs, `dead_letter_source_receives` with `native-dead-letter`, and always
+ * `no_browser_without_capability`).
  */
 export async function runEventStoreConformance(
   kit: EventStoreKit,
-  options: { readonly level?: 2 } = {},
+  options: { readonly level?: 2 | 3 } = {},
 ): Promise<void> {
   const level: number = options.level ?? 2;
-  if (level !== 2) {
-    throw new Error(`the event-store kit runs level 2, not ${level}`);
+  if (level !== 2 && level !== 3) {
+    throw new Error(`the event-store kit runs level 2 or 3, not ${level}`);
   }
-  const name = kit.open().name;
-  for (const check of EVENT_STORE_CHECKS) {
+  const events = kit.open();
+  const name = events.name;
+  const checks: readonly EventStoreCheck[] =
+    level === 3 ? [...EVENT_STORE_CHECKS, ...capabilityChecks(events)] : EVENT_STORE_CHECKS;
+  for (const check of checks) {
     try {
       await check.run(kit);
     } catch (error) {
@@ -128,13 +137,40 @@ export async function runEventStoreConformance(
   }
 }
 
+/**
+ * The level-3 checks a store's declared capabilities pick: exactly one of the replay and lag pairs,
+ * then the dead-letter check when the store declares `native-dead-letter`, and the no-browser one.
+ */
+function capabilityChecks(events: EventStore): readonly EventStoreCheck[] {
+  const checks: EventStoreCheck[] = [
+    levelThree(
+      events.supports('replay') ? 'replay_from_earliest_redelivers_history' : 'admin_without_replay_is_unsupported',
+    ),
+    levelThree(events.supports('lag') ? 'lag_counts_unacked' : 'lag_unknown_without_capability'),
+  ];
+  if (events.supports('native-dead-letter')) {
+    checks.push(levelThree('dead_letter_source_receives'));
+  }
+  checks.push(levelThree('no_browser_without_capability'));
+  return checks;
+}
+
+/** The level-3 check with `id`, which `checks-l3.txt` lists. */
+function levelThree(id: string): EventStoreCheck {
+  const check = EVENT_STORE_L3_CHECKS.find((one) => one.id === id);
+  if (check === undefined) {
+    throw new Error(`the level-3 event-store checks have no \`${id}\``);
+  }
+  return check;
+}
+
 // ---- the checks --------------------------------------------------------------------------------
 
 /** The seven headers, any other header, the key (or none) and the payload arrive as published. */
 async function headersRoundTrip(kit: EventStoreKit): Promise<void> {
   const events = kit.open();
-  const keyed = event(kit, fresh('key'), { 'x-conformance': 'kept as given' });
-  const unkeyed = event(kit, undefined);
+  const keyed = event(kit.source, fresh('key'), { 'x-conformance': 'kept as given' });
+  const unkeyed = event(kit.source, undefined);
   const sent = [keyed, unkeyed];
   await publishAll(events, sent);
 
@@ -169,7 +205,7 @@ async function sameKeyArrivesInPublishOrder(kit: EventStoreKit): Promise<void> {
   const sent: OutgoingEvent[] = [];
   for (let round = 0; round < 10; round += 1) {
     for (const key of keys) {
-      sent.push(event(kit, key));
+      sent.push(event(kit.source, key));
     }
   }
   await publishAll(events, sent);
@@ -206,7 +242,7 @@ async function sameKeyArrivesInPublishOrder(kit: EventStoreKit): Promise<void> {
 /** Two subscription names (two processors) each receive every event. */
 async function everyProcessorGetsEveryEvent(kit: EventStoreKit): Promise<void> {
   const events = kit.open();
-  const sent = Array.from({ length: 10 }, () => event(kit, fresh('key')));
+  const sent = Array.from({ length: 10 }, () => event(kit.source, fresh('key')));
   await publishAll(events, sent);
 
   const a = await Reader.join(events, spec(kit));
@@ -253,7 +289,7 @@ async function instancesShareAProcessor(kit: EventStoreKit): Promise<void> {
           !left.changing &&
           !right.changing,
       );
-      const sent = Array.from({ length: 40 }, () => event(kit, fresh('key')));
+      const sent = Array.from({ length: 40 }, () => event(kit.source, fresh('key')));
       await publishAll(first, sent);
       const wanted = ids(sent);
       await bothUntil(a, b, 'every event delivered', (left, right) =>
@@ -390,7 +426,7 @@ async function unackedDeliveryIsRedelivered(kit: EventStoreKit): Promise<void> {
   const events = kit.open();
   const shared = spec(kit);
   const key = fresh('key');
-  const sent = [event(kit, key), event(kit, key), event(kit, key)];
+  const sent = [event(kit.source, key), event(kit.source, key), event(kit.source, key)];
   const wanted = ids(sent);
   const unacked = wanted.slice(1);
   await publishAll(events, sent);
@@ -434,7 +470,7 @@ async function redeliveredAfterCommitIsSkipped(kit: EventStoreKit): Promise<void
   const events = kit.open();
   const shared = spec(kit);
   const key = fresh('key');
-  const handled = event(kit, key);
+  const handled = event(kit.source, key);
   await publishAll(events, [handled]);
   const only = [handled.id];
   const processed = kit.markers;
@@ -472,7 +508,7 @@ async function redeliveredAfterCommitIsSkipped(kit: EventStoreKit): Promise<void
     await second.close();
   }
 
-  const fence = event(kit, key);
+  const fence = event(kit.source, key);
   await publishAll(events, [fence]);
   const third = await Reader.join(kit.open(), shared);
   try {
@@ -490,8 +526,14 @@ async function redeliveredAfterCommitIsSkipped(kit: EventStoreKit): Promise<void
 async function pausedSubscriptionReceivesNothingAndResumesInPlace(kit: EventStoreKit): Promise<void> {
   const events = kit.open();
   const key = fresh('key');
-  const before = [event(kit, key), event(kit, key), event(kit, key)];
-  const during = [event(kit, key), event(kit, key), event(kit, key), event(kit, key), event(kit, key)];
+  const before = [event(kit.source, key), event(kit.source, key), event(kit.source, key)];
+  const during = [
+    event(kit.source, key),
+    event(kit.source, key),
+    event(kit.source, key),
+    event(kit.source, key),
+    event(kit.source, key),
+  ];
   const beforeIds = ids(before);
   const duringIds = ids(during);
   await publishAll(events, before);
@@ -521,7 +563,7 @@ async function pausedSubscriptionReceivesNothingAndResumesInPlace(kit: EventStor
 // ---- one subscription and what it gave ---------------------------------------------------------
 
 /** One subscription and what it gave: its assignment and its deliveries, in order. */
-class Reader {
+export class Reader {
   readonly name: string;
   /** The segments this subscription holds. */
   readonly assigned = new Set<string>();
@@ -627,6 +669,18 @@ class Reader {
       `${this.name}: redeliver ${delivery.segment} ${delivery.position}`,
       this.#subscription().redeliver(delivery.segment, delivery.position),
     );
+  }
+
+  /** Stops acknowledging the events of `ids` when they come. */
+  hold(ids: Iterable<string>): void {
+    for (const id of ids) {
+      this.held.add(id);
+    }
+  }
+
+  /** The segments assigned now, with what the subscription reports of each. */
+  segments(): readonly SegmentStatus[] {
+    return this.#subscription().segments();
   }
 
   /** Whether the event `id` was delivered. */
@@ -784,7 +838,7 @@ async function slice<Result>(call: Promise<Result>, ms: number): Promise<Result 
 }
 
 /** `call`'s outcome, or a failure naming `step` when it does not answer within a minute. */
-function bounded<Result>(step: string, call: Promise<Result>): Promise<Result> {
+export function bounded<Result>(step: string, call: Promise<Result>): Promise<Result> {
   return new Promise<Result>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${step}: no answer within ${WAIT_MS / 1000} s`)), WAIT_MS);
     call.then(
@@ -800,8 +854,15 @@ function bounded<Result>(step: string, call: Promise<Result>): Promise<Result> {
   });
 }
 
-/** An event of the kit to `kit.source`: the seven standard headers, a fresh id, a JSON object payload. */
-function event(kit: EventStoreKit, key: string | undefined, extra?: Readonly<Record<string, string>>): OutgoingEvent {
+/**
+ * An event of the kit to `source`: the seven standard headers, a fresh id, a JSON object payload.
+ * Exported for the level-3 checks, which publish to the dead-letter source too.
+ */
+export function event(
+  source: string,
+  key: string | undefined,
+  extra?: Readonly<Record<string, string>>,
+): OutgoingEvent {
   const id = randomUUID();
   const headers: Record<string, string> = {
     [EVENT_HEADERS.type]: EVENT_TYPE,
@@ -813,7 +874,7 @@ function event(kit: EventStoreKit, key: string | undefined, extra?: Readonly<Rec
     [EVENT_HEADERS.traceparent]: `00-${hex()}-${hex().slice(0, 16)}-01`,
   };
   return {
-    source: kit.source,
+    source,
     id,
     type: EVENT_TYPE,
     key,
@@ -823,15 +884,20 @@ function event(kit: EventStoreKit, key: string | undefined, extra?: Readonly<Rec
 }
 
 /** Publishes `sent` in order. */
-async function publishAll(events: EventStore, sent: readonly OutgoingEvent[]): Promise<void> {
+export async function publishAll(events: EventStore, sent: readonly OutgoingEvent[]): Promise<void> {
   for (const outgoing of sent) {
     await bounded(`publish ${outgoing.id}`, events.publish(outgoing));
   }
 }
 
 /** A subscription name nothing has used, on the kit's source. */
-function spec(kit: EventStoreKit): SubscriptionSpec {
+export function spec(kit: EventStoreKit): SubscriptionSpec {
   return { name: `conformance.${hex()}`, source: kit.source };
+}
+
+/** A fresh name: `<what>-<random hex>`. */
+export function fresh(what: string): string {
+  return `${what}-${hex()}`;
 }
 
 /** The ids of `sent`. */
@@ -842,11 +908,6 @@ function ids(sent: readonly OutgoingEvent[]): string[] {
 /** The `id` header of a delivery. */
 function idOf(delivery: Delivery): string {
   return delivery.headers[EVENT_HEADERS.id] ?? '';
-}
-
-/** A fresh name: `<what>-<random hex>`. */
-function fresh(what: string): string {
-  return `${what}-${hex()}`;
 }
 
 /** 32 random lowercase hex digits. */
@@ -886,6 +947,6 @@ async function closeAll(readers: readonly Reader[]): Promise<void> {
 }
 
 /** An error's message, or the value itself as text. */
-function reason(error: unknown): string {
+export function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

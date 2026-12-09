@@ -22,6 +22,7 @@ import {
   type EventHandlerOptions,
   type EventStore,
   type EventStoreAdmin,
+  EventStoreSubscribersActiveError,
   type EventStoreSubscription,
   type ExternalCall,
   type ExternalCallStatus,
@@ -83,6 +84,7 @@ import {
 } from '../src/index.js';
 import {
   EVENT_STORE_CHECKS,
+  EVENT_STORE_L3_CHECKS,
   type EventStoreCheck,
   type EventStoreKit,
   runEventStoreConformance,
@@ -339,6 +341,11 @@ type StubInner = { readonly connection: string };
 
 const marker: ProcessedMarker = { id: 'orders.projector:event-1', type: 'orders.Placed', processedAtMs: 1 };
 const range: ReplayRange = { source: 'orders.events', segment: '0', start: '0', until: '1' };
+const activeError: EventStoreSubscribersActiveError = new EventStoreSubscribersActiveError(['memory-1']);
+const activeMembers: readonly string[] = activeError.members;
+const activeCode: 'EVENT_STORE_SUBSCRIBERS_ACTIVE' = activeError.code;
+void activeMembers;
+void activeCode;
 const entry: OutboxEntry = {
   id: 'event-1',
   type: 'orders.Placed',
@@ -907,8 +914,14 @@ void planned;
 const kit: EventStoreKit = { source: 'conformance.events', open: () => eventStore, markers: processedEvents };
 const checks: readonly EventStoreCheck[] = EVENT_STORE_CHECKS;
 const conformance: Promise<void> = runEventStoreConformance(kit, { level: 2 });
+const atLevelThree: Promise<void> = runEventStoreConformance(kit, { level: 3 });
 const alone: Promise<void> = EVENT_STORE_CHECKS[0]?.run(kit) ?? Promise.resolve();
+const levelThreeChecks: readonly EventStoreCheck[] = EVENT_STORE_L3_CHECKS;
+const aLevelThreeCheck: Promise<void> = EVENT_STORE_L3_CHECKS[0]?.run(kit) ?? Promise.resolve();
 void kit;
 void checks;
 void conformance;
+void atLevelThree;
 void alone;
+void levelThreeChecks;
+void aLevelThreeCheck;

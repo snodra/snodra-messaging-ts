@@ -11,8 +11,9 @@
  *   member only after the one holding it saw it revoked or closed. There is no drop notification: an
  *   instance that stops calling `next` keeps its segments until it closes. The committed positions
  *   are kept per name in memory.
- * - **Capabilities** `lag` only: the level-3 reset arrives with its `admin`, and the store declares
- *   no `browse` and no `native-dead-letter` (the dead letters stay in the message store).
+ * - **Capabilities** `lag` and `replay`: `segments()` reports a lag and `admin` moves the committed
+ *   positions; the store declares no `browse` and no `native-dead-letter` (the dead letters stay in
+ *   the message store).
  * - **Not durable**: it keeps every event it is given until the process ends, and loses them all
  *   then. Bounding what it holds is the caller's concern (a test, a demo); the constructor warns
  *   that it is not durable.
@@ -29,9 +30,11 @@ import {
   type EventStoreAdmin,
   EventStoreInvalidError,
   EventStoreRejectedError,
+  EventStoreSubscribersActiveError,
   type EventStoreSubscription,
-  EventStoreUnsupportedError,
   type OutgoingEvent,
+  type ReplayRange,
+  type ResetTarget,
   type Revoked,
   type SegmentStatus,
   type SubscriptionEvent,
@@ -49,8 +52,8 @@ export const MAX_SEGMENTS = 1024;
 /** The store's name, reported to the hub as the processors' event store. */
 const NAME = 'memory';
 
-/** What the store offers: `lag`, because `segments()` reports a lag. */
-const CAPABILITIES: ReadonlySet<Capability> = new Set(['lag']);
+/** What the store offers: `lag`, because `segments()` reports a lag, and `replay`, its `admin`. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set(['lag', 'replay']);
 
 /** One subscription name's committed positions, its members (in joining order) and which member holds each segment. */
 class Group {
@@ -212,9 +215,15 @@ export class MemoryEventStore implements EventStore {
     return new MemorySubscription(shared, spec, member);
   }
 
-  /** The reset side of `spec`: declared now, behaviour at level 3. */
-  admin(_spec: SubscriptionSpec): EventStoreAdmin {
-    throw new EventStoreUnsupportedError('replay');
+  /**
+   * The reset side of `spec`: the group's live members, the plan of every target in segment order,
+   * and the apply that moves the committed positions once no member reads.
+   */
+  admin(spec: SubscriptionSpec): EventStoreAdmin {
+    if (spec.name === '' || spec.source === '') {
+      throw new EventStoreInvalidError('a subscription needs a name and a source');
+    }
+    return new MemoryAdmin(this.#shared, { name: spec.name, source: spec.source });
   }
 
   /**
@@ -466,4 +475,147 @@ class MemorySubscription implements EventStoreSubscription {
     }
     return at;
   }
+}
+
+/**
+ * The reset side of one subscription of the in-memory event store: every call answers at once, on
+ * the store's own state. A segment's committed position is the next event it delivers after the
+ * last acknowledgement, so a reset that moves it replays from there.
+ */
+class MemoryAdmin implements EventStoreAdmin {
+  readonly #shared: Shared;
+  readonly #spec: SubscriptionSpec;
+
+  constructor(shared: Shared, spec: SubscriptionSpec) {
+    this.#shared = shared;
+    this.#spec = spec;
+  }
+
+  /** The group's live members (its joining order), empty when none joined. */
+  async members(): Promise<readonly string[]> {
+    return (groupOf(this.#shared, this.#spec)?.members ?? []).map((member) => `memory-${member}`);
+  }
+
+  /**
+   * Where `target` moves each segment of the source, from the committed positions now: every
+   * segment for the three whole-log targets, the listed ones for `positions`, `until` the committed
+   * position (empty when the group never committed), in segment order.
+   */
+  async plan(target: ResetTarget): Promise<readonly ReplayRange[]> {
+    const shared = this.#shared;
+    const source = this.#spec.source;
+    const log = shared.logs.existing(source); // a target only maps what the source's log holds
+    const group = groupOf(shared, this.#spec);
+    const rangeOf = (segment: number, start: number): ReplayRange => {
+      const committed = group?.committed.get(segment);
+      return {
+        source,
+        segment: String(segment),
+        start: String(start),
+        until: committed === undefined ? '' : String(committed),
+      };
+    };
+    let ranges: ReplayRange[];
+    switch (target.kind) {
+      case 'earliest':
+        ranges = [];
+        for (let segment = 0; segment < shared.segments; segment += 1) {
+          ranges.push(rangeOf(segment, 0));
+        }
+        break;
+      case 'latest':
+        ranges = [];
+        for (let segment = 0; segment < shared.segments; segment += 1) {
+          ranges.push(rangeOf(segment, log?.head(segment) ?? 0));
+        }
+        break;
+      case 'timestamp': {
+        ranges = [];
+        for (let segment = 0; segment < shared.segments; segment += 1) {
+          // The first position whose record is at or after the time, the head when none is.
+          let at = log?.head(segment) ?? 0;
+          if (log !== undefined) {
+            for (let position = 0; position < log.head(segment); position += 1) {
+              const record = log.at(segment, position);
+              if (record !== undefined && record.timestampMs >= target.timestampMs) {
+                at = position;
+                break;
+              }
+            }
+          }
+          ranges.push(rangeOf(segment, at));
+        }
+        break;
+      }
+      case 'positions': {
+        const seen = new Set<number>();
+        ranges = [];
+        for (const listed of target.positions) {
+          const segment = segmentIndex(shared, listed.segment);
+          if (seen.has(segment)) {
+            throw new EventStoreInvalidError(
+              `segment ${listed.segment} is listed ${seen.size + 1} times (once at most)`,
+            );
+          }
+          seen.add(segment);
+          const at = canonicalIndex(listed.position);
+          if (at === undefined) {
+            throw new EventStoreInvalidError(`${JSON.stringify(listed.position)} is not a position`);
+          }
+          const head = log?.head(segment) ?? 0;
+          if (at > head) {
+            throw new EventStoreInvalidError(`segment ${segment} holds no event at ${listed.position} (head ${head})`);
+          }
+          ranges.push(rangeOf(segment, at));
+        }
+        break;
+      }
+    }
+    ranges.sort((a, b) => segmentOrder(a.segment, b.segment));
+    return ranges;
+  }
+
+  /**
+   * Moves the committed position of each range's segment to its `start`, all or nothing, refused
+   * with the members while one of them reads; a live reader sees the change at once.
+   */
+  async apply(ranges: readonly ReplayRange[]): Promise<void> {
+    const shared = this.#shared;
+    const group = groupOf(shared, this.#spec);
+    if (group !== undefined && group.members.length > 0) {
+      throw new EventStoreSubscribersActiveError(group.members.map((member) => `memory-${member}`));
+    }
+    const moves = new Map<number, number>();
+    for (const replay of ranges) {
+      if (replay.source !== this.#spec.source) {
+        throw new EventStoreInvalidError(
+          `a range of source ${JSON.stringify(replay.source)}, not of ${JSON.stringify(this.#spec.source)}`,
+        );
+      }
+      const segment = segmentIndex(shared, replay.segment);
+      const at = canonicalIndex(replay.start);
+      if (at === undefined) {
+        throw new EventStoreInvalidError(`${JSON.stringify(replay.start)} is not a position`);
+      }
+      const head = shared.logs.head(this.#spec.source, segment);
+      if (at > head) {
+        throw new EventStoreInvalidError(`segment ${segment} holds no event at ${replay.start} (head ${head})`);
+      }
+      moves.set(segment, at);
+    }
+    const own = group ?? groupFor(shared, this.#spec);
+    for (const [segment, at] of moves) {
+      own.committed.set(segment, at);
+    }
+    wake(shared); // a live reader (none, by the refusal above) would see the change at once
+  }
+}
+
+/** The index of the segment named `name`, which must be one of the store's names. */
+function segmentIndex(shared: Shared, name: string): number {
+  const index = canonicalIndex(name);
+  if (index === undefined || index >= shared.segments) {
+    throw new EventStoreInvalidError(`no segment ${JSON.stringify(name)} (segments 0 to ${shared.segments - 1})`);
+  }
+  return index;
 }

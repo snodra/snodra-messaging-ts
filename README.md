@@ -98,13 +98,17 @@ What level 2 gives here:
 - **The ports and the in-memory stores:** `EventStore` and `MessageStore` are declared in full, so a third-party
   add-on compiles once; `MemoryEventStore` and `MemoryStore` implement them in one process, for tests and local runs.
 - **The kits:** `runEventStoreConformance` and `runStoreConformance`, under the `snodra-messaging/testing` subpath,
-  with the specification's check ids.
+  with the specification's check ids; their `level: 3` runs add the level-3 checks (the event store's the capability
+  forms its declarations pick, the message store's the eight).
 - **The telemetry:** `outboxPublished`, `eventConsumed` and `eventHandled`, plus the outbox gauges, which
   `snodra-messaging-observability` records as the five level-2 instruments.
 
-**Not implemented: levels 3–4** — named processors' status and control, reset and replay, dead letters, sagas,
-deadlines and idempotent external calls — and the level-3/4 kit checks that prove them. The six packages are published
-on npm; `latest` is the newest release.
+**Partly implemented: level 3.** The level-3 pieces landed so far are the two kits' level-3 checks and the in-memory
+stores' level-3 ports: `runEventStoreConformance(kit, { level: 3 })` (the nine plus the capability checks, the
+in-memory store passing them through its `admin`) and `runStoreConformance(open, { level: 3 })` (the nine plus the
+eight message-store ones). **Not implemented: the rest of levels 3–4** — named processors' status and control, the
+reset and replay that drive `EventStoreAdmin`, dead letters in the consumer, sagas, deadlines and idempotent
+external calls. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
 
@@ -115,25 +119,28 @@ on npm; `latest` is the newest release.
   and `compare`, `EventStoreSubscription` (`next`, `ack`, `redeliver`, `pause`, `resume`, `segments`, `close`),
   `EventStoreAdmin` for a reset, the capability set (`replay`, `lag`, `native-dead-letter`, `browse`), the seven
   standard headers plus `snodra-schema-version` in `EVENT_HEADERS`, the segment/position order (`segmentOrder`), and
-  the `EventStoreRejectedError`/`EventStoreFailedError`/`EventStoreInvalidError`/`EventStoreUnsupportedError` classes.
+  the `EventStoreRejectedError`/`EventStoreFailedError`/`EventStoreInvalidError`/`EventStoreUnsupportedError`/
+  `EventStoreSubscribersActiveError` classes.
 - A public message-store port (`packages/snodra-messaging/src/store.ts`): `MessageStore` with the outbox, the
   processed-event markers, and the level-3/4 ports (dead letters, processor control, external calls, sagas) declared so
   a third-party add-on compiles once — those throw `MessageStoreUnsupportedError` until their level. `transaction(body)`
   binds a transaction to the current context (a nested call joins it), `Tx.inner` is the add-on's own session type, and
   `StoreLifecycle` (`useClock`, `initSchema`, `checkSchema`, `background`) is what the app calls around the store's life.
 - The in-memory implementations (`packages/snodra-messaging/src/eventstore-memory.ts` and `store-memory.ts`):
-  `MemoryEventStore` (one log per source in four segments, one subscription per name shared by its members, `lag`
-  only, not durable, warns once) and `MemoryStore` (real transactions with reservations and conflicts, the outbox and
-  marker contract, not durable). Both are for tests and local runs.
+  `MemoryEventStore` (one log per source in four segments, one subscription per name shared by its members, `lag` and
+  the reset `admin`, not durable, warns once) and `MemoryStore` (real transactions with reservations and conflicts,
+  the outbox and marker contract, not durable). Both are for tests and local runs.
 - The event runtime (`packages/snodra-messaging/src/events.ts` and `internal/{event-registry,event-build,outbox,
   consumer,outbox-payload,versions}.ts`): the event registry and its contracts, the seven headers an event carries,
   `app.publish` into the outbox inside the bound transaction, the relay (claim under a lease, publish, mark sent or
   failed, the 45 s send bound, the per-append wake), the consumer (subscription, stage-1 marker, ordered shutdown) and
   the payload refusal of the outbox (`checkOutboxPayload`).
 - The conformance kits (`packages/snodra-messaging/src/testing/`, exported as `snodra-messaging/testing`):
-  `runEventStoreConformance` with `EVENT_STORE_CHECKS` (the nine event-store ids) and `runStoreConformance` with
-  `MESSAGE_STORE_CHECKS` (the nine message-store ids), the specification's ids one to one. A kit imports Node's
-  standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else.
+  `runEventStoreConformance` with `EVENT_STORE_CHECKS` (the nine event-store ids) and
+  `runStoreConformance` with `MESSAGE_STORE_CHECKS` (the nine message-store ids), the specification's ids one to
+  one; each also runs `level: 3`, the event store's nine plus the capability checks its declarations pick (the six
+  of `EVENT_STORE_L3_CHECKS`) and the message store's nine plus the eight of `MESSAGE_STORE_L3_CHECKS`. A kit
+  imports Node's standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else.
 - Four store add-ons, each a workspace package with its client as its only new dependency: `snodra-messaging-kafka`
   (`@confluentinc/kafka-javascript`), `snodra-messaging-rabbitmq` (`rabbitmq-stream-js-client`),
   `snodra-messaging-sql` (`pg` and `mysql2`) and `snodra-messaging-mongo` (`mongodb`). None is published; each has its
@@ -782,18 +789,21 @@ so a third-party add-on compiles once against the level-2 surface:
 - **`EventStore`** (`packages/snodra-messaging/src/eventstore.ts`): `name`, `capabilities` (`replay`, `lag`,
   `native-dead-letter`, `browse`), `publish(event)`, `subscribe(spec)` and `compare(a, b)`. A subscription hands out
   `Assigned`/`Revoked`/`Delivery` events through `next()`, and `ack`, `redeliver`, `pause`, `resume`, `segments` and
-  `close` complete it. `admin(spec)` is the reset side and throws `EventStoreUnsupportedError('replay')` until level 3.
-  A publish the store will never take is `EventStoreRejectedError` (the relay gives it up), any other failure
-  `EventStoreFailedError`; a bad subscription or a position the store cannot read is `EventStoreInvalidError`.
+  `close` complete it. `admin(spec)` is the reset side (`members`, `plan`, `apply`); the in-memory store implements it
+  and an add-on without `replay` throws `EventStoreUnsupportedError('replay')`. A publish the store will never take is
+  `EventStoreRejectedError` (the relay gives it up), any other failure `EventStoreFailedError`; a bad subscription or
+  a position the store cannot read is `EventStoreInvalidError`, and an apply while instances read is
+  `EventStoreSubscribersActiveError` naming them.
 - **`MessageStore`** (`packages/snodra-messaging/src/store.ts`): `name`, `transaction(body)` (a nested call joins the
   bound transaction; `begin`/`commit`/`rollback`/`plain` are the manual forms, `Tx.inner` is the add-on's session type),
   and the ports `outbox`, `processed`, `deadLetters`, `control`, `external` and `sagas`. The last four are level-3/4
   and throw `MessageStoreUnsupportedError` here. A store may also implement `StoreLifecycle` (`useClock`, `initSchema`,
   `checkSchema`, `background`), which the app calls around its life.
-- **`MemoryStore` and `MemoryEventStore`** run the whole level-2 contract in one process: real transactions (a second
-  live transaction writing a record is a `MessageStoreConflictError`), the outbox under a lease with the append wake,
-  one marker per id, one log per source in four segments, one subscription per name shared by its members, and `lag`
-  only. Neither is durable: `MemoryEventStore` warns once that it is not, and `MemoryStore` does not warn. Both are
+- **`MemoryStore` and `MemoryEventStore`** run the level-2 contract and the in-memory reset in one process: real
+  transactions (a second live transaction writing a record is a `MessageStoreConflictError`), the outbox under a
+  lease with the append wake, one marker per id, one log per source in four segments, one subscription per name shared
+  by its members, `lag`, and `admin(spec)`'s members, plan and apply (the store declares `replay`). Neither is
+  durable: `MemoryEventStore` warns once that it is not, and `MemoryStore` does not warn. Both are
   for tests and local runs. `MemoryEventStore` takes `{ segments }`; `MemoryStore` takes `{ clock }`.
 
 The four add-ons in this workspace implement the ports against real infrastructure: `snodra-messaging-kafka` and
@@ -808,15 +818,18 @@ repository's or a third party's) proves its port:
 ```ts
 import { runEventStoreConformance, runStoreConformance } from 'snodra-messaging/testing';
 
-// The nine event-store checks; `open()` returns one service instance per call.
+// The nine event-store checks; `open()` returns one service instance per call. With `{ level: 3 }`
+// the run adds the capability checks the store's declarations pick.
 await runEventStoreConformance({ source: 'snodra.events', open: () => kafka(config), markers: store.processed });
 
-// The nine message-store checks; `open()` returns the store once.
+// The nine message-store checks; `open()` returns the store once. With `{ level: 3 }` the run adds
+// the eight level-3 checks.
 await runStoreConformance(() => sql(config));
 ```
 
 `EVENT_STORE_CHECKS` and `MESSAGE_STORE_CHECKS` are the check lists (`checks.txt` and `store-checks.txt` in the source
-hold the same ids, and a test compares them), and each kit runs them in order, stopping at the first failure with the
+hold the same ids, and a test compares them), `EVENT_STORE_L3_CHECKS` and `MESSAGE_STORE_L3_CHECKS` the level-3 ones
+(`checks-l3.txt`, `store-checks-l3.txt`), and each kit runs them in order, stopping at the first failure with the
 check's id and the store's name. A kit imports Node's standard library and the core only, so an add-on depends on the
 core and never the reverse.
 
