@@ -1,12 +1,17 @@
 /**
  * The probe: one `App` per store family on this library's public API, the four commands the
- * `stores` interop profile drives at level 2, and the names a run shares with the driver.
+ * `stores` interop profile drives at level 2 and the three of its level-3 processor-control
+ * surface, and the names a run shares with the driver.
  *
  * `kafka` and `rabbitmq` run the in-memory message store, and `postgres`, `mysql` and `mongo` run
  * the matching database add-on (each with Kafka as its event store). Every App registers the
  * service `store-interop` with the instance id `<language>-<family>` and the subscription
  * `<service>.interop-<family>`, so a process of another language that registers the same names
  * shares its Kafka consumer group or its RabbitMQ Streams single-active-consumer name.
+ *
+ * The families' dead-letter mode is the profile's: the RabbitMQ processor publishes what no
+ * handler can take to `<source>.dlt` (and the probe watches that source), every other family parks
+ * letters in its message store.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -14,11 +19,17 @@ import { randomUUID } from 'node:crypto';
 import {
   App,
   type AppSettings,
+  type DeadLetterMode,
+  deadLetterSource,
+  EVENT_HEADERS,
   type EventStore,
+  type EventStoreSubscription,
   InvalidRequestError,
   MemoryStore,
   type MessageStore,
   type OutgoingEvent,
+  type ResetContext,
+  type t,
 } from 'snodra-messaging';
 import { kafka } from 'snodra-messaging-kafka';
 import { mongo } from 'snodra-messaging-mongo';
@@ -26,8 +37,14 @@ import { rabbitmq } from 'snodra-messaging-rabbitmq';
 import { sql } from 'snodra-messaging-sql';
 
 import {
+  Allow,
+  AllowReply,
+  ControlSet,
+  ControlSetReply,
   EVENT_TYPE,
   OrderPlaced,
+  Poison,
+  PoisonReply,
   Publish,
   PublishRaw,
   PublishRawReply,
@@ -86,6 +103,26 @@ export function processorName(family: string): string {
 /** The event store subscription (`<service>.<processor>`) of one family. */
 export function subscriptionName(family: string): string {
   return `${SERVICE}.${processorName(family)}`;
+}
+
+/**
+ * The family's dead-letter mode: the RabbitMQ processor publishes what no handler can take to its
+ * dead-letter source (the mode the harness proves end to end); every other family parks letters in
+ * its message store.
+ */
+export function deadLetterModeOf(family: string): DeadLetterMode {
+  return family === 'rabbitmq' ? 'event-store' : 'collection';
+}
+
+/** One event the probe's dead-letter subscription received: mode `event-store` publishes there. */
+export interface DltEvent {
+  readonly id: string;
+  readonly type: string;
+  readonly key: string | null;
+  readonly segment: string;
+  readonly position: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly payload: t.JsonValue;
 }
 
 /** The stage-1 processed-event marker the library records for an event. */
@@ -285,6 +322,17 @@ export class Probe {
   readonly database: string | null;
   readonly app: App;
   readonly instance: string;
+  readonly language: string;
+  readonly source: string;
+  /** What the family's reset handler saw: one entry per reset the app ran. */
+  readonly resets: ResetContext[] = [];
+  /** How many deliveries the replay-skipping handler counted (it never runs in a replay). */
+  optedOut = 0;
+  /** The poison ids the driver lets this process's handlers take. */
+  readonly #allowed = new Set<string>();
+  /** What the family's dead-letter subscription received (mode `event-store` only). */
+  readonly #dlt: DltEvent[] = [];
+  #dltSubscription: EventStoreSubscription | undefined;
   #seq = 0;
 
   constructor(settings: ProbeSettings, family: Family, options: ProbeOptions = {}) {
@@ -295,12 +343,15 @@ export class Probe {
     this.eventStore = built.eventStore;
     this.database = built.database;
     this.instance = instanceName(settings.language, family.name);
+    this.language = settings.language;
+    this.source = sourceName(settings.run, family.name);
     const appSettings: AppSettings = {
       service: SERVICE,
       instance: this.instance,
       address: settings.hub,
       ...(options.hubEnabled === false ? { hubEnabled: false } : {}),
-      eventsSource: sourceName(settings.run, family.name),
+      eventsSource: this.source,
+      deadLetterMode: deadLetterModeOf(family.name),
       outboxPollIntervalMs: settings.outboxPollIntervalMs,
       statusIntervalMs: settings.statusIntervalMs,
     };
@@ -407,12 +458,80 @@ export class Probe {
       return PublishRawReply({ instance: this.instance, published });
     });
 
+    this.app.commandHandler(Poison, PoisonReply, async (command) => {
+      this.#check(settings, command.family, command.run);
+      if (command.id === '') {
+        throw new InvalidRequestError('id is required');
+      }
+      if (command.key === '') {
+        throw new InvalidRequestError('key is required');
+      }
+      await this.eventStore.publish({
+        source: this.source,
+        id: command.id,
+        type: EVENT_TYPE,
+        key: command.key,
+        headers: {
+          type: EVENT_TYPE,
+          id: command.id,
+          correlationId: command.id,
+          timestamp: new Date().toISOString(),
+          source: SERVICE,
+          userId: '',
+          'snodra-schema-version': '1',
+        },
+        payload: Buffer.from(
+          JSON.stringify(
+            OrderPlaced({
+              id: command.id,
+              run: settings.run,
+              publisher: command.publisher,
+              family: this.family.name,
+              key: command.key,
+              seq: 1,
+              poison: true,
+            }),
+          ),
+          'utf8',
+        ),
+      });
+      return PoisonReply({ instance: this.instance, published: command.id });
+    });
+
+    this.app.commandHandler(Allow, AllowReply, (command) => {
+      this.#check(settings, command.family, command.run);
+      for (const id of command.ids) {
+        this.#allowed.add(id);
+      }
+      return AllowReply({ instance: this.instance, allowed: this.#allowed.size });
+    });
+
+    this.app.commandHandler(ControlSet, ControlSetReply, async (command) => {
+      this.#check(settings, command.family, command.run);
+      if (command.by === '') {
+        throw new InvalidRequestError('by is required');
+      }
+      const processor = processorName(this.family.name);
+      await this.store.control.setPaused(processor, command.paused, command.by, Date.now());
+      const state = await this.store.control.get(processor);
+      return ControlSetReply({
+        instance: this.instance,
+        paused: state.paused,
+        pausedBy: state.pausedBy ?? null,
+      });
+    });
+
     this.app.commandHandler(State, StateReply, async (command) => {
       const { deliveries, handled, duplicates } = this.ledger.snapshot();
       const markers: Record<string, boolean> = {};
       for (const id of command.markers ?? []) {
         markers[id] = await this.store.processed.exists(markerId(this.family.name, id));
       }
+      const processor = processorName(this.family.name);
+      const control = await this.store.control.get(processor);
+      const letters = await this.store.deadLetters.list(processor, 100);
+      const deadLetterTotal = await this.store.deadLetters.count(processor);
+      const dlt = [...this.#dlt];
       return StateReply({
         instance: this.instance,
         language: settings.language,
@@ -420,21 +539,34 @@ export class Probe {
         run: settings.run,
         store: this.store.name,
         eventStore: this.eventStore.name,
-        source: sourceName(settings.run, this.family.name),
+        source: this.source,
         database: this.database,
         subscription: subscriptionName(this.family.name),
         outboxPending: await this.store.outbox.pending(),
         handled,
         duplicates,
-        optedOut: 0,
-        paused: false,
-        pausedBy: null,
-        operationId: null,
-        replay: [],
-        deadLetters: [],
-        deadLetterTotal: 0,
-        dlt: [],
-        dltTotal: 0,
+        optedOut: this.optedOut,
+        paused: control.paused,
+        pausedBy: control.pausedBy ?? null,
+        operationId: control.operation?.id ?? null,
+        replay: control.replay.map((range) => ({ segment: range.segment, from: range.start, until: range.until })),
+        deadLetters: letters.map((letter) => ({
+          id: letter.id,
+          reason: letter.reason,
+          eventId: letter.eventId ?? null,
+          attempts: letter.attempts,
+        })),
+        deadLetterTotal,
+        dlt: dlt.map((event) => ({
+          id: event.id,
+          type: event.type,
+          key: event.key,
+          segment: event.segment,
+          position: event.position,
+          headers: { ...event.headers },
+          payload: event.payload,
+        })),
+        dltTotal: dlt.length,
         deliveries: deliveries.map((delivery) => ({
           id: delivery.id,
           segment: delivery.segment,
@@ -450,7 +582,33 @@ export class Probe {
     this.app.eventHandler(
       OrderPlaced,
       (event) => {
+        if (event.poison === true && !this.#allowed.has(event.id)) {
+          throw new Error(`the poison event ${event.id} is not allowed yet`);
+        }
         this.ledger.observeHandled(event);
+      },
+      { processor: processorName(this.family.name) },
+    );
+
+    // The same type's second handler, which a reset's replay does not run again: the count is how
+    // the driver tells a replay from a live delivery.
+    this.app.eventHandler(
+      OrderPlaced,
+      (event) => {
+        if (event.poison === true && !this.#allowed.has(event.id)) {
+          throw new Error(`the poison event ${event.id} is not allowed yet`);
+        }
+        this.optedOut += 1;
+      },
+      { processor: processorName(this.family.name), replay: false },
+    );
+
+    this.app.resetHandler(
+      (reset) => {
+        this.resets.push(reset);
+        console.log(
+          `the ${this.family.name} probe ran its reset handler (processor ${reset.processor}, operation ${reset.operationId}, ${reset.ranges.length} ranges)`,
+        );
       },
       { processor: processorName(this.family.name) },
     );
@@ -472,16 +630,83 @@ export class Probe {
   /** Starts the app: the hub stream, the relay and the consumer. */
   async start(): Promise<void> {
     await this.app.start();
+    await this.#startDlt();
+  }
+
+  /**
+   * Subscribes to the family's dead-letter source when its processor uses the event-store mode:
+   * the subscription receives what the processor published there, the six `snodra-dlt-*` headers
+   * included, for the driver to assert.
+   */
+  async #startDlt(): Promise<void> {
+    if (deadLetterModeOf(this.family.name) !== 'event-store') {
+      return;
+    }
+    const subscription = await this.eventStore.subscribe({
+      name: `${SERVICE}.${processorName(this.family.name)}-dlt-${this.language}`,
+      source: deadLetterSource(this.source),
+    });
+    this.#dltSubscription = subscription;
+    void this.#watchDlt(subscription);
+  }
+
+  async #watchDlt(subscription: EventStoreSubscription): Promise<void> {
+    for (;;) {
+      let next: Awaited<ReturnType<EventStoreSubscription['next']>>;
+      try {
+        next = await subscription.next();
+      } catch {
+        return;
+      }
+      if (next.kind !== 'delivery') {
+        continue;
+      }
+      this.#dlt.push({
+        id: next.headers[EVENT_HEADERS.id] ?? '',
+        type: next.headers[EVENT_HEADERS.type] ?? '',
+        key: next.key ?? null,
+        segment: next.segment,
+        position: next.position,
+        headers: { ...next.headers },
+        payload: jsonValue(next.payload),
+      });
+      try {
+        await subscription.ack(next.segment, next.position);
+      } catch {
+        // The subscription is closing; what was not acknowledged comes again.
+        return;
+      }
+    }
+  }
+
+  /** Ends the dead-letter subscription before the event store closes. */
+  async #stopDlt(): Promise<void> {
+    const subscription = this.#dltSubscription;
+    if (subscription === undefined) {
+      return;
+    }
+    this.#dltSubscription = undefined;
+    await subscription.close().catch(() => undefined);
   }
 
   /** Stops the app, then releases the add-ons' own clients. */
   async stop(): Promise<void> {
+    await this.#stopDlt();
     try {
       await this.app.stop();
     } finally {
       await closeOwned(this.eventStore);
       await closeOwned(this.store.inner);
     }
+  }
+}
+
+/** The JSON value of a record's payload, or null when it is not JSON. */
+function jsonValue(payload: Uint8Array): t.JsonValue {
+  try {
+    return JSON.parse(new TextDecoder().decode(payload)) as t.JsonValue;
+  } catch {
+    return null;
   }
 }
 

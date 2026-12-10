@@ -1,6 +1,6 @@
 /**
- * The probe's wire messages: the four commands the stores profile drives at level 2, their replies
- * and the event the probe publishes.
+ * The probe's wire messages: the four commands the stores profile drives at level 2, the three of
+ * its level-3 processor-control surface, their replies and the event the probe publishes.
  *
  * The commands are the shared `orders.interop.*` types of the profile: their JSON Schema documents
  * are the files of `schemas/`, copied byte for byte from `interop/stores/schemas/` of
@@ -88,6 +88,59 @@ export const PublishRawReply = message('orders.interop.PublishRaw.Reply', {
   shape: t.object({ instance: t.string(), published: t.array(t.string()) }),
 });
 
+/**
+ * Publish one event its handler rejects until Allow takes its id: it parks a letter in mode
+ * `collection`, or reaches `<source>.dlt` in mode `event-store`.
+ */
+export const Poison = message('orders.interop.Poison', {
+  shape: t.object({
+    family: t.string(),
+    publisher: t.string(),
+    run: t.string(),
+    id: t.string(),
+    key: t.string(),
+  }),
+  schema: schema('orders.interop.Poison.v1'),
+  responseSchema: schema('orders.interop.Poison.Response.v1'),
+});
+
+/** The id the event store accepted. */
+export const PoisonReply = message('orders.interop.Poison.Reply', {
+  shape: t.object({ instance: t.string(), published: t.string() }),
+});
+
+/** Let this instance's handlers take the poison events of `ids`. */
+export const Allow = message('orders.interop.Allow', {
+  shape: t.object({ family: t.string(), run: t.string(), ids: t.array(t.string()) }),
+  schema: schema('orders.interop.Allow.v1'),
+  responseSchema: schema('orders.interop.Allow.Response.v1'),
+});
+
+/** How many ids this instance allows now. */
+export const AllowReply = message('orders.interop.Allow.Reply', {
+  shape: t.object({ instance: t.string(), allowed: t.integer() }),
+});
+
+/**
+ * Pause or resume this instance's processor by writing the message store's control state directly:
+ * a pause one language persists this way is read and obeyed by every instance, the hub's own
+ * control calls being the other path.
+ */
+export const ControlSet = message('orders.interop.ControlSet', {
+  shape: t.object({ family: t.string(), run: t.string(), paused: t.boolean(), by: t.string() }),
+  schema: schema('orders.interop.ControlSet.v1'),
+  responseSchema: schema('orders.interop.ControlSet.Response.v1'),
+});
+
+/** The processor's control state after a ControlSet, and the instance that wrote it. */
+export const ControlSetReply = message('orders.interop.ControlSet.Reply', {
+  shape: t.object({
+    instance: t.string(),
+    paused: t.boolean(),
+    pausedBy: t.optional(t.nullable(t.string())),
+  }),
+});
+
 /** Ask what this instance delivered, and about the processed markers of `markers`. */
 export const State = message('orders.interop.State', {
   shape: t.object({ markers: t.optional(t.array(t.string())) }),
@@ -106,9 +159,9 @@ export const Delivery = t.object({
 });
 
 /**
- * The instance's view for the driver. The level-3 fields (`handled`, `optedOut`, `paused`, the
- * dead letters, the replay ranges) are part of the shared document, so a level-2 probe reports the
- * zero of each: level 2 has no processor control, no dead letters and no replay.
+ * The instance's view for the driver: its identity, the names of its stores and subscription, its
+ * processor's control state, what it delivered, the dead letters its store lists, the dead-letter
+ * events its probe subscription received, and the processed markers the driver asked about.
  */
 export const StateReply = message('orders.interop.State.Reply', {
   shape: t.object({
