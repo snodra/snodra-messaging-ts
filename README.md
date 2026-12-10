@@ -2,8 +2,8 @@
 
 > Level 2 (events) claimed: level 1 is checked by the conformance runner on every push, and level 2 is proved by the
 > four add-on kits, the cross-language stores interop run and the library's own tests for the rules the runner does
-> not check yet. Level 3 (processors) is implemented and proved by the add-ons' level-3 kits and the level-3 stores
-> interop run, not claimed until the gate. Published on npm:
+> not check yet. Level 3 (processors) is claimed and proved by the add-ons' level-3 kits and the level-3 stores
+> interop run. Published on npm:
 > [`snodra-messaging`](https://www.npmjs.com/package/snodra-messaging),
 > [`snodra-messaging-observability`](https://www.npmjs.com/package/snodra-messaging-observability) and the four
 > add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1, and level 4 is not
@@ -54,12 +54,11 @@ settings, guarantees and tested platforms are on the [add-ons pages](https://sno
 
 ## Feature level
 
-This library claims **level 2 (events)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
+This library claims **level 3 (processors)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
 The [conformance runner](https://github.com/snodra/snodra-conformance) `v0.6.0`, against `snodra/snodra-server:0.8.1`,
 reports **39 passed, 0 failed, 0 skipped: level 1 reached**, and the CI `conformance` job runs that check on every push
 and fails on any failure or skip. Level 2 is proved by the four add-on kits, the cross-language `stores` interop run
-and the library's own tests; the runner does not check level 2 yet. **Level 3 (processors) is implemented and is not
-claimed yet:** the add-ons' level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check
+and the library's own tests; the runner does not check level 2 yet. **Level 3 (processors) is claimed:** the add-ons' level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check
 level 3 either.
 
 What level 1 covers here:
@@ -113,8 +112,7 @@ What level 2 gives here:
 - **The telemetry:** `outboxPublished`, `eventConsumed` and `eventHandled`, plus the outbox gauges, which
   `snodra-messaging-observability` records as the five level-2 instruments.
 
-**Level 3 (processors) is implemented and is not claimed yet**, the shape level 2 had before its gate: the gate is
-the next task, and until then this README claims level 2 only. What level 3 adds here:
+**Level 3 (processors) is claimed.** The proof combines the add-on kits, strict stores interop and the library tests. What level 3 adds here:
 
 - **The kits' level-3 checks and the in-memory stores' level-3 ports:**
   `runEventStoreConformance(kit, { level: 3 })` and `runStoreConformance(open, { level: 3 })`, the in-memory event

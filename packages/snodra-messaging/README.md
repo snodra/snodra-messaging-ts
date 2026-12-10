@@ -1,10 +1,10 @@
 # snodra-messaging
 
 > Published on npm as `snodra-messaging`. It is pre-1.0, so its public API is not fixed. It claims feature
-> level 2 (events) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
+> level 3 (processors) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
 > proved by the add-on kits, the stores interop run and the library's own tests; the conformance runner proves level 1
-> and does not check level 2 yet. Level 3 (processors) is implemented and proved by the add-ons' level-3 kits and the
-> level-3 stores interop run, not claimed until the gate; level 4 is not implemented.
+> and does not check level 2 yet. Level 3 (processors) is claimed and proved by the add-ons' level-3 kits and the
+> level-3 stores interop run; level 4 is not implemented.
 
 The Snodra messaging library for services that talk to a Snodra hub, for TypeScript on Node.js: commands, queries
 (point, scatter-gather, streaming and subscriptions), handlers with guards and a verified caller, several hubs with
