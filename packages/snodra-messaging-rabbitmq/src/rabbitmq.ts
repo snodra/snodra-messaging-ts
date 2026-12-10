@@ -329,7 +329,9 @@ export class RabbitMQEventStore implements EventStore {
     return subscription;
   }
 
-  /** The reset side of `spec`: unsupported until the level-3 reset adds `replay`. */
+  // TODO(spec-gap): SG-32 — the pinned client cannot read a chunk's timestamp or a stream's bounds,
+  // so the add-on declares no `replay`; `admin()` throws EventStoreUnsupportedError('replay').
+  /** The reset side of `spec`: unsupported (SG-32 — no replay at level 3). */
   admin(spec: SubscriptionSpec): EventStoreAdmin {
     if (spec.name === '' || spec.source === '') {
       throw new EventStoreInvalidError('a subscription needs a name and a source');

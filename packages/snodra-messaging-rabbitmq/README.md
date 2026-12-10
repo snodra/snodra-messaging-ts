@@ -37,7 +37,7 @@ const app = new App(settingsFromEnv(), {
 | `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
 | `offsetStoreIntervalMs` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`) | or this often, whichever comes first |
 | `confirmTimeoutMs` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`) | the longest a publish waits for the broker's confirm |
-| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials, read for the level-3 reset only |
+| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread at level 3 (no replay, SG-32) |
 | `managementUsername` / `managementPassword` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_USERNAME`, `SNODRA_RABBITMQ_MANAGEMENT_PASSWORD`) | the management API's own login |
 | `managementPasswordFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE`) | a file holding the management password, read only when a URL is set; it wins |
 | `managementCaFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_CA_FILE`) | the CA an `https` management API is verified against; no default |
@@ -54,13 +54,14 @@ negative heartbeat, and a management URL that is not `http(s)://host[:port]` or 
 `rabbitmqConfigFromEnv()` refuses a `SNODRA_RABBITMQ_TLS` or `SNODRA_RABBITMQ_LOAD_BALANCER` value that is not a
 boolean (`1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` are), naming the variable, so a `maybe` never connects in
 plaintext. The management login is the stream user's unless it is given, as the other official add-ons default it; its
-password file is read only with a management URL, so a service at level 2 does not need one.
+password file is read only with a management URL, so a service without a reset does not need one.
 
 ## What it guarantees
 
 The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
-`browse`; the reset side (`replay`) arrives with the level-3 phase, so `admin()` throws
-`EventStoreUnsupportedError('replay')` and nothing declares a capability the store does not honour.
+`browse`; it declares no `replay` at level 3 either, because the pinned client cannot read a chunk's timestamp or a
+stream's first record, so `admin()` throws `EventStoreUnsupportedError('replay')` and nothing declares a capability the
+store does not honour (SG-32).
 
 - **Publish**: the outbox relay hands it one event; it returns once the broker confirmed it, one event at a time. A
   message over the frame limit, a refused authorization (`access_refused`) or an oversized frame (`frame_too_large`) is
@@ -104,8 +105,9 @@ the version instead of being mis-patched.
 
 ## Limits
 
-- **No replay, no browse, no admin reads at level 2.** `admin()` throws; `members()`/`plan()`/`apply()` are the
-  level-3 reset's. The management URL is read and stored, not called.
+- **No replay, no browse.** `admin()` throws at level 3 as at level 2 (SG-32): `members()`/`plan()`/`apply()` are
+  unreachable without `replay`. The management settings are accepted but unread, so a shared deployment's environment
+  is unchanged.
 - **A delivery's time is the event's `timestamp` header, not the chunk's.** The client discards a delivered chunk's
   timestamp, so the add-on reports the publishing record's time: it is the append time to the millisecond for an event
   this library publishes, and it does not move when the event is delivered again (SG-28).
@@ -132,10 +134,12 @@ the refusals (the boolean values, the CA file read at construction, the password
 fallback to the stream user's. `tests/rabbitmq-kit.test.mjs` starts
 `rabbitmq@sha256:753099a19b577c322117f793f864b3129cbba96d40317221a69d73976e3c843c` (RabbitMQ 4.4.0 with the stream,
 stream-management and management plugins) through `tests/support/containers.mjs`, creates a super stream with six
-partitions and its dead-letter stream, and runs the event-store conformance kit (all nine checks); it also pins the
-message layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored
-offset, the 5 s and every-N-acknowledgements offset stores, the crash redelivery and the oversized frame. It skips without Docker locally and fails
-instead in CI.
+partitions and its dead-letter stream, and runs the event-store conformance kit at level 2 (all nine checks) and at
+level 3 (the nine plus the four capability checks this store's set picks: `admin_without_replay_is_unsupported`,
+`lag_counts_unacked`, `dead_letter_source_receives` and `no_browser_without_capability`); it also pins the message
+layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored offset,
+the 5 s and every-N-acknowledgements offset stores, the crash redelivery and the oversized frame. It skips without
+Docker locally and fails instead in CI.
 
 From the workspace root:
 

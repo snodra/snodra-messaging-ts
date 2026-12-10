@@ -1,10 +1,11 @@
 /**
  * The RabbitMQ Streams event store against a real broker: the event-store conformance kit's nine
- * checks, and the wire rules the public page pins that the kit cannot see — one AMQP 1.0 `data`
- * section per event with the event id, the content type, the `x-routing-key` annotation and every
- * header an application property, the pinned partitions, the four subscribe properties of a
- * consumer as the management API lists them, the stored offset as the next one to read (written
- * every 5 s and at close, answered on activation), and the level-2 capabilities.
+ * level-2 checks and the four level-3 capability checks this store's set picks, and the wire rules
+ * the public page pins that the kit cannot see — one AMQP 1.0 `data` section per event with the
+ * event id, the content type, the `x-routing-key` annotation and every header an application
+ * property, the pinned partitions, the four subscribe properties of a consumer as the management API
+ * lists them, the stored offset as the next one to read (written every 5 s and at close, answered on
+ * activation), and the level-2 capabilities.
  *
  * Each check reads a source of its own: a new subscription name starts at the earliest position of
  * every segment, so a source shared with an earlier check would hand it that check's events too.
@@ -17,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { connect, Offset } from 'rabbitmq-stream-js-client';
 import { EVENT_HEADERS, EventStoreRejectedError, EventStoreUnsupportedError, MemoryStore } from 'snodra-messaging';
-import { EVENT_STORE_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
+import { EVENT_STORE_CHECKS, EVENT_STORE_L3_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
 import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { partitionFor, rabbitmq } from '../dist/index.js';
 
@@ -179,6 +180,23 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         open: () => store(),
         markers: new MemoryStore().processed,
       });
+    });
+
+    await t.test('the level-3 kit runs the four capability checks this store picks, and passes them', async () => {
+      const events = store();
+      // The store declares lag and native-dead-letter and neither replay nor browse, so the kit
+      // picks one of each pair: admin_without_replay_is_unsupported, lag_counts_unacked,
+      // dead_letter_source_receives (the .dlt stream exists) and no_browser_without_capability.
+      assert.deepEqual([...events.capabilities].sort(), ['lag', 'native-dead-letter']);
+      assert.equal(events.supports('replay'), false);
+      assert.equal(events.supports('browse'), false);
+      assert.equal(EVENT_STORE_L3_CHECKS.length, 6, 'the kit’s six level-3 checks');
+      // Nine level-2 checks plus the four the capabilities pick (not replay_… nor lag_unknown_…).
+      assert.equal(EVENT_STORE_CHECKS.length + 4, 13, 'the level-3 run is thirteen checks');
+      await runEventStoreConformance(
+        { source: await create(PARTITIONS), open: () => store(), markers: new MemoryStore().processed },
+        { level: 3 },
+      );
     });
 
     await t.test('the message is one data section with the id, the type, the key and the headers', async () => {
@@ -493,7 +511,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
       });
     });
 
-    await t.test('the store declares lag and native-dead-letter, and admin is unsupported until level 3', () => {
+    await t.test('the store declares lag and native-dead-letter, and admin is unsupported without replay', () => {
       const events = store();
       assert.deepEqual([...events.capabilities].sort(), ['lag', 'native-dead-letter']);
       assert.equal(events.supports('browse'), false);

@@ -475,15 +475,22 @@ is settled; where an entry is settled its behaviour is the specification. The co
   what it must read from another language)?
 - **Wire change:** no (a reader fix; the bytes are valid AMQP 1.0).
 
-### SG-32: no replay on RabbitMQ Streams at level 3
+### SG-32: the RabbitMQ Streams add-on declares no replay at level 3
 
-- **Specification:** [event-store-add-ons.md, RabbitMQ Streams](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams)
-  describes offset management and stream replay for add-ons declaring `Capability.replay`.
-- **This library:** `packages/snodra-messaging-rabbitmq` declares no `replay` at level 3: the pinned client cannot read
-  a chunk's timestamp or a stream's bounds (the level-2 spikes' SG-28 root cause). It keeps `lag` and `native-dead-letter`;
-  the management settings stay accepted and unread; `admin()` throws `EventStoreUnsupportedError('replay')`.
-- **Question:** settled (D-32b): the RabbitMQ Streams add-on declares no replay until a client upgrade allows bounds
-  and timestamps to be read reliably.
+- **Specification:** [event-store-add-ons.md, RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+  says a reset needs the management API — its `GET /api/stream/consumers/{vhost}` lists the instances reading a
+  subscription, and a reset is refused while any reads it — and the page's [capabilities
+  section](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#capabilities) says the RabbitMQ
+  Streams add-on "declares `replay` only when its management API is configured". A time target needs a chunk's
+  timestamp and a segment's bounds need its first record, so the management settings alone are not enough.
+- **This library:** the pinned `rabbitmq-stream-js-client` 1.1.0 cannot read a chunk's timestamp (SG-28's root cause)
+  or a stream's first record, so `packages/snodra-messaging-rabbitmq` declares no `replay` at level 3 (D-32b). It keeps
+  `lag` and `native-dead-letter`; the management settings (`managementUrl`, `managementUsername`, `managementPassword`,
+  `managementPasswordFile`, `managementCaFile`, `managementTimeoutMs`) remain accepted at this level and unread, and
+  `admin()` throws `EventStoreUnsupportedError('replay')`.
+- **Question:** open: does the specification let a client that cannot read a chunk's timestamp and a stream's bounds
+  declare no `replay`, or must such an add-on write the frames itself (the level-2 spike's fallback) to read them? A
+  client upgrade or a frame writer settles the add-on's side; D-32b settles only this library's behaviour until then.
 - **Wire change:** no.
 
 ### SG-33: dead-letter expiry at expireAtMs inclusive
