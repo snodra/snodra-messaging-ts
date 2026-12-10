@@ -1,0 +1,979 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ControlRefusal, ControlReply, ControlRequest, ProcessorState, ServerMessage } from '../dist/hubpb/hub.js';
+import { App, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
+import { DEFAULT_EVENT_BACKOFF, EventConsumer } from '../dist/internal/consumer.js';
+import { CONTROL_POLL_MS, LEASE_EXTENSION_MS, MIN_RESET_LEASE_MS, ProcessorControl } from '../dist/internal/control.js';
+import { EventRegistry } from '../dist/internal/event-registry.js';
+import { merged, replaying } from '../dist/internal/reset-ranges.js';
+import { ResetRegistry } from '../dist/internal/reset-registry.js';
+import { decodeMessageValue } from '../dist/message.js';
+import { fakeClock } from './fake-clock.mjs';
+import { RecordingTelemetry } from './recorder-telemetry.mjs';
+
+const controlTest = (name, fn) => test(name, { timeout: 20_000 }, fn);
+
+const encoder = new TextEncoder();
+
+const OrderPlaced = message('orders.OrderPlaced', {
+  shape: t.object({ orderId: t.string(), quantity: t.integer() }),
+});
+
+const SOURCE = 'snodra.events';
+const PREFIX = 'orders-service';
+const SUBSCRIPTION = `${PREFIX}.default`;
+
+/** A control request, as the hub would build it. */
+function request(action, { controlId = `control-${Math.floor(Math.random() * 1e9)}`, processor = 'default' } = {}) {
+  return ControlRequest.create({ controlId, processor, action });
+}
+
+function pause() {
+  return { $case: 'pause', pause: {} };
+}
+
+function resume() {
+  return { $case: 'resume', resume: {} };
+}
+
+function prepare(operationId, leaseMs) {
+  return {
+    $case: 'resetPrepare',
+    resetPrepare: { operationId, leaseMs: BigInt(leaseMs) },
+  };
+}
+
+function execute(operationId, to) {
+  return { $case: 'resetExecute', resetExecute: { operationId, target: { to } } };
+}
+
+function finish(operationId, aborted = false) {
+  return { $case: 'resetFinish', resetFinish: { operationId, aborted } };
+}
+
+function deadLetterList(limit = 10) {
+  return { $case: 'deadLetterList', deadLetterList: { limit } };
+}
+
+function deadLetterRetry(letterId) {
+  return { $case: 'deadLetterRetry', deadLetterRetry: { letterId } };
+}
+
+function earliest() {
+  return { $case: 'earliest', earliest: true };
+}
+
+/** A fake hub connection that records every frame it is sent. */
+function sink() {
+  return {
+    sent: [],
+    send(message) {
+      this.sent.push(message);
+    },
+  };
+}
+
+/** Waits for `done` over the microtask queue, failing after `ms` real time. */
+async function waitFor(done, what, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (!(await done())) {
+    if (Date.now() > deadline) {
+      assert.fail(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** The reply the connection was sent for `controlId`, waiting for it to arrive. */
+async function replyOf(connection, controlId) {
+  await waitFor(
+    () => connection.sent.some((frame) => frame.message?.controlReply?.controlId === controlId),
+    `the reply to ${controlId}`,
+  );
+  const frame = connection.sent.find((item) => item.message?.controlReply?.controlId === controlId);
+  return frame.message.controlReply;
+}
+
+/** One event published to the event store, with its marker recorded by the consumer. */
+function outgoing(id, key) {
+  return {
+    source: SOURCE,
+    id,
+    type: OrderPlaced.type,
+    key,
+    headers: {
+      type: OrderPlaced.type,
+      id,
+      correlationId: `correlation-${id}`,
+      timestamp: '2026-12-07T10:00:00.000Z',
+      source: 'orders-service',
+      'snodra-schema-version': '1',
+    },
+    payload: encoder.encode(JSON.stringify({ orderId: key ?? 'o-1', quantity: 1 })),
+  };
+}
+
+/** An event store wrapper that drops the replay capability (the UNSUPPORTED tests). */
+function withoutReplay(inner) {
+  return {
+    name: inner.name,
+    capabilities: new Set([...inner.capabilities].filter((capability) => capability !== 'replay')),
+    supports: (capability) => capability !== 'replay' && inner.supports(capability),
+    publish: (event) => inner.publish(event),
+    subscribe: (spec) => inner.subscribe(spec),
+    admin: (spec) => inner.admin(spec),
+    compare: (a, b) => inner.compare(a, b),
+  };
+}
+
+/** An event store wrapper that records admin calls. */
+function watchingAdmin(inner, state) {
+  return {
+    name: inner.name,
+    capabilities: inner.capabilities,
+    supports: (capability) => inner.supports(capability),
+    publish: (event) => inner.publish(event),
+    subscribe: (spec) => inner.subscribe(spec),
+    admin(spec) {
+      const admin = inner.admin(spec);
+      state.members = () => admin.members();
+      state.plan = (target) => admin.plan(target);
+      state.applyCalls = (state.applyCalls ?? 0) + 0;
+      return {
+        members: () => admin.members(),
+        plan: (target) => admin.plan(target),
+        apply: async (ranges) => {
+          state.applyCalls = (state.applyCalls ?? 0) + 1;
+          return admin.apply(ranges);
+        },
+      };
+    },
+    compare: (a, b) => inner.compare(a, b),
+  };
+}
+
+/** One control plane over the in-memory stores, driven directly. */
+function planeHarness({
+  clock = fakeClock(0),
+  store = undefined,
+  eventStore = undefined,
+  resets = undefined,
+  registry = undefined,
+  processors = ['default'],
+} = {}) {
+  const memory = store ?? new MemoryStore({ clock: () => clock.now() });
+  const events = eventStore ?? new MemoryEventStore({ segments: 1 });
+  const handlers = registry ?? new EventRegistry();
+  if (registry === undefined) {
+    handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  }
+  const resetRegistry = resets ?? new ResetRegistry(handlers);
+  const built = [];
+  const harness = { clock, store: memory, eventStore: events, registry: handlers, resets: resetRegistry, built };
+  const buildConsumer = (processor) => {
+    const consumer = new EventConsumer({
+      processor,
+      prefix: PREFIX,
+      source: SOURCE,
+      store: memory,
+      events,
+      registry: handlers,
+      maxAttempts: 1,
+      deadLetterMode: 'collection',
+      deadLetterRetentionMs: 30 * 24 * 60 * 60 * 1000,
+      backoff: DEFAULT_EVENT_BACKOFF,
+      clock,
+      telemetry: new RecordingTelemetry(),
+      decode: decodeMessageValue,
+    });
+    built.push(consumer);
+    return consumer;
+  };
+  const plane = new ProcessorControl({
+    store: memory,
+    events,
+    resets: resetRegistry,
+    clock,
+    buildConsumer,
+  });
+  harness.plane = plane;
+  harness.start = async () => {
+    await plane.attach(processors.map((processor) => buildConsumer(processor)));
+  };
+  return harness;
+}
+
+controlTest('a pause persists and the consumer pauses; a resume clears both', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const before = harness.built[0].status();
+    plane.handle(request(pause(), { controlId: 'c1' }), connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'ok');
+    const state = await store.control.get('default');
+    assert.equal(state.paused, true);
+    assert.equal(state.pausedBy, 'c1');
+    await waitFor(() => harness.built[0].status().state === ProcessorState.PROCESSOR_PAUSED, 'the pause');
+
+    plane.handle(request(resume(), { controlId: 'c2' }), connection);
+    const second = await replyOf(connection, 'c2');
+    assert.equal(second.result.$case, 'ok');
+    const after = await store.control.get('default');
+    assert.equal(after.paused, false);
+    assert.equal(after.pausedBy, undefined);
+    await waitFor(() => harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, 'the resume');
+    assert.ok(before.state !== undefined);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a prepare with a lease under 1000 ms is refused with Kotlin message', async () => {
+  const harness = planeHarness();
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(prepare('op-1', MIN_RESET_LEASE_MS - 1), { controlId: 'c1' }), connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(reply.result.refused.message, 'a prepare needs an operation id and a lease of at least 1000 ms');
+
+    plane.handle(request(prepare('   ', 30_000), { controlId: 'c2' }), connection);
+    const blank = await replyOf(connection, 'c2');
+    assert.equal(blank.result.$case, 'refused');
+    assert.equal(blank.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(blank.result.refused.message, 'a prepare needs an operation id and a lease of at least 1000 ms');
+    const state = await harness.store.control.get('default');
+    assert.equal(state.operation, undefined, 'a refused prepare takes no lock');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a good prepare takes the lock, stops the consumer and answers ok', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  const first = harness.built[0];
+  try {
+    assert.equal(first.wasStarted, true);
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'c1' }), connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'ok');
+    assert.equal(reply.result.ok.detail, `stopped, left the subscription ${SUBSCRIPTION}`);
+    const state = await store.control.get('default');
+    assert.equal(state.operation?.id, 'op-1');
+    assert.equal(state.operation?.preparedAtMs, 0, 'the lease is counted from now');
+    await waitFor(() => first.status().state === ProcessorState.PROCESSOR_STOPPED, 'the stop');
+    assert.equal(first.operationId, 'op-1');
+
+    // A second operation's prepare is LOCKED naming the holder.
+    plane.handle(request(prepare('op-2', 30_000), { controlId: 'c2' }), connection);
+    const locked = await replyOf(connection, 'c2');
+    assert.equal(locked.result.$case, 'refused');
+    assert.equal(locked.result.refused.code, ControlRefusal.CONTROL_REFUSAL_LOCKED);
+    assert.match(locked.result.refused.message, /operation op-1 holds the lock of processor default/);
+
+    // The holder's own re-prepare renews: preparedAtMs stays the first's.
+    harness.clock.advance(10_000);
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'c3' }), connection);
+    const renewed = await replyOf(connection, 'c3');
+    assert.equal(renewed.result.$case, 'ok');
+    assert.equal(renewed.result.ok.detail, 'lease renewed');
+    const after = await store.control.get('default');
+    assert.equal(after.operation?.preparedAtMs, 0, 'a renewal keeps the first prepare time');
+    assert.equal(after.operation?.leaseUntilMs, 40_000);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a renewal whose lock is gone answers NOT_PREPARED and never takes the lock', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    const taken = await replyOf(connection, 'p');
+    assert.equal(taken.result.$case, 'ok');
+    // The lock is gone (released elsewhere, its lease passed): the slot still thinks it holds it.
+    await store.control.release('default', 'op-1', 1_000);
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED);
+    assert.match(
+      reply.result.refused.message,
+      /lock lost: operation op-1 no longer holds the lock of processor default/,
+    );
+    const state = await store.control.get('default');
+    assert.equal(state.operation, undefined, 'a late renewal never takes the free lock');
+    // And it is remembered as ended: a later prepare of it is refused too.
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p2' }), connection);
+    const late = await replyOf(connection, 'p2');
+    assert.equal(late.result.$case, 'refused');
+    assert.equal(late.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED);
+    assert.equal(late.result.refused.message, 'operation op-1 already finished on this instance');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('an execute runs the steps and answers reset; its lease is extended while it runs', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const state = {};
+  const eventStore = watchingAdmin(inner, state);
+  const handlers = new EventRegistry();
+  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  const resets = new ResetRegistry(handlers);
+  const resetCalls = [];
+  resets.add('default', (context) => {
+    resetCalls.push(context);
+  });
+  const harness = planeHarness({ clock, store, eventStore, registry: handlers, resets });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    // Publish and consume two events: committed position 2, one marker to delete.
+    await inner.publish(outgoing('id-1', 'o-1'));
+    await inner.publish(outgoing('id-2', 'o-2'));
+    await waitFor(async () => await store.processed.exists('processor:default:id-2'), 'both records handled');
+    const consumed = harness.built[0];
+
+    plane.handle(request(prepare('op-1', 6_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    await waitFor(() => consumed.status().state === ProcessorState.PROCESSOR_STOPPED, 'the stop');
+    assert.equal((await store.control.get('default')).replay.length, 0);
+
+    plane.handle(request(execute('op-1', earliest()), { controlId: 'e' }), connection);
+    const reply = await replyOf(connection, 'e');
+    assert.equal(reply.result.$case, 'reset');
+    const outcome = reply.result.reset;
+    assert.deepEqual(outcome.ranges, [{ segment: '0', from: '0', until: '2' }]);
+    assert.equal(outcome.markersDeleted, 2n);
+    assert.equal(outcome.resetHandlers, 1);
+    assert.equal(state.applyCalls, 1);
+    assert.equal(resetCalls.length, 1);
+    assert.equal(resetCalls[0].operationId, 'op-1');
+    assert.equal(resetCalls[0].target.kind, 'earliest');
+    const control = await store.control.get('default');
+    assert.deepEqual(
+      control.replay.map(({ source, segment, start, until }) => ({ source, segment, start, until })),
+      [{ source: SOURCE, segment: '0', start: '0', until: '2' }],
+    );
+    assert.equal(await store.processed.exists('processor:default:id-1'), false);
+    // A whole lease is left for the finish after the execute.
+    const lease = (await store.control.get('default')).operation;
+    assert.ok(lease !== undefined && lease.leaseUntilMs > clock.now(), 'the lease was extended past the execute');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('the lease is extended during a slow reset handler', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const handlers = new EventRegistry();
+  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  const resets = new ResetRegistry(handlers);
+  let release;
+  resets.add('default', async () => {
+    await new Promise((resolve) => {
+      release = resolve;
+    });
+  });
+  const harness = planeHarness({ clock, store, eventStore: inner, registry: handlers, resets });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await inner.publish(outgoing('id-1', 'o-1'));
+    await waitFor(async () => await store.processed.exists('processor:default:id-1'), 'the record handled');
+    plane.handle(request(prepare('op-1', 6_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+
+    const period = Math.min(LEASE_EXTENSION_MS, Math.floor(6_000 / 3));
+    plane.handle(request(execute('op-1', earliest()), { controlId: 'e' }), connection);
+    await waitFor(() => release !== undefined, 'the reset handler to run');
+    // Parked mid-handler: the extension timer must fire and renew.
+    clock.advance(period * 2);
+    const lease = (await store.control.get('default')).operation;
+    assert.ok(lease !== undefined && lease.leaseUntilMs > clock.now(), 'the lease was renewed mid-execute');
+    release();
+    const reply = await replyOf(connection, 'e');
+    assert.equal(reply.result.$case, 'reset');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a renewal is answered at once while an execute runs', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const handlers = new EventRegistry();
+  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  const resets = new ResetRegistry(handlers);
+  let release;
+  resets.add('default', async () => {
+    await new Promise((resolve) => {
+      release = resolve;
+    });
+  });
+  const harness = planeHarness({ clock, store, eventStore: inner, registry: handlers, resets });
+  const { plane } = harness;
+  await harness.start();
+  const renewSink = sink();
+  try {
+    await inner.publish(outgoing('id-1', 'o-1'));
+    await waitFor(async () => await store.processed.exists('processor:default:id-1'), 'the record handled');
+    plane.handle(request(prepare('op-1', 6_000), { controlId: 'p' }), renewSink);
+    await replyOf(renewSink, 'p');
+
+    plane.handle(request(execute('op-1', earliest()), { controlId: 'e' }), renewSink);
+    await waitFor(() => release !== undefined, 'the reset handler to run');
+
+    // A renewal of the held operation: answered at once, never behind the execute.
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'r' }), renewSink);
+    const renewed = await replyOf(renewSink, 'r');
+    assert.equal(renewed.result.$case, 'ok');
+    assert.equal(renewed.result.ok.detail, 'lease renewed');
+    // An unrelated dead-letter list is answered beside the execute (Task 8's answer is not needed).
+    plane.handle(request(deadLetterList(), { controlId: 'd' }), renewSink);
+    const letters = await replyOf(renewSink, 'd');
+    assert.ok(letters.result.$case === 'refused' || letters.result.$case === 'deadLetters');
+    // A letter change is refused LOCKED while the execute runs.
+    plane.handle(request(deadLetterRetry('some-letter'), { controlId: 't' }), renewSink);
+    const refused = await replyOf(renewSink, 't');
+    assert.equal(refused.result.$case, 'refused');
+    assert.equal(refused.result.refused.code, ControlRefusal.CONTROL_REFUSAL_LOCKED);
+    assert.match(refused.result.refused.message, /executing reset operation op-1/);
+
+    release();
+    const done = await replyOf(renewSink, 'e');
+    assert.equal(done.result.$case, 'reset');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a finish releases and the consumer consumes again, still paused if it was', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const harness = planeHarness({ clock, store, eventStore: inner });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    // A pause first: the fresh consumer after the finish must still be paused.
+    plane.handle(request(pause(), { controlId: 'c-pause' }), connection);
+    await replyOf(connection, 'c-pause');
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    const first = harness.built[0];
+    await waitFor(() => first.status().state === ProcessorState.PROCESSOR_STOPPED, 'the stop');
+
+    plane.handle(request(finish('op-1'), { controlId: 'f' }), connection);
+    const reply = await replyOf(connection, 'f');
+    assert.equal(reply.result.$case, 'ok');
+    assert.equal(reply.result.ok.detail, 'released, consuming again');
+    const state = await store.control.get('default');
+    assert.equal(state.operation, undefined);
+    assert.equal(state.paused, true, 'the pause stays');
+
+    // A stopped consumer is terminal: the plane built a fresh one, paused as the document says.
+    await waitFor(() => harness.built.length > 1, 'the fresh consumer');
+    const fresh = harness.built[harness.built.length - 1];
+    assert.notEqual(fresh, first);
+    await waitFor(() => fresh.status().state === ProcessorState.PROCESSOR_PAUSED, 'the fresh consumer to be paused');
+    assert.equal(fresh.wasStarted, true);
+    assert.equal(first.wasStarted, true);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a finish of another operation is NOT_PREPARED; with nothing held it is ok', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    plane.handle(request(finish('op-2'), { controlId: 'f' }), connection);
+    const refused = await replyOf(connection, 'f');
+    assert.equal(refused.result.$case, 'refused');
+    assert.equal(refused.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED);
+    assert.match(refused.result.refused.message, /operation op-1 holds the lock of processor default, not op-2/);
+    assert.ok((await store.control.get('default')).operation !== undefined, 'the lock is kept');
+
+    // Finish the held one, then a finish with nothing held answers ok.
+    plane.handle(request(finish('op-1'), { controlId: 'f2' }), connection);
+    await replyOf(connection, 'f2');
+    plane.handle(request(finish('op-9'), { controlId: 'f3' }), connection);
+    const none = await replyOf(connection, 'f3');
+    assert.equal(none.result.$case, 'ok');
+    assert.equal(none.result.ok.detail, 'no operation holds the lock');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest("an ended operation's late prepare is refused without taking the lock", async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    plane.handle(request(finish('op-1'), { controlId: 'f' }), connection);
+    await replyOf(connection, 'f');
+    assert.equal((await store.control.get('default')).operation, undefined);
+
+    // Remembered max(2 x lease, 60 s): the fake clock stays well inside it.
+    harness.clock.advance(59_000);
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p2' }), connection);
+    const reply = await replyOf(connection, 'p2');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED);
+    assert.equal(reply.result.refused.message, 'operation op-1 already finished on this instance');
+    assert.equal((await store.control.get('default')).operation, undefined, 'no lock taken');
+    // A different operation can still take it.
+    plane.handle(request(prepare('op-2', 30_000), { controlId: 'p3' }), connection);
+    const other = await replyOf(connection, 'p3');
+    assert.equal(other.result.$case, 'ok');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('an expired lease clears the operation and the consumer resumes by itself', async () => {
+  const harness = planeHarness();
+  const { plane, store, clock } = harness;
+  await harness.start();
+  const connection = sink();
+  const first = harness.built[0];
+  try {
+    plane.handle(request(prepare('op-1', 5_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    await waitFor(() => first.status().state === ProcessorState.PROCESSOR_STOPPED, 'the stop');
+
+    clock.advance(5_001);
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(
+      async () =>
+        (await store.control.get('default')).operation === undefined &&
+        harness.built.length > 1 &&
+        harness.built[harness.built.length - 1].status().state !== ProcessorState.PROCESSOR_STOPPED,
+      'the lease to pass and the consumer to resume',
+    );
+    const late = await replyOf(connection, 'p');
+    void late;
+    // A late renewal of it is refused: it is remembered as ended.
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'r' }), connection);
+    const renewal = await replyOf(connection, 'r');
+    assert.equal(renewal.result.$case, 'refused');
+    assert.equal(renewal.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a store without replay: a prepare and an execute answer UNSUPPORTED', async () => {
+  const inner = new MemoryEventStore({ segments: 1 });
+  const harness = planeHarness({ eventStore: withoutReplay(inner) });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  const consumer = harness.built[0];
+  try {
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    const prepareReply = await replyOf(connection, 'p');
+    assert.equal(prepareReply.result.$case, 'refused');
+    assert.equal(prepareReply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_UNSUPPORTED);
+    assert.match(prepareReply.result.refused.message, /lacks the capability replay/);
+    assert.equal(consumer.status().state !== ProcessorState.PROCESSOR_STOPPED, true, 'the subscription is kept');
+
+    // An execute of an operation nothing prepared (it cannot be held without replay).
+    plane.handle(request(execute('op-1', earliest()), { controlId: 'e' }), connection);
+    const executeReply = await replyOf(connection, 'e');
+    assert.equal(executeReply.result.$case, 'refused');
+    assert.equal(executeReply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_UNSUPPORTED);
+    assert.match(executeReply.result.refused.message, /lacks the capability replay/);
+    assert.equal(consumer.status().state !== ProcessorState.PROCESSOR_STOPPED, true, 'still subscribed');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a pause written by another instance converges within one poll', async () => {
+  const harness = planeHarness();
+  const { plane, store, clock } = harness;
+  await harness.start();
+  try {
+    await store.control.setPaused('default', true, 'control-9', 100);
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(() => harness.built[0].status().state === ProcessorState.PROCESSOR_PAUSED, 'the pause to converge');
+    // A resume written likewise.
+    await store.control.setPaused('default', false, 'control-9', 200);
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(() => harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, 'the resume to converge');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a lock taken by another instance stops the consumer', async () => {
+  const harness = planeHarness();
+  const { plane, store, clock } = harness;
+  await harness.start();
+  try {
+    await store.control.lock('default', 'foreign-op', 1_000_000, 500);
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(
+      () => harness.built[0].status().state === ProcessorState.PROCESSOR_STOPPED,
+      'the consumer to stop under the foreign lock',
+    );
+    assert.equal(harness.built[0].operationId, 'foreign-op');
+
+    // The lock gone (released elsewhere): the consumer consumes again.
+    await store.control.release('default', 'foreign-op', 1_000);
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(
+      () =>
+        harness.built.length > 1 &&
+        harness.built[harness.built.length - 1].status().state !== ProcessorState.PROCESSOR_STOPPED,
+      'the consumer to consume again',
+    );
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('the ranges the consumer passed are removed on a poll', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const harness = planeHarness({ clock, store, eventStore: inner });
+  const { plane } = harness;
+  await harness.start();
+  try {
+    await inner.publish(outgoing('id-1', 'o-1'));
+    await waitFor(async () => await store.processed.exists('processor:default:id-1'), 'the record handled');
+    const range = { source: SOURCE, segment: '0', start: '0', until: '1' };
+    await store.control.setReplay('default', [range], 100);
+    // The consumer reads the range on the next poll, replays it, and its passing removes it.
+    clock.advance(CONTROL_POLL_MS);
+    await waitFor(
+      async () => (await store.control.get('default')).replay.length === 0,
+      'the passed range to be removed',
+    );
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a document read before a local change is not applied', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  // Wrap the control read so the poll's document is read before a local resume answers.
+  const planeSink = sink();
+  const harness = planeHarness({ clock, store, eventStore: inner });
+  const { plane } = harness;
+  await harness.start();
+  const control = store.control;
+  let holdRead;
+  const gate = new Promise((resolve) => {
+    holdRead = resolve;
+  });
+  store.control = {
+    get: async (processor) => {
+      const state = await control.get(processor);
+      if (holdRead !== undefined) {
+        const release = holdRead;
+        holdRead = undefined;
+        await gate;
+        void release;
+      }
+      return state;
+    },
+    setPaused: (processor, paused, by, now) => control.setPaused(processor, paused, by, now),
+    lock: (processor, operation, lease, now) => control.lock(processor, operation, lease, now),
+    extend: (processor, operation, lease, now) => control.extend(processor, operation, lease, now),
+    release: (processor, operation, now) => control.release(processor, operation, now),
+    expire: (processor, operation, now) => control.expire(processor, operation, now),
+    setReplay: (processor, ranges, now) => control.setReplay(processor, ranges, now),
+    removeRange: (processor, range, now) => control.removeRange(processor, range, now),
+  };
+  try {
+    // Another instance's pause, in the store before the poll reads it.
+    await control.setPaused('default', true, 'control-9', 100);
+    // The poll's read is held in flight; a local resume answers meanwhile.
+    clock.advance(CONTROL_POLL_MS);
+    // The poll is in flight inside its gated store read now. Resume locally.
+    plane.handle(request(resume(), { controlId: 'local' }), planeSink);
+    await replyOf(planeSink, 'local');
+    const after = await control.get('default');
+    // The document the poll read is stale (read at the older change count): it must not re-pause.
+    assert.equal(after.paused, false, 'the local resume stands');
+    clock.advance(CONTROL_POLL_MS);
+    // The next poll reads the document the local resume wrote: still not paused.
+    await waitFor(() => harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, 'the next poll');
+    assert.equal(harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, true);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('route dispatches a control frame to the plane', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore({ segments: 1 });
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { clock, store, eventStore },
+  );
+  app.eventHandler(OrderPlaced, () => {});
+  let handled = 0;
+  let seenProcessor = '';
+  const plane = {
+    handle(actual, connection) {
+      handled += 1;
+      seenProcessor = actual.processor;
+      assert.equal(actual.action?.$case, 'pause');
+      connection.send({
+        message: { $case: 'controlReply', controlReply: ControlReply.create({ controlId: actual.controlId }) },
+      });
+    },
+  };
+  try {
+    await app.start();
+    app.controlPlane = plane;
+    const connection = sink();
+    const frame = ServerMessage.create({
+      message: {
+        $case: 'control',
+        control: ControlRequest.create({ controlId: 'c1', processor: 'default', action: pause() }),
+      },
+    });
+    app.routeForTest(frame, connection);
+    assert.equal(handled, 1);
+    assert.equal(seenProcessor, 'default');
+    assert.equal(connection.sent.length, 1);
+  } finally {
+    app.controlPlane = undefined;
+    await app.stop();
+  }
+});
+
+controlTest('the plane answers UNKNOWN_PROCESSOR for a processor this instance does not run', async () => {
+  const harness = planeHarness();
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(pause(), { processor: 'nope', controlId: 'c1' }), connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_UNKNOWN_PROCESSOR);
+    assert.equal(reply.result.refused.message, 'processor nope does not run on this instance');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a queued action after detach is refused with the stopping message', async () => {
+  const harness = planeHarness();
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(pause(), { controlId: 'c1' }), connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'ok');
+    plane.detach();
+    plane.handle(request(pause(), { controlId: 'c2' }), connection);
+    const refused = await replyOf(connection, 'c2');
+    assert.equal(refused.result.$case, 'refused');
+    assert.equal(refused.result.refused.code, ControlRefusal.CONTROL_REFUSAL_FAILED);
+    assert.equal(refused.result.refused.message, 'the event processors are stopping');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('reset ranges: replaying keeps, extends and orders; merged replaces and sorts', () => {
+  const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
+  const range = (segment, start, until, source = SOURCE) => ({ source, segment, start, until });
+
+  // latest replays nothing.
+  assert.deepEqual(replaying([range('0', '0', '9')], { kind: 'latest' }, [], compare), []);
+  // A move without an until, or one at or past it, replays nothing.
+  assert.deepEqual(replaying([range('0', '0', ''), range('1', '5', '5')], { kind: 'earliest' }, [], compare), []);
+  // An open range of another source does not extend the move's until.
+  assert.deepEqual(replaying([range('0', '0', '2')], { kind: 'earliest' }, [range('0', '4', '7', 'other')], compare), [
+    range('0', '0', '2'),
+  ]);
+  assert.deepEqual(replaying([range('0', '0', '2')], { kind: 'earliest' }, [range('0', '4', '7')], compare), [
+    range('0', '0', '7'),
+  ]);
+  assert.deepEqual(
+    replaying([range('0', '0', '9')], { kind: 'earliest' }, [range('0', '4', '7')], compare),
+    [range('0', '0', '9')],
+    'the open until never shortens the move',
+  );
+  // Segment order.
+  assert.deepEqual(replaying([range('10', '0', '2'), range('2', '0', '2')], { kind: 'earliest' }, [], compare), [
+    range('2', '0', '2'),
+    range('10', '0', '2'),
+  ]);
+
+  // merged: the open ranges without the segments that gained one, then the added ones.
+  assert.deepEqual(merged([range('0', '0', '1'), range('1', '0', '1')], [range('0', '0', '9')], compare), [
+    range('0', '0', '9'),
+    range('1', '0', '1'),
+  ]);
+  assert.deepEqual(
+    merged([], [range('b', '0', '1'), range('a', '0', '1')], compare),
+    [range('a', '0', '1'), range('b', '0', '1')],
+    'sorted by source',
+  );
+  assert.deepEqual(
+    merged([], [range('10', '1', '2'), range('2', '1', '2'), range('2', '0', '2')], compare),
+    [range('2', '0', '2'), range('2', '1', '2'), range('10', '1', '2')],
+    'segment order, then start',
+  );
+});
+
+controlTest('a failing reset handler answers RESET_HANDLER_FAILED and says what changed', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const inner = new MemoryEventStore({ segments: 1 });
+  const handlers = new EventRegistry();
+  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  const resets = new ResetRegistry(handlers);
+  resets.add('default', () => {});
+  resets.add('default', async function clearProjection() {
+    throw new Error('the projection is locked');
+  });
+  const harness = planeHarness({ clock, store, eventStore: inner, registry: handlers, resets });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await inner.publish(outgoing('id-1', 'o-1'));
+    await waitFor(async () => await store.processed.exists('processor:default:id-1'), 'the record handled');
+    plane.handle(request(prepare('op-1', 6_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    plane.handle(request(execute('op-1', earliest()), { controlId: 'e' }), connection);
+    const reply = await replyOf(connection, 'e');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_RESET_HANDLER_FAILED);
+    assert.match(reply.result.refused.message, /clearProjection failed/);
+    assert.match(
+      reply.result.refused.message,
+      /reset handlers ran \(2\), no markers deleted, positions not moved: retry the reset/,
+    );
+    assert.equal(await store.processed.exists('processor:default:id-1'), true, 'no marker was deleted');
+    const control = await store.control.get('default');
+    assert.equal(control.replay.length, 0, 'no ranges were written');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a bad target is INVALID, without touching anything', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await replyOf(connection, 'p');
+    // A positions list naming no segment.
+    plane.handle(
+      request(execute('op-1', { $case: 'positions', positions: { positions: [] } }), { controlId: 'e1' }),
+      connection,
+    );
+    const empty = await replyOf(connection, 'e1');
+    assert.equal(empty.result.$case, 'refused');
+    assert.equal(empty.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(empty.result.refused.message, 'the positions target lists no segment');
+
+    // A positions list naming a segment twice.
+    plane.handle(
+      request(
+        execute('op-1', {
+          $case: 'positions',
+          positions: {
+            positions: [
+              { segment: '0', position: '1' },
+              { segment: '0', position: '2' },
+            ],
+          },
+        }),
+        { controlId: 'e2' },
+      ),
+      connection,
+    );
+    const twice = await replyOf(connection, 'e2');
+    assert.equal(twice.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(twice.result.refused.message, 'the positions target names a segment twice');
+
+    // No target at all.
+    plane.handle(request(execute('op-1', undefined), { controlId: 'e3' }), connection);
+    const none = await replyOf(connection, 'e3');
+    assert.equal(none.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(none.result.refused.message, 'the reset has no target');
+    assert.deepEqual((await store.control.get('default')).replay, []);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('the app wires the plane: start builds it, stop detaches it before the consumers stop', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore({ segments: 1 });
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { clock, store, eventStore },
+  );
+  app.eventHandler(OrderPlaced, () => {});
+  try {
+    await app.start();
+    const connection = sink();
+    const plane = app.controlPlaneForTest();
+    assert.ok(plane !== undefined, 'the app built a control plane');
+    // A pause through the app's route reaches the plane and the document.
+    const frame = ServerMessage.create({
+      message: {
+        $case: 'control',
+        control: ControlRequest.create({ controlId: 'c1', processor: 'default', action: pause() }),
+      },
+    });
+    app.routeForTest(frame, connection);
+    const reply = await replyOf(connection, 'c1');
+    assert.equal(reply.result.$case, 'ok');
+    assert.equal((await store.control.get('default')).paused, true);
+    assert.ok(clock.pendingTimers() > 0, 'the plane scheduled its poll');
+  } finally {
+    await app.stop();
+    assert.equal(clock.pendingTimers(), 0, 'the stop aborted the poll timer');
+  }
+});

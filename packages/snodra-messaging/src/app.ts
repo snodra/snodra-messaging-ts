@@ -48,6 +48,7 @@ import {
 import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './internal/connection.js';
 import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
+import { ProcessorControl } from './internal/control.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
@@ -1182,6 +1183,7 @@ export class App {
   private readonly stopWaiters = new Set<() => void>();
 
   private pool: HubPool | undefined;
+  private controlPlane: ProcessorControl | undefined;
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
@@ -1987,7 +1989,7 @@ export class App {
     // The store's clock and schema come next, then the consumers that read the event store: an
     // event that arrives before the schema is there would fail its marker.
     await this.prepareStore();
-    this.startConsumers();
+    await this.startConsumers();
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
@@ -2106,33 +2108,63 @@ export class App {
     }
   }
 
-  /** Starts one consumer per processor, `default` first, unless consuming is off or a store is missing. */
-  private startConsumers(): void {
+  /**
+   * Starts one consumer per processor, `default` first, unless consuming is off or a store is
+   * missing. The control plane owns the consumers from then on: it reads every control document
+   * before the consumers start, starts each as its document says, and rebuilds a stopped consumer
+   * after a reset (a stopped one never reads again).
+   */
+  private async startConsumers(): Promise<void> {
     const store = this.store;
     const eventStore = this.eventStore;
     if (!this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
       return;
     }
-    const prefix = this.settings.subscriptionPrefix ?? this.settings.service;
-    for (const processor of this.events.processors()) {
-      const consumer = new EventConsumer({
-        processor,
-        prefix,
-        source: this.settings.eventsSource,
-        store,
-        events: eventStore,
-        registry: this.events,
-        maxAttempts: this.settings.consumerMaxAttempts,
-        deadLetterMode: this.settings.deadLetterMode,
-        deadLetterRetentionMs: this.settings.deadLetterRetentionMs,
-        backoff: DEFAULT_EVENT_BACKOFF,
-        clock: this.clock,
-        telemetry: this.telemetry,
-        decode: decodeMessageValue,
-      });
-      this.consumers.push(consumer);
-      void consumer.start();
+    const consumers = this.events.processors().map((processor) => this.buildConsumer(processor));
+    if (consumers.length === 0) {
+      return;
     }
+    const plane = new ProcessorControl({
+      store,
+      events: eventStore,
+      resets: this.resets,
+      clock: this.clock,
+      buildConsumer: (processor) => this.buildConsumer(processor),
+    });
+    this.controlPlane = plane;
+    try {
+      await plane.attach(consumers);
+    } catch (error) {
+      this.controlPlane = undefined;
+      throw error;
+    }
+    this.consumers.push(...consumers);
+  }
+
+  /** Builds one processor's consumer; the control plane builds fresh ones after a reset. */
+  private buildConsumer(processor: string): EventConsumer {
+    const store = this.store;
+    const eventStore = this.eventStore;
+    if (store === undefined || eventStore === undefined) {
+      throw new ConfigurationError(
+        `the event handler in processor ${processor} needs a message store and an event store to run`,
+      );
+    }
+    return new EventConsumer({
+      processor,
+      prefix: this.settings.subscriptionPrefix ?? this.settings.service,
+      source: this.settings.eventsSource,
+      store,
+      events: eventStore,
+      registry: this.events,
+      maxAttempts: this.settings.consumerMaxAttempts,
+      deadLetterMode: this.settings.deadLetterMode,
+      deadLetterRetentionMs: this.settings.deadLetterRetentionMs,
+      backoff: DEFAULT_EVENT_BACKOFF,
+      clock: this.clock,
+      telemetry: this.telemetry,
+      decode: decodeMessageValue,
+    });
   }
 
   /** Runs the store's own background work in a task of its own; a failure is reported and does not stop the app. */
@@ -2330,6 +2362,16 @@ export class App {
     this.failPending(connection);
   }
 
+  /** @internal The plane a test reads (the route test drives it through `routeForTest`). */
+  controlPlaneForTest(): ProcessorControl | undefined {
+    return this.controlPlane;
+  }
+
+  /** @internal `route`, exposed for the tests that drive it with a fake frame. */
+  routeForTest(message: ServerMessage, connection: RegisteredConnection): void {
+    this.route(message, connection);
+  }
+
   private route(message: ServerMessage, connection: RegisteredConnection): void {
     switch (message.message?.$case) {
       case 'request': {
@@ -2364,8 +2406,11 @@ export class App {
       case 'cancel':
         this.cancel(message.message.cancel.requestId);
         break;
+      case 'control':
+        this.controlPlane?.handle(message.message.control, connection);
+        break;
       default:
-        // Heartbeats, acks and controls belong to later slices.
+        // Heartbeats and acks belong to later slices; controls are handled above.
         break;
     }
   }
@@ -3644,10 +3689,15 @@ export class App {
     } catch (error) {
       failure ??= error;
     }
-    // The event phase, after the hub leave: the consumers finish (or abandon) the record in hand and
-    // close their subscriptions, the relay stops (their handlers may still have published through
-    // it), and the store's own background work ends — each bounded — before the connection closes.
-    for (const consumer of this.consumers) {
+    // The event phase, after the hub leave: the control plane detaches first (its poll timer and
+    // its queues), then the consumers finish (or abandon) the record in hand and close their
+    // subscriptions, the relay stops (their handlers may still have published through it), and the
+    // store's own background work ends — each bounded — before the connection closes.
+    const plane = this.controlPlane;
+    this.controlPlane = undefined;
+    const planeConsumers = plane?.detach() ?? [];
+    const stopping = new Set<EventConsumer>([...this.consumers, ...planeConsumers]);
+    for (const consumer of stopping) {
       try {
         await consumer.stop();
       } catch (error) {
