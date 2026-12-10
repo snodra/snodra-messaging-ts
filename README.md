@@ -39,7 +39,7 @@ depend on `snodra-messaging`.
 
 | Package | Kind | Capabilities |
 |---|---|---|
-| `snodra-messaging-kafka` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
+| `snodra-messaging-kafka` | event store | `lag`, `native-dead-letter`, `replay`; no `browse` |
 | `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
 | `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events; levels 3–4 absent |
 | `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events; levels 3–4 absent |
@@ -112,8 +112,12 @@ resume, the dead-letter actions, the 5 s convergence poll); the processor status
 instruments; and the App's processor surface — `app.pauseProcessor(processor, { signal, timeoutMs })` and
 `app.resumeProcessor` (the pause written to the message store by `local`, bounded at 5 s, refused before `start()`
 and after `stop()` and for a processor this instance does not run) and `app.resetHandler(handler,
-{ processor })` (run before any marker or position moves, closed after `start()`). The store add-ons' level-3 sides
-(dead letters and processor control against real brokers and databases) are still to come.
+{ processor })` (run before any marker or position moves, closed after `start()`), and the Kafka add-on's reset side:
+`admin(spec)` is the subscription's `EventStoreAdmin` (`members()`, `plan(target)`, `apply(ranges)`), whose apply
+commits through a short-lived member of the group and reads the offsets back, and the Kafka event store passes the
+event-store kit at level 3 (thirteen checks) against a real broker. The store add-ons' remaining level-3 sides
+(the message stores' dead letters and processor control against real databases, the RabbitMQ Streams add-on's) are
+still to come.
 **Not implemented: the rest of levels 3–4** — the interop probe's level-3 profile, sagas, deadlines and idempotent
 external calls. The six packages are published on npm; `latest` is the newest release.
 

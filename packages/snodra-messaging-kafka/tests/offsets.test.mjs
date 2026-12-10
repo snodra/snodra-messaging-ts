@@ -83,11 +83,11 @@ test('the configuration defaults, comes from the environment and refuses a bad v
 
   const store = kafka({});
   assert.equal(store.name, 'kafka');
-  assert.deepEqual([...store.capabilities].sort(), ['lag', 'native-dead-letter']);
+  assert.deepEqual([...store.capabilities].sort(), ['lag', 'native-dead-letter', 'replay']);
   assert.equal(store.supports('lag'), true);
   assert.equal(store.supports('native-dead-letter'), true);
   assert.equal(store.supports('browse'), false);
-  assert.equal(store.supports('replay'), false);
+  assert.equal(store.supports('replay'), true);
   assert.equal(store.compare('9', '10'), -1);
 
   for (const config of [

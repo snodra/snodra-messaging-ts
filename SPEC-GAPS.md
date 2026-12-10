@@ -519,3 +519,22 @@ is settled; where an entry is settled its behaviour is the specification. The co
   with `EventStoreInvalidError`.
 - **Question:** settled: a positions reset target naming a segment twice is refused INVALID.
 - **Wire change:** no.
+
+### SG-36: the Kafka client crashes describing a group a fresh broker has never known
+
+- **Specification:** [event-store-add-ons.md, Event store admin](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#event-store-admin)
+  says `members()` returns the subscription's members, empty when none reads it; it fixes no wire shape for the
+  discovery, so an add-on may use any client call that answers.
+- **The released libraries:** the Go (`kadm.DescribeGroups`) and Kotlin (`describeConsumerGroups`) admins answer a
+  group that never existed with its not-found error; their clients read the description safely.
+- **This library:** `@confluentinc/kafka-javascript` 1.11.1's `describeGroups` of a name that never existed
+  **crashes the process** (`FromConsumerGroupDescription` passes the group's null partition assignor to
+  `String::NewFromUtf8`; a SIGSEGV under lldb), but only on a broker whose coordinator has known no group at all —
+  once any group has joined once, the same call answers a synthetic empty "simple" description. Its `fetchOffsets`
+  of the same name times out on such a broker too (it answers `[]` once the coordinator exists). `listGroups` is safe
+  either way, so `packages/snodra-messaging-kafka/src/admin.ts` reads the listing first and answers empty for a group
+  that is not on it, describing (live, empty or dead) only one that is.
+- **Question:** open: does the client's maintainer want the null check upstream (confluentinc/confluent-kafka-javascript,
+  `src/common.cc`, `FromConsumerGroupDescription`), and should the specification say a reset side must answer a group
+  that never existed rather than fail?
+- **Wire change:** no (a client workaround; the broker's answers are valid protocol).

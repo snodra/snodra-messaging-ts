@@ -22,10 +22,10 @@
  * - the producer compresses no record batch, as the other reference add-ons' producers do;
  * - a dead letter goes to `<source>.dlt`.
  *
- * The store declares the capabilities `lag` and `native-dead-letter`. It has no event browser and
- * declares no `browse`; the reset side (`replay`) arrives with the level-3 phase, so `admin`
- * throws `EventStoreUnsupportedError('replay')` until then. It never creates or changes topics:
- * the infrastructure does.
+ * The store declares the capabilities `lag`, `native-dead-letter` and `replay`: a subscription
+ * reports its lag, the dead-letter source is the topic `<source>.dlt`, and `admin` is the reset
+ * side (`KafkaAdmin` in `./admin.ts`). It has no event browser and declares no `browse`. It never
+ * creates or changes topics: the infrastructure does.
  *
  * The client is `@confluentinc/kafka-javascript`, a native module (librdkafka) with prebuilt
  * binaries for Node 24 and 26; the core and the other add-ons never load it. The package is
@@ -43,13 +43,13 @@ import {
   EventStoreInvalidError,
   EventStoreRejectedError,
   type EventStoreSubscription,
-  EventStoreUnsupportedError,
   type OutgoingEvent,
   type SegmentStatus,
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
 } from 'snodra-messaging';
+import { KafkaAdmin } from './admin.js';
 import { committedOffset, comparePositions, parsePosition, parseSegment, positionOf, segmentOf } from './offsets.js';
 
 const { Kafka } = kafkaClient.KafkaJS;
@@ -75,8 +75,8 @@ const MAX_CLIENT_ID_BYTES = 255;
 /** How often a subscription reads its assignment from the client. */
 const ASSIGNMENT_POLL_MS = 100;
 
-/** The capabilities the level-2 Kafka store offers: lag, and the `<source>.dlt` destination. */
-const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['lag', 'native-dead-letter']);
+/** The capabilities the Kafka store offers: lag, the `<source>.dlt` destination, and the reset side. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['lag', 'native-dead-letter', 'replay']);
 
 /** A produce failure no retry can fix: the event is rejected and the relay gives it up. */
 const PERMANENT_PUBLISH_CODES = new Set<number>([
@@ -154,7 +154,7 @@ export class KafkaEventStore implements EventStore {
     this.#config = resolve(config);
   }
 
-  /** Whether the store declares `capability`; at level 2 it declares `lag` and `native-dead-letter`. */
+  /** Whether the store declares `capability`; it declares `lag`, `native-dead-letter` and `replay`. */
   supports(capability: Capability): boolean {
     return this.capabilities.has(capability);
   }
@@ -222,7 +222,7 @@ export class KafkaEventStore implements EventStore {
     return subscription;
   }
 
-  /** The reset side of `spec`: unsupported until the level-3 reset adds `replay`. */
+  /** The reset side of `spec`: the group's members, a reset target's plan, and its apply. */
   admin(spec: SubscriptionSpec): EventStoreAdmin {
     if (spec.name === '' || spec.source === '') {
       throw new EventStoreInvalidError('a subscription needs a name and a source');
@@ -230,7 +230,11 @@ export class KafkaEventStore implements EventStore {
     if (!validTopic(spec.source)) {
       throw new EventStoreInvalidError(`the topic ${JSON.stringify(spec.source)} cannot exist`);
     }
-    throw new EventStoreUnsupportedError('replay');
+    return new KafkaAdmin(this.#client(), spec, () => this.#adminClient(), {
+      adminTimeoutMs: this.#config.adminTimeoutMs,
+      sessionTimeoutMs: this.#config.sessionTimeoutMs,
+      clientId: this.#config.clientId,
+    });
   }
 
   /** Decimal offsets by value; text that is not an offset after every offset. */
@@ -930,8 +934,8 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   };
 }
 
-/** `<client id>-<subscription>-<instance>`, cut to the bytes Kafka accepts. */
-function clientIdOf(base: string, name: string, instance: number): string {
+/** `<client id>-<subscription>-<instance>`, cut to the bytes Kafka accepts. @internal */
+export function clientIdOf(base: string, name: string, instance: number): string {
   const full = `${base}-${name}-${instance}`;
   const bytes = Buffer.from(full, 'utf8');
   if (bytes.length <= MAX_CLIENT_ID_BYTES) {
@@ -990,8 +994,8 @@ function isPermanentPublishError(error: unknown): boolean {
   return typeof code === 'number' && PERMANENT_PUBLISH_CODES.has(code);
 }
 
-/** Whether a commit failure may succeed on another try (a rebalance in progress, a timeout). */
-function retriableCommit(error: unknown): boolean {
+/** Whether a commit failure may succeed on another try (a rebalance in progress, a timeout). @internal */
+export function retriableCommit(error: unknown): boolean {
   const type = (error as { type?: unknown } | undefined)?.type;
   if (type === 'REBALANCE_IN_PROGRESS' || type === 'NOT_COORDINATOR_FOR_GROUP' || type === 'ILLEGAL_GENERATION') {
     return true;
@@ -1014,13 +1018,13 @@ function max(left: bigint | undefined, right: bigint | undefined): bigint | unde
   return left > right ? left : right;
 }
 
-/** An error's message, or the value itself as text. */
-function messageOf(error: unknown): string {
+/** An error's message, or the value itself as text. @internal */
+export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** `call`'s outcome, or a failure naming `what` when it does not answer within `ms`. */
-function bounded<Result>(call: Promise<Result>, ms: number, what: string): Promise<Result> {
+/** `call`'s outcome, or a failure naming `what` when it does not answer within `ms`. @internal */
+export function bounded<Result>(call: Promise<Result>, ms: number, what: string): Promise<Result> {
   return new Promise<Result>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms} ms`)), ms);
     call.then(

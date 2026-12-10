@@ -42,9 +42,8 @@ session timeout, and a non-positive bound, with `EventStoreInvalidError`.
 
 ## What it guarantees
 
-The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
-`browse`; the reset side (`replay`) arrives with the level-3 phase, so `admin()` throws
-`EventStoreUnsupportedError('replay')` and nothing declares a capability the store does not honour.
+The add-on declares the capabilities **`lag`**, **`native-dead-letter`** and **`replay`**. It has no event browser and
+declares no `browse`; nothing declares a capability the store does not honour.
 
 - **Publish**: the outbox relay hands it one event; it returns once the brokers acknowledged it. The producer is
   idempotent and sends with `acks=all`; nothing is compressed, as the other reference add-ons' producers do. A blank
@@ -60,6 +59,17 @@ The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It 
 - **At-least-once with acknowledgement**: `ack` commits the next offset by hand (`autoCommit` is off); a record not
   acknowledged comes again to the next instance of the group, and `redeliver` seeks back in place.
 - **Pause and resume**: the subscription pauses its partitions without losing its place.
+- **The reset side (`replay`)**: `admin(spec)` is the subscription's `EventStoreAdmin`. `members()` lists the group's
+  members by client id; `plan(target)` maps every partition the target addresses to its start position with `until`
+  the committed offset (the earliest offset is `fetchTopicOffsets`' low, the head its high, a timestamp the first
+  offset at or after it with the head as the fallback, and `positions` the listed partitions), in segment order; a
+  target naming a segment the topic lacks, a position that is not an offset, a segment twice or a position past the
+  head is `EventStoreInvalidError`. `apply` moves the committed offsets all or nothing: it refuses with
+  `EventStoreSubscribersActiveError` naming the members while an instance reads the subscription, and otherwise
+  **commits through a short-lived member of the group** — a one-off consumer joins (the group was empty, so it owns
+  every partition), commits each target as the next offset to read, leaves, and a read-back of `fetchOffsets` refuses
+  `EventStoreFailedError` naming the partition when a committed offset is not the move (an instance joined and stored
+  meanwhile). The client's admin has no way to *set* a committed offset, so the join-and-commit is the only wire path.
 - **The headers**: every header is a record header, written in a deterministic order (the other headers sorted by name,
   then `type`, `id`, `timestamp` and `source`) and read back by name, never by place; the seven standard headers and
   `snodra-schema-version` travel as given.
@@ -71,12 +81,14 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 
 ## Limits
 
-- **No replay, no browse, no admin reads at level 2.** `admin()` throws; `members()`/`plan()`/`apply()` are the
-  level-3 reset's. The client also has no admin way to *set* a committed offset, so a reset will have to join the group
-  and commit the target offset.
+- **No browse.** The store has no event browser at any level; it declares no `browse`.
 - **The client commits offsets through a JavaScript number.** The add-on parses and compares positions as `BigInt`,
   but `@confluentinc/kafka-javascript` converts an offset to a number when it commits it; an offset above `2^53 - 1`
   cannot be committed exactly by this client.
+- **A group the broker has never known is read through `listGroups`.** On a broker whose coordinator has known no
+  group, the client's `describeGroups` of a name that never existed crashes the native module and its `fetchOffsets`
+  times out; `listGroups` never does, so `members()` and `plan()`'s `until` check the listing first and answer empty
+  for a group that is not on it.
 - **`maxPollRecords` is a buffer bound, not a fetch batch.** The client fetches in bytes; the add-on holds at most this
   many records for the processor and makes the client wait until it takes one.
 - **The subscription's assignment is polled.** The client has no rebalance callback (`consumer.events` throws
@@ -88,11 +100,15 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 ## Testing
 
 `tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
-the decimal helpers without a broker. `tests/kafka-kit.test.mjs` starts
+the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
-`tests/support/containers.mjs`, creates a six-partition topic with a fresh suffix, and runs the event-store conformance
-kit (all nine checks); it also pins the group, the committed offset, a crash before the acknowledgement, the oversized
-record and the headers. It skips without Docker locally and fails instead in CI.
+`tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
+started. The kit test runs the event-store conformance kit at level 3 (the nine level-2 checks, then the replay, lag
+and dead-letter forms and the no-browser one — thirteen in all) and pins the group, the committed offset, a crash
+before the acknowledgement, the oversized record and the headers. The admin test pins the reset side: `members()` for
+a group that never subscribed and for two live ones, the plan of the four targets, the refused invalid targets, the
+apply refused while an instance reads, and the replay of what the group had acknowledged after the apply. Both skip
+without Docker locally and fail instead in CI.
 
 From the workspace root:
 
@@ -101,5 +117,6 @@ npm ci --offline
 npm run build
 node --test packages/snodra-messaging-kafka/tests/offsets.test.mjs
 node --test packages/snodra-messaging-kafka/tests/kafka-kit.test.mjs   # needs Docker
+node --test packages/snodra-messaging-kafka/tests/admin.test.mjs      # needs Docker
 npm run check
 ```

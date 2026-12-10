@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import kafkaClient from '@confluentinc/kafka-javascript';
 import { EVENT_HEADERS, EventStoreRejectedError, MemoryStore } from 'snodra-messaging';
-import { runEventStoreConformance } from 'snodra-messaging/testing';
+import { EVENT_STORE_CHECKS, EVENT_STORE_L3_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
 import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { kafka } from '../dist/index.js';
 
@@ -122,13 +122,32 @@ test('the Kafka event store passes the kit and the pinned wire rules against a r
     };
   };
   try {
-    await t.test('the event-store kit passes all nine checks', async () => {
+    await t.test('the event-store kit passes all thirteen checks at level 3', async () => {
       const source = await topic();
-      await runEventStoreConformance({
-        source,
-        open: () => store(),
-        markers: new MemoryStore().processed,
-      });
+      // The store declares lag, the native dead-letter source and replay: the nine, then the
+      // replay, lag and dead-letter forms and the no-browser check, thirteen in all.
+      assert.deepEqual([...store().capabilities].sort(), ['lag', 'native-dead-letter', 'replay']);
+      assert.equal(EVENT_STORE_CHECKS.length, 9, 'the kit’s nine level-2 checks');
+      const picked = [
+        'replay_from_earliest_redelivers_history',
+        'lag_counts_unacked',
+        'dead_letter_source_receives',
+        'no_browser_without_capability',
+      ];
+      for (const id of picked) {
+        assert.ok(
+          EVENT_STORE_L3_CHECKS.some((check) => check.id === id),
+          `the level-3 run picks ${id}`,
+        );
+      }
+      await runEventStoreConformance(
+        {
+          source,
+          open: () => store(),
+          markers: new MemoryStore().processed,
+        },
+        { level: 3 },
+      );
     });
 
     await t.test('headers are read by name, the schema version and an extra header included', async () => {
