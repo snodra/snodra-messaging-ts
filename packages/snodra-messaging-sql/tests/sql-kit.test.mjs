@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import mysql from 'mysql2/promise';
 import pg from 'pg';
@@ -9,11 +9,12 @@ import { skipOrFail, startContainer } from '../../../tests/support/containers.mj
 import { sql } from '../dist/index.js';
 
 // The SQL message store against both real engines: the message-store conformance kit's nine
-// checks, and the rules the published SQL layout pins that the kit cannot see — the service's own
-// statement in the store's transaction, a claim that skips a row another transaction holds
-// (`FOR UPDATE SKIP LOCKED`) in `(created_at, seq)` order, READ COMMITTED, the PostgreSQL NOTIFY
-// wake-up and MySQL's poll, the bounds and U+0000, and the SG-1 read path (JSON as text, so an
-// integer above 2^53 is returned exactly and refused by the strict decoder, never rounded).
+// level-2 and eight level-3 checks, and the rules the published SQL layout pins that the kit cannot
+// see — the service's own statement in the store's transaction, a claim that skips a row another
+// transaction holds (`FOR UPDATE SKIP LOCKED`) in `(created_at, seq)` order, READ COMMITTED, the
+// PostgreSQL NOTIFY wake-up and MySQL's poll, the bounds and U+0000, the SG-1 read path (JSON as
+// text, so an integer above 2^53 is returned exactly and refused by the strict decoder, never
+// rounded), and the dead letters' and the processor control's columns.
 //
 // https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-sql-layout
 
@@ -35,32 +36,32 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
     return store;
   };
   try {
-    await t.test('PostgreSQL passes all nine kit checks', async () => {
+    await t.test('PostgreSQL passes all seventeen kit checks', async () => {
       const database = await postgres.createDatabase();
       const store = open(postgres.url(database), 'postgres');
       await store.initSchema();
-      await runStoreConformance(() => store);
+      await runStoreConformance(() => store, { level: 3 });
     });
 
-    await t.test('MySQL passes all nine kit checks', async () => {
+    await t.test('MySQL passes all seventeen kit checks', async () => {
       const database = await mysqlServer.createDatabase();
       const store = open(mysqlServer.url(database), 'mysql');
       await store.initSchema();
-      await runStoreConformance(() => store);
+      await runStoreConformance(() => store, { level: 3 });
     });
 
     await t.test('PostgreSQL: the layout’s rules', async () => {
       const database = await postgres.createDatabase();
       const store = open(postgres.url(database), 'postgres');
       await store.initSchema();
-      await exerciseRules({ driver: 'postgres', store });
+      await exerciseRules({ driver: 'postgres', store, url: postgres.url(database), open });
     });
 
     await t.test('MySQL: the layout’s rules', async () => {
       const database = await mysqlServer.createDatabase();
       const store = open(mysqlServer.url(database), 'mysql');
       await store.initSchema();
-      await exerciseRules({ driver: 'mysql', store });
+      await exerciseRules({ driver: 'mysql', store, url: mysqlServer.url(database), open });
     });
 
     await t.test('MySQL: a cold connection’s first transaction is READ COMMITTED', async () => {
@@ -105,7 +106,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
 });
 
 /** The add-on's own rules, on one store whose schema is ready. */
-async function exerciseRules({ driver, store }) {
+async function exerciseRules({ driver, store, url, open }) {
   const json = driver === 'postgres' ? 'jsonb' : 'JSON';
   const text = (row, name) => String(row[name]);
 
@@ -342,6 +343,215 @@ async function exerciseRules({ driver, store }) {
     batch,
     'the purge removed a full batch and saw the next one empty',
   );
+
+  // The dead letters land in the published layout's columns: a canonical decimal position also in
+  // `position_num` (BIGINT), any other position only in `position`; the key's lowercase hex SHA-256
+  // in `event_key_hash`; the record's bytes in `payload` when they are UTF-8 without U+0000 and in
+  // `payload_binary` otherwise; and the row is ordered by `position_num IS NULL, position_num,
+  // position, id` over the key's letters that are not INVALID, a decimal position never blocking a
+  // text one.
+  const letterProcessor = `conformance-letters-${randomUUID()}`;
+  const parkedAt = Date.now();
+  const canonical = letterOf(letterProcessor, '0', '42', 'shared', parkedAt);
+  const textPosition = letterOf(letterProcessor, '0', 'a1', 'shared', parkedAt + 1);
+  const binary = {
+    ...letterOf(letterProcessor, '1', 'a2', 'binary', parkedAt + 2),
+    payload: new Uint8Array([0xff, 0x00, 0x01]),
+  };
+  for (const parked of [canonical, textPosition, binary]) {
+    assert.equal(await store.deadLetters.park(parked), 'new', `park ${parked.id}`);
+  }
+  const letterRows = await store.transaction((tx) =>
+    tx.inner.query(
+      'SELECT id, position, position_num, event_key_hash, headers, payload, payload_binary ' +
+        'FROM snodra_dead_letters WHERE processor = ?',
+      [letterProcessor],
+    ),
+  );
+  const letterRow = (id) => {
+    const row = letterRows.find((one) => one.id === id);
+    assert.ok(row !== undefined, `the row of ${id}`);
+    return row;
+  };
+  assert.equal(String(letterRow(canonical.id).position_num), '42', 'a canonical position is also a number');
+  assert.equal(letterRow(textPosition.id).position_num, null, 'a position that is not a canonical offset is no number');
+  const hash = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+  assert.equal(letterRow(canonical.id).event_key_hash, hash('shared'), 'the key’s SHA-256');
+  assert.equal(JSON.parse(String(letterRow(canonical.id).headers)).type, 'conformance.Happened', 'the headers');
+  assert.equal(String(letterRow(canonical.id).payload), '{"x":1}', 'a UTF-8 payload is text');
+  assert.equal(letterRow(canonical.id).payload_binary, null, 'a UTF-8 payload takes no binary column');
+  assert.equal(letterRow(binary.id).payload, null, 'a payload that is not UTF-8 takes no text column');
+  assert.deepEqual(
+    [...letterRow(binary.id).payload_binary],
+    [0xff, 0x00, 0x01],
+    'the payload that is not UTF-8 is returned byte for byte',
+  );
+  assert.equal(await store.deadLetters.head(letterProcessor, 'shared'), canonical.id, 'decimal positions first');
+  assert.equal(
+    await store.deadLetters.earlier(letterProcessor, 'shared', 'a1'),
+    undefined,
+    'a decimal position never blocks a text one',
+  );
+  assert.equal(
+    await store.deadLetters.earlier(letterProcessor, 'shared', 'b'),
+    textPosition.id,
+    'a text position before b',
+  );
+  assert.equal(
+    await store.deadLetters.earlier(letterProcessor, 'shared', '50'),
+    canonical.id,
+    'a decimal position before 50',
+  );
+
+  // The index that serves `head`/`earlier` is the layout's: (processor, event_key_hash, position_num),
+  // and on PostgreSQL the published head query is planned on it (small tables may be scanned instead).
+  if (driver === 'postgres') {
+    const definition = await store.transaction((tx) =>
+      tx.inner.query(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'snodra_dead_letters' AND indexname = 'snodra_dead_letters_key'",
+      ),
+    );
+    assert.match(definition[0]?.indexdef ?? '', /\(processor, event_key_hash, position_num\)/, 'the key index');
+    // A tiny table lets the planner scan the processor's other index and filter; with a thousand
+    // other letters of the processor, only the key index serves `head`/`earlier` cheaply.
+    await store.transaction((tx) =>
+      tx.inner.query(
+        'INSERT INTO snodra_dead_letters (id, processor, source, segment, position, position_num, event_key, ' +
+          'event_key_hash, headers, payload, reason, error_type, error_message, attempts, parked_at, ' +
+          "last_attempt_at, expire_at) SELECT 'seed:' || g, ?, 'snodra.events', '0', g::text, g, 'seed-' || g, " +
+          "lpad(to_hex(g), 64, '0'), CAST('{}' AS jsonb), '{\"x\":1}', 'HANDLER_FAILED', 'Seed', 'seed', 1, ?, ?, ? " +
+          'FROM generate_series(1, 1000) AS g',
+        [letterProcessor, new Date(parkedAt), new Date(parkedAt), new Date(parkedAt + 86_400_000)],
+      ),
+    );
+    await store.transaction((tx) => tx.inner.query('ANALYZE snodra_dead_letters'));
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    try {
+      await client.query('SET enable_seqscan = off');
+      const plan = await client.query(
+        'EXPLAIN SELECT id FROM snodra_dead_letters WHERE processor = $1 AND event_key_hash = $2 ' +
+          "AND reason <> 'INVALID' AND expire_at > $3 ORDER BY position_num IS NULL, position_num, position, id LIMIT 1",
+        [letterProcessor, hash('shared'), new Date(parkedAt)],
+      );
+      const lines = plan.rows.map((row) => row['QUERY PLAN']).join('\n');
+      assert.match(lines, /snodra_dead_letters_key/, `the head query uses the key index:\n${lines}`);
+    } finally {
+      await client.end();
+      await store.transaction((tx) =>
+        tx.inner.query("DELETE FROM snodra_dead_letters WHERE processor = ? AND id LIKE 'seed:%'", [letterProcessor]),
+      );
+    }
+  } else {
+    const indexRows = await store.transaction((tx) =>
+      tx.inner.query("SHOW INDEX FROM snodra_dead_letters WHERE Key_name = 'snodra_dead_letters_key'"),
+    );
+    const columns = [...indexRows].sort((a, b) => Number(a.Seq_in_index) - Number(b.Seq_in_index));
+    assert.deepEqual(
+      columns.map((row) => row.Column_name),
+      ['processor', 'event_key_hash', 'position_num'],
+      'the key index',
+    );
+  }
+
+  // `deleteIn` joins the caller's transaction: the delete is invisible outside it until it commits,
+  // and a rollback keeps the letter.
+  const inTransaction = letterOf(letterProcessor, '2', '7', undefined, parkedAt + 3);
+  assert.equal(await store.deadLetters.park(inTransaction), 'new', 'park the retried letter');
+  const holderTx = await store.begin();
+  try {
+    assert.equal(await store.deadLetters.deleteIn(inTransaction.id, holderTx), true, 'deleteIn in the caller’s tx');
+    const outside = await store.transaction((tx) =>
+      tx.inner.query('SELECT id FROM snodra_dead_letters WHERE id = ?', [inTransaction.id]),
+    );
+    assert.equal(outside.length, 1, 'another connection still sees the letter before the commit');
+  } finally {
+    await store.rollback(holderTx);
+  }
+  assert.equal((await store.deadLetters.get(inTransaction.id))?.id, inTransaction.id, 'a rollback kept the letter');
+  assert.equal(await store.deadLetters.delete(inTransaction.id), true, 'delete the letter for good');
+
+  // A letter whose expiry passed is gone for every read, and the sweep deletes its row.
+  const expired = letterOf(letterProcessor, '3', '9', undefined, Date.now(), Date.now() - 1_000);
+  assert.equal(await store.deadLetters.park(expired), 'new', 'park an expired letter');
+  assert.equal(await store.deadLetters.get(expired.id), undefined, 'an expired letter is not read');
+  assert.equal(await store.deadLetters.count(letterProcessor), 3, 'an expired letter is not counted');
+  assert.ok((await store.purgeExpired()) >= 1, 'the sweep deleted the expired letter');
+
+  // The background loop sweeps at its start, so an expired letter of a running store is reclaimed
+  // without waiting for the interval. Its own store closes on the abort, not the shared one.
+  const sweeper = open(url, driver);
+  const swept = letterOf(`conformance-sweep-${randomUUID()}`, '0', '1', undefined, Date.now(), Date.now() - 1_000);
+  try {
+    assert.equal(await sweeper.deadLetters.park(swept), 'new', 'park a letter for the sweep');
+    const stop = new AbortController();
+    const task = sweeper.background(stop.signal);
+    try {
+      await eventually(async () => {
+        const rows = await store.transaction((tx) =>
+          tx.inner.query('SELECT id FROM snodra_dead_letters WHERE id = ?', [swept.id]),
+        );
+        return rows.length === 0;
+      }, 'the background sweep deleted the expired letter');
+    } finally {
+      stop.abort();
+      await task;
+    }
+  } finally {
+    await sweeper.close();
+  }
+
+  // The control row is created by the first write that needs it, once, and every later write keeps
+  // it one row: the pause, the reset lock and the replay ranges are one document per processor. The
+  // replay ranges are the layout's JSON: an array of {source, segment, from, until}, `from` the
+  // range's start.
+  const controlProcessor = `conformance-control-${randomUUID()}`;
+  const controlRows = async () =>
+    store.transaction((tx) =>
+      tx.inner.query('SELECT COUNT(*) AS n FROM snodra_processor_control WHERE processor = ?', [controlProcessor]),
+    );
+  assert.equal(Number((await controlRows())[0].n), 0, 'no control row before the first write');
+  assert.deepEqual(
+    await store.control.get(controlProcessor),
+    {
+      processor: controlProcessor,
+      paused: false,
+      pausedAtMs: undefined,
+      pausedBy: undefined,
+      operation: undefined,
+      replay: [],
+      updatedAtMs: undefined,
+    },
+    'the zero state of a processor with no row',
+  );
+  const pausedAt = Date.now();
+  await store.control.setPaused(controlProcessor, true, 'local', pausedAt);
+  await store.control.setPaused(controlProcessor, true, 'local', pausedAt);
+  assert.equal(Number((await controlRows())[0].n), 1, 'the first write creates the row, a second keeps one');
+  assert.equal((await store.control.lock(controlProcessor, 'op-1', pausedAt + 30_000, pausedAt)).taken, true, 'lock');
+  const range = { source: 'snodra.events', segment: '0', start: '10', until: '20' };
+  await store.control.setReplay(controlProcessor, [range], pausedAt);
+  assert.equal(Number((await controlRows())[0].n), 1, 'every control write keeps one row');
+  const controlRow = (
+    await store.transaction((tx) =>
+      tx.inner.query(
+        'SELECT paused, paused_at, paused_by, op_id, op_kind, replay, updated_at ' +
+          'FROM snodra_processor_control WHERE processor = ?',
+        [controlProcessor],
+      ),
+    )
+  )[0];
+  assert.ok(controlRow.paused === true || Number(controlRow.paused) === 1, 'paused in the column');
+  assert.equal(Number(controlRow.paused_at), pausedAt, 'the pause time in the column');
+  assert.equal(String(controlRow.paused_by), 'local', 'the pause author in the column');
+  assert.equal(String(controlRow.op_id), 'op-1', 'the operation in the column');
+  assert.equal(String(controlRow.op_kind), 'reset', 'the operation kind in the column');
+  assert.deepEqual(
+    JSON.parse(String(controlRow.replay)),
+    [{ source: 'snodra.events', segment: '0', from: '10', until: '20' }],
+    'the replay ranges as the layout’s JSON, `from` the range’s start',
+  );
+  assert.equal(Number(controlRow.updated_at), pausedAt, 'the update time in the column');
 }
 
 let sequence = 0;
@@ -360,8 +570,35 @@ function outboxEntry(type, createdAtMs = Date.now(), seq = sequence++) {
   };
 }
 
-/** Waits until `accept()` holds, at most `timeoutMs`; fails naming `what` otherwise. */
-async function eventually(accept, what, timeoutMs = 15_000) {
+/** One dead letter of the layout: a fresh id, the fixed event, headers, error and a day's retention. */
+function letterOf(processor, segment, position, key, parkedAtMs, expireAtMs = parkedAtMs + 86_400_000) {
+  return {
+    id: `${processor}:snodra.events:${segment}:${position}`,
+    processor,
+    source: 'snodra.events',
+    segment,
+    position,
+    key,
+    eventId: randomUUID(),
+    eventType: 'conformance.Happened',
+    headers: { type: 'conformance.Happened' },
+    payload: encoder.encode('{"x":1}'),
+    reason: 'HANDLER_FAILED',
+    error: { type: 'RemoteHandler', message: 'boom' },
+    blockedBy: undefined,
+    attempts: 1,
+    parkedAtMs,
+    lastAttemptAtMs: parkedAtMs,
+    expireAtMs,
+    replay: false,
+  };
+}
+
+/** Waits until `accept()` holds, at most `timeoutMs`; fails naming `what` otherwise. */ async function eventually(
+  accept,
+  what,
+  timeoutMs = 15_000,
+) {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     if (await accept()) {

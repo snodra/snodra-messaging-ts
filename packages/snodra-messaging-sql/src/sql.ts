@@ -14,9 +14,12 @@
  *   of any Snodra library starting together apply it once. `checkSchema` only checks it.
  * - **The level-2 ports.** The outbox (append, claim under a lease with `FOR UPDATE SKIP LOCKED`,
  *   the sent/failed marks, the purge, the pending counts, the PostgreSQL wake-up) and the
- *   processed-event markers (record once, exists, the reset's range deletion, the purge). The dead
- *   letters, the processor control, the external calls and the sagas are declared by the port and
- *   throw `MessageStoreUnsupportedError` until their levels.
+ *   processed-event markers (record once, exists, the reset's range deletion, the purge).
+ * - **The level-3 ports.** The dead letters (park once per id, sequenced per key by position, the
+ *   expiry swept in the background and filtered on every read) and the processors' control state
+ *   (the pause, the reset lock, the replay ranges), in `dead-letters.ts` and `control.ts` on the
+ *   same seam. The external calls and the sagas are declared by the port and throw
+ *   `MessageStoreUnsupportedError` until their levels.
  * - **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and round an integer
  *   above 2^53 (SG-1); the store reads every JSON column as text through a per-pool type override
  *   (PostgreSQL) or `jsonStrings` (MySQL), so a payload another library wrote is returned exactly
@@ -48,10 +51,7 @@ import {
   type DeadLetterStore,
   type ExternalCallStore,
   type MessageStore,
-  MessageStoreConflictError,
-  MessageStoreError,
   MessageStoreFailedError,
-  MessageStoreInvalidMessageError,
   MessageStoreUnsupportedError,
   NO_TRANSACTION,
   type OutboxEntry,
@@ -65,6 +65,38 @@ import {
   type StoreLifecycle,
   type Tx,
 } from 'snodra-messaging';
+import { SqlControl } from './control.js';
+import { SqlDeadLetters } from './dead-letters.js';
+import type { PortSeam, PortSession, StatementResult } from './seam.js';
+import {
+  checkOptionalText,
+  checkText,
+  count,
+  cutFreeText,
+  decoder,
+  encoder,
+  hash,
+  headersFromJSON,
+  headersJSON,
+  instant,
+  invalid,
+  isMissingTable,
+  isUniqueViolation,
+  MAX_ID,
+  MAX_NAME,
+  MAX_POSITION,
+  MAX_PROCESSOR,
+  MAX_SEGMENT,
+  MAX_SOURCE,
+  messageOf,
+  optional,
+  placeholders,
+  positionBound,
+  positionNumber,
+  type Row,
+  storeError,
+  textOf,
+} from './values.js';
 
 /** The schema version this add-on reads and writes. Versions are additive: code at n accepts n or later. */
 export const SCHEMA_VERSION = 1;
@@ -109,19 +141,11 @@ export interface SqlSession {
 /** The store's default pool size, as the released add-ons have it. */
 const DEFAULT_MAX_CONNECTIONS = 10;
 
-/** The bounds of the shared layout, in characters as `VARCHAR(n)` counts them. */
-const MAX_PROCESSOR = 64;
-const MAX_SOURCE = 255;
-const MAX_SEGMENT = 128;
-const MAX_POSITION = 128;
-const MAX_NAME = 255;
-const MAX_ID = 255;
-
-/** How much of a free text (an error) the store keeps: 16 KiB of UTF-8, never cut inside a character. */
-const FREE_TEXT_BYTES = 16 * 1024;
-
 /** How many rows one purge statement deletes: the released add-ons' batch, so a purge never holds one long transaction. */
 const PURGE_BATCH = 1000;
+
+/** How often the background loop deletes the dead letters whose expiry passed. */
+const SWEEP_INTERVAL_MS = 60_000;
 
 /**
  * The schema lock that serialises applying the schema between instances of every Snodra library:
@@ -136,20 +160,8 @@ const POSTGRES_SCHEMA_LOCK_POLL_MS = 200;
 const POSTGRES_SCHEMA_URL = new URL('./schema/postgresql/V1__snodra.sql', import.meta.url);
 const MYSQL_SCHEMA_URL = new URL('./schema/mysql/V1__snodra.sql', import.meta.url);
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: false });
-
-/** One row of a query, by column name. */
-type Row = Record<string, unknown>;
-
-/** What one statement did: its rows, and how many it wrote. */
-interface StatementResult {
-  readonly rows: readonly Row[];
-  readonly affected: number;
-}
-
 /** The store's normalized session over one pooled connection. */
-abstract class Session implements SqlSession {
+abstract class Session implements SqlSession, PortSession {
   abstract run(text: string, values?: readonly unknown[]): Promise<StatementResult>;
 
   async query<Line = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<readonly Line[]> {
@@ -210,6 +222,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   readonly name: SqlDriver;
   readonly outbox: OutboxStore;
   readonly processed: ProcessedStore;
+  readonly deadLetters: DeadLetterStore;
+  readonly control: ProcessorControlStore;
 
   readonly #driver: SqlDriver;
   readonly #url: string;
@@ -284,16 +298,15 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
       purge: (beforeMs) => this.#purgeProcessed(beforeMs),
     };
-  }
-
-  /** The dead letters are level 3's. */
-  get deadLetters(): DeadLetterStore {
-    throw new MessageStoreUnsupportedError('deadLetters');
-  }
-
-  /** The processors' control state is level 3's. */
-  get control(): ProcessorControlStore {
-    throw new MessageStoreUnsupportedError('control');
+    const seam: PortSeam = {
+      driver: this.#driver,
+      jsonType: () => this.#jsonType(),
+      now: () => this.#clock(),
+      own: (body) => this.#own(body),
+      with: (tx, body) => this.#with(tx, body),
+    };
+    this.deadLetters = new SqlDeadLetters(seam);
+    this.control = new SqlControl(seam);
   }
 
   /** The external-call records are level 4's. */
@@ -407,16 +420,41 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   /**
    * Waits until the application stops, then closes the store: the PostgreSQL listener and the
    * connection pool. A store whose schema check failed is never asked to run it.
+   *
+   * While it waits it sweeps the dead letters whose expiry passed — once at the start, then every
+   * {@link SWEEP_INTERVAL_MS} — and a failed sweep is reported without ending the loop.
    */
   async background(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
+    try {
+      while (!signal.aborted && !this.#closed) {
+        await this.#sweepExpired();
+        if (signal.aborted) {
+          break;
+        }
+        await stopped(signal, SWEEP_INTERVAL_MS);
+      }
+    } finally {
       await this.close();
-      return;
     }
-    await new Promise<void>((resolve) => {
-      signal.addEventListener('abort', () => resolve(), { once: true });
-    });
-    await this.close();
+  }
+
+  /**
+   * Deletes the dead letters whose expiry passed (`expire_at <= now`) in batches and reports how many
+   * went: the reads filter them already, so this only reclaims the rows. Public so a service (or a
+   * test) can sweep on its own schedule.
+   */
+  async purgeExpired(): Promise<number> {
+    return this.#purgeTable('snodra_dead_letters', 'id', 'expire_at <= ?', new Date(this.#clock()));
+  }
+
+  /** One sweep of the background loop: its failure is reported and never ends the loop. */
+  async #sweepExpired(): Promise<void> {
+    try {
+      await this.purgeExpired();
+    } catch (error) {
+      // A sweep that could not run leaves the rows for the next one; the reads filter them anyway.
+      process.emitWarning(`the SQL message store’s dead-letter sweep failed: ${messageOf(error)}`);
+    }
   }
 
   /** Ends the listener and the pool. Idempotent; the store is not usable afterwards. */
@@ -1151,124 +1189,6 @@ function configuration(why: string): ConfigurationError {
   return new ConfigurationError(`the SQL message store ${why}`);
 }
 
-// ---- values ------------------------------------------------------------------------------------
-
-/** A refusal of a value no store may hold, naming the field and never the value (it may be personal data). */
-function invalid(why: string): MessageStoreInvalidMessageError {
-  return new MessageStoreInvalidMessageError(`the SQL message store ${why}`);
-}
-
-/** Refuses text longer than `max` characters (`-1`: no bound) or holding U+0000. */
-function checkText(field: string, value: string, max: number): void {
-  if (!value.isWellFormed()) {
-    throw invalid(`refuses text that is not well-formed Unicode in ${field}`);
-  }
-  if (value.includes('\u0000')) {
-    throw invalid(`refuses the character U+0000 in ${field}`);
-  }
-  if (max >= 0) {
-    const length = [...value].length;
-    if (length > max) {
-      throw invalid(`keeps ${field} of at most ${max} characters; this one has ${length}`);
-    }
-  }
-}
-
-/** `checkText` for a value that may be absent. */
-function checkOptionalText(field: string, value: string | undefined, max: number): void {
-  if (value === undefined || value === '') {
-    return;
-  }
-  checkText(field, value, max);
-}
-
-/** An optional text as the column holds it: an empty text is no value. */
-function optional(value: string | undefined): string | undefined {
-  return value === undefined || value === '' ? undefined : value;
-}
-
-/** Cuts free text to 16 KiB of UTF-8, never inside a character. */
-function cutFreeText(text: string): string {
-  const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length <= FREE_TEXT_BYTES) {
-    return text;
-  }
-  const strict = new TextDecoder('utf-8', { fatal: true });
-  for (let end = FREE_TEXT_BYTES; end > 0; end -= 1) {
-    try {
-      return strict.decode(bytes.subarray(0, end));
-    } catch {
-      // The cut fell inside a character: one byte shorter is the last whole one.
-    }
-  }
-  return '';
-}
-
-/** The lowercase hex SHA-256 of a value's UTF-8 bytes: what every `*_hash` column holds. */
-function hash(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-/**
- * A position as the number it stands for, when it is a canonical decimal int64 (`position_num`),
- * else `undefined`: positions of the two kinds never compare.
- */
-function positionNumber(position: string): string | undefined {
-  if (!/^(0|-?[1-9][0-9]*)$/.test(position)) {
-    return undefined;
-  }
-  const value = BigInt(position);
-  if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) {
-    return undefined;
-  }
-  return position;
-}
-
-/** The SQL fragment and its argument for a position bound. */
-function positionBound(operator: string, position: string): { sql: string; value: unknown } {
-  const number = positionNumber(position);
-  if (number !== undefined) {
-    return { sql: `position_num ${operator} ?`, value: number };
-  }
-  return { sql: `position_num IS NULL AND position ${operator} ?`, value: position };
-}
-
-/** The headers as the JSON object of strings the column holds, its keys sorted. */
-function headersJSON(headers: Readonly<Record<string, string>>): string {
-  const sorted: Record<string, string> = {};
-  for (const name of Object.keys(headers).sort()) {
-    const value = headers[name] as string;
-    checkText('a header name', name, -1);
-    checkText('a header value', value, -1);
-    sorted[name] = value;
-  }
-  return JSON.stringify(sorted);
-}
-
-/** Reads a headers column: an object of strings; a value that is not a string is read as its JSON text. */
-function headersFromJSON(text: string): Readonly<Record<string, string>> {
-  const trimmed = text.trim();
-  if (trimmed === '' || trimmed === 'null') {
-    return {};
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (error) {
-    throw new MessageStoreFailedError(`cannot read a headers column: ${messageOf(error)}`, {
-      cause: error instanceof Error ? error : undefined,
-    });
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new MessageStoreFailedError('cannot read a headers column: it is not a JSON object');
-  }
-  const headers: Record<string, string> = {};
-  for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
-    headers[name] = typeof value === 'string' ? value : value === null ? 'null' : JSON.stringify(value);
-  }
-  return headers;
-}
-
 /** Whether a JSON payload holds U+0000 in a string or a name: `jsonb` cannot keep one. */
 function payloadHasNUL(payload: Uint8Array): boolean {
   let value: unknown;
@@ -1317,42 +1237,6 @@ function readEntry(row: Row): OutboxEntry {
   };
 }
 
-/** A column as text; the JSON columns come back as text by the driver's own settings. */
-function textOf(row: Row | undefined, name: string): string {
-  const value = row?.[name];
-  if (value === null || value === undefined) {
-    return '';
-  }
-  return typeof value === 'string' ? value : String(value);
-}
-
-/** A column as an epoch-millisecond instant. */
-function instant(value: unknown): number {
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-  if (typeof value === 'number') {
-    return value;
-  }
-  if (typeof value === 'string') {
-    return Date.parse(value);
-  }
-  throw new MessageStoreFailedError('cannot read a stored time: the column is not a date');
-}
-
-/** A count column as a number (`BIGINT` reads as a decimal string on both drivers). */
-function count(value: unknown): number {
-  if (typeof value === 'number') {
-    return value;
-  }
-  return value === null || value === undefined ? 0 : Number(String(value));
-}
-
-/** `?, ?, …` for `n` parameters. */
-function placeholders(n: number): string {
-  return Array.from({ length: n }, () => '?').join(', ');
-}
-
 /** `text` with `?` placeholders as PostgreSQL's numbered `$1`, `$2`, …; MySQL keeps `?`. */
 function numbered(text: string): string {
   let number = 0;
@@ -1368,75 +1252,26 @@ function versionNumbers(version: string): [number, number, number] {
   return [Number(numbers[0] ?? 0), Number(numbers[1] ?? 0), Number(numbers[2] ?? 0)];
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ---- the drivers' errors -----------------------------------------------------------------------
-
-/** MySQL's error number, when `error` is one. */
-function mysqlErrno(error: unknown): number | undefined {
-  const value = (error as { errno?: unknown } | undefined)?.errno;
-  return typeof value === 'number' ? value : undefined;
-}
-
-/** PostgreSQL's SQLSTATE, when `error` is one. */
-function postgresCode(error: unknown): string | undefined {
-  if (mysqlErrno(error) !== undefined) {
-    return undefined;
-  }
-  const value = (error as { code?: unknown } | undefined)?.code;
-  return typeof value === 'string' && /^[0-9A-Z]{5}$/.test(value) ? value : undefined;
-}
-
-/** Whether `error`, or a cause of it, is a duplicate key: PostgreSQL 23505, MySQL 1062 and 1586. */
-function isUniqueViolation(error: unknown): boolean {
-  for (let current: unknown = error; current !== undefined; current = causeOf(current)) {
-    const code = postgresCode(current);
-    if (code === '23505' || mysqlErrno(current) === 1062 || mysqlErrno(current) === 1586) {
-      return true;
+/** Resolves when `signal` aborts, or after `ms`, whichever comes first. */
+function stopped(signal: AbortSignal, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
     }
-  }
-  return false;
-}
-
-/** Whether `error`, or a cause of it, is "no such table": PostgreSQL 42P01, MySQL 1146. */
-function isMissingTable(error: unknown): boolean {
-  for (let current: unknown = error; current !== undefined; current = causeOf(current)) {
-    if (postgresCode(current) === '42P01' || mysqlErrno(current) === 1146) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function causeOf(error: unknown): unknown {
-  return error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
-}
-
-/**
- * What a database error means to the store: a duplicate key, a serialization failure, a deadlock or
- * a lock not available is `MessageStoreConflictError` (retrying the whole attempt resolves it);
- * every other failure is `MessageStoreFailedError`, carrying the driver's error as its cause.
- */
-function storeError(error: unknown): MessageStoreError {
-  if (error instanceof MessageStoreError) {
-    return error;
-  }
-  const code = postgresCode(error);
-  if (code === '23505' || code === '40001' || code === '40P01' || code === '55P03') {
-    return new MessageStoreConflictError(messageOf(error));
-  }
-  const errno = mysqlErrno(error);
-  if (errno === 1062 || errno === 1586 || errno === 1213 || errno === 1205 || errno === 3572) {
-    return new MessageStoreConflictError(messageOf(error));
-  }
-  return new MessageStoreFailedError(messageOf(error), {
-    cause: error instanceof Error ? error : new Error(String(error)),
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 

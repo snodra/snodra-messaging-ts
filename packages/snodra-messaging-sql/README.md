@@ -11,9 +11,10 @@ and nothing else; the core never loads either. Both drivers are pure JavaScript,
 Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
-shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters, the processor
-control, the external calls and the sagas are declared by the port and throw `MessageStoreUnsupportedError` until the
-level that gives them behaviour.
+shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
+processors' control state (level 3) live in the same tables, sequenced per `(processor, key)` and paused, locked and
+replayed per processor; the external calls and the sagas are declared by the port and throw
+`MessageStoreUnsupportedError` until the level that gives them behaviour.
 
 ## Use
 
@@ -85,12 +86,15 @@ should use TLS instead.
 
 ## Limits
 
-- **Level 2 only.** The outbox and the processed-event markers are implemented. `deadLetters`, `control`, `external`
-  and `sagas` throw `MessageStoreUnsupportedError`; no dead-letter table is written yet.
-- **No retention task of its own.** `outbox.purge(sentBeforeMs)` and `processed.purge(beforeMs)` are the ports' own
-  calls; the level-2 library does not schedule them, so a service that wants retention calls them (or its own
-  scheduler does). A purge deletes 1000 rows per statement, each batch in a transaction of its own, as the released
-  add-ons do, so a large backlog never holds one long transaction.
+- **Levels 2 and 3.** The outbox, the processed-event markers, the dead letters and the processors' control state are
+  implemented. `external` and `sagas` (level 4) still throw `MessageStoreUnsupportedError`.
+- **Retention is the service's own, but the dead letters' expiry is not.** `outbox.purge(sentBeforeMs)` and
+  `processed.purge(beforeMs)` are the ports' own calls: the library does not schedule them, so a service that wants
+  retention calls them (or its own scheduler does). The dead letters carry each its own `expireAtMs`, so the store
+  sweeps them itself: `background(signal)` deletes the letters whose expiry passed, once at the start and then every
+  60 s (in batches of 1000, each batch in a transaction of its own), and `purgeExpired()` is the same sweep as a
+  public call. Every read filters the expired anyway, so a letter whose retention passed never blocks its key, sweep
+  or no sweep.
 - **The schema is V1.** A later change is V2 in the same history; code at version 1 reads a database at version 1 or
   later. `initSchema()` never applies a version it does not know.
 - **One database per logical service.** The tables carry no service name: different services use separate databases or
@@ -104,8 +108,9 @@ lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs
 `postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
 `mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
 `tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
-kit (all nine checks) on both, and pins the layout's own rules. Both skip without Docker locally and fail instead in
-CI.
+kit at level 3 (the nine level-2 checks and the eight level-3 ones) on both, and pins the layout's own rules — the
+dead letters' columns (`position_num`, `event_key_hash`, the payload as text or binary, the key index in use) and the
+control row's upsert and its replay JSON. Both skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 
