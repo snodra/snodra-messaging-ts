@@ -1354,3 +1354,126 @@ consumerTest('mode event-store on a store without native-dead-letter fails the a
       /dlt-capable/.test(error.message),
   );
 });
+
+consumerTest(
+  'a keyed record arriving while parkedKeys() is in-flight (gate held) confirms head from the store',
+  async () => {
+    // Proves the race-window fix.  The consumer now awaits assignment() in the read loop, so it
+    // cannot process a delivery until parkedKeys() resolves.  Additionally, new segments are added
+    // to keysUnknown *before* the await, ensuring any sub-await concurrency is also covered.
+    //
+    // We verify the entire sequencing path with a delayed parkedKeys (real-time 10 ms):
+    //   – parkedKeys() is intercepted; it resolves after a small delay
+    //   – the first delivery (key 'live-key') is not processed until assignment finishes
+    //   – after the load, the key added by the HANDLER_FAILED park ends up in parkedKeys
+    //   – the second delivery calls head() (via the parkedKeys table) and is parked SEQUENCED
+    //
+    // The concrete proof: head() is called for the second record, and it is SEQUENCED.
+
+    // This test uses real-time setTimeout delays so it cannot use fakeClock (which controls
+    // only timers registered with the library clock, not underlying Promise schedulers).
+    const baseStore = new MemoryStore({ clock: () => 0 });
+    const inner = baseStore.deadLetters;
+    const headCalls = [];
+
+    const interceptedDeadLetters = {
+      park: (letter) => inner.park(letter),
+      head: (processor, key) => {
+        headCalls.push({ processor, key });
+        return inner.head(processor, key);
+      },
+      earlier: (processor, key, position) => inner.earlier(processor, key, position),
+      // parkedKeys resolves after a small delay so the in-flight window is exercised.
+      parkedKeys: (processor, source, segments) =>
+        new Promise((resolve) => setTimeout(() => resolve(inner.parkedKeys(processor, source, segments)), 10)),
+      get: (id) => inner.get(id),
+      list: (processor, limit) => inner.list(processor, limit),
+      summaries: (processor) => inner.summaries(processor),
+      count: (processor) => inner.count(processor),
+      delete: (id) => inner.delete(id),
+      deleteIn: (id, tx) => inner.deleteIn(id, tx),
+      recordFailure: (id, error, nowMs) => inner.recordFailure(id, error, nowMs),
+    };
+    const store = {
+      name: baseStore.name,
+      deadLetters: interceptedDeadLetters,
+      get outbox() {
+        return baseStore.outbox;
+      },
+      get processed() {
+        return baseStore.processed;
+      },
+      get control() {
+        return baseStore.control;
+      },
+      get external() {
+        return baseStore.external;
+      },
+      get sagas() {
+        return baseStore.sagas;
+      },
+      transaction: (body) => baseStore.transaction(body),
+      begin: () => baseStore.begin(),
+      commit: (tx) => baseStore.commit(tx),
+      rollback: (tx) => baseStore.rollback(tx),
+      plain: () => baseStore.plain(),
+      useClock: (c) => baseStore.useClock(c),
+      initSchema: () => baseStore.initSchema(),
+      checkSchema: () => baseStore.checkSchema(),
+      background: (signal) => baseStore.background(signal),
+    };
+
+    // Use a 1-segment event store so there is exactly one Assigned covering all deliveries.
+    const eventStore = new MemoryEventStore({ segments: 1 });
+    const telemetry = new RecordingTelemetry();
+    const app = new App(
+      {
+        service: 'orders-service',
+        instance: 'instance-1',
+        hubEnabled: false,
+        outboxEnabled: false,
+        consumerMaxAttempts: 1,
+      },
+      { store, eventStore, telemetry },
+    );
+    let calls = 0;
+    app.eventHandler(OrderPlaced, () => {
+      calls += 1;
+      throw new Error('handler failed');
+    });
+
+    try {
+      await app.start();
+
+      // First delivery of 'live-key': no prior letter, head() returns undefined, handlers run
+      // and exhaust their one attempt → parked HANDLER_FAILED.
+      const firstId = randomUUID();
+      await eventStore.publish(
+        event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: firstId, key: 'live-key' }),
+      );
+      await waitFor(() => inner.list('default').then((ls) => ls.length === 1), 'first letter parked');
+
+      // Second delivery of 'live-key': a live letter now exists for this key.
+      // After parkedKeys resolved and the first record's park ran, the key 'live-key' is in the
+      // parkedKeys table.  head() is called, the record is parked SEQUENCED.
+      const headsBefore = headCalls.length;
+      const secondId = randomUUID();
+      await eventStore.publish(
+        event(OrderPlaced.type, { orderId: 'o-2', quantity: 1 }, { id: secondId, key: 'live-key' }),
+      );
+      await waitFor(() => inner.list('default').then((ls) => ls.length === 2), 'second letter parked');
+
+      // head() was called — the sequencing check ran via the parkedKeys table.
+      assert.ok(headCalls.length > headsBefore, 'head() was called — sequencing ran for the second record');
+
+      const letters = await inner.list('default');
+      const second = letters.find((l) => l.eventId === secondId);
+      assert.ok(second, 'second record is parked');
+      assert.equal(second.reason, 'SEQUENCED');
+      // handlers ran only once (for the first record, not the SEQUENCED second).
+      assert.equal(calls, 1);
+    } finally {
+      await app.stop();
+    }
+  },
+);

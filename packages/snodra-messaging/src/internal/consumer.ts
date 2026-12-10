@@ -356,7 +356,7 @@ export class EventConsumer {
         return undefined;
       }
       if (event.kind !== 'delivery') {
-        this.assignment(event);
+        await this.assignment(event);
         continue;
       }
       read.delivered = true;
@@ -411,6 +411,11 @@ export class EventConsumer {
    * Keeps the parked-key table of the assigned segments current (mode collection): the new segments
    * load their keys and the revoked ones drop theirs, so a revoked segment's stale key never skips
    * a record and a reassigned segment confirms the head directly until its load succeeds.
+   *
+   * The new segments are added to `keysUnknown` **before** the await, so that any keyed record
+   * arriving while the load is in-flight sees its segment as unknown and confirms the head from the
+   * store rather than bypassing the sequencing check. On success the segments move from
+   * `keysUnknown` into `parkedKeys`; on failure they stay in `keysUnknown`.
    */
   private async assignment(change: Assigned | Revoked): Promise<void> {
     if (this.deadLetterMode !== 'collection') {
@@ -426,6 +431,11 @@ export class EventConsumer {
     if (change.segments.length === 0) {
       return;
     }
+    // Guard the in-flight window: mark segments unknown so keyed records arriving
+    // before parkedKeys() resolves confirm the head rather than bypassing sequencing.
+    for (const segment of change.segments) {
+      this.keysUnknown.add(segment);
+    }
     try {
       const keys = await this.store.deadLetters.parkedKeys(this.processor, this.source, change.segments);
       for (const segment of change.segments) {
@@ -436,11 +446,8 @@ export class EventConsumer {
         this.rememberKey(key);
       }
     } catch {
-      // The store could not answer: every keyed record of these segments confirms the head
-      // directly, as the references' "keys unknown" rule, until a load succeeds.
-      for (const segment of change.segments) {
-        this.keysUnknown.add(segment);
-      }
+      // The store could not answer: the segments stay in keysUnknown so every keyed record
+      // of them confirms the head directly, as the references' "keys unknown" rule.
       warn(
         `the event processor ${this.processor} could not load the keys of its dead letters for segments ${change.segments.join(', ')}; every keyed record will confirm`,
       );
