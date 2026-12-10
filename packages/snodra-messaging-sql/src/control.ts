@@ -162,6 +162,7 @@ export class SqlControl implements ProcessorControlStore {
     });
   }
 
+  // TODO(spec-gap): SG-37
   /** Moves the lease of `operation` when it holds the lock; how many rows it wrote. */
   async #renew(session: PortSession, processor: string, operation: string, lease: Date, now: Date): Promise<number> {
     const result = await session.run(

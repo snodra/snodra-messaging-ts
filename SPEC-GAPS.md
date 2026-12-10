@@ -538,3 +538,22 @@ is settled; where an entry is settled its behaviour is the specification. The co
   `src/common.cc`, `FromConsumerGroupDescription`), and should the specification say a reset side must answer a group
   that never existed rather than fail?
 - **Wire change:** no (a client workaround; the broker's answers are valid protocol).
+
+### SG-37: a lapsed lock holder still renews by operation id
+
+- **Specification:** [protocol.md, Processor control](https://snodra.damoreira.com/docs/library-authors/protocol/#processor-control)
+  says a `reset_prepare` "takes the processor's lock for `ResetPrepare.operation_id` until `ResetPrepare.lease_ms`
+  from now", that "the same operation again renews the lease", and that a `CONTROL_REFUSAL_NOT_PREPARED` answers "a
+  renewal whose lock is gone". It does not say whether a lock whose lease has passed is gone while no other operation
+  has taken it.
+- **The released libraries:** Kotlin (`JdbcProcessorControlStore.kt:99-102`, `renew`), Go (`sql/control.go:201` in
+  `Lock` and `:322` in `Extend`) and Python (`snodra_sql/sql.py:1567-1572`, the `lock` renewal, and `:1618-1623`,
+  `extend`) all renew with `WHERE processor = ? AND op_id = ?` and no lease condition, so a lapsed holder renews by its
+  operation id until another operation has taken the lock.
+- **This library:** `packages/snodra-messaging-sql/src/control.ts`'s `#renew` is that same statement, and `lock` renews
+  before the conditional take (`op_id IS NULL OR op_lease_until <= ?`), so a lapsed holder whose lock no one has taken
+  keeps it, and the third branch's renewal of a concurrently prepared same operation keeps it too. That branch is
+  untested here (Python's `_lock_step` makes its race deterministic; this store has no seam for it).
+- **Question:** open: must a renewal also hold `op_lease_until > now`, so a lapsed operation re-acquires through the
+  take path only and a renewal racing another operation's take loses?
+- **Wire change:** no (a conditional write's shape, not bytes).
