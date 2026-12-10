@@ -128,7 +128,9 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run build
-      # The event-store kit's nine checks and the Kafka wire rules.
+      # The event-store kit's nine level-2 checks and the four level-3 capability checks the
+      # Kafka store declares (replay_from_earliest_redelivers_history, lag_counts_unacked,
+      # dead_letter_source_receives, no_browser_without_capability).
       - run: node --test packages/snodra-messaging-kafka/tests/*.test.mjs
 
   sql:
@@ -147,7 +149,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run build
-      # The message-store kit's nine checks and the layout's rules on PostgreSQL and MySQL.
+      # The message-store kit's nine level-2 checks and the eight level-3 dead-letter and
+      # processor-control checks, and the layout's rules on PostgreSQL and MySQL.
       - run: node --test packages/snodra-messaging-sql/tests/*.test.mjs
 
   mongo:
@@ -166,7 +169,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run build
-      # The message-store kit's nine checks and the layout's rules on a single-node replica set.
+      # The message-store kit's nine level-2 checks and the eight level-3 dead-letter and
+      # processor-control checks, and the layout's rules on a single-node replica set.
       - run: node --test packages/snodra-messaging-mongo/tests/*.test.mjs
 
   rabbitmq:
@@ -185,11 +189,13 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run build
-      # The event-store kit's nine checks and the Streams wire rules.
+      # The event-store kit's nine level-2 checks, the four level-3 capability checks this store
+      # declares (admin_without_replay_is_unsupported, lag_counts_unacked,
+      # dead_letter_source_receives, no_browser_without_capability) and the Streams wire rules.
       - run: node --test packages/snodra-messaging-rabbitmq/tests/*.test.mjs
 
-  # The cross-language stores profile at level 2: the driver, the hub, Go's and Python's probes and
-  # this checkout's probe, over one Kafka broker, one RabbitMQ Streams broker, PostgreSQL, MySQL and
+  # The cross-language stores profile at level 3: the driver, the hub, Go's, Python's and this
+  # checkout's probes, over one Kafka broker, one RabbitMQ Streams broker, PostgreSQL, MySQL and
   # MongoDB. The harness is snodra-conformance (interop/README.md); TS_SRC builds the probe image
   # from this checkout, so the run proves the commit under test. The harness is the workspace root
   # and the library a subdirectory, so the probe's Docker build context holds the library alone (not
@@ -218,11 +224,11 @@ jobs:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Go's and Python's probes build main of their libraries, which carry the level-4 probe and
-      # the shared schemas; this checkout's probe is at level 2.
-      - name: The stores profile at level 2, over Go, Python and TypeScript
+      # the shared schemas; this checkout's probe is at level 3.
+      - name: The stores profile at level 3, over Go, Python and TypeScript
         env:
           TS_SRC: ${{ github.workspace }}/ts
-        run: bash interop/run.sh --profile stores --stores-level 2
+        run: bash interop/run.sh --profile stores --stores-level 3
 
   conformance:
     runs-on: ubuntu-latest
