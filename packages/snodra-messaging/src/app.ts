@@ -2130,6 +2130,9 @@ export class App {
       resets: this.resets,
       clock: this.clock,
       buildConsumer: (processor) => this.buildConsumer(processor),
+      deadLetterMode: this.settings.deadLetterMode,
+      registry: this.events,
+      decode: decodeMessageValue,
     });
     this.controlPlane = plane;
     try {

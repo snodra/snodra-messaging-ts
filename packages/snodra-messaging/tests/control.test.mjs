@@ -59,6 +59,65 @@ function deadLetterRetry(letterId) {
   return { $case: 'deadLetterRetry', deadLetterRetry: { letterId } };
 }
 
+function deadLetterRetryAll() {
+  return { $case: 'deadLetterRetryAll', deadLetterRetryAll: {} };
+}
+
+function deadLetterDiscard(letterId) {
+  return { $case: 'deadLetterDiscard', deadLetterDiscard: { letterId } };
+}
+
+/** Parks a letter of `default` straight into the store, as the consumer would have. */
+async function parkLetter(
+  harness,
+  {
+    id,
+    key,
+    type = OrderPlaced.type,
+    version = 1,
+    payload,
+    reason = 'HANDLER_FAILED',
+    error,
+    blockedBy,
+    attempts = 1,
+    eventId = id,
+    at = 0,
+  },
+) {
+  const body = payload ?? encoder.encode(JSON.stringify({ orderId: key ?? 'o-1', quantity: 1 }));
+  const headers = { type, 'snodra-schema-version': String(version) };
+  if (eventId !== undefined) {
+    headers.id = eventId;
+  }
+  const letter = {
+    id,
+    processor: 'default',
+    source: SOURCE,
+    segment: '0',
+    position: id.slice(id.lastIndexOf(':') + 1),
+    key,
+    eventId: eventId === '' ? undefined : eventId,
+    eventType: type,
+    headers,
+    payload: body,
+    reason,
+    error: error ?? { type: 'Error', message: 'boom' },
+    blockedBy,
+    attempts,
+    parkedAtMs: at,
+    lastAttemptAtMs: at,
+    expireAtMs: at + 30 * 24 * 60 * 60 * 1000,
+    replay: false,
+  };
+  await harness.store.deadLetters.park(letter);
+  return letter;
+}
+
+/** The dedupe id of a letter: its event id, or its source-segment-position. */
+function dedupeId(letter) {
+  return letter.eventId ?? `${letter.source}-${letter.segment}-${letter.position}`;
+}
+
 function earliest() {
   return { $case: 'earliest', earliest: true };
 }
@@ -175,6 +234,7 @@ function planeHarness({
   resets = undefined,
   registry = undefined,
   processors = ['default'],
+  deadLetterMode = 'collection',
 } = {}) {
   const memory = store ?? new MemoryStore({ clock: () => clock.now() });
   const events = eventStore ?? new MemoryEventStore({ segments: 1 });
@@ -194,7 +254,7 @@ function planeHarness({
       events,
       registry: handlers,
       maxAttempts: 1,
-      deadLetterMode: 'collection',
+      deadLetterMode,
       deadLetterRetentionMs: 30 * 24 * 60 * 60 * 1000,
       backoff: DEFAULT_EVENT_BACKOFF,
       clock,
@@ -210,6 +270,9 @@ function planeHarness({
     resets: resetRegistry,
     clock,
     buildConsumer,
+    deadLetterMode,
+    registry: handlers,
+    decode: decodeMessageValue,
   });
   harness.plane = plane;
   harness.start = async () => {
@@ -1038,5 +1101,381 @@ controlTest('the app wires the plane: start builds it, stop detaches it before t
   } finally {
     await app.stop();
     assert.equal(clock.pendingTimers(), 0, 'the stop aborted the poll timer');
+  }
+});
+
+// --- the dead-letter control requests (Task 8) ---
+
+controlTest('a list answers the oldest letters with the total, and clamps the limit', async () => {
+  const harness = planeHarness();
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await parkLetter(harness, { id: 'default:snodra.events:0:1', key: 'k-1', at: 1_000 });
+    await parkLetter(harness, { id: 'default:snodra.events:0:2', key: 'k-2', at: 2_000 });
+    await parkLetter(harness, { id: 'default:snodra.events:0:3', key: 'k-3', at: 3_000 });
+
+    plane.handle(request(deadLetterList(2), { controlId: 'l' }), connection);
+    const page = await replyOf(connection, 'l');
+    assert.equal(page.result.$case, 'deadLetters');
+    assert.deepEqual(
+      page.result.deadLetters.letters.map((letter) => letter.id),
+      ['default:snodra.events:0:1', 'default:snodra.events:0:2'],
+      'the oldest first, at most the limit',
+    );
+    assert.equal(page.result.deadLetters.total, 3n);
+    const first = page.result.deadLetters.letters[0];
+    assert.equal(first.processor, 'default');
+    assert.equal(first.source, SOURCE);
+    assert.equal(first.segment, '0');
+    assert.equal(first.position, '1');
+    assert.equal(first.key, 'k-1');
+    assert.equal(first.eventType, OrderPlaced.type);
+    assert.equal(first.reason, 'HANDLER_FAILED');
+    assert.equal(first.errorType, 'Error');
+    assert.equal(first.errorMessage, 'boom');
+    assert.equal(first.attempts, 1);
+    assert.equal(first.parkedAtMs, 1000n);
+
+    // The clamp: a limit outside 1..100 is refused INVALID naming the range.
+    for (const bad of [0, 101]) {
+      plane.handle(request(deadLetterList(bad), { controlId: `bad-${bad}` }), connection);
+      const refused = await replyOf(connection, `bad-${bad}`);
+      assert.equal(refused.result.$case, 'refused');
+      assert.equal(refused.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+      assert.equal(refused.result.refused.message, `the limit must be 1 to 100, got ${bad}`);
+    }
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a retried letter is handled and deleted in one transaction', async () => {
+  const handled = [];
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, { id: 'default:snodra.events:0:5', key: 'k-1', eventId: 'e-5' });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.$case, 'retry');
+    assert.equal(reply.result.retry.result, 'Retried');
+    assert.equal(reply.result.retry.detail, '');
+    // The marker records with the letter's record coordinates, and the letter is gone.
+    const marker = await store.processed.exists(`processor:default:${dedupeId(letter)}`);
+    assert.equal(marker, true);
+    assert.equal(await store.deadLetters.get(letter.id), undefined);
+    assert.deepEqual(handled, [{ orderId: 'k-1', quantity: 1 }]);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a retry whose handler fails again keeps the letter and answers Failed', async () => {
+  const registry = new EventRegistry();
+  registry.add(
+    OrderPlaced,
+    () => {
+      throw new Error('still broken');
+    },
+    { processor: 'default' },
+  );
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, {
+      id: 'default:snodra.events:0:7',
+      key: 'k-1',
+      eventId: 'e-7',
+      attempts: 3,
+    });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.$case, 'retry');
+    assert.equal(reply.result.retry.result, 'Failed');
+    assert.equal(reply.result.retry.detail, 'still broken');
+    const kept = await store.deadLetters.get(letter.id);
+    assert.notEqual(kept, undefined, 'the letter stays');
+    assert.equal(kept.attempts, 4, 'attempts + 1');
+    assert.equal(kept.reason, 'HANDLER_FAILED');
+    assert.equal(kept.error.message, 'still broken');
+    assert.equal(await store.processed.exists(`processor:default:${dedupeId(letter)}`), false, 'no marker');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a retry whose transaction rolls back keeps the letter', async () => {
+  const registry = new EventRegistry();
+  registry.add(
+    OrderPlaced,
+    () => {
+      throw new Error('rollback me');
+    },
+    { processor: 'default' },
+  );
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    // A handler that throws makes the transaction roll back: the letter keeps its attempts.
+    const letter = await parkLetter(harness, {
+      id: 'default:snodra.events:0:9',
+      key: 'k-1',
+      eventId: 'e-9',
+      attempts: 1,
+    });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.retry.result, 'Failed');
+    const kept = await store.deadLetters.get(letter.id);
+    assert.notEqual(kept, undefined);
+    assert.equal(kept.attempts, 2, 'recordFailure ran outside the rolled-back transaction');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a letter whose marker exists answers Duplicate and is deleted', async () => {
+  const handled = [];
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, { id: 'default:snodra.events:0:11', key: 'k-1', eventId: 'e-11' });
+    await store.processed.record({
+      id: `processor:default:${dedupeId(letter)}`,
+      type: OrderPlaced.type,
+      processedAtMs: 0,
+    });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.retry.result, 'Duplicate');
+    assert.deepEqual(handled, [], 'the handlers never ran');
+    assert.equal(await store.deadLetters.get(letter.id), undefined, 'the letter is deleted');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a letter behind an earlier one of its key answers Blocked naming the head', async () => {
+  const handled = [];
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await parkLetter(harness, { id: 'default:snodra.events:0:13', key: 'k-1', eventId: 'e-13', at: 1_000 });
+    const later = await parkLetter(harness, {
+      id: 'default:snodra.events:0:14',
+      key: 'k-1',
+      eventId: 'e-14',
+      at: 2_000,
+    });
+    plane.handle(request(deadLetterRetry(later.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.retry.result, 'Blocked');
+    assert.equal(reply.result.retry.detail, 'default:snodra.events:0:13');
+    assert.deepEqual(handled, [], 'nothing ran');
+    assert.notEqual(await store.deadLetters.get(later.id), undefined, 'the letter stays');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a letter of another schema version is deleted unhandled and answers Skipped', async () => {
+  const handled = [];
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, {
+      id: 'default:snodra.events:0:16',
+      key: 'k-1',
+      eventId: 'e-16',
+      version: 9,
+    });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.retry.result, 'Skipped');
+    assert.equal(reply.result.retry.detail, 'letter is version 9, the processor consumes version 1');
+    assert.deepEqual(handled, [], 'no handler ran');
+    assert.equal(await store.deadLetters.get(letter.id), undefined, 'the letter is deleted');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('an INVALID letter answers NotRetriable and stays until discarded', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, {
+      id: 'default:snodra.events:0:18',
+      key: 'k-1',
+      type: '',
+      eventId: '',
+      reason: 'INVALID',
+      attempts: 0,
+    });
+    plane.handle(request(deadLetterRetry(letter.id), { controlId: 'r' }), connection);
+    const reply = await replyOf(connection, 'r');
+    assert.equal(reply.result.retry.result, 'NotRetriable');
+    assert.notEqual(await store.deadLetters.get(letter.id), undefined, 'the letter stays');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('an unknown letter id answers NotFound; a discard answers ok or NOT_FOUND', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(deadLetterRetry('default:snodra.events:0:99'), { controlId: 'r' }), connection);
+    const missing = await replyOf(connection, 'r');
+    assert.equal(missing.result.retry.result, 'NotFound');
+
+    plane.handle(request(deadLetterRetry(''), { controlId: 'blank' }), connection);
+    const blank = await replyOf(connection, 'blank');
+    assert.equal(blank.result.$case, 'refused');
+    assert.equal(blank.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+
+    const letter = await parkLetter(harness, { id: 'default:snodra.events:0:20', key: 'k-1', eventId: 'e-20' });
+    plane.handle(request(deadLetterDiscard(letter.id), { controlId: 'd' }), connection);
+    const discarded = await replyOf(connection, 'd');
+    assert.equal(discarded.result.$case, 'ok');
+    assert.equal(await store.deadLetters.get(letter.id), undefined);
+
+    plane.handle(request(deadLetterDiscard(letter.id), { controlId: 'd2' }), connection);
+    const gone = await replyOf(connection, 'd2');
+    assert.equal(gone.result.$case, 'refused');
+    assert.equal(gone.result.refused.code, ControlRefusal.CONTROL_REFUSAL_NOT_FOUND);
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a retry-all retried one key, fails the other and blocks its later letters', async () => {
+  const registry = new EventRegistry();
+  const failKey = 'k-bad';
+  registry.add(
+    OrderPlaced,
+    (payload) => {
+      if (payload.orderId === failKey) {
+        throw new Error('nope');
+      }
+    },
+    { processor: 'default' },
+  );
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    // One key whose first letter retries well and one that fails, with a letter behind it.
+    await parkLetter(harness, { id: 'default:snodra.events:0:30', key: 'k-ok', eventId: 'e-30', at: 1_000 });
+    await parkLetter(harness, { id: 'default:snodra.events:0:31', key: 'k-bad', eventId: 'e-31', at: 2_000 });
+    await parkLetter(harness, { id: 'default:snodra.events:0:32', key: 'k-bad', eventId: 'e-32', at: 3_000 });
+    // An INVALID letter: skipped, never retried.
+    await parkLetter(harness, {
+      id: 'default:snodra.events:0:33',
+      key: 'k-invalid',
+      type: '',
+      eventId: '',
+      reason: 'INVALID',
+      attempts: 0,
+      at: 4_000,
+    });
+
+    plane.handle(request(deadLetterRetryAll(), { controlId: 'a' }), connection);
+    const reply = await replyOf(connection, 'a');
+    assert.equal(reply.result.$case, 'retryAll');
+    assert.equal(reply.result.retryAll.retried, 1n);
+    assert.equal(reply.result.retryAll.failed, 1n);
+    assert.equal(reply.result.retryAll.blocked, 1n);
+    assert.equal(reply.result.retryAll.skipped, 1n);
+
+    assert.equal(await store.deadLetters.get('default:snodra.events:0:30'), undefined, 'the good key is drained');
+    assert.notEqual(await store.deadLetters.get('default:snodra.events:0:31'), undefined, 'the failure stays');
+    assert.notEqual(await store.deadLetters.get('default:snodra.events:0:32'), undefined, 'its later letter stays');
+    assert.notEqual(await store.deadLetters.get('default:snodra.events:0:33'), undefined, 'the INVALID one stays');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a retry-all skips the letters of another schema version', async () => {
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, () => {}, { processor: 'default' });
+  const harness = planeHarness({ registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    const letter = await parkLetter(harness, {
+      id: 'default:snodra.events:0:36',
+      key: 'k-1',
+      eventId: 'e-36',
+      version: 7,
+    });
+    plane.handle(request(deadLetterRetryAll(), { controlId: 'a' }), connection);
+    const reply = await replyOf(connection, 'a');
+    assert.equal(reply.result.retryAll.retried, 0n);
+    assert.equal(reply.result.retryAll.skipped, 1n);
+    assert.equal(await store.deadLetters.get(letter.id), undefined, 'deleted unhandled');
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a dead-letter request outside mode collection is refused INVALID naming the mode', async () => {
+  const harness = planeHarness({ deadLetterMode: 'event-store' });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    plane.handle(request(deadLetterList(), { controlId: 'l' }), connection);
+    const list = await replyOf(connection, 'l');
+    assert.equal(list.result.$case, 'refused');
+    assert.equal(list.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.equal(
+      list.result.refused.message,
+      'the dead-letter mode is event-store: there is nothing to list, retry or discard',
+    );
+
+    plane.handle(request(deadLetterRetry('default:snodra.events:0:1'), { controlId: 'r' }), connection);
+    const retry = await replyOf(connection, 'r');
+    assert.equal(retry.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+    assert.match(retry.result.refused.message, /the dead-letter mode is event-store/);
+
+    plane.handle(request(deadLetterRetryAll(), { controlId: 'a' }), connection);
+    const all = await replyOf(connection, 'a');
+    assert.equal(all.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+
+    plane.handle(request(deadLetterDiscard('default:snodra.events:0:1'), { controlId: 'd' }), connection);
+    const discard = await replyOf(connection, 'd');
+    assert.equal(discard.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
+  } finally {
+    plane.detach();
   }
 });

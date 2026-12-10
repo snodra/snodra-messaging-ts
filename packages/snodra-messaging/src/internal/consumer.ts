@@ -83,7 +83,7 @@ import { nextBackoff } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type EventRegistry, processorMarker, processorSubscription, type RegisteredEvent } from './event-registry.js';
 import { deadLetterFailure, invalidError, LetterRuntime } from './letters.js';
-import { runInEventHandler } from './scope.js';
+import { runStageOne } from './stage1.js';
 import { headerVersion, malformed } from './versions.js';
 
 /** The label of a record whose type this processor does not handle, or that has no type. */
@@ -180,9 +180,7 @@ type ReadOutcome =
   | { readonly kind: 'slice' }
   | { readonly kind: 'stop' };
 
-/** Raised inside the marker's transaction so a duplicate rolls it back (the port's contract). */
-class Duplicate {}
-
+/** One processor's consumer: its subscription on the event store, its handlers and its attempts. */
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const encoder = new TextEncoder();
 
@@ -899,8 +897,8 @@ export class EventConsumer {
 
   /**
    * Records the marker and runs the handlers in one transaction; whether the marker was there
-   * already. A duplicate throws inside the transaction so it rolls back, as the port asks. A
-   * handler skipped by the replay flag leaves only its payload unused.
+   * already. A duplicate rolls the transaction back, as the port asks. A handler skipped by the
+   * replay flag leaves only its payload unused.
    */
   private async stageOne(
     marker: ProcessedMarker,
@@ -911,30 +909,16 @@ export class EventConsumer {
     userId: string,
     skipping: boolean,
   ): Promise<boolean> {
-    try {
-      await this.store.transaction(async () => {
-        if (!(await this.store.processed.record(marker))) {
-          throw new Duplicate();
-        }
-        if (skipping) {
-          warn(
-            `the ${marker.type} event at ${this.source}-${marker.segment}@${marker.position} is a replay in processor ${this.processor}: ${handlers.length - running.length} of its handlers do not replay and are skipped`,
-          );
-        }
-        for (const handler of running) {
-          await runInEventHandler(context, userId, () => handler.handler(payloads[handlers.indexOf(handler)], context));
-        }
-      });
-    } catch (error) {
-      // The add-ons must rethrow the body's error unchanged: a SQL or MongoDB transaction wrapper
-      // that wraps it in its own type turns every duplicate into maxAttempts retries and a `failed`
-      // count (Tasks 13 and 14 pin `duplicate` and one stage-1 attempt, not only the ack).
-      if (error instanceof Duplicate) {
-        return true;
-      }
-      throw error;
-    }
-    return false;
+    return runStageOne({
+      store: this.store,
+      marker,
+      handlers,
+      running,
+      payloads,
+      context,
+      userId,
+      skipping,
+    });
   }
 
   /** The level-1 handler context of a delivered event: its headers, no caller, the stop's signal. */

@@ -35,9 +35,13 @@
 import type { EventStore, EventStoreAdmin, ReplayRange, ResetTarget } from '../eventstore.js';
 import { EventStoreInvalidError, EventStoreSubscribersActiveError, EventStoreUnsupportedError } from '../eventstore.js';
 import { ClientMessage, ControlRefusal, ControlReply, type ControlRequest } from '../hubpb/hub.js';
+import type { MessageDefinition } from '../message.js';
+import type { DeadLetterMode } from '../settings.js';
 import type { MessageStore, ProcessorControlState } from '../store.js';
 import type { Clock, ClockTimer } from './clock.js';
 import type { EventConsumer } from './consumer.js';
+import type { EventRegistry } from './event-registry.js';
+import { DeadLetterAdmin } from './letters.js';
 import { merged, type PositionOrder, replaying } from './reset-ranges.js';
 import type { ResetHandler, ResetRegistry } from './reset-registry.js';
 
@@ -62,8 +66,17 @@ export const FINISHED_KEPT_MAX_MS = 86_400_000;
 /** Refusal messages are cut to this many UTF-8 bytes, never a payload. */
 export const MAX_CONTROL_TEXT_BYTES = 512;
 
+/** The most letters a `DeadLetterList` may ask for (the hub clamps the same). */
+export const MAX_DEAD_LETTER_LIST = 100;
+
+/** A control reply's type names end here, as the protocol bounds an event type. */
+const MAX_CONTROL_TYPE_BYTES = 256;
+
 /** The refusal of a prepare without an operation id or with a lease under `MIN_RESET_LEASE_MS`. */
 const BAD_PREPARE = 'a prepare needs an operation id and a lease of at least 1000 ms';
+
+/** The refusal of a dead-letter list with a limit outside 1..100. */
+const BAD_LIMIT = `the limit must be 1 to ${MAX_DEAD_LETTER_LIST}`;
 
 /** The refusal of a queued action once the plane detached. */
 const STOPPING = 'the event processors are stopping';
@@ -84,6 +97,12 @@ export interface ProcessorControlOptions {
   readonly clock: Clock;
   /** Builds a fresh consumer for `processor` (a stopped one is terminal and never restarts). */
   readonly buildConsumer: (processor: string) => EventConsumer;
+  /** Where a record the processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`). */
+  readonly deadLetterMode: DeadLetterMode;
+  /** The event handlers, whose versions and handlers a dead letter's retry reads. */
+  readonly registry: EventRegistry;
+  /** Reads a letter's payload as one handler's message; the app passes `decodeMessageValue`. */
+  readonly decode: (definition: MessageDefinition, bytes: Uint8Array) => unknown;
 }
 
 /** The operation this instance holds the lock for, with the lease it was asked for. */
@@ -133,6 +152,8 @@ export class ProcessorControl {
   private readonly resets: ResetRegistry;
   private readonly clock: Clock;
   private readonly buildConsumer: (processor: string) => EventConsumer;
+  private readonly deadLetterMode: DeadLetterMode;
+  private readonly letters: DeadLetterAdmin;
   private readonly slots = new Map<string, Slot>();
   private pollTimer: ClockTimer | undefined;
   private detached = true;
@@ -143,6 +164,13 @@ export class ProcessorControl {
     this.resets = options.resets;
     this.clock = options.clock;
     this.buildConsumer = options.buildConsumer;
+    this.deadLetterMode = options.deadLetterMode;
+    this.letters = new DeadLetterAdmin({
+      store: options.store,
+      registry: options.registry,
+      clock: options.clock,
+      decode: options.decode,
+    });
   }
 
   /**
@@ -255,7 +283,7 @@ export class ProcessorControl {
     }
     if (slot.executing !== undefined && action === 'deadLetterList') {
       // Dead letters never wait behind an execute (the hub gives a request 10 s): the list only reads.
-      this.answerNow(slot, request, connection, () => this.letters(request));
+      this.answerNow(slot, request, connection, () => this.listLetters(request));
       return;
     }
     if (slot.executing !== undefined && LETTER_CHANGES.has(action ?? '')) {
@@ -362,12 +390,13 @@ export class ProcessorControl {
       case 'resetFinish':
         return this.finish(slot, request);
       case 'deadLetterList':
-        return this.letters(request);
+        return this.listLetters(request);
       case 'deadLetterRetry':
+        return this.retryLetter(request);
       case 'deadLetterRetryAll':
+        return this.retryAllLetters(request);
       case 'deadLetterDiscard':
-        // TODO(level-3 task 8): the four dead-letter actions. Task 8 replaces this placeholder.
-        return this.refused(request, ControlRefusal.CONTROL_REFUSAL_FAILED, 'dead letters are not implemented yet');
+        return this.discardLetter(request);
       default:
         return this.refused(
           request,
@@ -733,11 +762,124 @@ export class ProcessorControl {
     );
   }
 
-  /** The dead-letter actions are Task 8's: the placeholder the queueing rules need. */
-  private letters(request: ControlRequest): Promise<ControlReply> {
-    return Promise.resolve(
-      this.refused(request, ControlRefusal.CONTROL_REFUSAL_FAILED, 'dead letters are not implemented yet'),
+  // --- the dead letters ---
+
+  /** The refusal of every dead-letter action when the mode keeps no letters. */
+  private wrongMode(request: ControlRequest): ControlReply | undefined {
+    if (this.deadLetterMode === 'collection') {
+      return undefined;
+    }
+    return this.refused(
+      request,
+      ControlRefusal.CONTROL_REFUSAL_INVALID,
+      `the dead-letter mode is ${this.deadLetterMode}: there is nothing to list, retry or discard`,
     );
+  }
+
+  /** Lists the processor's letters, oldest first, without payloads or headers, with their total. */
+  private async listLetters(request: ControlRequest): Promise<ControlReply> {
+    const refused = this.wrongMode(request);
+    if (refused !== undefined) {
+      return refused;
+    }
+    const list = request.action?.$case === 'deadLetterList' ? request.action.deadLetterList : undefined;
+    const limit = list?.limit ?? 0;
+    if (limit < 1 || limit > MAX_DEAD_LETTER_LIST) {
+      return this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, `${BAD_LIMIT}, got ${limit}`);
+    }
+    const letters = await this.letters.list(request.processor, limit);
+    const total = await this.letters.count(request.processor);
+    return ControlReply.create({
+      controlId: request.controlId,
+      result: {
+        $case: 'deadLetters',
+        deadLetters: {
+          letters: letters.map((letter) => ({
+            id: letter.id,
+            processor: letter.processor,
+            source: letter.source,
+            segment: letter.segment,
+            position: letter.position,
+            key: letter.key ?? '',
+            eventId: letter.eventId ?? '',
+            eventType: cut(letter.eventType ?? '', MAX_CONTROL_TYPE_BYTES),
+            reason: letter.reason,
+            errorType: cut(letter.error.type, MAX_CONTROL_TYPE_BYTES),
+            errorMessage: cut(letter.error.message),
+            blockedBy: letter.blockedBy ?? '',
+            attempts: letter.attempts,
+            parkedAtMs: BigInt(letter.parkedAtMs),
+            lastAttemptAtMs: BigInt(letter.lastAttemptAtMs),
+          })),
+          total: BigInt(total),
+        },
+      },
+    });
+  }
+
+  /** Retries the request's letter once; see `DeadLetterAdmin.retry`. */
+  private async retryLetter(request: ControlRequest): Promise<ControlReply> {
+    const refused = this.wrongMode(request);
+    if (refused !== undefined) {
+      return refused;
+    }
+    const retry = request.action?.$case === 'deadLetterRetry' ? request.action.deadLetterRetry : undefined;
+    const id = retry?.letterId ?? '';
+    if (id.trim() === '') {
+      return this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, 'no letter id');
+    }
+    const outcome = await this.letters.retry(request.processor, id);
+    info(`retry of dead letter ${id} in processor ${request.processor}: ${outcome.result}`);
+    return ControlReply.create({
+      controlId: request.controlId,
+      result: { $case: 'retry', retry: { result: outcome.result, detail: cut(outcome.detail) } },
+    });
+  }
+
+  /** Retries every letter of the request's processor; see `DeadLetterAdmin.retryAll`. */
+  private async retryAllLetters(request: ControlRequest): Promise<ControlReply> {
+    const refused = this.wrongMode(request);
+    if (refused !== undefined) {
+      return refused;
+    }
+    const outcome = await this.letters.retryAll(request.processor);
+    info(
+      `retried the dead letters of processor ${request.processor}: ${outcome.retried} retried, ${outcome.failed} failed, ${outcome.blocked} blocked, ${outcome.skipped} skipped`,
+    );
+    return ControlReply.create({
+      controlId: request.controlId,
+      result: {
+        $case: 'retryAll',
+        retryAll: {
+          retried: BigInt(outcome.retried),
+          failed: BigInt(outcome.failed),
+          blocked: BigInt(outcome.blocked),
+          skipped: BigInt(outcome.skipped),
+        },
+      },
+    });
+  }
+
+  /** Deletes the request's letter; `NOT_FOUND` when it is gone (or another processor's). */
+  private async discardLetter(request: ControlRequest): Promise<ControlReply> {
+    const refused = this.wrongMode(request);
+    if (refused !== undefined) {
+      return refused;
+    }
+    const discard = request.action?.$case === 'deadLetterDiscard' ? request.action.deadLetterDiscard : undefined;
+    const id = discard?.letterId ?? '';
+    if (id.trim() === '') {
+      return this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, 'no letter id');
+    }
+    const deleted = await this.letters.discard(request.processor, id);
+    if (!deleted) {
+      return this.refused(
+        request,
+        ControlRefusal.CONTROL_REFUSAL_NOT_FOUND,
+        `no dead letter ${id} in processor ${request.processor}`,
+      );
+    }
+    return this.ok(request, `discarded dead letter ${id}`);
   }
 
   // --- convergence ---
