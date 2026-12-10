@@ -35,7 +35,7 @@ export {
   SnodraError,
   UnauthenticatedError,
 } from './errors.js';
-export type { EventHandlerOptions, PublishOptions } from './events.js';
+export type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
 export type {
   Assigned,
   Capability,

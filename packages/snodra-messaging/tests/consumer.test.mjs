@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
+import { ProcessorState, Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
 import { App, ConfigurationError, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
+import { DEFAULT_EVENT_BACKOFF, EventConsumer, FAILING_WINDOW_MS } from '../dist/internal/consumer.js';
+import { EventRegistry } from '../dist/internal/event-registry.js';
+import { decodeMessageValue } from '../dist/message.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -1477,3 +1480,414 @@ consumerTest(
     }
   },
 );
+
+/** One consumer over the in-memory stores, driven directly (the level-3 status and replay tests). */
+function consumerHarness({
+  clock = fakeClock(0),
+  store = new MemoryStore({ clock: () => clock.now() }),
+  eventStore = new MemoryEventStore({ segments: 1 }),
+  registry = new EventRegistry(),
+  processor = 'default',
+  maxAttempts = 1,
+  deadLetterMode = 'collection',
+  telemetry = new RecordingTelemetry(),
+} = {}) {
+  const consumer = new EventConsumer({
+    processor,
+    prefix: 'orders-service',
+    source: 'snodra.events',
+    store,
+    events: eventStore,
+    registry,
+    maxAttempts,
+    deadLetterMode,
+    deadLetterRetentionMs: 30 * 24 * 60 * 60 * 1000,
+    backoff: DEFAULT_EVENT_BACKOFF,
+    clock,
+    telemetry,
+    decode: decodeMessageValue,
+  });
+  return { consumer, store, eventStore, registry, clock, telemetry };
+}
+
+/** A subscription whose events a test pushes by hand: `next()` waits until one is pushed. */
+class ScriptedSubscription {
+  events = [];
+  waiters = [];
+  segmentStatuses = [];
+  paused = false;
+
+  /** Hands `event` to the waiting read, or queues it for the next one. */
+  push(event) {
+    const waiter = this.waiters.shift();
+    if (waiter !== undefined) {
+      waiter(event);
+      return;
+    }
+    this.events.push(event);
+  }
+
+  next() {
+    const event = this.events.shift();
+    if (event !== undefined) {
+      return Promise.resolve(event);
+    }
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  ack() {
+    return Promise.resolve();
+  }
+
+  redeliver() {
+    return Promise.resolve();
+  }
+
+  pause() {
+    this.paused = true;
+  }
+
+  resume() {
+    this.paused = false;
+  }
+
+  segments() {
+    return this.segmentStatuses;
+  }
+
+  takeError() {
+    return undefined;
+  }
+
+  close() {
+    return Promise.resolve();
+  }
+}
+
+/** An event store whose one subscription a test drives with `ScriptedSubscription`. */
+function scriptedEventStore(subscription) {
+  return {
+    name: 'scripted',
+    capabilities: new Set(['lag']),
+    supports: (capability) => capability === 'lag',
+    publish: async () => {},
+    admin() {
+      throw new Error('the scripted event store has no admin');
+    },
+    compare: (a, b) => (a === b ? 0 : a < b ? -1 : 1),
+    subscribe: async () => subscription,
+  };
+}
+
+consumerTest('pause stops delivery in place and resume delivers from where it stopped', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const ran = [];
+  registry.add(OrderPlaced, (payload) => {
+    ran.push(payload.orderId);
+  });
+  const { consumer, eventStore } = consumerHarness({ clock, registry });
+  try {
+    assert.equal(consumer.wasStarted, false);
+    await consumer.start();
+    assert.equal(consumer.wasStarted, true);
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await waitFor(() => ran.length === 1, 'the first record');
+
+    consumer.pause();
+    const paused = consumer.status();
+    assert.equal(paused.state, ProcessorState.PROCESSOR_PAUSED);
+    assert.equal(paused.segments.length, 1, 'the pause keeps the assignment');
+
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-2', quantity: 1 }, { key: 'o-2' }));
+    await flush();
+    await flush();
+    assert.deepEqual(ran, ['o-1']);
+
+    consumer.resume();
+    await waitFor(() => ran.length === 2, 'the second record after the resume');
+    assert.deepEqual(ran, ['o-1', 'o-2']);
+    assert.equal(consumer.status().state, ProcessorState.PROCESSOR_RUNNING);
+  } finally {
+    await consumer.stop();
+  }
+});
+
+consumerTest('a pause written to the processor control before the start pauses the consumer', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  await store.control.setPaused('default', true, 'local', 0);
+  const registry = new EventRegistry();
+  const ran = [];
+  registry.add(OrderPlaced, () => {
+    ran.push('handled');
+  });
+  const { consumer, eventStore } = consumerHarness({ clock, store, registry });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await flush();
+    await flush();
+    assert.deepEqual(ran, []);
+    assert.equal(consumer.status().state, ProcessorState.PROCESSOR_PAUSED);
+
+    consumer.resume();
+    await waitFor(() => ran.length === 1, 'the record after the resume');
+  } finally {
+    await consumer.stop();
+  }
+});
+
+consumerTest('an open replay range runs only the replaying handlers, records the marker and acknowledges', async () => {
+  const clock = fakeClock(0);
+  const state = { acks: [] };
+  const inner = new MemoryEventStore({ segments: 1 });
+  const eventStore = watchingEventStore(inner, state);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const registry = new EventRegistry();
+  const ran = [];
+  registry.add(OrderPlaced, () => {
+    ran.push('replaying');
+  });
+  registry.add(
+    OrderPlaced,
+    () => {
+      ran.push('not-replaying');
+    },
+    { replay: false },
+  );
+  const range = { source: 'snodra.events', segment: '0', start: '0', until: '1' };
+  const other = { source: 'another.events', segment: '0', start: '0', until: '1' };
+  await store.control.setReplay('default', [other, range], 0);
+  const { consumer } = consumerHarness({ clock, store, eventStore, registry });
+  const id = randomUUID();
+  await inner.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id, key: 'o-1' }));
+  try {
+    consumer.pause();
+    await consumer.start();
+    await waitFor(() => consumer.status().segments.length === 1, 'the segment assignment');
+    const paused = consumer.status();
+    assert.equal(paused.state, ProcessorState.PROCESSOR_PAUSED);
+    assert.equal(paused.replaying, true);
+    assert.equal(paused.segments[0].replayUntil, '1');
+    assert.deepEqual(consumer.replayRanges(), [range], 'only this processor source keeps its ranges');
+
+    consumer.resume();
+    await waitFor(() => state.acks.length === 1, 'the replayed record to be acknowledged');
+    assert.deepEqual(ran, ['replaying']);
+    assert.equal(await store.processed.exists(`processor:default:${id}`), true);
+    const done = consumer.status();
+    assert.deepEqual(consumer.passedRanges(), [range]);
+    assert.equal(done.replaying, false);
+    assert.equal(done.segments[0].replayUntil, '');
+    assert.equal(done.processedTotal, 1n);
+
+    // A range whose end the committed position has not reached is not passed.
+    consumer.replay([{ ...range, until: '5' }]);
+    assert.deepEqual(consumer.passedRanges(), []);
+  } finally {
+    await consumer.stop();
+  }
+});
+
+consumerTest('a record outside the open range runs every handler', async () => {
+  const clock = fakeClock(0);
+  const eventStore = new MemoryEventStore({ segments: 1 });
+  const registry = new EventRegistry();
+  const ran = [];
+  registry.add(OrderPlaced, () => {
+    ran.push('replaying');
+  });
+  registry.add(
+    OrderPlaced,
+    () => {
+      ran.push('not-replaying');
+    },
+    { replay: false },
+  );
+  const { consumer } = consumerHarness({ clock, eventStore, registry });
+  const range = { source: 'snodra.events', segment: '0', start: '1', until: '2' };
+  try {
+    consumer.replay([range]);
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await waitFor(() => ran.length === 2, 'both handlers of the record outside the range');
+    assert.deepEqual(ran.sort(), ['not-replaying', 'replaying']);
+    assert.deepEqual(consumer.passedRanges(), []);
+  } finally {
+    await consumer.stop();
+  }
+});
+
+consumerTest('status() reports the processor from memory, and FAILING lasts its window', async () => {
+  const clock = fakeClock(1000);
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, () => {
+    throw new Error('the handler failed');
+  });
+  const { consumer, eventStore } = consumerHarness({ clock, registry, deadLetterMode: 'log' });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await waitFor(() => consumer.status().failedTotal === 1n, 'the record to exhaust its attempt');
+
+    const status = consumer.status();
+    assert.equal(status.name, 'default');
+    assert.equal(status.subscription, 'orders-service.default');
+    assert.equal(status.source, 'snodra.events');
+    assert.equal(status.state, ProcessorState.PROCESSOR_FAILING);
+    assert.equal(status.processedTotal, 0n);
+    assert.equal(status.failedTotal, 1n);
+    assert.equal(status.deadLetters, 0n, 'no letters outside the collection mode');
+    assert.equal(status.lastError, 'Error: the handler failed');
+    assert.equal(status.lastErrorAtMs, 1000n);
+    assert.deepEqual(status.eventTypes, ['orders.OrderPlaced']);
+    assert.equal(status.deadLetterMode, 'log');
+    assert.equal(status.replaying, false);
+    assert.equal(status.operationId, '');
+    assert.equal(status.eventStore, 'memory');
+    assert.deepEqual(status.capabilities, ['lag', 'replay']);
+    assert.equal(status.segments.length, 1);
+    assert.equal(status.segments[0].segment, '0');
+    assert.equal(status.segments[0].committed, '1');
+    assert.equal(status.segments[0].replayUntil, '');
+    consumer.sampleDeadLetters(2);
+    assert.equal(consumer.status().deadLetters, 0n, 'a sample never shows outside the collection mode');
+
+    clock.advance(FAILING_WINDOW_MS - 1);
+    assert.equal(consumer.status().state, ProcessorState.PROCESSOR_FAILING);
+    clock.advance(1);
+    assert.equal(consumer.status().state, ProcessorState.PROCESSOR_RUNNING);
+
+    consumer.operationId = 'op-7';
+    const underReset = consumer.status();
+    assert.equal(underReset.state, ProcessorState.PROCESSOR_STOPPED);
+    assert.equal(underReset.operationId, 'op-7');
+    consumer.operationId = undefined;
+    assert.equal(consumer.status().state, ProcessorState.PROCESSOR_RUNNING);
+  } finally {
+    await consumer.stop();
+  }
+  const stopped = consumer.status();
+  assert.equal(stopped.state, ProcessorState.PROCESSOR_STOPPED);
+  assert.deepEqual(stopped.segments, []);
+});
+
+consumerTest('status() reports a sample of the dead letters in the collection mode', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  registry.add(OrderPlaced, () => {
+    throw new Error('the handler failed');
+  });
+  const { consumer, store, eventStore } = consumerHarness({ clock, registry });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await waitFor(() => store.deadLetters.list('default').then((letters) => letters.length === 1), 'the letter');
+    consumer.sampleDeadLetters(await store.deadLetters.count('default'));
+    const status = consumer.status();
+    assert.equal(status.deadLetterMode, 'collection');
+    assert.equal(status.deadLetters, 1n);
+    assert.equal(status.failedTotal, 1n);
+    assert.equal(status.lastError, 'Error: the handler failed');
+    assert.equal(status.lastErrorAtMs, 0n);
+    assert.equal(status.state, ProcessorState.PROCESSOR_FAILING);
+  } finally {
+    await consumer.stop();
+  }
+});
+
+consumerTest(
+  'status() is STARTING before the first assignment and mid-reassignment, RUNNING once assigned',
+  async () => {
+    const clock = fakeClock(0);
+    const subscription = new ScriptedSubscription();
+    const registry = new EventRegistry();
+    registry.add(OrderPlaced, () => {});
+    const consumer = new EventConsumer({
+      processor: 'default',
+      prefix: 'orders-service',
+      source: 'snodra.events',
+      store: new MemoryStore({ clock: () => clock.now() }),
+      events: scriptedEventStore(subscription),
+      registry,
+      maxAttempts: 1,
+      deadLetterMode: 'collection',
+      deadLetterRetentionMs: 1000,
+      backoff: DEFAULT_EVENT_BACKOFF,
+      clock,
+      telemetry: new RecordingTelemetry(),
+      decode: decodeMessageValue,
+    });
+    try {
+      await consumer.start();
+      await flush();
+      assert.equal(consumer.status().state, ProcessorState.PROCESSOR_STARTING);
+
+      subscription.push({ kind: 'assigned', segments: ['0'] });
+      subscription.segmentStatuses = [
+        { segment: 'x'.repeat(129), position: '0', head: '2', lag: 2 },
+        { segment: '0', position: 'p'.repeat(129), committed: undefined, head: '1', lag: undefined },
+      ];
+      await waitFor(() => consumer.status().state === ProcessorState.PROCESSOR_RUNNING, 'the first assignment');
+      const assigned = consumer.status();
+      assert.equal(assigned.segments.length, 1, 'a segment named in more than 128 bytes is dropped');
+      assert.equal(assigned.segments[0].segment, '0');
+      assert.equal(assigned.segments[0].position, '', 'a position over 128 bytes reads as unknown');
+      assert.equal(assigned.segments[0].lag, -1n, 'an unknown lag reads as -1');
+
+      subscription.push({ kind: 'revoked', segments: ['0'] });
+      await waitFor(() => consumer.status().state === ProcessorState.PROCESSOR_STARTING, 'the revocation');
+      subscription.push({ kind: 'assigned', segments: [] });
+      await waitFor(
+        () => consumer.status().state === ProcessorState.PROCESSOR_RUNNING,
+        'the assignment ending the change',
+      );
+    } finally {
+      await consumer.stop();
+    }
+  },
+);
+
+consumerTest('two processors of one type are independent: one failing does not stop the other', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore({ segments: 1 });
+  const app = new App(
+    {
+      service: 'orders-service',
+      instance: 'instance-1',
+      hubEnabled: false,
+      outboxEnabled: false,
+      consumerMaxAttempts: 1,
+    },
+    { clock, store, eventStore },
+  );
+  let otherRan = 0;
+  app.eventHandler(
+    OrderPlaced,
+    () => {
+      throw new Error('processor a failed');
+    },
+    { processor: 'a' },
+  );
+  app.eventHandler(
+    OrderPlaced,
+    () => {
+      otherRan += 1;
+    },
+    { processor: 'b' },
+  );
+  try {
+    await app.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'o-1' }));
+    await waitFor(() => otherRan === 1, 'the second processor to handle the record');
+    await waitFor(
+      () => store.deadLetters.list('a').then((letters) => letters.length === 1),
+      'the first processor to park its dead letter',
+    );
+    assert.deepEqual(await store.deadLetters.list('b'), []);
+  } finally {
+    await app.stop();
+  }
+});

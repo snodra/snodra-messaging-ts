@@ -18,7 +18,8 @@ import type { MessageDefinition } from '../message.js';
 /** The processor of the event handlers registered without one. */
 export const DEFAULT_PROCESSOR = 'default';
 
-const PROCESSOR_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
+/** The processor name grammar every registration and control document shares. */
+export const PROCESSOR_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 /** One registered event handler, as the registry and the contract builder see it. */
 export interface RegisteredEvent {
@@ -29,6 +30,8 @@ export interface RegisteredEvent {
   readonly type: string;
   /** The version of the event type the handler decodes. */
   readonly version: number;
+  /** Whether the handler runs inside a replay range (default `true`). */
+  readonly replay: boolean;
   /** Names the handler in the errors about its contract. */
   readonly label: string;
 }
@@ -92,6 +95,7 @@ export class EventRegistry {
       processor,
       type: definition.type,
       version: definition.version,
+      replay: options.replay ?? true,
       label,
     };
     let types = this.byProcessor.get(processor);

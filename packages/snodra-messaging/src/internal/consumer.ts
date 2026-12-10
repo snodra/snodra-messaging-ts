@@ -65,10 +65,16 @@ import {
   EVENT_HEADERS,
   type EventStore,
   type EventStoreSubscription,
+  MAX_POSITION_BYTES,
+  MAX_SEGMENT_BYTES,
   type ProcessedMarker,
+  type ReplayRange,
   type Revoked,
+  type SegmentStatus as StoreSegmentStatus,
   type SubscriptionEvent,
+  segmentOrder,
 } from '../eventstore.js';
+import { SegmentStatus as HubSegmentStatus, ProcessorState, ProcessorStatus } from '../hubpb/hub.js';
 import type { MessageDefinition } from '../message.js';
 import type { DeadLetterMode } from '../settings.js';
 import { type DeadLetter, letterId, type MessageStore } from '../store.js';
@@ -94,6 +100,27 @@ export const CLOSE_TIMEOUT_MS = 5000;
 
 /** The most (type, version) pairs the consumer remembers as skipped, as every reference caps it. */
 export const MAX_SKIPPED_VERSIONS = 1024;
+
+/**
+ * How long a processor reports FAILING after a record exhausted its attempts or its subscription
+ * reported an error (`ProcessorState.PROCESSOR_FAILING`).
+ */
+export const FAILING_WINDOW_MS = 60_000;
+
+/** `ProcessorStatus.lastError` is cut to this many UTF-8 bytes. */
+export const MAX_LAST_ERROR_BYTES = 512;
+
+/** `ProcessorStatus.eventStore` and each capability are cut to this many UTF-8 bytes (hub bounds). */
+export const MAX_NAME_BYTES = 64;
+
+/** `ProcessorStatus.subscription` and `source` are cut to this many UTF-8 bytes. */
+export const MAX_SUBSCRIPTION_BYTES = 256;
+
+/** An event type of `ProcessorStatus.eventTypes` is cut to this many UTF-8 bytes. */
+export const MAX_EVENT_TYPE_BYTES = 256;
+
+/** The most capabilities a status lists (hub bounds). */
+export const MAX_CAPABILITIES = 16;
 
 /** The waits of the consumer: one record's retry, and the schedule of a failed subscription. */
 export interface BackoffSettings {
@@ -157,6 +184,7 @@ type ReadOutcome =
 class Duplicate {}
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const encoder = new TextEncoder();
 
 /** One processor's consumer: its subscription on the event store, its handlers and its attempts. */
 export class EventConsumer {
@@ -192,6 +220,26 @@ export class EventConsumer {
   private readonly parkedKeys = new Map<string, Set<string>>();
   /** The segments whose parked keys could not be loaded: every keyed record there confirms the head. */
   private readonly keysUnknown = new Set<string>();
+  /** Whether consumption is paused: kept for the status and applied to every subscription this consumer joins. */
+  private paused = false;
+  /** The first assignment was seen; and a revocation is not yet followed by its assignment (STARTING). */
+  private assignedOnce = false;
+  private rebalancing = false;
+  /** The open replay ranges of this processor's source (the control document's, its own source's only). */
+  private openRanges: readonly ReplayRange[] = [];
+  /** The reset operation holding the processor's lock, reported as `operationId`; empty when none. */
+  private operation: string | undefined;
+  /** Records whose stage 1 completed (handled or duplicate), and those that exhausted their attempts. */
+  private processedTotal = 0n;
+  private failedTotal = 0n;
+  /** The processor's letters as the app last sampled them (mode collection only). */
+  private deadLetterCount = 0n;
+  /** The latest failure's message and time; never a payload or a stack. */
+  private lastErrorText = '';
+  private lastErrorAt = 0;
+  /** When the processor started FAILING (undefined before the first failure); the status reads it. */
+  private failingSinceMs: number | undefined;
+  private started = false;
 
   constructor(deps: EventConsumerDeps) {
     if (!Number.isInteger(deps.maxAttempts) || deps.maxAttempts < 1) {
@@ -227,6 +275,215 @@ export class EventConsumer {
     return { name: this.subscriptionName, source: this.source };
   }
 
+  /** Whether this consumer was started (also while it is stopping or stopped: it then reports STOPPED). */
+  get wasStarted(): boolean {
+    return this.started;
+  }
+
+  /**
+   * Pauses consumption: the subscription delivers nothing more without being left (a record handed
+   * out before the pause took effect is handed out again on the resume); the record in hand
+   * finishes. Kept across a resubscribe. Idempotent.
+   */
+  pause(): void {
+    this.paused = true;
+    this.subscription?.pause();
+  }
+
+  /** Resumes consumption after `pause`, from where it stopped. Idempotent. */
+  resume(): void {
+    this.paused = false;
+    this.subscription?.resume();
+  }
+
+  /**
+   * Replaces the open replay ranges from the processor's control document; the ranges of another
+   * source are ignored.
+   */
+  replay(ranges: readonly ReplayRange[]): void {
+    this.openRanges = ranges.filter((range) => range.source === this.source);
+  }
+
+  /** The open replay ranges of this processor's source, as last set by `replay`. */
+  replayRanges(): readonly ReplayRange[] {
+    return this.openRanges;
+  }
+
+  /**
+   * The open ranges of the assigned segments this instance's subscription is at or past the end of:
+   * its committed position (its position while nothing is committed) reached `until`, by the event
+   * store's order. Never a store call.
+   */
+  passedRanges(): readonly ReplayRange[] {
+    const subscription = this.subscription;
+    if (subscription === undefined) {
+      return [];
+    }
+    let segments: readonly StoreSegmentStatus[];
+    try {
+      segments = subscription.segments();
+    } catch {
+      return [];
+    }
+    const bySegment = new Map(segments.map((segment) => [segment.segment, segment]));
+    return this.openRanges.filter((range) => {
+      const segment = bySegment.get(range.segment);
+      return segment !== undefined && this.atOrAfter(segment.committed ?? segment.position, range.until);
+    });
+  }
+
+  /** The reset operation holding the processor's lock, reported as `operationId`; empty when none. */
+  set operationId(id: string | undefined) {
+    this.operation = id === undefined || id.trim() === '' ? undefined : id;
+  }
+
+  get operationId(): string | undefined {
+    return this.operation;
+  }
+
+  /** The processor's letters as the app's status path last sampled them; reported in mode collection only. */
+  sampleDeadLetters(count: number | bigint): void {
+    this.deadLetterCount = typeof count === 'bigint' ? count : BigInt(count);
+  }
+
+  /**
+   * This processor's status for the hub, built from memory only: it never calls the message store or
+   * blocks. The dead-letter count is the last sample, the last error the consumer's own.
+   */
+  status(): ProcessorStatus {
+    const now = this.clock.now();
+    const state = this.stateAt(now);
+    const status = ProcessorStatus.create({
+      name: utf8Cut(this.processor, MAX_NAME_BYTES),
+      subscription: utf8Cut(this.subscriptionName, MAX_SUBSCRIPTION_BYTES),
+      source: utf8Cut(this.source, MAX_SUBSCRIPTION_BYTES),
+      state,
+      processedTotal: this.processedTotal,
+      failedTotal: this.failedTotal,
+      deadLetters: this.deadLetterMode === 'collection' ? this.deadLetterCount : 0n,
+      lastError: utf8Cut(this.lastErrorText, MAX_LAST_ERROR_BYTES),
+      lastErrorAtMs: BigInt(this.lastErrorAt),
+      eventTypes: this.registry.types(this.processor).map((type) => utf8Cut(type, MAX_EVENT_TYPE_BYTES)),
+      deadLetterMode: this.deadLetterMode,
+      operationId: utf8Cut(this.operation ?? '', MAX_NAME_BYTES),
+      eventStore: utf8Cut(this.events.name, MAX_NAME_BYTES),
+      capabilities: [...this.events.capabilities]
+        .map((capability) => utf8Cut(capability, MAX_NAME_BYTES))
+        .sort(compare)
+        .slice(0, MAX_CAPABILITIES),
+    });
+    const segments = this.stopController.signal.aborted ? [] : this.segmentStatuses();
+    for (const segment of segments) {
+      status.segments.push(segment);
+    }
+    status.replaying = segments.some((segment) => segment.replayUntil !== '');
+    return status;
+  }
+
+  /** The assigned segments in segment order, bounded as the hub reads them, with their open replay end. */
+  private segmentStatuses(): HubSegmentStatus[] {
+    const subscription = this.subscription;
+    if (subscription === undefined) {
+      return [];
+    }
+    let segments: readonly StoreSegmentStatus[];
+    try {
+      segments = subscription.segments();
+    } catch {
+      return [];
+    }
+    const statuses: HubSegmentStatus[] = [];
+    for (const segment of [...segments].sort((left, right) => segmentOrder(left.segment, right.segment))) {
+      if (encoder.encode(segment.segment).length > MAX_SEGMENT_BYTES) {
+        continue; // the hub drops a segment named in more than 128 bytes: so does the status
+      }
+      const progress = segment.committed ?? segment.position;
+      let until = '';
+      for (const range of this.openRanges) {
+        if (range.segment !== segment.segment || range.until === '' || this.atOrAfter(progress, range.until)) {
+          continue;
+        }
+        if (until === '' || this.before(until, range.until)) {
+          until = range.until;
+        }
+      }
+      statuses.push(
+        HubSegmentStatus.create({
+          segment: segment.segment,
+          position: boundedPosition(segment.position),
+          committed: boundedPosition(segment.committed),
+          head: boundedPosition(segment.head),
+          lag: segment.lag === undefined ? -1n : BigInt(Math.max(0, segment.lag)),
+          replayUntil: boundedPosition(until === '' ? undefined : until),
+        }),
+      );
+    }
+    return statuses;
+  }
+
+  /** The processor's state, as Kotlin ranks it: stopped, paused, failing, starting, running. */
+  private stateAt(now: number): ProcessorState {
+    if (!this.started || this.stopController.signal.aborted || this.operation !== undefined) {
+      return ProcessorState.PROCESSOR_STOPPED;
+    }
+    if (this.paused) {
+      return ProcessorState.PROCESSOR_PAUSED;
+    }
+    if (this.failingSinceMs !== undefined && now - this.failingSinceMs < FAILING_WINDOW_MS) {
+      return ProcessorState.PROCESSOR_FAILING;
+    }
+    if (!this.assignedOnce || this.rebalancing) {
+      return ProcessorState.PROCESSOR_STARTING;
+    }
+    return ProcessorState.PROCESSOR_RUNNING;
+  }
+
+  /** Whether `at` (a position, empty unknown) is at or past `until` by the event store's order. */
+  private atOrAfter(at: string | undefined, until: string): boolean {
+    if (at === undefined || at === '' || until === '') {
+      return false;
+    }
+    try {
+      return this.events.compare(at, until) >= 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether `left` comes before `right`; a throwing compare reads as no order. */
+  private before(left: string, right: string): boolean {
+    try {
+      return this.events.compare(left, right) < 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether a record at `position` of `segment` lies inside an open replay range (`[start, until)`). */
+  private inReplay(segment: string, position: string): boolean {
+    for (const range of this.openRanges) {
+      if (range.segment !== segment || range.until === '') {
+        continue;
+      }
+      try {
+        if (this.events.compare(range.start, position) <= 0 && this.events.compare(position, range.until) < 0) {
+          return true;
+        }
+      } catch {
+        // A compare that throws reads as "not in replay", as Kotlin's runCatching does.
+      }
+    }
+    return false;
+  }
+
+  /** Stamps the last error and starts the FAILING window (`lastError` is never a payload or a stack). */
+  private failing(error: string): void {
+    const now = this.clock.now();
+    this.lastErrorText = utf8Cut(error, MAX_LAST_ERROR_BYTES);
+    this.lastErrorAt = now;
+    this.failingSinceMs = now;
+  }
+
   /**
    * Starts reading: subscribes, and subscribes again after a backoff when a subscription fails. It
    * returns at once; a store that is not reachable now is retried rather than failing the app.
@@ -240,13 +497,34 @@ export class EventConsumer {
     if (this.stopController.signal.aborted) {
       return;
     }
+    this.started = true;
+    this.readControl().catch(() => undefined);
     // The read loop handles every failure it expects; anything else (a foreign store that resolves
     // no subscription, a Clock seam that throws) must be reported and end the consumer instead of
     // becoming an unhandled rejection that crashes the process.
     void this.run().catch((error: unknown) => {
       warn(`the event processor ${this.processor} stopped with an unexpected error`, detail(error));
+      this.failing(detail(error));
       this.stopController.abort();
     });
+  }
+
+  /** Reads the processor's control document once: a pause another instance wrote holds this one too. */
+  private async readControl(): Promise<void> {
+    if (this.store.control === undefined) {
+      return;
+    }
+    try {
+      const state = await this.store.control.get(this.processor);
+      if (state.paused) {
+        this.pause();
+      }
+      if (state.replay.length > 0) {
+        this.replay(state.replay);
+      }
+    } catch {
+      // The control document is unreadable now; the plane's poll converges the processor later.
+    }
   }
 
   /**
@@ -301,6 +579,9 @@ export class EventConsumer {
         return;
       }
       this.subscription = subscription;
+      if (this.paused) {
+        subscription.pause();
+      }
       const startedAt = this.clock.now();
       const read = { delivered: false };
       let failure: unknown;
@@ -324,6 +605,8 @@ export class EventConsumer {
           `the event processor ${this.processor} stopped reading ${this.subscriptionName}, subscribing again in ${wait} ms`,
           detail(failure),
         );
+        this.failing(`subscription: ${detail(failure)}`);
+        this.rebalancing = true; // STARTING until the next subscription's assignment
       }
       if (!(await this.sleep(wait))) {
         return;
@@ -360,6 +643,11 @@ export class EventConsumer {
         continue;
       }
       read.delivered = true;
+      const trouble0 = subscription.takeError();
+      if (trouble0 !== undefined && !this.stopController.signal.aborted) {
+        warn(`the event processor ${this.processor} reported a subscription error`, trouble0);
+        this.failing(trouble0);
+      }
       const handling = this.handle(subscription, event);
       this.inHand = handling;
       try {
@@ -370,6 +658,7 @@ export class EventConsumer {
       const trouble = subscription.takeError();
       if (trouble !== undefined && !this.stopController.signal.aborted) {
         warn(`the event processor ${this.processor} reported a subscription error`, trouble);
+        this.failing(trouble);
       }
     }
   }
@@ -418,17 +707,22 @@ export class EventConsumer {
    * `keysUnknown` into `parkedKeys`; on failure they stay in `keysUnknown`.
    */
   private async assignment(change: Assigned | Revoked): Promise<void> {
-    if (this.deadLetterMode !== 'collection') {
-      return;
-    }
     if (change.kind === 'revoked') {
+      this.rebalancing = true;
       for (const segment of change.segments) {
         this.keysUnknown.delete(segment);
         this.parkedKeys.delete(segment);
       }
+    } else {
+      // Any assignment ends the change (an empty one when nothing new came); an instance that
+      // joined and holds nothing is a member, idle, RUNNING.
+      this.assignedOnce = true;
+      this.rebalancing = false;
+    }
+    if (this.deadLetterMode !== 'collection') {
       return;
     }
-    if (change.segments.length === 0) {
+    if (change.kind !== 'assigned' || change.segments.length === 0) {
       return;
     }
     // Guard the in-flight window: mark segments unknown so keyed records arriving
@@ -532,6 +826,8 @@ export class EventConsumer {
       // decode, so the histogram sees the attempt, not only the count.
       this.telemetry.eventHandled(this.processor, type, (performance.now() - decodeStartedAt) / 1000);
       const letter = this.letters.park(delivery, deadLetterFailure(error), 1);
+      this.failedTotal += 1n;
+      this.failing(detail(error));
       warn(
         `the payload of the ${type} record at ${this.source}-${delivery.segment}@${delivery.position} cannot be read by its handlers in processor ${this.processor}; parked as dead letter ${letter.id}`,
         detail(error),
@@ -560,6 +856,9 @@ export class EventConsumer {
     handlers: readonly RegisteredEvent[],
     payloads: readonly unknown[],
   ): Promise<void> {
+    const replaying = this.inReplay(delivery.segment, delivery.position);
+    const running = handlers.filter((handler) => handler.replay || !replaying);
+    const skipping = replaying && running.length < handlers.length;
     const context = this.contextOf(delivery, eventId);
     const userId = delivery.headers[EVENT_HEADERS.userId] ?? '';
     const marker = markerOf(this.processor, this.source, delivery, type, eventId, this.clock.now());
@@ -567,7 +866,7 @@ export class EventConsumer {
       const startedAt = performance.now();
       let duplicate = false;
       try {
-        duplicate = await this.stageOne(marker, handlers, payloads, context, userId);
+        duplicate = await this.stageOne(marker, handlers, running, payloads, context, userId, skipping);
       } catch (error) {
         if (this.stopController.signal.aborted) {
           // Stopping: the record is not acknowledged and comes again to the next subscription.
@@ -592,6 +891,7 @@ export class EventConsumer {
         this.telemetry.eventHandled(this.processor, type, (performance.now() - startedAt) / 1000);
       }
       this.consumed(type, duplicate ? 'duplicate' : 'handled');
+      this.processedTotal += 1n;
       await this.ack(subscription, delivery);
       return;
     }
@@ -599,23 +899,30 @@ export class EventConsumer {
 
   /**
    * Records the marker and runs the handlers in one transaction; whether the marker was there
-   * already. A duplicate throws inside the transaction so it rolls back, as the port asks.
+   * already. A duplicate throws inside the transaction so it rolls back, as the port asks. A
+   * handler skipped by the replay flag leaves only its payload unused.
    */
   private async stageOne(
     marker: ProcessedMarker,
     handlers: readonly RegisteredEvent[],
+    running: readonly RegisteredEvent[],
     payloads: readonly unknown[],
     context: HandlerContext,
     userId: string,
+    skipping: boolean,
   ): Promise<boolean> {
     try {
       await this.store.transaction(async () => {
         if (!(await this.store.processed.record(marker))) {
           throw new Duplicate();
         }
-        for (let index = 0; index < handlers.length; index += 1) {
-          const handler = handlers[index] as RegisteredEvent;
-          await runInEventHandler(context, userId, () => handler.handler(payloads[index], context));
+        if (skipping) {
+          warn(
+            `the ${marker.type} event at ${this.source}-${marker.segment}@${marker.position} is a replay in processor ${this.processor}: ${handlers.length - running.length} of its handlers do not replay and are skipped`,
+          );
+        }
+        for (const handler of running) {
+          await runInEventHandler(context, userId, () => handler.handler(payloads[handlers.indexOf(handler)], context));
         }
       });
     } catch (error) {
@@ -676,6 +983,8 @@ export class EventConsumer {
     const eventId = eventIdOf(delivery, this.source);
     if (this.deadLetterMode === 'log') {
       this.consumed(type, 'failed');
+      this.failedTotal += 1n;
+      this.failing(detail(failure));
       warn(
         `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; it is acknowledged and skipped (the dead-letter mode is log)`,
         detail(failure),
@@ -684,6 +993,8 @@ export class EventConsumer {
       return;
     }
     if (this.deadLetterMode === 'event-store') {
+      this.failedTotal += 1n;
+      this.failing(detail(failure));
       warn(
         `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; sending it to ${deadLetterSource(this.source)}`,
         detail(failure),
@@ -695,6 +1006,8 @@ export class EventConsumer {
       return;
     }
     const letter = this.letters.park(delivery, deadLetterFailure(failure), attempts);
+    this.failedTotal += 1n;
+    this.failing(detail(failure));
     warn(
       `the ${type} event ${eventId} failed on every one of its ${attempts} attempts in processor ${this.processor}; parked as dead letter ${letter.id}`,
       detail(failure),
@@ -716,11 +1029,15 @@ export class EventConsumer {
     const where = `${this.source}-${delivery.segment}@${delivery.position}`;
     if (this.deadLetterMode === 'log') {
       this.consumed(type, 'failed');
+      this.failedTotal += 1n;
+      this.failing(`cannot be handled (${why})`);
       warn(`the record at ${where} of type ${type} cannot be handled (${why}); it is acknowledged and skipped`);
       await this.ack(subscription, delivery);
       return;
     }
     if (this.deadLetterMode === 'event-store') {
+      this.failedTotal += 1n;
+      this.failing(`cannot be handled (${why})`);
       warn(
         `the record at ${where} of type ${type} cannot be handled (${why}); sending it to ${deadLetterSource(this.source)}`,
       );
@@ -731,6 +1048,8 @@ export class EventConsumer {
       return;
     }
     const letter = this.letters.parkInvalid(delivery, why);
+    this.failedTotal += 1n;
+    this.failing(`cannot be handled (${why})`);
     warn(`the record at ${where} of type ${type} cannot be handled (${why}); parked as dead letter ${letter.id}`);
     await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
   }
@@ -969,4 +1288,36 @@ function detail(error: unknown): string {
     return `${error.name}: ${error.message}`;
   }
   return String(error);
+}
+
+/** The order of two names of the status's bounded lists (capabilities, event types). */
+function compare(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+/** A position as the status carries it: empty when unknown or longer than the hub's bound (never cut). */
+function boundedPosition(position: string | undefined): string {
+  if (position === undefined || position === '' || encoder.encode(position).length > MAX_POSITION_BYTES) {
+    return '';
+  }
+  return position;
+}
+
+/** `text` cut to at most `maxBytes` UTF-8 bytes, at a code point boundary. */
+export function utf8Cut(text: string, maxBytes: number): string {
+  if (encoder.encode(text).length <= maxBytes) {
+    return text;
+  }
+  let kept = '';
+  let bytes = 0;
+  for (const char of text) {
+    const size = encoder.encode(char).length;
+    if (bytes + size > maxBytes) {
+      break;
+    }
+    kept += char;
+    bytes += size;
+  }
+  return kept;
 }

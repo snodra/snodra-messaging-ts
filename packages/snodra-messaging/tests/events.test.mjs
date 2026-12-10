@@ -12,6 +12,7 @@ import {
   t,
 } from '../dist/index.js';
 import { outgoingEvent } from '../dist/internal/event-build.js';
+import { EventRegistry } from '../dist/internal/event-registry.js';
 import { runInEventHandler, runInHandlerContext } from '../dist/internal/scope.js';
 import { headerVersion, malformed, parseVersion } from '../dist/internal/versions.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -393,4 +394,12 @@ eventsTest('the version header grammar is one parser for requests and events', (
   assert.equal(headerVersion({ 'snodra-schema-version': '3' }), 3);
   assert.equal(headerVersion({ 'snodra-schema-version': 'x' }), undefined);
   assert.match(malformed({ 'snodra-schema-version': 'x' }), /is not a version \(a positive integer up to 4294967295\)/);
+});
+
+eventsTest('an event handler records whether it replays, true by default', () => {
+  const registry = new EventRegistry();
+
+  assert.equal(registry.add(OrderPlaced, () => {}).replay, true);
+  assert.equal(registry.add(OrderPlaced, () => {}, { replay: true }).replay, true);
+  assert.equal(registry.add(OrderPlaced, () => {}, { processor: 'projections', replay: false }).replay, false);
 });

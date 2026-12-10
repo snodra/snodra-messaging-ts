@@ -59,6 +59,7 @@ import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
+import { ResetRegistry } from './internal/reset-registry.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
@@ -1165,6 +1166,8 @@ export class App {
 
   private readonly handlers = new Map<string, HandlerEntry>();
   private readonly events = new EventRegistry();
+  /** The reset handlers by processor (level 3); the control plane's reset execute reads them. */
+  private readonly resets = new ResetRegistry(this.events);
   private readonly commandTypes: string[] = [];
   private readonly queryTypes: string[] = [];
   private readonly sharedQueryTypes: string[] = [];
@@ -1960,6 +1963,7 @@ export class App {
 
   private async doStart(): Promise<void> {
     this.events.close();
+    this.resets.close();
     // A guarded handler without a JWKS could only ever refuse its callers, or act on claims
     // nobody verified: that is a deployment error, named at startup (library-authors/messages.md,
     // Forwarded identity; Kotlin `RequiresAuthenticationGuard`, Rust `app.rs`, Go `identity.go`,
