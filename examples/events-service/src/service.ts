@@ -2,10 +2,15 @@
  * An orders service that publishes an event from a command and projects it in an event handler.
  *
  * The command writes no database row itself: the outbox entry of `orders.OrderPlaced` is the only
- * state it writes, and the event handler in the `projections` processor projects it.
- * `orders.GetOrder` answers what the projection holds. Both stores are in memory here, so the
- * example runs with no infrastructure; a real service replaces them with its own database and
- * broker, keeping the same handlers.
+ * state it writes, and the event handler in the `projections` processor projects it. A second
+ * processor, `notifications`, delivers the same events and never fails: pausing or resetting one
+ * processor leaves the other alone. `orders.GetOrder` answers what the projection holds. Both
+ * stores are in memory here, so the example runs with no infrastructure; a real service replaces
+ * them with its own database and broker, keeping the same handlers.
+ *
+ * The example also shows the level-3 processor control: `app.pauseProcessor`, and a reset handler
+ * that clears the projection a reset's replay rebuilds. A poisoned event parks a dead letter at the
+ * operator's hand. See the README's walkthrough.
  */
 
 import {
@@ -16,6 +21,7 @@ import {
   MemoryEventStore,
   MemoryStore,
   message,
+  type ResetContext,
   settingsFromEnv,
   t,
 } from 'snodra-messaging';
@@ -32,6 +38,9 @@ export const SERVICE = 'orders-service';
  */
 export const PROCESSOR = 'projections';
 
+/** The second processor: it delivers notifications for the same events and never fails. */
+export const NOTIFICATIONS = 'notifications';
+
 /** A customer orders something. */
 export const PlaceOrder = message('orders.PlaceOrder', {
   shape: t.object({ orderId: t.string(), total: t.integer() }),
@@ -40,9 +49,15 @@ export const PlaceOrder = message('orders.PlaceOrder', {
 /** The reply of `PlaceOrder`: the command's only lasting result is the event it records. */
 export const OrderAccepted = message('orders.OrderAccepted', { shape: t.object({}) });
 
-/** The event the command records: it states what happened, and other services may handle it too. */
+/**
+ * The event the command records: it states what happened, and other services may handle it too.
+ *
+ * `poison` is the example's operator demo: an event published with it set fails its `projections`
+ * handler until an operator allows the order, so the dead letters, the retry and the pause have
+ * something to act on. A real event carries no such flag.
+ */
 export const OrderPlaced = message('orders.OrderPlaced', {
-  shape: t.object({ orderId: t.string(), total: t.integer() }),
+  shape: t.object({ orderId: t.string(), total: t.integer(), poison: t.optional(t.boolean()) }),
 });
 
 /** A question over what the event handler projected. */
@@ -53,10 +68,15 @@ export const Order = message('orders.Order', {
   shape: t.object({ orderId: t.string(), total: t.integer() }),
 });
 
-/** What the event handler has projected: the read model of the example. */
+/** What the event handlers have projected: the read model of the example. */
 export class Projection {
   /** The total of every placed order, by order id. */
   readonly totals = new Map<string, number>();
+  /**
+   * The order ids whose poison event the operator allowed: a dead-letter retry runs the handler
+   * again, and with the id here it projects the order instead of failing.
+   */
+  readonly allowed = new Set<string>();
 }
 
 /**
@@ -83,6 +103,17 @@ export function settingsFromEnvironment(env: NodeJS.ProcessEnv = process.env): A
   return settingsFromEnv(named === undefined || named === '' ? { ...env, SNODRA_SERVICE_NAME: SERVICE } : env);
 }
 
+/** What `build()` returns: the app, the read model and what the processors did with the events. */
+export interface Service {
+  readonly app: App;
+  /** What the `projections` handler has projected. */
+  readonly projection: Projection;
+  /** The order ids the `notifications` processor delivered, in delivery order. */
+  readonly notifications: string[];
+  /** The resets the App's reset handler ran, as they were given to it. */
+  readonly resets: ResetContext[];
+}
+
 /**
  * The orders service, on the in-memory stores, and the projection it fills.
  *
@@ -93,7 +124,7 @@ export function build(
   settings: AppSettingsInput = settingsFromEnvironment(),
   projection: Projection = new Projection(),
   options: ServiceOptions = {},
-): { app: App; projection: Projection } {
+): Service {
   const appOptions: ServiceOptions = {
     store: options.store ?? new MemoryStore(),
     eventStore: options.eventStore ?? new MemoryEventStore(),
@@ -102,6 +133,8 @@ export function build(
     ...(options.dial === undefined ? {} : { dial: options.dial }),
   };
   const app = new App(settings, appOptions);
+  const notifications: string[] = [];
+  const resets: ResetContext[] = [];
 
   app.commandHandler(PlaceOrder, OrderAccepted, async (command) => {
     // The outbox append is its own transaction here: in memory the event is published even if this
@@ -116,7 +149,29 @@ export function build(
     (event) => {
       // At least once: a redelivery is skipped by the event's stage-1 marker, so the projection is
       // written exactly once.
+      if (event.poison === true && !projection.allowed.has(event.orderId)) {
+        throw new Error(`orders.OrderPlaced ${event.orderId}: the event is poisoned; allow the order before retrying`);
+      }
       projection.totals.set(event.orderId, event.total);
+    },
+    { processor: PROCESSOR },
+  );
+
+  app.eventHandler(
+    OrderPlaced,
+    (event) => {
+      // A notification is an effect outside the read model: the operator may pause or reset the
+      // projections processor without stopping these.
+      notifications.push(event.orderId);
+    },
+    { processor: NOTIFICATIONS },
+  );
+
+  app.resetHandler(
+    (reset) => {
+      // A reset's replay rebuilds the projection from the events: it starts empty.
+      resets.push(reset);
+      projection.totals.clear();
     },
     { processor: PROCESSOR },
   );
@@ -125,5 +180,5 @@ export function build(
     return Order({ orderId: query.orderId, total: projection.totals.get(query.orderId) ?? 0 });
   });
 
-  return { app, projection };
+  return { app, projection, notifications, resets };
 }

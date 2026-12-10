@@ -103,12 +103,18 @@ What level 2 gives here:
 - **The telemetry:** `outboxPublished`, `eventConsumed` and `eventHandled`, plus the outbox gauges, which
   `snodra-messaging-observability` records as the five level-2 instruments.
 
-**Partly implemented: level 3.** The level-3 pieces landed so far are the two kits' level-3 checks and the in-memory
-stores' level-3 ports: `runEventStoreConformance(kit, { level: 3 })` (the nine plus the capability checks, the
-in-memory store passing them through its `admin`), `runStoreConformance(open, { level: 3 })` (the nine plus the
-eight message-store ones), and the consumer's dead letters (mode `collection`, `event-store` and `log`, with sequenced
-parking). **Not implemented: the rest of levels 3–4** — named processors' status and control, the
-reset and replay that drive `EventStoreAdmin`, sagas, deadlines and idempotent
+**Partly implemented: level 3.** The level-3 pieces landed so far: the two kits' level-3 checks and the in-memory
+stores' level-3 ports (`runEventStoreConformance(kit, { level: 3 })` and `runStoreConformance(open, { level: 3 })`,
+the in-memory store passing the event-store ones through its `admin`); the consumer's dead letters (mode
+`collection`, `event-store` and `log`, with sequenced parking) and its pause, replay ranges and processor status;
+the control plane that answers the hub's control requests off the read loop (the leased reset, the pause and
+resume, the dead-letter actions, the 5 s convergence poll); the processor status on the wire and the three processor
+instruments; and the App's processor surface — `app.pauseProcessor(processor, { signal, timeoutMs })` and
+`app.resumeProcessor` (the pause written to the message store by `local`, bounded at 5 s, refused before `start()`
+and after `stop()` and for a processor this instance does not run) and `app.resetHandler(handler,
+{ processor })` (run before any marker or position moves, closed after `start()`). The store add-ons' level-3 sides
+(dead letters and processor control against real brokers and databases) are still to come.
+**Not implemented: the rest of levels 3–4** — the interop probe's level-3 profile, sagas, deadlines and idempotent
 external calls. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -148,7 +154,9 @@ external calls. The six packages are published on npm; `latest` is the newest re
   own README with its settings, its guarantees and the images its tests pin.
 - A runnable events example (`examples/events-service`): an orders service whose command appends an event to the
   outbox, whose relay publishes it to the in-memory event store, and whose `projections` processor fills the read model
-  a query answers. It runs without a hub and its tests drive it over the scripted hub.
+  a query answers, beside a `notifications` processor that never fails. It shows the processor control too — the pause
+  from code, a reset handler and a poisoned event's dead-letter retry — and runs without a hub, its tests driving it
+  over the scripted hub.
 - The cross-language stores probe (`examples/store-interop`): the service the snodra-conformance `stores` profile
   drives at level 2. One `App` per store family on the in-memory message store, the SQL and MongoDB add-ons, the
   Kafka event store and the RabbitMQ Streams event store; it serves the profile's shared `orders.interop.*` commands
@@ -979,8 +987,10 @@ and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instr
 dead-letter and saga instruments are not implemented. A request the hub routes before its `RegisterAck` is served at
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
-add-ons implement the ports against real brokers and databases and are published on npm, and the
-processors' level-3 controls, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
+add-ons implement the ports against real brokers and databases and are published on npm; level 3 adds the consumer's
+dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
+`pauseProcessor`/`resumeProcessor`/`resetHandler` surface, while the store add-ons' level-3 sides, the interop
+profile, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the

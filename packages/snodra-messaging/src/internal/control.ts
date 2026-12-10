@@ -46,6 +46,7 @@ import type { DeadLetterMode } from '../settings.js';
 import type { MessageStore, ProcessorControlState } from '../store.js';
 import type { Clock, ClockTimer } from './clock.js';
 import type { EventConsumer } from './consumer.js';
+import { InvalidRequestError } from './errors.js';
 import type { EventRegistry } from './event-registry.js';
 import { DeadLetterAdmin } from './letters.js';
 import { merged, type PositionOrder, replaying } from './reset-ranges.js';
@@ -372,7 +373,10 @@ export class ProcessorControl {
   private slot(processor: string): Slot {
     const slot = this.slots.get(processor);
     if (slot === undefined) {
-      throw new Error(`processor ${processor} does not run in this instance (no event handler in it)`);
+      // This library's stable mapping of the references' "invalid" refusal for a processor this
+      // instance does not run (Go wraps ErrInvalid, Python raises NotRunHere): the pause and resume
+      // the App exposes refuse with it, naming the processor.
+      throw new InvalidRequestError(`processor ${processor} does not run on this instance`);
     }
     return slot;
   }

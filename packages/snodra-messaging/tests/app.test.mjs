@@ -6,6 +6,7 @@ import {
   ContractKind,
   ErrorCode,
   Flow,
+  ProcessorState,
   Reply,
   ReplyEnd,
   ReplyPart,
@@ -24,6 +25,8 @@ import {
   HandlerError,
   InvalidRequestError,
   LostPartsError,
+  MemoryEventStore,
+  MemoryStore,
   MessageTimeoutError,
   message,
   NeverSentError,
@@ -3199,4 +3202,171 @@ appTest('a queued subscription end is replaced by the admission refusal', async 
   assert.equal(end.error.code, ErrorCode.UNAUTHENTICATED);
   assert.equal(end.error.message, 'bad token');
   await stopApp(app, hub);
+});
+
+// --- Task 10: pauseProcessor, resumeProcessor, resetHandler ---
+
+const OrderPlaced = message('orders.OrderPlaced', { shape: t.object({ orderId: t.string() }) });
+
+/**
+ * An app with event handlers on the hubless in-memory stores: its consumers run in-process, so a
+ * pause, a resume and the status they report are the ones a deployment sees.
+ */
+function eventApp({ clock = fakeClock(0), store, eventStore, processors = ['default'] } = {}) {
+  const memory = store ?? new MemoryStore({ clock: () => clock.now() });
+  const events = eventStore ?? new MemoryEventStore({ segments: 1 });
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { clock, store: memory, eventStore: events },
+  );
+  for (const processor of processors) {
+    app.eventHandler(OrderPlaced, () => {}, { processor });
+  }
+  return { app, store: memory, eventStore: events, clock };
+}
+
+/** The state a started processor reports, read from the App's control plane. */
+function stateOf(app, processor) {
+  return app
+    .controlPlaneForTest()
+    ?.statuses()
+    .find((status) => status.name === processor)?.state;
+}
+
+/** The store's control port with every method delegated and `setPaused` recorded (or gated). */
+function watchingControl(store, { hang = false } = {}) {
+  const inner = store.control;
+  const paused = [];
+  store.control = {
+    get: (processor) => inner.get(processor),
+    setPaused: (processor, isPaused, by, now) => {
+      paused.push({ processor, paused: isPaused, by });
+      return hang ? new Promise(() => {}) : inner.setPaused(processor, isPaused, by, now);
+    },
+    lock: (processor, operation, lease, now) => inner.lock(processor, operation, lease, now),
+    extend: (processor, operation, lease, now) => inner.extend(processor, operation, lease, now),
+    release: (processor, operation, now) => inner.release(processor, operation, now),
+    expire: (processor, now) => inner.expire(processor, now),
+    setReplay: (processor, ranges, now) => inner.setReplay(processor, ranges, now),
+    removeRange: (processor, range, now) => inner.removeRange(processor, range, now),
+  };
+  return paused;
+}
+
+appTest('pauseProcessor writes the pause by local and pauses the consumer; resume clears both', async () => {
+  const { app, store } = eventApp();
+  await app.start();
+  try {
+    assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
+    await app.pauseProcessor('default');
+    const paused = await store.control.get('default');
+    assert.equal(paused.paused, true);
+    assert.equal(paused.pausedBy, 'local');
+    await flush();
+    assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_PAUSED);
+
+    // Idempotent: a second pause keeps the same state and does not fail.
+    await app.pauseProcessor('default');
+    await flush();
+    const again = await store.control.get('default');
+    assert.equal(again.paused, true);
+    assert.equal(again.pausedBy, 'local');
+    assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_PAUSED);
+
+    await app.resumeProcessor('default');
+    const resumed = await store.control.get('default');
+    assert.equal(resumed.paused, false);
+    assert.equal(resumed.pausedBy, undefined);
+    await flush();
+    assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
+  } finally {
+    await app.stop();
+  }
+});
+
+appTest('pauseProcessor refuses a processor this instance does not run, naming it', async () => {
+  const { app } = eventApp({ processors: ['default'] });
+  await app.start();
+  try {
+    await assert.rejects(
+      app.pauseProcessor('projections'),
+      (error) =>
+        error instanceof InvalidRequestError &&
+        error.code === 'INVALID_REQUEST' &&
+        /processor projections does not run on this instance/.test(error.message),
+    );
+    await assert.rejects(app.resumeProcessor('projections'), InvalidRequestError);
+    assert.equal(app.controlPlaneForTest().statuses().length, 1);
+  } finally {
+    await app.stop();
+  }
+});
+
+appTest('pauseProcessor before start and after stop refuses naming the state, as send does', async () => {
+  const { app } = eventApp();
+  await assert.rejects(
+    app.pauseProcessor('default'),
+    (error) => error instanceof InvalidRequestError && /pauseProcessor: the app is not started/.test(error.message),
+  );
+  await assert.rejects(
+    app.resumeProcessor('default'),
+    (error) => error instanceof InvalidRequestError && /resumeProcessor: the app is not started/.test(error.message),
+  );
+  await app.start();
+  await app.stop();
+  await assert.rejects(
+    app.pauseProcessor('default'),
+    (error) => error instanceof InvalidRequestError && /pauseProcessor: the app was shut down/.test(error.message),
+  );
+  await assert.rejects(
+    app.resumeProcessor('default'),
+    (error) => error instanceof InvalidRequestError && /resumeProcessor: the app was shut down/.test(error.message),
+  );
+});
+
+appTest('the pause store write is bounded by timeoutMs', async () => {
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const paused = watchingControl(store, { hang: true });
+  const { app } = eventApp({ clock, store });
+  await app.start();
+  try {
+    const pausing = app.pauseProcessor('default', { timeoutMs: 250 });
+    clock.advance(250);
+    await assert.rejects(
+      pausing,
+      (error) =>
+        error instanceof OutcomeUnknownError &&
+        /pauseProcessor: the message store did not answer within 250 ms/.test(error.message),
+    );
+    assert.equal(paused.length, 1, 'the write was attempted once');
+    assert.equal(
+      stateOf(app, 'default'),
+      ProcessorState.PROCESSOR_RUNNING,
+      'a write that did not answer pauses nothing',
+    );
+  } finally {
+    await app.stop();
+  }
+});
+
+appTest('a signal aborted before the call refuses before anything is written', async () => {
+  const { app, store } = eventApp();
+  await app.start();
+  try {
+    const paused = watchingControl(store);
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      app.pauseProcessor('default', { signal: controller.signal }),
+      (error) =>
+        error instanceof NeverSentError &&
+        /pauseProcessor: the request was cancelled before it was sent/.test(error.message),
+    );
+    assert.deepEqual(paused, [], 'the store was never asked');
+    assert.equal((await store.control.get('default')).paused, false);
+    assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
+  } finally {
+    await app.stop();
+  }
 });

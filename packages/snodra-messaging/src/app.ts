@@ -27,7 +27,7 @@ import {
   type SnodraError,
   UnauthenticatedError,
 } from './errors.js';
-import type { EventHandlerOptions, PublishOptions } from './events.js';
+import type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
 import type { EventStore } from './eventstore.js';
 import type { Guard } from './guards.js';
 import {
@@ -110,6 +110,12 @@ function clientVersionOf(packageVersion: string): string {
 
 /** How long a call waits for a hub to acknowledge the registration before it gives up. */
 const READY_TIMEOUT_MS = 5000;
+
+/**
+ * How long a processor pause or resume waits for the message store to keep it (the references'
+ * bound; `snodra.INVALID`'s store write is bounded the same way).
+ */
+const PROCESSOR_PAUSE_BOUND_MS = 5000;
 
 /** The deadline of a call that chose no timeout and has no configured default (`protocol.md`, Timeouts). */
 const DEFAULT_CALL_DEADLINE_MS = 5000;
@@ -1138,6 +1144,18 @@ class Slots {
   }
 }
 
+/** Options `pauseProcessor` and `resumeProcessor` accept. */
+export interface ProcessorPauseOptions {
+  /**
+   * Aborts the wait. An already-aborted signal refuses the call before anything is written; an
+   * abort while the store write is in flight ends the wait, and the write may still be kept (the
+   * store port takes no signal).
+   */
+  readonly signal?: AbortSignal;
+  /** How long the message store's write may take before the call gives up (default 5 s). */
+  readonly timeoutMs?: number;
+}
+
 /**
  * One service instance on one hub: it registers the command and query types it handles, serves
  * the requests the hub forwards, and sends commands and queries through the same stream.
@@ -1414,6 +1432,45 @@ export class App {
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       options,
     );
+  }
+
+  /**
+   * Registers a reset handler: what a reset of one processor clears before its replay rebuilds the
+   * rest. The handler runs before any marker or position moves, in registration order with the
+   * processor's other reset handlers; it may fail, and the reset then stops with nothing moved.
+   *
+   * A reset handler exists to clear what a replay rebuilds, so its processor needs an event handler
+   * (`ConfigurationError` otherwise, and for a name outside `[a-z0-9][a-z0-9-]{0,47}`).
+   * Registration closes when the app starts, as every registration does.
+   */
+  resetHandler(handler: (reset: ResetContext) => unknown, options: { readonly processor?: string } = {}): void {
+    this.resets.add(options.processor ?? 'default', handler);
+  }
+
+  /**
+   * Pauses the event processor `processor` on every instance of the service: the pause is kept in
+   * the message store (paused by `'local'`), this instance's consumer stops delivering at once
+   * without leaving the processor's subscription, and the other instances follow within their
+   * control poll. Idempotent.
+   *
+   * It is a runtime call: before `start()` and after `stop()` it refuses with an
+   * `InvalidRequestError` naming the state, as `send` does, and a processor this instance does not
+   * run (or has not started) refuses with an `InvalidRequestError` naming the processor. The store
+   * write is bounded (`timeoutMs`, 5 s by default); a signal already aborted refuses before
+   * anything is written, and one aborted during the write ends the wait (the pause may still be
+   * kept — the port takes no signal, so the outcome is unknown, never sent-safe as a call is).
+   */
+  async pauseProcessor(processor: string, options: ProcessorPauseOptions = {}): Promise<void> {
+    await this.setProcessorPaused('pauseProcessor', processor, true, options);
+  }
+
+  /**
+   * Resumes the event processor `processor`: the stored pause is cleared and this instance
+   * delivers again from where the pause stopped it; the other instances follow within their
+   * control poll. Idempotent; refused as `pauseProcessor` is.
+   */
+  async resumeProcessor(processor: string, options: ProcessorPauseOptions = {}): Promise<void> {
+    await this.setProcessorPaused('resumeProcessor', processor, false, options);
   }
 
   /**
@@ -2269,6 +2326,81 @@ export class App {
    */
   private processorStatuses(): readonly ProcessorStatus[] {
     return this.controlPlane?.statuses() ?? [];
+  }
+
+  /**
+   * The pause or resume of one processor: the state guard, then the plane's local path — the store
+   * write bounded by `options.timeoutMs` (5 s default), the consumer paused or resumed at once. A
+   * signal already aborted refuses before anything is written, as a never-sent call does; one that
+   * aborts during the write ends the wait, and whether the store kept the pause is unknown to the
+   * caller (the port takes no signal), so the refusal names the outcome unknown.
+   */
+  private async setProcessorPaused(
+    what: 'pauseProcessor' | 'resumeProcessor',
+    processor: string,
+    paused: boolean,
+    options: ProcessorPauseOptions,
+  ): Promise<void> {
+    if (this.state === 'stopped') {
+      throw new InvalidRequestError(`${what}: the app was shut down`);
+    }
+    if (this.state !== 'started') {
+      throw new InvalidRequestError(`${what}: the app is not started`);
+    }
+    if (options.signal?.aborted === true) {
+      throw new NeverSentError(`${what}: the request was cancelled before it was sent`);
+    }
+    if (options.timeoutMs !== undefined && (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1)) {
+      throw new ConfigurationError(`${what}: timeoutMs must be a positive integer, got ${String(options.timeoutMs)}`);
+    }
+    const plane = this.controlPlane;
+    if (plane === undefined) {
+      throw new InvalidRequestError(
+        `${what}: processor '${processor}' does not run on this instance (the app runs no event processors)`,
+      );
+    }
+    const boundMs = options.timeoutMs ?? PROCESSOR_PAUSE_BOUND_MS;
+    const write = paused ? plane.pause(processor) : plane.resume(processor);
+    const outcome = await new Promise<'done' | 'timeout' | 'cancelled'>((resolve, reject) => {
+      // The plane's refusal (a processor this instance does not run) is the caller's answer,
+      // never behind the bound: it rejects this promise at once.
+      const timer = this.clock.setTimeout(() => resolve('timeout'), boundMs);
+      const clear = () => this.clock.clearTimeout(timer);
+      let onAbort: (() => void) | undefined;
+      if (options.signal !== undefined) {
+        onAbort = () => {
+          clear();
+          resolve('cancelled');
+        };
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      const settle = () => {
+        clear();
+        if (onAbort !== undefined) {
+          options.signal?.removeEventListener('abort', onAbort);
+        }
+      };
+      write.then(
+        () => {
+          settle();
+          resolve('done');
+        },
+        (error: unknown) => {
+          settle();
+          reject(error);
+        },
+      );
+    });
+    if (outcome === 'done') {
+      return;
+    }
+    if (outcome === 'timeout') {
+      const boundWord = options.timeoutMs === undefined ? '5 s' : `${boundMs} ms`;
+      throw new OutcomeUnknownError(
+        `${what}: the message store did not answer within ${boundWord}; the pause may still be kept`,
+      );
+    }
+    throw new CancelledError(`${what}: the request was cancelled; whether the store kept it is unknown`);
   }
 
   /** Starts the outbox relay, when both stores are there and the setting is on. */

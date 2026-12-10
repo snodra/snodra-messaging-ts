@@ -4,8 +4,11 @@ An orders service on the Snodra TypeScript library. `orders.PlaceOrder` appends 
 to the outbox; in memory the append is its own transaction, so the event is published even if the
 handler fails afterwards. A command that writes its own rows opens one `store.transaction()` and
 publishes inside it, so both commit together (or neither does). The relay publishes the event; the
-`projections` processor handles it and fills the read model; `orders.GetOrder` answers it. Both
-stores are the in-memory ones, so the example runs with nothing else.
+`projections` processor handles it and fills the read model, while the `notifications` processor
+delivers the same events and never fails; `orders.GetOrder` answers what the projection holds.
+Both stores are the in-memory ones, so the example runs with nothing else. The processor control
+(the pause from code, a reset handler and a poisoned event's dead letter) has its own
+[walkthrough](#the-operator-walkthrough-processor-control) below.
 
 ## Run
 
@@ -35,7 +38,40 @@ npm run build && node --test examples/events-service/tests/service.test.mjs
 ```
 
 The tests start the service on the in-memory stores, drive it without a hub and over the scripted
-hub, and deliver one event twice to show the processed-event marker.
+hub, deliver one event twice to show the processed-event marker, pause the `projections` processor
+while the `notifications` processor keeps delivering, park a poisoned event as a dead letter and
+retry it, and run a reset whose replay rebuilds the projection.
+
+## The operator walkthrough (processor control)
+
+The example carries a second processor, `notifications`, beside the `projections` one, and a
+`poison` flag on `orders.OrderPlaced`. Together they give pause, reset and a dead-letter retry
+something to act on, in the same shapes the hub's control requests use (the dashboard and the
+event browser drive a real hub's; this walkthrough shows the local calls, on the in-memory stores,
+so it runs in-process with no infrastructure).
+
+1. **Pause.** `app.pauseProcessor('projections')` writes the pause to the message store, paused by
+   `local`, and this instance's consumer stops delivering at once — the `notifications` processor is
+   untouched, and a new event still delivers there while the projection waits. The dashboard's
+   pause button does the same through the hub (paused by the control id). Every other instance of
+   the service follows within its 5 s control poll; `app.resumeProcessor('projections')` clears it.
+2. **A poison event and its dead letter.** An event published with
+   `poison: true` fails the `projections` handler on purpose — after its attempts the consumer
+   parks it in the message store's dead letters (the `INVALID`-shaped demo; the operator sees the
+   letter on the dashboard, its error naming the order). The `notifications` processor delivered
+   the same event: one processor's failure never touches another.
+3. **The retry.** Once the operator allows the order (`projection.allowed.add(orderId)` here — a
+   real service would flip a row), the dashboard's retry (the `deadLetterRetry` control request)
+   runs the handler again under the letter's marker: the projection gains the order and the letter
+   is gone.
+4. **Reset.** `app.resetHandler((reset) => …, { processor: 'projections' })` clears the
+   projection before the replay rebuilds it: the reset runs it first, before any marker or
+   position moves, and then replays from the target (the earliest position here). The handler sees
+   the processor, the operation id, the target and the replay ranges.
+
+A real deployment runs the same shapes against a hub: the dashboard's processor page drives the
+pause, the reset and the dead-letter retry, and each one reaches this instance as the control
+request the tests drive directly.
 
 ## How it differs from the other libraries' examples
 
@@ -52,8 +88,8 @@ hub, and deliver one event twice to show the processed-event marker.
 
 ## What to look at
 
-- `src/service.ts`: the message types, the event handler in the `projections` processor, and
-  `build()`.
+- `src/service.ts`: the message types, the event handlers in the `projections` and `notifications`
+  processors, the reset handler that clears the projection, and `build()`.
 - `src/main.ts`: settings from the environment and the start/serve/stop lifecycle on SIGTERM or SIGINT.
 
 Both stores are in memory and not durable: they are for a local run and a test. A real service

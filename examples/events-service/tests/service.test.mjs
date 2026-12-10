@@ -2,11 +2,21 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MemoryEventStore, NoTelemetry, settingsFromEnv } from 'snodra-messaging';
-import { RequestKind, ServerMessage } from '../../../packages/snodra-messaging/dist/hubpb/hub.js';
+import { MemoryEventStore, MemoryStore, NoTelemetry, settingsFromEnv } from 'snodra-messaging';
+import { ControlRequest, RequestKind, ServerMessage } from '../../../packages/snodra-messaging/dist/hubpb/hub.js';
 import { fakeClock } from '../../../packages/snodra-messaging/tests/fake-clock.mjs';
 import { scriptedHub } from '../../../packages/snodra-messaging/tests/scripted-hub.mjs';
-import { build, GetOrder, Order, OrderAccepted, OrderPlaced, PlaceOrder, PROCESSOR, SERVICE } from '../dist/service.js';
+import {
+  build,
+  GetOrder,
+  NOTIFICATIONS,
+  Order,
+  OrderAccepted,
+  OrderPlaced,
+  PlaceOrder,
+  PROCESSOR,
+  SERVICE,
+} from '../dist/service.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -123,6 +133,36 @@ async function stopApp(app, hub) {
   await stopping;
 }
 
+/** A fake hub connection for the App's control plane: it records the frames it answers with. */
+function controlSink() {
+  return {
+    sent: [],
+    send(frame) {
+      this.sent.push(frame);
+    },
+  };
+}
+
+/** Waits for the reply to `controlId` the App's control plane sent on `connection`. */
+async function controlReply(connection, controlId) {
+  await waitFor(
+    () => connection.sent.some((frame) => frame.message?.controlReply?.controlId === controlId),
+    `the reply to ${controlId}`,
+  );
+  return connection.sent.find((frame) => frame.message?.controlReply?.controlId === controlId).message.controlReply;
+}
+
+/** Waits for the asynchronous `done`, failing after `timeoutMs`. */
+async function waitUntil(done, what, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await done())) {
+    if (Date.now() > deadline) {
+      assert.fail(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 serviceTest('the service starts hubless from the environment, publishes, projects and answers', async () => {
   const { app, projection } = build(hublessSettings());
   await app.start();
@@ -137,7 +177,7 @@ serviceTest('the service starts hubless from the environment, publishes, project
   }
 });
 
-serviceTest('an event delivered twice is projected once', async () => {
+serviceTest('an event delivered twice is projected once, and reaches both processors', async () => {
   const state = { publishes: [], acks: [], subscriptions: [], duplicated: false };
   const telemetry = new Consumed();
   const eventStore = redelivering(new MemoryEventStore(), state);
@@ -147,22 +187,26 @@ serviceTest('an event delivered twice is projected once', async () => {
     hubEnabled: false,
     outboxPollIntervalMs: 10,
   };
-  const { app, projection } = build(settings, undefined, { eventStore, telemetry });
+  const { app, projection, notifications } = build(settings, undefined, { eventStore, telemetry });
   await app.start();
   try {
     await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
-    await waitFor(() => state.acks.length === 2, 'both deliveries to be acknowledged');
+    await waitFor(() => state.acks.length === 4, 'both processors to acknowledge both deliveries');
     assert.equal(state.duplicated, true);
-    // One processor, named, with its own subscription; the relay published the event once, and the
-    // store then handed the processor the same record again with a tampered payload.
-    assert.deepEqual(state.subscriptions, [`${SERVICE}.${PROCESSOR}`]);
+    // Two processors, each named with its own subscription; the relay published the event once, and
+    // the store then handed both the same record again with a tampered payload.
+    assert.deepEqual(state.subscriptions, [`${SERVICE}.${NOTIFICATIONS}`, `${SERVICE}.${PROCESSOR}`]);
     assert.deepEqual(state.publishes, [OrderPlaced.type]);
-    assert.deepEqual(telemetry.events, [
-      { processor: PROCESSOR, type: OrderPlaced.type, outcome: 'handled' },
-      { processor: PROCESSOR, type: OrderPlaced.type, outcome: 'duplicate' },
+    const outcomes = telemetry.events.map(({ processor, outcome }) => `${processor}:${outcome}`).sort();
+    assert.deepEqual(outcomes, [
+      `${NOTIFICATIONS}:duplicate`,
+      `${NOTIFICATIONS}:handled`,
+      `${PROCESSOR}:duplicate`,
+      `${PROCESSOR}:handled`,
     ]);
-    // The second delivery carried total 999; the stage-1 marker skipped it.
+    // The second delivery carried total 999; the stage-1 marker skipped it in both processors.
     assert.equal(projection.totals.get('o-1'), 42);
+    assert.deepEqual(notifications, ['o-1']);
   } finally {
     await app.stop();
   }
@@ -230,3 +274,129 @@ serviceTest('the example serves without a hub until SIGTERM', async () => {
     }
   }
 });
+
+// --- the operator demonstration: pause, reset and a dead-letter retry (Task 10) ---
+
+serviceTest('pausing the projections processor leaves the notifications processor delivering', async () => {
+  const store = new MemoryStore();
+  const { app, projection, notifications } = build({ ...hublessSettings(), consumerMaxAttempts: 1 }, undefined, {
+    store,
+  });
+  await app.start();
+  try {
+    await app.pauseProcessor(PROCESSOR);
+    const paused = await store.control.get(PROCESSOR);
+    assert.equal(paused.paused, true);
+    assert.equal(paused.pausedBy, 'local');
+
+    await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
+    await waitFor(() => notifications.includes('o-1'), 'the notifications processor to deliver the event');
+    assert.equal(projection.totals.has('o-1'), false, 'the paused processor kept its record');
+
+    await app.resumeProcessor(PROCESSOR);
+    await waitFor(() => projection.totals.get('o-1') === 42, 'the resumed processor to catch up');
+    const resumed = await store.control.get(PROCESSOR);
+    assert.equal(resumed.paused, false);
+    assert.equal(resumed.pausedBy, undefined);
+  } finally {
+    await app.stop();
+  }
+});
+
+serviceTest('a poisoned event parks a dead letter that a retry clears once the order is allowed', async () => {
+  const store = new MemoryStore();
+  const { app, projection, notifications } = build({ ...hublessSettings(), consumerMaxAttempts: 1 }, undefined, {
+    store,
+  });
+  await app.start();
+  try {
+    await app.publish(OrderPlaced({ orderId: 'o-9', total: 7, poison: true }), { key: 'o-9' });
+    await waitUntil(
+      async () => (await store.deadLetters.list(PROCESSOR)).length === 1,
+      'the poisoned event to park a letter',
+    );
+    const [letter] = await store.deadLetters.list(PROCESSOR);
+    assert.equal(letter.processor, PROCESSOR);
+    assert.match(String(letter.error?.message ?? ''), /poisoned/);
+    // The other processor never failed: it delivered the same event.
+    assert.ok(notifications.includes('o-9'));
+    assert.equal(projection.totals.has('o-9'), false);
+
+    projection.allowed.add('o-9');
+    const connection = controlSink();
+    app.controlPlaneForTest().handle(
+      ControlRequest.create({
+        controlId: 'retry',
+        processor: PROCESSOR,
+        action: { $case: 'deadLetterRetry', deadLetterRetry: { letterId: letter.id } },
+      }),
+      connection,
+    );
+    const reply = await controlReply(connection, 'retry');
+    assert.equal(reply.result.$case, 'retry');
+    assert.equal(reply.result.retry.result, 'Retried');
+    assert.equal(projection.totals.get('o-9'), 7);
+    assert.deepEqual(await store.deadLetters.list(PROCESSOR), []);
+  } finally {
+    await app.stop();
+  }
+});
+
+serviceTest(
+  'a reset runs the reset handler before the marker moves, and the replay rebuilds the projection',
+  async () => {
+    const store = new MemoryStore();
+    const { app, projection, resets } = build(hublessSettings(), undefined, { store });
+    await app.start();
+    try {
+      await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
+      await waitFor(() => projection.totals.get('o-1') === 42, 'the event handler to project the order');
+
+      const connection = controlSink();
+      const plane = app.controlPlaneForTest();
+      plane.handle(
+        ControlRequest.create({
+          controlId: 'prepare',
+          processor: PROCESSOR,
+          action: { $case: 'resetPrepare', resetPrepare: { operationId: 'op-1', leaseMs: 6_000n } },
+        }),
+        connection,
+      );
+      assert.equal((await controlReply(connection, 'prepare')).result.$case, 'ok');
+      plane.handle(
+        ControlRequest.create({
+          controlId: 'execute',
+          processor: PROCESSOR,
+          action: {
+            $case: 'resetExecute',
+            resetExecute: { operationId: 'op-1', target: { to: { $case: 'earliest', earliest: true } } },
+          },
+        }),
+        connection,
+      );
+      const executed = await controlReply(connection, 'execute');
+      assert.equal(executed.result.$case, 'reset');
+      assert.ok(executed.result.reset.resetHandlers >= 1);
+      // The handler ran before anything moved, and cleared what the replay rebuilds.
+      assert.equal(resets.length, 1);
+      assert.equal(resets[0].processor, PROCESSOR);
+      assert.equal(resets[0].operationId, 'op-1');
+      assert.deepEqual(resets[0].target, { kind: 'earliest' });
+      assert.ok(resets[0].ranges.length > 0, 'the reset replays a range');
+      assert.equal(projection.totals.has('o-1'), false);
+
+      plane.handle(
+        ControlRequest.create({
+          controlId: 'finish',
+          processor: PROCESSOR,
+          action: { $case: 'resetFinish', resetFinish: { operationId: 'op-1', aborted: false } },
+        }),
+        connection,
+      );
+      assert.equal((await controlReply(connection, 'finish')).result.$case, 'ok');
+      await waitFor(() => projection.totals.get('o-1') === 42, 'the replay to rebuild the projection');
+    } finally {
+      await app.stop();
+    }
+  },
+);

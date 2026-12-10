@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ControlRequest } from '../dist/hubpb/hub.js';
 import {
   App,
   ConfigurationError,
@@ -8,6 +9,7 @@ import {
   MessageStoreInvalidMessageError,
   message,
   NeverSentError,
+  RegistrationClosedError,
   settingsFromEnv,
   t,
 } from '../dist/index.js';
@@ -403,3 +405,148 @@ eventsTest('an event handler records whether it replays, true by default', () =>
   assert.equal(registry.add(OrderPlaced, () => {}, { replay: true }).replay, true);
   assert.equal(registry.add(OrderPlaced, () => {}, { processor: 'projections', replay: false }).replay, false);
 });
+
+// --- Task 10: resetHandler, and the ResetContext a reset carries ---
+
+const encoderOut = new TextEncoder();
+
+/** An event as the event store delivers it: the seven standard headers and a JSON payload. */
+function delivered(id, orderId) {
+  return {
+    source: 'snodra.events',
+    id,
+    type: 'orders.OrderPlaced',
+    key: orderId,
+    headers: {
+      type: 'orders.OrderPlaced',
+      id,
+      correlationId: `correlation-${id}`,
+      timestamp: '2026-12-07T10:00:00.000Z',
+      source: 'orders-service',
+      'snodra-schema-version': '1',
+    },
+    payload: encoderOut.encode(JSON.stringify({ orderId, quantity: 2 })),
+  };
+}
+
+/** An app whose event processors run on the in-memory stores, without a hub. */
+function runtimeApp({ clock = fakeClock(0) } = {}) {
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore({ segments: 1 });
+  const app = new App(
+    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { clock, store, eventStore },
+  );
+  return { app, store, eventStore, clock };
+}
+
+/** Waits for `done`, failing after `ms` real time. */
+async function waitUntil(done, what, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!(await done())) {
+    if (Date.now() > deadline) {
+      assert.fail(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** A fake hub connection: it records every frame the control plane answers on it. */
+function controlSink() {
+  return {
+    sent: [],
+    send(frame) {
+      this.sent.push(frame);
+    },
+  };
+}
+
+/** The reply the plane sent for `controlId`, waiting for it to arrive. */
+async function controlReply(connection, controlId) {
+  await waitUntil(
+    () => connection.sent.some((frame) => frame.message?.controlReply?.controlId === controlId),
+    `the reply to ${controlId}`,
+  );
+  return connection.sent.find((frame) => frame.message?.controlReply?.controlId === controlId).message.controlReply;
+}
+
+eventsTest(
+  'resetHandler registers before start; after it is RegistrationClosedError, and its rules are the registry rules',
+  async () => {
+    const { app } = runtimeApp();
+    app.eventHandler(OrderPlaced, () => {}, { processor: 'projections' });
+    // A processor with an event handler takes one; the default processor has none here.
+    app.resetHandler(() => {}, { processor: 'projections' });
+    assert.throws(
+      () => app.resetHandler(() => {}),
+      (error) => error instanceof ConfigurationError && /'default' needs an event handler/.test(error.message),
+    );
+    assert.throws(
+      () => app.resetHandler(() => {}, { processor: 'Projections!' }),
+      (error) => error instanceof ConfigurationError && /processor name/.test(error.message),
+    );
+    assert.throws(
+      () => app.resetHandler(() => {}, { processor: 'notifications' }),
+      (error) => error instanceof ConfigurationError && /'notifications' needs an event handler/.test(error.message),
+    );
+    await app.start();
+    try {
+      assert.throws(() => app.resetHandler(() => {}, { processor: 'projections' }), RegistrationClosedError);
+    } finally {
+      await app.stop();
+    }
+  },
+);
+
+eventsTest(
+  'a reset of the app runs the registered handler with the processor, operation, target and ranges',
+  async () => {
+    const { app, store, eventStore } = runtimeApp();
+    app.eventHandler(OrderPlaced, () => {}, { processor: 'default' });
+    const seen = [];
+    app.resetHandler((reset) => {
+      seen.push(reset);
+    });
+    await app.start();
+    try {
+      await eventStore.publish(delivered('id-1', 'o-1'));
+      await waitUntil(() => store.processed.exists('processor:default:id-1'), 'the record to be handled');
+
+      const connection = controlSink();
+      const plane = app.controlPlaneForTest();
+      assert.ok(plane !== undefined, 'the app built its control plane');
+      plane.handle(
+        ControlRequest.create({
+          controlId: 'p',
+          processor: 'default',
+          action: { $case: 'resetPrepare', resetPrepare: { operationId: 'op-1', leaseMs: 6_000n } },
+        }),
+        connection,
+      );
+      assert.equal((await controlReply(connection, 'p')).result.$case, 'ok');
+      plane.handle(
+        ControlRequest.create({
+          controlId: 'e',
+          processor: 'default',
+          action: {
+            $case: 'resetExecute',
+            resetExecute: { operationId: 'op-1', target: { to: { $case: 'earliest', earliest: true } } },
+          },
+        }),
+        connection,
+      );
+      const reply = await controlReply(connection, 'e');
+      assert.equal(reply.result.$case, 'reset');
+      assert.equal(seen.length, 1, 'the App-registered handler ran once');
+      assert.equal(seen[0].processor, 'default');
+      assert.equal(seen[0].operationId, 'op-1');
+      assert.deepEqual(seen[0].target, { kind: 'earliest' });
+      assert.deepEqual(
+        seen[0].ranges.map(({ source, segment, start, until }) => ({ source, segment, start, until })),
+        [{ source: 'snodra.events', segment: '0', start: '0', until: '1' }],
+      );
+    } finally {
+      await app.stop();
+    }
+  },
+);
