@@ -6,8 +6,25 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { credentials as grpcCredentials } from '@grpc/grpc-js';
-import { ErrorCode, Register, Reply, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
-import { App, message, NeverSentError, NoHandlerError, RegistrationClosedError, t } from '../dist/index.js';
+import {
+  ErrorCode,
+  ProcessorState,
+  Register,
+  Reply,
+  RequestKind,
+  ServerMessage,
+  Error as WireError,
+} from '../dist/hubpb/hub.js';
+import {
+  App,
+  MemoryEventStore,
+  MemoryStore,
+  message,
+  NeverSentError,
+  NoHandlerError,
+  RegistrationClosedError,
+  t,
+} from '../dist/index.js';
 import { MAX_UNWRITTEN_MOVES, shareOf } from '../dist/internal/pool.js';
 import { rank, score } from '../dist/internal/rendezvous.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -64,6 +81,17 @@ function newApp(address, hubs, overrides = {}, options = {}) {
 
 async function flush() {
   for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Waits for `done` over the microtask queue, failing after `ms` real time. */
+async function waitFor(done, what, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (!(await done())) {
+    if (Date.now() > deadline) {
+      assert.fail(`timed out waiting for ${what}`);
+    }
     await new Promise((resolve) => setImmediate(resolve));
   }
 }
@@ -458,6 +486,206 @@ appTest('every live stream gets an InstanceStatus every status interval', async 
   assert.equal(statuses(a).at(-1).handlersInFlight, 1);
   release();
   await flush();
+  await stopApp(app, hubs, clock);
+});
+
+/** An event store without `lag`: its subscriptions report no lag, so the status reports -1. */
+function withoutLag(inner) {
+  return {
+    name: inner.name,
+    capabilities: new Set([...inner.capabilities].filter((capability) => capability !== 'lag')),
+    supports: (capability) => capability !== 'lag' && inner.supports(capability),
+    publish: (event) => inner.publish(event),
+    admin: (spec) => inner.admin(spec),
+    compare: (a, b) => inner.compare(a, b),
+    async subscribe(spec) {
+      const subscription = await inner.subscribe(spec);
+      return {
+        next: () => subscription.next(),
+        ack: (segment, position) => subscription.ack(segment, position),
+        redeliver: (segment, position) => subscription.redeliver(segment, position),
+        pause: () => subscription.pause(),
+        resume: () => subscription.resume(),
+        segments: () => subscription.segments().map(({ lag: _lag, ...rest }) => rest),
+        takeError: () => subscription.takeError(),
+        close: () => subscription.close(),
+      };
+    },
+  };
+}
+
+appTest('every status tick carries one ProcessorStatus per started processor, the whole list each time', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = withoutLag(new MemoryEventStore({ segments: 2 }));
+  const app = newApp(
+    'hub-a:7000',
+    hubs,
+    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false },
+    { clock, store, eventStore, random: () => 0.5 },
+  );
+  app.eventHandler(PlaceOrder, () => {});
+  app.eventHandler(OrderReceipt, () => {}, { processor: 'billing' });
+  await app.start();
+  await flush();
+
+  const hub = hubs.hub('hub-a:7000');
+  await waitFor(
+    () =>
+      statuses(hub).some(
+        (status) =>
+          status.processors.length === 2 &&
+          status.processors.every((processor) => processor.state === ProcessorState.PROCESSOR_RUNNING),
+      ),
+    'both processors to run',
+  );
+  const last = statuses(hub).at(-1);
+  assert.equal(last.processors.length, 2, 'the whole list each report');
+  const [first, second] = last.processors;
+  assert.equal(first.name, 'default');
+  assert.equal(second.name, 'billing');
+  assert.equal(first.subscription, 'orders-service.default');
+  assert.equal(first.source, 'snodra.events');
+  assert.equal(first.eventStore, 'memory');
+  assert.deepEqual(first.capabilities, ['replay'], 'the store offers replay but not lag');
+  assert.equal(first.deadLetterMode, 'collection');
+  assert.equal(first.state, ProcessorState.PROCESSOR_RUNNING);
+  assert.equal(first.operationId, '');
+  assert.equal(first.replaying, false);
+  assert.deepEqual(first.eventTypes, ['orders.PlaceOrder']);
+  assert.deepEqual(
+    first.segments.map((segment) => segment.segment),
+    ['0', '1'],
+    "the hub's segment order",
+  );
+  assert.deepEqual(
+    first.segments.map((segment) => Number(segment.lag)),
+    [-1, -1],
+    'an unknown lag reads -1',
+  );
+  assert.equal(Number(first.processedTotal), 0);
+  assert.equal(Number(first.deadLetters), 0);
+
+  const ticks = statuses(hub).length;
+  clock.advance(200);
+  await flush();
+  assert.ok(statuses(hub).length > ticks);
+  assert.deepEqual(
+    statuses(hub)
+      .at(-1)
+      .processors.map((processor) => processor.name),
+    ['default', 'billing'],
+    'each tick repeats the whole list',
+  );
+  await stopApp(app, hubs, clock);
+});
+
+appTest('the status after a reset reports the rebuilt consumer, not the stopped one', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore({ segments: 2 });
+  const app = newApp(
+    'hub-a:7000',
+    hubs,
+    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false },
+    { clock, store, eventStore, random: () => 0.5 },
+  );
+  app.eventHandler(PlaceOrder, () => {});
+  await app.start();
+  await flush();
+  const hub = hubs.hub('hub-a:7000');
+  await waitFor(
+    () => statuses(hub).at(-1)?.processors[0]?.state === ProcessorState.PROCESSOR_RUNNING,
+    'the processor to run',
+  );
+  const plane = app.controlPlaneForTest();
+  assert.ok(plane !== undefined);
+  const sent = [];
+  const connection = {
+    send(message) {
+      sent.push(message);
+    },
+  };
+  const control = (action, controlId) => ({ controlId, processor: 'default', action });
+  const replyOf = async (controlId) => {
+    await waitFor(
+      () => sent.some((frame) => frame.message?.controlReply?.controlId === controlId),
+      `the reply to ${controlId}`,
+    );
+    return sent.find((frame) => frame.message?.controlReply?.controlId === controlId).message.controlReply;
+  };
+  try {
+    plane.handle(
+      control({ $case: 'resetPrepare', resetPrepare: { operationId: 'op-1', leaseMs: 30_000n } }, 'c-prepare'),
+      connection,
+    );
+    assert.equal((await replyOf('c-prepare')).result.$case, 'ok');
+    clock.advance(200);
+    await flush();
+    const stopped = statuses(hub).at(-1).processors[0];
+    assert.equal(stopped.state, ProcessorState.PROCESSOR_STOPPED);
+    assert.equal(stopped.operationId, 'op-1');
+    assert.deepEqual(stopped.segments, [], 'the old consumer left its subscription');
+
+    plane.handle(
+      control(
+        {
+          $case: 'resetExecute',
+          resetExecute: { operationId: 'op-1', target: { to: { $case: 'earliest', earliest: true } } },
+        },
+        'c-execute',
+      ),
+      connection,
+    );
+    assert.equal((await replyOf('c-execute')).result.$case, 'reset');
+    plane.handle(control({ $case: 'resetFinish', resetFinish: { operationId: 'op-1' } }, 'c-finish'), connection);
+    assert.equal((await replyOf('c-finish')).result.$case, 'ok');
+
+    await waitFor(() => plane.statuses()[0]?.state === ProcessorState.PROCESSOR_RUNNING, 'the rebuilt consumer to run');
+    clock.advance(200);
+    await flush();
+    // Wait for a tick taken after the finish, then read the report the hub got.
+    await waitFor(
+      () => statuses(hub).at(-1)?.processors[0]?.state === ProcessorState.PROCESSOR_RUNNING,
+      'the status of the rebuilt consumer',
+    );
+    const rebuilt = statuses(hub).at(-1).processors[0];
+    assert.equal(rebuilt.operationId, '');
+    assert.deepEqual(
+      rebuilt.segments.map((segment) => segment.segment),
+      ['0', '1'],
+      'the rebuilt consumer holds its subscription again',
+    );
+  } finally {
+    await stopApp(app, hubs, clock);
+  }
+});
+
+appTest('the status cuts a long subscription name at a UTF-8 boundary', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore();
+  const prefix = 'é'.repeat(200);
+  const app = newApp(
+    'hub-a:7000',
+    hubs,
+    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false, subscriptionPrefix: prefix },
+    { clock, store, eventStore, random: () => 0.5 },
+  );
+  app.eventHandler(PlaceOrder, () => {});
+  await app.start();
+  await flush();
+  const hub = hubs.hub('hub-a:7000');
+  await waitFor(
+    () => statuses(hub).at(-1)?.processors[0]?.state === ProcessorState.PROCESSOR_RUNNING,
+    'the processor to run',
+  );
+  const subscription = statuses(hub).at(-1).processors[0].subscription;
+  assert.equal(subscription, 'é'.repeat(128), '200 é and .default cut at 256 UTF-8 bytes');
+  assert.equal(new TextEncoder().encode(subscription).length, 256);
   await stopApp(app, hubs, clock);
 });
 

@@ -40,7 +40,7 @@ current global).
 
 ## What it records
 
-Eleven instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
+Fourteen instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
 services. The six hub-client ones:
 
 | Instrument | Type | Attributes |
@@ -57,19 +57,30 @@ and the five level-2 ones, the outbox and the events:
 | Instrument | Type | Attributes |
 |---|---|---|
 | `snodra.outbox.published` | counter | `outcome` (`ok`, `failed`) |
-| `snodra.events.consumed` | counter | `processor`, `type`, `outcome` (`handled`, `duplicate`, `skipped`, `failed`) |
+| `snodra.events.consumed` | counter | `processor`, `type`, `outcome` (`handled`, `duplicate`, `skipped`, `failed`, `parked`) |
 | `snodra.event.handler.duration` | histogram, s | `processor`, `type` |
 | `snodra.outbox.pending` | gauge | — |
 | `snodra.outbox.oldest.age` | gauge, s | — |
+
+and the three level-3 processor ones:
+
+| Instrument | Type | Attributes |
+|---|---|---|
+| `snodra.processor.state` | gauge | `processor`, `state` (`starting`, `running`, `paused`, `failing`, `stopped`) |
+| `snodra.processor.lag` | gauge | `processor`, `segment` |
+| `snodra.dead.letters` | gauge | `processor` |
 
 Every hub-client counter series exists at 0 from the start. `snodra.outbox.published` and the two outbox gauges exist
 from the relay's first count, and every send outcome is there at 0 then: a service that never counted its outbox has
 no series, so an uncounted outbox never reads as an empty one. `snodra.events.consumed` and
 `snodra.event.handler.duration` exist once the first record of a processor is consumed; `event.handler.duration` gets
 one sample per stage-1 attempt, and one for a record whose payload its handler's message cannot hold (the decode
-attempt that fails, which is counted `failed` and not retried). The gauges are read at each collection from what the
-app samples in memory, so an export never waits for a connection. The dead-letter, processor and saga instruments
-arrive with levels 3 to 4.
+attempt that fails, which is counted `failed` and not retried). The three processor instruments exist once a processor
+starts: `snodra.processor.state` reports every state at 0 or 1 per processor, `snodra.processor.lag` one series per
+assigned segment (a segment whose lag is unknown has none, and one this instance stopped holding reports 0 once, then
+its series ends), and `snodra.dead.letters` the sampled letter count — 0 outside the dead-letter mode `collection`.
+The gauges are read at each collection from what the
+app samples in memory, so an export never waits for a connection. The saga instruments arrive with level 4.
 
 A request a handler serves gets a server span named after the message type, a child of the request's valid
 `traceparent` header (with its `tracestate`). The requests the handler sends carry the span's trace context as their

@@ -232,6 +232,10 @@ export class EventConsumer {
   private failedTotal = 0n;
   /** The processor's letters as the app last sampled them (mode collection only). */
   private deadLetterCount = 0n;
+  /** A letter was parked since the last sample: the plane resamples at once. */
+  private parkedSinceSample = false;
+  /** What to tell when a letter is parked (the plane's at-once resample); undefined when nobody listens. */
+  private parkedListener: (() => void) | undefined;
   /** The latest failure's message and time; never a payload or a stack. */
   private lastErrorText = '';
   private lastErrorAt = 0;
@@ -342,6 +346,17 @@ export class EventConsumer {
   /** The processor's letters as the app's status path last sampled them; reported in mode collection only. */
   sampleDeadLetters(count: number | bigint): void {
     this.deadLetterCount = typeof count === 'bigint' ? count : BigInt(count);
+    this.parkedSinceSample = false;
+  }
+
+  /** Whether a letter was parked since the last sample (the plane's at-once resample looks here). */
+  get lettersParked(): boolean {
+    return this.parkedSinceSample;
+  }
+
+  /** Asks to be told whenever this consumer parks a letter, so the plane resamples at once. */
+  onLettersParked(listener: () => void): void {
+    this.parkedListener = listener;
   }
 
   /**
@@ -1042,6 +1057,11 @@ export class EventConsumer {
   private parkWork(_delivery: Delivery, letter: DeadLetter): () => Promise<EventConsumeOutcome> {
     return async () => {
       const parked = await this.store.deadLetters.park(letter);
+      if (parked === 'new') {
+        // The count moved: the status path samples it again at once, not at its next 30 s tick.
+        this.parkedSinceSample = true;
+        this.parkedListener?.();
+      }
       if (letter.key !== undefined && letter.reason !== 'INVALID') {
         // An INVALID letter blocks no key: adding one would only cost a useless head check on
         // every later record of that key.

@@ -34,6 +34,8 @@ import {
   Cancel,
   ClientMessage,
   HubClient,
+  ProcessorState,
+  type ProcessorStatus,
   type RegisterAck,
   ReplyEnd,
   ReplyPart,
@@ -91,6 +93,7 @@ import {
   type Gauges,
   type Handling,
   noTelemetry,
+  type ProcessorGauges,
   type Telemetry,
 } from './telemetry.js';
 
@@ -2030,6 +2033,7 @@ export class App {
       onEnd: (connection) => this.streamEnded(connection),
       onTick: () => this.refreshCredentials(),
       handlersInFlight: () => this.active.size,
+      processors: () => this.processorStatuses(),
       ...(this.resolve === undefined ? {} : { resolve: this.resolve }),
     });
     this.state = 'started';
@@ -2254,7 +2258,17 @@ export class App {
       outboxCounted: count !== undefined,
       outboxPending: count?.pending ?? 0,
       outboxOldestAgeSeconds: oldest === undefined ? 0 : Math.max(0, this.clock.now() - oldest) / 1000,
+      processors: processorGaugesOf(this.processorStatuses()),
     };
+  }
+
+  /**
+   * The started event processors' statuses, read from the control plane's live consumers: an app
+   * with consumers always has its plane (it is built with them), and a reset's rebuilt consumer is
+   * only in the plane's slot, never in the app's first-consumer list.
+   */
+  private processorStatuses(): readonly ProcessorStatus[] {
+    return this.controlPlane?.statuses() ?? [];
   }
 
   /** Starts the outbox relay, when both stores are there and the setting is on. */
@@ -4159,4 +4173,32 @@ function isDefinition(value: unknown): value is MessageDefinition {
     typeof (value as { type?: unknown }).type === 'string' &&
     typeof (value as { schema?: unknown }).schema === 'string'
   );
+}
+
+/** One processor's gauges from the wire status a consumer built: the state, the segments' lag and the letters. */
+function processorGaugesOf(statuses: readonly ProcessorStatus[]): ProcessorGauges[] {
+  return statuses.map((status) => ({
+    processor: status.name,
+    state: processorStateOf(status.state),
+    lag: new Map(status.segments.map((segment) => [segment.segment, Number(segment.lag)])),
+    deadLetters: Number(status.deadLetters),
+  }));
+}
+
+/** The gauges' name for a wire state; the consumer never reports one the five do not cover. */
+function processorStateOf(state: ProcessorState): ProcessorGauges['state'] {
+  switch (state) {
+    case ProcessorState.PROCESSOR_STARTING:
+      return 'starting';
+    case ProcessorState.PROCESSOR_PAUSED:
+      return 'paused';
+    case ProcessorState.PROCESSOR_FAILING:
+      return 'failing';
+    case ProcessorState.PROCESSOR_STOPPED:
+      return 'stopped';
+    case ProcessorState.PROCESSOR_RUNNING:
+      return 'running';
+    default:
+      return 'stopped';
+  }
 }

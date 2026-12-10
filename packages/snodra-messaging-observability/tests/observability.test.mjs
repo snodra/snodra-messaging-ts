@@ -453,3 +453,105 @@ test('a traceparent of another version or with a zero id is not a parent', async
     assert.equal(span.spanContext().traceState, undefined, traceparent);
   }
 });
+
+test('the three processor instruments carry the state, the lag and the sampled letters', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  const none = {
+    handlersInFlight: 0,
+    connectedHubs: 0,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  };
+  let processors = [
+    {
+      processor: 'default',
+      state: 'running',
+      lag: new Map([
+        ['0', 3],
+        ['1', -1],
+      ]),
+      deadLetters: 2,
+    },
+    { processor: 'billing', state: 'paused', lag: new Map(), deadLetters: 0 },
+  ];
+  obs.observeGauges(() => ({ ...none, processors }));
+
+  let metricsByName = await collect(sink);
+
+  const state = metricsByName.get('snodra.processor.state');
+  assert.equal(state.descriptor.description, "1 for the processor's current state");
+  assert.equal(state.descriptor.unit, '');
+  assert.equal(state.dataPoints.length, 10, 'five states for each of the two processors');
+  const states = new Map(
+    state.dataPoints.map((point) => [`${point.attributes.processor}/${point.attributes.state}`, point.value]),
+  );
+  assert.equal(states.get('default/running'), 1);
+  for (const name of ['starting', 'paused', 'failing', 'stopped']) {
+    assert.equal(states.get(`default/${name}`), 0, name);
+  }
+  assert.equal(states.get('billing/paused'), 1);
+  assert.equal(states.get('billing/running'), 0);
+
+  const lag = metricsByName.get('snodra.processor.lag');
+  assert.equal(lag.descriptor.description, 'Records behind the head per assigned segment');
+  const lags = (byName) =>
+    Object.fromEntries(
+      byName
+        .get('snodra.processor.lag')
+        .dataPoints.map((point) => [`${point.attributes.processor}/${point.attributes.segment}`, point.value]),
+    );
+  assert.deepEqual(lags(metricsByName), { 'default/0': 3 }, 'a segment whose lag is unknown has no series');
+
+  const letters = metricsByName.get('snodra.dead.letters');
+  assert.equal(letters.descriptor.description, 'Dead letters of the processor (mode collection)');
+  assert.deepEqual(Object.fromEntries(letters.dataPoints.map((point) => [point.attributes.processor, point.value])), {
+    default: 2,
+    billing: 0,
+  });
+
+  // The instance stopped holding segment 0 and knows segment 1's lag now: 0 for the departed one
+  // in this collection, then no series for it.
+  processors = [{ processor: 'default', state: 'running', lag: new Map([['1', 4]]), deadLetters: 2 }];
+  metricsByName = await collect(sink);
+  assert.deepEqual(lags(metricsByName), { 'default/0': 0, 'default/1': 4 }, 'a departed segment reads 0 once');
+  assert.equal(
+    metricsByName.get('snodra.processor.state').dataPoints.length,
+    5,
+    'the billing processor left the gauges',
+  );
+
+  metricsByName = await collect(sink);
+  assert.deepEqual(lags(metricsByName), { 'default/1': 4 }, 'the departed series ended');
+});
+
+test('the dead-letter gauge reads 0 outside mode collection and for an app with no processor', async () => {
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  const none = {
+    handlersInFlight: 0,
+    connectedHubs: 0,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+  };
+  obs.observeGauges(() => ({ ...none, processors: [] }));
+
+  let metricsByName = await collect(sink);
+  assert.equal(metricsByName.has('snodra.processor.state'), false, 'no series before a processor runs');
+  assert.equal(metricsByName.has('snodra.processor.lag'), false);
+  assert.equal(metricsByName.has('snodra.dead.letters'), false);
+
+  obs.observeGauges(() => ({
+    ...none,
+    processors: [{ processor: 'default', state: 'stopped', lag: new Map(), deadLetters: 0 }],
+  }));
+  metricsByName = await collect(sink);
+  assert.deepEqual(
+    metricsByName.get('snodra.dead.letters').dataPoints.map((point) => point.value),
+    [0],
+    '0 outside mode collection',
+  );
+  assert.equal(metricsByName.get('snodra.processor.state').dataPoints[0].attributes.state, 'starting');
+});

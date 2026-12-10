@@ -34,7 +34,13 @@
 
 import type { EventStore, EventStoreAdmin, ReplayRange, ResetTarget } from '../eventstore.js';
 import { EventStoreInvalidError, EventStoreSubscribersActiveError, EventStoreUnsupportedError } from '../eventstore.js';
-import { ClientMessage, ControlRefusal, ControlReply, type ControlRequest } from '../hubpb/hub.js';
+import {
+  ClientMessage,
+  ControlRefusal,
+  ControlReply,
+  type ControlRequest,
+  type ProcessorStatus,
+} from '../hubpb/hub.js';
 import type { MessageDefinition } from '../message.js';
 import type { DeadLetterMode } from '../settings.js';
 import type { MessageStore, ProcessorControlState } from '../store.js';
@@ -65,6 +71,9 @@ export const FINISHED_KEPT_MAX_MS = 86_400_000;
 
 /** Refusal messages are cut to this many UTF-8 bytes, never a payload. */
 export const MAX_CONTROL_TEXT_BYTES = 512;
+
+/** How often the processors' dead-letter counts are sampled (the references' fixed timing). */
+export const DEAD_LETTER_SAMPLE_MS = 30_000;
 
 /** The most letters a `DeadLetterList` may ask for (the hub clamps the same). */
 export const MAX_DEAD_LETTER_LIST = 100;
@@ -156,6 +165,9 @@ export class ProcessorControl {
   private readonly letters: DeadLetterAdmin;
   private readonly slots = new Map<string, Slot>();
   private pollTimer: ClockTimer | undefined;
+  private sampleTimer: ClockTimer | undefined;
+  /** A parked-letter resample is queued or running: later kicks join it. */
+  private kickQueued = false;
   private detached = true;
 
   constructor(options: ProcessorControlOptions) {
@@ -195,7 +207,7 @@ export class ProcessorControl {
     }
     this.detached = false;
     for (const consumer of consumers) {
-      this.slots.set(consumer.processorName, {
+      const slot: Slot = {
         processor: consumer.processorName,
         consumer,
         queue: Promise.resolve(),
@@ -209,7 +221,9 @@ export class ProcessorControl {
         replay: [],
         foreignId: undefined,
         extension: undefined,
-      });
+      };
+      this.slots.set(slot.processor, slot);
+      this.listen(slot);
     }
     try {
       if (docs !== undefined) {
@@ -222,6 +236,7 @@ export class ProcessorControl {
       this.detach();
       throw error;
     }
+    this.startSampling();
     this.schedulePoll();
   }
 
@@ -235,6 +250,10 @@ export class ProcessorControl {
       this.clock.clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
+    if (this.sampleTimer !== undefined) {
+      this.clock.clearTimeout(this.sampleTimer);
+      this.sampleTimer = undefined;
+    }
     const current: EventConsumer[] = [];
     for (const slot of this.slots.values()) {
       if (slot.extension !== undefined) {
@@ -245,6 +264,43 @@ export class ProcessorControl {
     }
     this.slots.clear();
     return current;
+  }
+
+  /**
+   * One `ProcessorStatus` per processor this instance runs now, in slot order (the app's processors
+   * as it registered them), built from memory only: the whole list each status report. Reads the
+   * plane's live consumers, never the ones an app may still keep from before a reset.
+   */
+  statuses(): ProcessorStatus[] {
+    const statuses: ProcessorStatus[] = [];
+    for (const slot of this.slots.values()) {
+      statuses.push(slot.consumer.status());
+    }
+    return statuses;
+  }
+
+  /**
+   * Samples every processor's dead-letter count: all of them, or only those that parked a letter
+   * since the last sample. Nothing is sampled outside the `collection` mode, whose count reads 0.
+   * @internal
+   */
+  async sampleDeadLetters(force = true): Promise<void> {
+    if (this.deadLetterMode !== 'collection') {
+      return;
+    }
+    for (const slot of this.slots.values()) {
+      if (this.detached || this.slots.get(slot.processor) !== slot) {
+        continue;
+      }
+      if (!force && !slot.consumer.lettersParked) {
+        continue;
+      }
+      try {
+        slot.consumer.sampleDeadLetters(await this.store.deadLetters.count(slot.processor));
+      } catch (error) {
+        warn(`could not count the dead letters of processor ${slot.processor}`, detail(error));
+      }
+    }
   }
 
   /**
@@ -902,6 +958,36 @@ export class ProcessorControl {
     }, CONTROL_POLL_MS);
   }
 
+  /** Samples the letters at once (a processor may start with letters another instance parked) then every 30 s. */
+  private startSampling(): void {
+    void this.sampleDeadLetters(true);
+    const tick = (): void => {
+      if (this.detached) {
+        return;
+      }
+      void this.sampleDeadLetters(true);
+      this.sampleTimer = this.clock.setTimeout(tick, DEAD_LETTER_SAMPLE_MS);
+    };
+    this.sampleTimer = this.clock.setTimeout(tick, DEAD_LETTER_SAMPLE_MS);
+  }
+
+  /** Tells `slot`'s consumer to ask for an at-once resample whenever it parks a letter. */
+  private listen(slot: Slot): void {
+    slot.consumer.onLettersParked(() => this.kickSample());
+  }
+
+  /** Resamples the parked processors at once, joining a kick already queued. */
+  private kickSample(): void {
+    if (this.detached || this.kickQueued) {
+      return;
+    }
+    this.kickQueued = true;
+    void Promise.resolve().then(async () => {
+      this.kickQueued = false;
+      await this.sampleDeadLetters(false);
+    });
+  }
+
   private async poll(): Promise<void> {
     if (this.detached) {
       return;
@@ -1029,6 +1115,7 @@ export class ProcessorControl {
     if (slot.terminal) {
       slot.consumer = this.buildConsumer(slot.processor);
       slot.terminal = false;
+      this.listen(slot);
     }
     const consumer = slot.consumer;
     consumer.replay(slot.replay);

@@ -243,16 +243,19 @@ external calls. The six packages are published on npm; `latest` is the newest re
 - A public telemetry interface (`packages/snodra-messaging/src/telemetry.ts`): `Telemetry` with `requestDone` (one
   outcome per call through the hubs, with its kind, type and seconds), `tokenFetched` (the five results),
   `certificateRotated`, `credentialsRefreshSent`, `observeGauges` (a read of the connected hubs, the handlers in
-  flight and the outbox, at each collection), `handle` (the span of a request a handler serves) and `inject` (the trace
-  context of a request about to be sent), plus the level-2 `outboxPublished` (one send attempt, `ok` or `failed`),
-  `eventConsumed` (one record's final outcome: `handled`, `duplicate`, `skipped` or `failed`) and `eventHandled` (one
-  stage-1 attempt's seconds), `countsOutbox` (whether the relay counts the outbox for the two gauges), and
+  flight, the outbox and the started event processors, at each collection), `handle` (the span of a request a handler
+  serves) and `inject` (the trace context of a request about to be sent), plus the level-2 `outboxPublished` (one send
+  attempt, `ok` or `failed`), `eventConsumed` (one record's final outcome: `handled`, `duplicate`, `skipped`, `failed`
+  or `parked`) and `eventHandled` (one stage-1 attempt's seconds), the level-3 `Gauges.processors` (one
+  `ProcessorGauges` per started event processor: its state, its assigned segments' lag and its sampled letters),
+  `countsOutbox` (whether the relay counts the outbox for the two gauges), and
   `NoTelemetry` as the default an implementation subclasses to override only some methods. `new App(settings,
   { telemetry })` takes one; the app reports each event once, after the call settles and not per hop.
 - An OpenTelemetry add-on (`packages/snodra-messaging-observability/src/index.ts`): the interface implemented on
-  `@opentelemetry/api` alone (the SDK is a dev dependency of its tests), with the six `snodra.hub.client.*` instruments
-  and the five level-2 instruments (`snodra.outbox.published`, `snodra.events.consumed`,
-  `snodra.event.handler.duration`, `snodra.outbox.pending`, `snodra.outbox.oldest.age`) of the released libraries on
+  `@opentelemetry/api` alone (the SDK is a dev dependency of its tests), with the six `snodra.hub.client.*` instruments,
+  the five level-2 instruments (`snodra.outbox.published`, `snodra.events.consumed`,
+  `snodra.event.handler.duration`, `snodra.outbox.pending`, `snodra.outbox.oldest.age`) and the three level-3 processor
+  instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`) of the released libraries on
   the meter scope `snodra`, a server span per handled request named after the message type and parented from its valid
   `traceparent`, and `inject` writing `traceparent`/`tracestate` with the W3C trace context the API itself provides.
   `observability()` uses the global providers, or the ones passed to it.
@@ -501,11 +504,13 @@ const app = new App(settingsFromEnv(), { telemetry: observability() });
 W3C trace context itself (on the API alone) when none is installed; pass `meterProvider`, `tracerProvider` or
 `propagator` to choose them. The SDK, its exporters and its `AsyncLocalStorageContextManager` are the application's to
 install before the app is built (the API's own context manager is a no-op, so without it a handler's span is not
-current across its awaits). It records eleven instruments on the meter scope `snodra`: the six `snodra.hub.client.*`
+current across its awaits). It records fourteen instruments on the meter scope `snodra`: the six `snodra.hub.client.*`
 ones, plus `snodra.outbox.published` (counter, `outcome`), `snodra.events.consumed` (counter, `processor`, `type`,
-`outcome`), `snodra.event.handler.duration` (histogram, seconds, `processor`, `type`), and the `snodra.outbox.pending`
+`outcome`), `snodra.event.handler.duration` (histogram, seconds, `processor`, `type`), the `snodra.outbox.pending`
 and `snodra.outbox.oldest.age` gauges, which exist from the relay's first count — a service that never counted its
-outbox has no series, so an uncounted outbox never reads as an empty one. The interface's and the instruments' names
+outbox has no series, so an uncounted outbox never reads as an empty one — and the three processor gauges
+(`snodra.processor.state` with `processor`/`state`, `snodra.processor.lag` with `processor`/`segment`,
+`snodra.dead.letters` with `processor`), which exist once a processor starts. The interface's and the instruments' names
 are not in the library-author specification yet (`SPEC-GAPS.md`, SG-17).
 
 ### An app, its handlers and its calls

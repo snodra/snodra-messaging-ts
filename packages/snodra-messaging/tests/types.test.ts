@@ -322,6 +322,7 @@ const gauges: Gauges = {
   outboxCounted: false,
   outboxPending: 0,
   outboxOldestAgeSeconds: 0,
+  processors: [],
 };
 const telemetry: Telemetry = new NoTelemetry();
 telemetry.outboxPublished('ok');

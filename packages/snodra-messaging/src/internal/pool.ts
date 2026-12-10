@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises';
-import { ClientMessage, InstanceStatus, type ServerMessage } from '../hubpb/hub.js';
+import { ClientMessage, InstanceStatus, type ProcessorStatus, type ServerMessage } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './connection.js';
 import type { CredentialProvider } from './credentials.js';
@@ -53,6 +53,11 @@ export interface PoolOptions {
   readonly onTick: () => void;
   /** Handlers running now, over all hubs (`InstanceStatus.handlers_in_flight`). */
   readonly handlersInFlight: () => number;
+  /**
+   * One `ProcessorStatus` per started event processor, the whole list each report
+   * (`InstanceStatus.processors`); undefined sends an empty list, as an app without a processor does.
+   */
+  readonly processors?: () => readonly ProcessorStatus[];
   /** How a `dns:///` name is resolved: `host:port` targets; a test supplies its own. */
   readonly resolve?: (name: string, port: number) => Promise<readonly string[]>;
 }
@@ -461,11 +466,12 @@ export class HubPool {
     }
     const ids = this.liveIds();
     const handlersInFlight = this.options.handlersInFlight();
+    const processors = this.options.processors?.() ?? [];
     for (const entry of live) {
       const status = InstanceStatus.create({
         connectedHubIds: [...ids],
         handlersInFlight,
-        processors: [],
+        processors: [...processors],
       });
       try {
         entry.connection?.send(ClientMessage.create({ message: { $case: 'status', status } }));

@@ -67,6 +67,19 @@ export type TokenResult = 'ok' | 'http_error' | 'oauth_error' | 'io_error' | 'ba
  */
 export type EventConsumeOutcome = 'handled' | 'duplicate' | 'skipped' | 'failed' | 'parked';
 
+/**
+ * One event processor's gauges: its state, its assigned segments' lag and the letters as the app
+ * last sampled them. Read from memory only, as the status is.
+ */
+export interface ProcessorGauges {
+  readonly processor: string;
+  readonly state: 'starting' | 'running' | 'paused' | 'failing' | 'stopped';
+  /** Every segment assigned to this instance and its lag: the records not acknowledged yet; -1 when unknown. */
+  readonly lag: ReadonlyMap<string, number>;
+  /** The processor's letters as last sampled (mode collection; 0 in the other modes). */
+  readonly deadLetters: number;
+}
+
 /** The gauges of an app at one moment, read from memory only. */
 export interface Gauges {
   /** Incoming requests from the hubs being handled or waiting for a handler permit. */
@@ -79,6 +92,8 @@ export interface Gauges {
   readonly outboxPending: number;
   /** The age in seconds of the oldest pending entry now; 0 when none. */
   readonly outboxOldestAgeSeconds: number;
+  /** One entry per event processor this instance started. */
+  readonly processors: readonly ProcessorGauges[];
 }
 
 /** Describes a request a handler is about to handle. */

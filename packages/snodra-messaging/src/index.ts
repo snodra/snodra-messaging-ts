@@ -141,6 +141,7 @@ export type {
   EventConsumeOutcome,
   Gauges,
   Handling,
+  ProcessorGauges,
   Telemetry,
   TokenResult,
 } from './telemetry.js';

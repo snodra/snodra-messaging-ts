@@ -384,6 +384,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    processors: [],
   });
 
   hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05.000Z' }));
@@ -394,6 +395,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    processors: [],
   });
   assert.deepEqual(telemetry.gauges(), {
     handlersInFlight: 0,
@@ -401,6 +403,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    processors: [],
   });
 
   await stopApp(app, hub);
@@ -898,6 +901,7 @@ telemetryTest('a request waiting for a handler permit is counted in flight', asy
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    processors: [],
   });
   release.resolve();
   await flush();
@@ -908,6 +912,7 @@ telemetryTest('a request waiting for a handler permit is counted in flight', asy
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    processors: [],
   });
 
   await stopApp(app, hub);

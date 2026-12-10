@@ -4,6 +4,7 @@ import test from 'node:test';
 import { ProcessorState, Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
 import { App, ConfigurationError, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
 import { DEFAULT_EVENT_BACKOFF, EventConsumer, FAILING_WINDOW_MS } from '../dist/internal/consumer.js';
+import { DEAD_LETTER_SAMPLE_MS } from '../dist/internal/control.js';
 import { EventRegistry } from '../dist/internal/event-registry.js';
 import { decodeMessageValue } from '../dist/message.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -1887,6 +1888,67 @@ consumerTest('two processors of one type are independent: one failing does not s
       'the first processor to park its dead letter',
     );
     assert.deepEqual(await store.deadLetters.list('b'), []);
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest(
+  'the processor gauges carry the state, the assigned segments and the letters, at once when one is parked',
+  async () => {
+    const clock = fakeClock(0);
+    const telemetry = new RecordingTelemetry();
+    const eventStore = new MemoryEventStore({ segments: 2 });
+    const { app } = newApp({ clock, telemetry, eventStore, settings: { consumerMaxAttempts: 1 } });
+    app.eventHandler(OrderPlaced, () => {
+      throw new Error('the handler failed');
+    });
+    try {
+      await app.start();
+      await waitFor(() => telemetry.readGauges !== undefined, 'the gauges to be registered');
+      await waitFor(() => telemetry.gauges().processors[0]?.state === 'running', 'the processor to run');
+      let gauges = telemetry.gauges();
+      assert.equal(gauges.processors.length, 1);
+      assert.equal(gauges.processors[0].processor, 'default');
+      assert.deepEqual(
+        [...gauges.processors[0].lag],
+        [
+          ['0', 0],
+          ['1', 0],
+        ],
+      );
+      assert.equal(gauges.processors[0].deadLetters, 0);
+
+      // The clock does not move: only the at-once resample can count the parked letter.
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'k-1' }));
+      await waitFor(() => telemetry.gauges().processors[0].deadLetters === 1, 'the letter to be sampled at once');
+      gauges = telemetry.gauges();
+      assert.equal(gauges.processors[0].state, 'failing', 'the failure is inside its window');
+      assert.equal(clock.now(), 0);
+    } finally {
+      await app.stop();
+    }
+  },
+);
+
+consumerTest('the letter count is sampled every 30 s', async () => {
+  const clock = fakeClock(0);
+  const telemetry = new RecordingTelemetry();
+  const { app, store, eventStore } = newApp({ clock, telemetry, settings: { consumerMaxAttempts: 1 } });
+  app.eventHandler(OrderPlaced, () => {
+    throw new Error('the handler failed');
+  });
+  try {
+    await app.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { key: 'k-1' }));
+    await waitFor(() => telemetry.readGauges !== undefined, 'the gauges to be registered');
+    await waitFor(() => telemetry.gauges().processors[0]?.deadLetters === 1, 'the letter to be sampled at once');
+
+    const [letter] = await lettersOf(store);
+    await store.deadLetters.delete(letter.id);
+    assert.equal(telemetry.gauges().processors[0].deadLetters, 1, 'not sampled before its tick');
+    clock.advance(DEAD_LETTER_SAMPLE_MS);
+    await waitFor(() => telemetry.gauges().processors[0].deadLetters === 0, 'the 30 s sample');
   } finally {
     await app.stop();
   }

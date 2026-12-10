@@ -19,6 +19,7 @@
  */
 
 import {
+  type BatchObservableResult,
   type Counter,
   context,
   createTraceState,
@@ -29,6 +30,7 @@ import {
   type Meter,
   type MeterProvider,
   metrics,
+  type ObservableGauge,
   propagation,
   type SpanContext,
   SpanKind,
@@ -46,6 +48,7 @@ import {
   type Gauges,
   type Handling,
   NoTelemetry,
+  type ProcessorGauges,
   type Telemetry,
   type TokenResult,
 } from 'snodra-messaging';
@@ -65,6 +68,12 @@ const OUTBOX_PENDING = 'snodra.outbox.pending';
 const OUTBOX_OLDEST_AGE = 'snodra.outbox.oldest.age';
 const EVENTS_CONSUMED = 'snodra.events.consumed';
 const EVENT_HANDLER_DURATION = 'snodra.event.handler.duration';
+const PROCESSOR_STATE = 'snodra.processor.state';
+const PROCESSOR_LAG = 'snodra.processor.lag';
+const DEAD_LETTERS = 'snodra.dead.letters';
+
+/** The five states of `snodra.processor.state`: one value each, at 0 or 1, per processor. */
+const PROCESSOR_STATES = ['starting', 'running', 'paused', 'failing', 'stopped'] as const;
 
 /** The bucket boundaries of the request duration, in seconds: the hub's own. */
 const DURATION_BOUNDARIES = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
@@ -115,6 +124,8 @@ export class Observability extends NoTelemetry {
   private read: (() => Gauges) | undefined;
   private registered = false;
   private outboxZeroed = false;
+  /** The `(processor, segment)` lag series the last collection observed. */
+  private assigned = new Map<string, { processor: string; segment: string }>();
 
   constructor(options: ObservabilityOptions = {}) {
     super();
@@ -203,28 +214,71 @@ export class Observability extends NoTelemetry {
       unit: 's',
       description: 'Age of the oldest unpublished outbox document, 0 when none',
     });
+    const state = this.meter.createObservableGauge(PROCESSOR_STATE, {
+      description: "1 for the processor's current state",
+    });
+    const lag = this.meter.createObservableGauge(PROCESSOR_LAG, {
+      description: 'Records behind the head per assigned segment',
+    });
+    const letters = this.meter.createObservableGauge(DEAD_LETTERS, {
+      description: 'Dead letters of the processor (mode collection)',
+    });
     this.meter.addBatchObservableCallback(
       (observer) => {
         const gauges = this.gauges();
         observer.observe(handlers, gauges.handlersInFlight);
         observer.observe(hubs, gauges.connectedHubs);
-        if (!gauges.outboxCounted) {
-          return;
+        if (gauges.outboxCounted) {
+          observer.observe(pending, gauges.outboxPending);
+          observer.observe(oldest, Math.max(0, gauges.outboxOldestAgeSeconds));
+          if (!this.outboxZeroed) {
+            this.outboxZeroed = true;
+            // Both send outcomes exist from the relay's first count, at 0 until a send, so a rate or
+            // an increase sees the first one. A synchronous measurement from an observable callback
+            // is recorded by the SDK before it collects the counters of the same collection.
+            this.published.add(0, { outcome: 'ok' });
+            this.published.add(0, { outcome: 'failed' });
+          }
         }
-        observer.observe(pending, gauges.outboxPending);
-        observer.observe(oldest, Math.max(0, gauges.outboxOldestAgeSeconds));
-        if (this.outboxZeroed) {
-          return;
-        }
-        this.outboxZeroed = true;
-        // Both send outcomes exist from the relay's first count, at 0 until a send, so a rate or
-        // an increase sees the first one. A synchronous measurement from an observable callback is
-        // recorded by the SDK before it collects the counters of the same collection.
-        this.published.add(0, { outcome: 'ok' });
-        this.published.add(0, { outcome: 'failed' });
+        this.observeProcessors(observer, state, lag, letters, gauges.processors ?? []);
       },
-      [handlers, hubs, pending, oldest],
+      [handlers, hubs, pending, oldest, state, lag, letters],
     );
+  }
+
+  /**
+   * The three processor instruments of one collection: every state at 0 or 1 per processor, each
+   * assigned segment's lag (a segment whose lag is unknown has no series), the sampled letters. A
+   * segment an instance stopped holding reads 0 once, then its series ends: a series that stopped at
+   * its last value would read, next to its new owner's, as a lag nobody has.
+   */
+  private observeProcessors(
+    observer: BatchObservableResult,
+    state: ObservableGauge,
+    lag: ObservableGauge,
+    letters: ObservableGauge,
+    processors: readonly ProcessorGauges[],
+  ): void {
+    const assigned = new Map<string, { processor: string; segment: string }>();
+    for (const processor of processors) {
+      for (const name of PROCESSOR_STATES) {
+        observer.observe(state, processor.state === name ? 1 : 0, { processor: processor.processor, state: name });
+      }
+      observer.observe(letters, Math.max(0, processor.deadLetters), { processor: processor.processor });
+      for (const [segment, value] of processor.lag) {
+        assigned.set(lagKey(processor.processor, segment), { processor: processor.processor, segment });
+        if (value >= 0) {
+          observer.observe(lag, value, { processor: processor.processor, segment });
+        }
+      }
+    }
+    const departed = this.assigned;
+    this.assigned = assigned;
+    for (const [key, entry] of departed) {
+      if (!assigned.has(key)) {
+        observer.observe(lag, 0, { processor: entry.processor, segment: entry.segment });
+      }
+    }
   }
 
   override async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
@@ -273,6 +327,7 @@ export class Observability extends NoTelemetry {
       outboxCounted: false,
       outboxPending: 0,
       outboxOldestAgeSeconds: 0,
+      processors: [],
     };
     if (read === undefined) {
       return none;
@@ -316,8 +371,9 @@ const W3C_TRACE_CONTEXT: TextMapPropagator = {
   },
 };
 
-/** `00-<trace id>-<span id>-<flags>`, the W3C `traceparent` of a span context. */
-function formatTraceparent(spanContext: SpanContext): string {
+/** `00-<trace id>-<span id>-<flags>`, the W3C `traceparent` of a span context. */ function formatTraceparent(
+  spanContext: SpanContext,
+): string {
   const flags = spanContext.traceFlags.toString(16).padStart(2, '0');
   return `00-${spanContext.traceId}-${spanContext.spanId}-${flags}`;
 }
@@ -349,4 +405,9 @@ function spanContextOf(traceparent: string, tracestate: string | undefined): Spa
 /** The OpenTelemetry telemetry of an app: `new Observability(options)`, as the API's example reads. */
 export function observability(options: ObservabilityOptions = {}): Telemetry {
   return new Observability(options);
+}
+
+/** One `(processor, segment)` lag series, as a map key. */
+function lagKey(processor: string, segment: string): string {
+  return JSON.stringify([processor, segment]);
 }
