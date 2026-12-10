@@ -461,6 +461,7 @@ function attemptsOf(value: unknown): number {
 // ---- values ------------------------------------------------------------------------------------
 
 /** The filter of the letters whose retention has not passed (SG-38): a TTL monitor lag resurrects none. */
+// TODO(spec-gap): SG-38: every read filters `expireAt > now`, where Python and Kotlin rely on the TTL index alone.
 function alive(seam: PortSeam): Document {
   return { expireAt: { $gt: new Date(seam.now()) } };
 }

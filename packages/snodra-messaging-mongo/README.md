@@ -130,10 +130,11 @@ always-written fields, the indexes created once and idempotently, and `checkSche
 ports need no database. `tests/mongo-kit.test.mjs` starts
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) through
 `tests/support/containers.mjs`, initiates its single-node replica set through the driver (the container helper has no
-`exec`), creates a fresh database per check, runs the message-store conformance kit at level 3 (the nine level-2 checks
-and the eight level-3 ones), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a transaction
-rolling back its entry and marker together, a duplicate marker recording `false`, the append wake, the application's
-clock and the SG-1 read path. Both tests skip without Docker locally and fail instead in CI.
+`exec`), creates a fresh database per check, runs the message-store conformance kit at level 3 (the nine level-2
+checks and the eight level-3 ones — seventeen in all), and pins the store's own rules: one `findOneAndUpdate` per
+claimed entry, a transaction rolling back its entry and marker together, a duplicate marker recording `false`, the
+append wake, the application's clock and the SG-1 read path. Both tests skip without Docker locally and fail instead
+in CI.
 
 From the workspace root:
 

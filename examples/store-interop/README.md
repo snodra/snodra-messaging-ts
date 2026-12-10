@@ -45,5 +45,5 @@ it creates the run's RabbitMQ super streams with `INTEROP_PARTITIONS` partitions
 client the RabbitMQ add-on uses (a library never creates streams).
 
 Tests: `node --test examples/store-interop/tests/*.test.mjs` from the repository root (the settings,
-the App per family, the level-2 commands and the processor-control surface, on the in-memory stores;
+the App per family, the level-2 and level-3 commands and the processor-control surface, on the in-memory stores;
 no Docker, no broker, no hub).

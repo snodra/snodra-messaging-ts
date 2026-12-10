@@ -108,9 +108,9 @@ lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs
 `postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
 `mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
 `tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
-kit at level 3 (the nine level-2 checks and the eight level-3 ones) on both, and pins the layout's own rules — the
-dead letters' columns (`position_num`, `event_key_hash`, the payload as text or binary, the key index in use) and the
-control row's upsert and its replay JSON. Both skip without Docker locally and fail instead in CI.
+kit at level 3 (the nine level-2 checks and the eight level-3 ones — seventeen in all) on both, and pins the layout's
+own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as text or binary, the key index
+in use) and the control row's upsert and its replay JSON. Both skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 

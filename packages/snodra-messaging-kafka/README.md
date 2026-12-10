@@ -103,9 +103,11 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
 `tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
-started. The kit test runs the event-store conformance kit at level 3 (the nine level-2 checks, then the replay, lag
-and dead-letter forms and the no-browser one — thirteen in all) and pins the group, the committed offset, a crash
-before the acknowledgement, the oversized record and the headers. The admin test pins the reset side: `members()` for
+started. The kit test runs the event-store conformance kit at level 3 — the nine level-2 checks, then the four the
+store's declarations pick (`replay_from_earliest_redelivers_history`, `lag_counts_unacked`,
+`dead_letter_source_receives` and `no_browser_without_capability`), thirteen in all — and pins the group, the
+committed offset, a crash before the acknowledgement, the oversized record and the headers. The admin test pins the
+reset side: `members()` for
 a group that never subscribed and for two live ones, the plan of the four targets, the refused invalid targets, the
 apply refused while an instance reads, and the replay of what the group had acknowledged after the apply. Both skip
 without Docker locally and fail instead in CI.

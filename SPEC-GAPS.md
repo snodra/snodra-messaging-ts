@@ -483,7 +483,10 @@ is settled; where an entry is settled its behaviour is the specification. The co
   section](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#capabilities) says the RabbitMQ
   Streams add-on "declares `replay` only when its management API is configured". A time target needs a chunk's
   timestamp and a segment's bounds need its first record, so the management settings alone are not enough.
-- **This library:** the pinned `rabbitmq-stream-js-client` 1.1.0 cannot read a chunk's timestamp (SG-28's root cause)
+- **The released libraries:** Go and Kotlin read those frames themselves — the chunk's timestamp and the stream's
+  first record — so both declare `replay` and their `admin()` works; the JavaScript client parses a chunk's timestamp
+  and then drops it before the handler (SG-28) and offers no first-record read.
+- **This library:** the pinned `rabbitmq-stream-js-client` 1.1.0 cannot obtain a chunk's timestamp (SG-28's root cause)
   or a stream's first record, so `packages/snodra-messaging-rabbitmq` declares no `replay` at level 3 (D-32b). It keeps
   `lag` and `native-dead-letter`; the management settings (`managementUrl`, `managementUsername`, `managementPassword`,
   `managementPasswordFile`, `managementCaFile`, `managementTimeoutMs`) remain accepted at this level and unread, and

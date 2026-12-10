@@ -655,6 +655,7 @@ function byParkedAt(a: DeadLetter, b: DeadLetter): number {
 }
 
 /** Whether two positions are of the same kind: both decimal names, or both other names. */
+// TODO(spec-gap): SG-34: `earlier` compares only positions of the same kind.
 function sameKind(a: string, b: string): boolean {
   return isDecimal(a) === isDecimal(b);
 }
@@ -807,6 +808,7 @@ class MemoryDeadLetters implements DeadLetterStore {
   }
 
   /** Whether the letter's retention passed at `nowMs`: `expireAtMs` is the first instant it is gone. */
+  // TODO(spec-gap): SG-33: a letter is gone at `expireAtMs` (inclusive), as Kotlin and the Go SQL store read it.
   #expired(letter: DeadLetter, nowMs: number): boolean {
     return letter.expireAtMs <= nowMs;
   }

@@ -37,7 +37,7 @@ const app = new App(settingsFromEnv(), {
 | `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
 | `offsetStoreIntervalMs` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`) | or this often, whichever comes first |
 | `confirmTimeoutMs` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`) | the longest a publish waits for the broker's confirm |
-| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread at level 3 (no replay, SG-32) |
+| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread (no replay, SG-32) |
 | `managementUsername` / `managementPassword` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_USERNAME`, `SNODRA_RABBITMQ_MANAGEMENT_PASSWORD`) | the management API's own login |
 | `managementPasswordFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE`) | a file holding the management password, read only when a URL is set; it wins |
 | `managementCaFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_CA_FILE`) | the CA an `https` management API is verified against; no default |
@@ -59,7 +59,7 @@ password file is read only with a management URL, so a service without a reset d
 ## What it guarantees
 
 The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
-`browse`; it declares no `replay` at level 3 either, because the pinned client cannot read a chunk's timestamp or a
+`browse`; it declares no `replay` at level 3 either, because the pinned client cannot obtain a chunk's timestamp or a
 stream's first record, so `admin()` throws `EventStoreUnsupportedError('replay')` and nothing declares a capability the
 store does not honour (SG-32).
 
@@ -106,8 +106,8 @@ the version instead of being mis-patched.
 ## Limits
 
 - **No replay, no browse.** `admin()` throws at level 3 as at level 2 (SG-32): `members()`/`plan()`/`apply()` are
-  unreachable without `replay`. The management settings are accepted but unread, so a shared deployment's environment
-  is unchanged.
+  unreachable without `replay`. The management settings are accepted but unread at every level, so a shared
+  deployment's environment is unchanged.
 - **A delivery's time is the event's `timestamp` header, not the chunk's.** The client discards a delivered chunk's
   timestamp, so the add-on reports the publishing record's time: it is the append time to the millisecond for an event
   this library publishes, and it does not move when the event is delivered again (SG-28).

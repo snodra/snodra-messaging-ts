@@ -552,6 +552,7 @@ class MemoryAdmin implements EventStoreAdmin {
         ranges = [];
         for (const listed of target.positions) {
           const segment = segmentIndex(shared, listed.segment);
+          // TODO(spec-gap): SG-35: a positions target naming a segment twice is refused.
           if (seen.has(segment)) {
             throw new EventStoreInvalidError(
               `segment ${listed.segment} is listed ${seen.size + 1} times (once at most)`,
