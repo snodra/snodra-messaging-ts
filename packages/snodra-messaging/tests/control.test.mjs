@@ -152,6 +152,21 @@ function watchingAdmin(inner, state) {
   };
 }
 
+/** The store's control port with `overrides` replacing some methods (to gate or fail a call). */
+function controlWith(control, overrides = {}) {
+  return {
+    get: (processor) => control.get(processor),
+    setPaused: (processor, paused, by, now) => control.setPaused(processor, paused, by, now),
+    lock: (processor, operation, lease, now) => control.lock(processor, operation, lease, now),
+    extend: (processor, operation, lease, now) => control.extend(processor, operation, lease, now),
+    release: (processor, operation, now) => control.release(processor, operation, now),
+    expire: (processor, operation, now) => control.expire(processor, operation, now),
+    setReplay: (processor, ranges, now) => control.setReplay(processor, ranges, now),
+    removeRange: (processor, range, now) => control.removeRange(processor, range, now),
+    ...overrides,
+  };
+}
+
 /** One control plane over the in-memory stores, driven directly. */
 function planeHarness({
   clock = fakeClock(0),
@@ -691,50 +706,98 @@ controlTest('a document read before a local change is not applied', async () => 
   const clock = fakeClock(0);
   const store = new MemoryStore({ clock: () => clock.now() });
   const inner = new MemoryEventStore({ segments: 1 });
-  // Wrap the control read so the poll's document is read before a local resume answers.
-  const planeSink = sink();
   const harness = planeHarness({ clock, store, eventStore: inner });
   const { plane } = harness;
   await harness.start();
+  const consumer = harness.built[0];
   const control = store.control;
-  let holdRead;
-  const gate = new Promise((resolve) => {
-    holdRead = resolve;
+  // Another instance's pause, committed before the poll reads the document.
+  await control.setPaused('default', true, 'control-9', 100);
+  // The first read the poll makes is held after it captured the stale (paused) document, so the
+  // test can make a local change while that document is in flight.
+  let readStarted;
+  let releaseRead;
+  const started = new Promise((resolve) => {
+    readStarted = resolve;
   });
-  store.control = {
+  const held = new Promise((resolve) => {
+    releaseRead = resolve;
+  });
+  let gated = false;
+  store.control = controlWith(control, {
     get: async (processor) => {
       const state = await control.get(processor);
-      if (holdRead !== undefined) {
-        const release = holdRead;
-        holdRead = undefined;
-        await gate;
-        void release;
+      if (!gated) {
+        gated = true;
+        readStarted();
+        await held;
       }
       return state;
     },
-    setPaused: (processor, paused, by, now) => control.setPaused(processor, paused, by, now),
-    lock: (processor, operation, lease, now) => control.lock(processor, operation, lease, now),
-    extend: (processor, operation, lease, now) => control.extend(processor, operation, lease, now),
-    release: (processor, operation, now) => control.release(processor, operation, now),
-    expire: (processor, operation, now) => control.expire(processor, operation, now),
-    setReplay: (processor, ranges, now) => control.setReplay(processor, ranges, now),
-    removeRange: (processor, range, now) => control.removeRange(processor, range, now),
-  };
+  });
+  const connection = sink();
   try {
-    // Another instance's pause, in the store before the poll reads it.
-    await control.setPaused('default', true, 'control-9', 100);
-    // The poll's read is held in flight; a local resume answers meanwhile.
-    clock.advance(CONTROL_POLL_MS);
-    // The poll is in flight inside its gated store read now. Resume locally.
-    plane.handle(request(resume(), { controlId: 'local' }), planeSink);
-    await replyOf(planeSink, 'local');
-    const after = await control.get('default');
-    // The document the poll read is stale (read at the older change count): it must not re-pause.
-    assert.equal(after.paused, false, 'the local resume stands');
-    clock.advance(CONTROL_POLL_MS);
-    // The next poll reads the document the local resume wrote: still not paused.
-    await waitFor(() => harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, 'the next poll');
-    assert.equal(harness.built[0].status().state !== ProcessorState.PROCESSOR_PAUSED, true);
+    // The poll captures its change count, then blocks inside its read of control-9's pause.
+    const poll = plane.pollOnce();
+    await started;
+    // The local resume increments the slot's change count while the read is still in flight.
+    plane.handle(request(resume(), { controlId: 'local' }), connection);
+    const reply = await replyOf(connection, 'local');
+    assert.equal(reply.result.$case, 'ok');
+    assert.equal(consumer.status().state !== ProcessorState.PROCESSOR_PAUSED, true, 'the resume runs the consumer');
+    // The read now resolves with the document captured before the resume: it must be skipped.
+    releaseRead();
+    await poll;
+    assert.equal(
+      consumer.status().state !== ProcessorState.PROCESSOR_PAUSED,
+      true,
+      'the stale pause is not applied over the local resume',
+    );
+    assert.equal((await control.get('default')).paused, false, 'the local resume stands in the document');
+
+    // A later poll, with no local change in between, does apply the pause another instance writes.
+    await control.setPaused('default', true, 'control-9', 200);
+    await plane.pollOnce();
+    assert.equal(
+      consumer.status().state,
+      ProcessorState.PROCESSOR_PAUSED,
+      'the guard skipped the stale document, not a broken poll',
+    );
+  } finally {
+    plane.detach();
+  }
+});
+
+controlTest('an action that throws answers exactly one FAILED reply, and the queue moves on', async () => {
+  const harness = planeHarness();
+  const { plane, store } = harness;
+  await harness.start();
+  const control = store.control;
+  const connection = sink();
+  let calls = 0;
+  store.control = controlWith(control, {
+    setPaused: (processor, paused, by, now) => {
+      calls += 1;
+      if (calls === 1) {
+        throw 'the store is gone'; // a non-Error: still one FAILED reply, no stack or payload
+      }
+      return control.setPaused(processor, paused, by, now);
+    },
+  });
+  try {
+    plane.handle(request(pause(), { controlId: 'c1' }), connection);
+    const failed = await replyOf(connection, 'c1');
+    assert.equal(failed.result.$case, 'refused');
+    assert.equal(failed.result.refused.code, ControlRefusal.CONTROL_REFUSAL_FAILED);
+    assert.equal(failed.result.refused.message, 'the store is gone');
+    assert.equal(connection.sent.length, 1, 'exactly one reply to a throwing action');
+
+    // The queue released: the next request reaches the store and is answered once too.
+    plane.handle(request(pause(), { controlId: 'c2' }), connection);
+    const ok = await replyOf(connection, 'c2');
+    assert.equal(ok.result.$case, 'ok');
+    assert.equal(connection.sent.length, 2, 'one reply per request, never two');
+    assert.equal((await control.get('default')).paused, true);
   } finally {
     plane.detach();
   }

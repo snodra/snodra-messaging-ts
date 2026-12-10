@@ -742,6 +742,15 @@ export class ProcessorControl {
 
   // --- convergence ---
 
+  /**
+   * Runs one poll to its end now instead of waiting for the timer: the tests drive a convergence pass
+   * deterministically (the timer's own poll still schedules the next one).
+   * @internal
+   */
+  async pollOnce(): Promise<void> {
+    await this.poll();
+  }
+
   private schedulePoll(): void {
     if (this.detached) {
       return;
