@@ -41,8 +41,8 @@ depend on `snodra-messaging`.
 |---|---|---|
 | `snodra-messaging-kafka` | event store | `lag`, `native-dead-letter`, `replay`; no `browse` |
 | `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
-| `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events; levels 3–4 absent |
-| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events; levels 3–4 absent |
+| `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events, dead letters, processor control; level 4 absent |
+| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control; level 4 absent |
 
 The add-ons are built by `npm run build` when working on this repository, and a service uses them from npm. Their
 settings, guarantees and tested platforms are on the [add-ons pages](https://snodra.damoreira.com/docs/add-ons/).
@@ -115,9 +115,10 @@ and after `stop()` and for a processor this instance does not run) and `app.rese
 { processor })` (run before any marker or position moves, closed after `start()`), and the Kafka add-on's reset side:
 `admin(spec)` is the subscription's `EventStoreAdmin` (`members()`, `plan(target)`, `apply(ranges)`), whose apply
 commits through a short-lived member of the group and reads the offsets back, and the Kafka event store passes the
-event-store kit at level 3 (thirteen checks) against a real broker. The store add-ons' remaining level-3 sides
-(the message stores' dead letters and processor control against real databases, the RabbitMQ Streams add-on's) are
-still to come.
+event-store kit at level 3 (thirteen checks) against a real broker. The SQL and MongoDB message stores now carry the
+dead letters and the processors' control state too: the nine level-2 checks and the eight level-3 ones pass on
+PostgreSQL 17.7, MySQL 8.4.7 and MongoDB 8.0.15. The store add-ons' remaining level-3 side (the RabbitMQ Streams
+add-on's) is still to come.
 **Not implemented: the rest of levels 3–4** — the interop probe's level-3 profile, sagas, deadlines and idempotent
 external calls. The six packages are published on npm; `latest` is the newest release.
 
@@ -993,8 +994,9 @@ once on the stream it arrived on. Level 2 adds the event contracts of the handle
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
 add-ons implement the ports against real brokers and databases and are published on npm; level 3 adds the consumer's
 dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
-`pauseProcessor`/`resumeProcessor`/`resetHandler` surface, while the store add-ons' level-3 sides, the interop
-profile, sagas and deadlines are not implemented. `examples/conformance-service` is the service the
+`pauseProcessor`/`resumeProcessor`/`resetHandler` surface, the SQL and MongoDB stores' dead letters and processor
+control, and the Kafka reset side, while the interop profile, the RabbitMQ Streams' level-3 side, sagas and deadlines
+are not implemented. `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration
 refusal is retried at the cap with the reason kept in `app.rejection()` (and reported by `ready()`), never ending the

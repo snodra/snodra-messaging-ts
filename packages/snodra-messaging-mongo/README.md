@@ -11,8 +11,8 @@ The driver is pure JavaScript, and the package runs on Node 24 and Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead
-letters, the processor control, the external calls and the sagas are declared by the port and throw
-`MessageStoreUnsupportedError` until the level that gives them behaviour.
+letters and the processors' control state are implemented too, in the same layout; the external calls and the sagas
+are declared by the port and throw `MessageStoreUnsupportedError` until the level that gives them behaviour.
 
 ## Use
 
@@ -82,9 +82,24 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **One marker per id.** A marker records once: a duplicate key is `false`, not an error. Inside a transaction the
   duplicate spoils it, as the layout says, and the caller aborts the transaction; the marker then records again.
 - **The schema is the indexes.** `initSchema()` creates the outbox's `sentAt_1_createdAt_1_seq_1` and `sentAt_ttl`
-  indexes and the markers' `processedAt_ttl`, idempotently; creating them also creates the two collections, so no
-  transaction is a collection's first write. `checkSchema()` verifies the collections, the keys and the TTLs and
-  creates nothing.
+  indexes, the markers' `processedAt_ttl`, and the dead letters' `dead_letters_processor_key_offset`,
+  `dead_letters_processor_parked` and `dead_letters_expire` (a TTL of 0: each letter carries its own `expireAt`),
+  idempotently; creating them also creates the three collections, so no transaction is a collection's first write.
+  `checkSchema()` verifies the collections, the keys and the TTLs and creates nothing; `processor_control`, which the
+  first control write creates, has no index besides `_id`.
+- **The dead letters.** Every operation is a write of its own, outside any transaction, but a retry's `deleteIn`, which
+  joins the caller's transaction so the letter goes only when the retry commits. A letter is the layout's
+  `dead_letters` document — `partition` an `Int32`, `offset` a `Long`, `attempts` an `Int32`, times BSON dates — with
+  the record's value as `payload` when it is valid UTF-8, as `payloadBinary` otherwise and as neither when it is
+  empty; the optional `key`, `eventId`, `eventType`, `blockedBy` and `replay` are written only when they have a value.
+  A key's letters are ordered by the stored `offset` (the numbers by value, before the strings), the expired are
+  filtered from every read (`expireAt > now`) and deleted by the TTL index, and `recordFailure` updates a failed retry
+  in place.
+- **The processor control.** One document per processor, every field always written (`null` and `[]` for none), so a
+  cross-language reader sees the same shape: `paused`, `pausedAt`, `pausedBy`, the reset `operation` (or `null`) and
+  the `replay` ranges as the layout's array of `{topic, partition, from, until}`. Every write commits on its own,
+  outside any transaction. A reset lock is a renewal after one conditional upsert, so two operations racing for a
+  processor see exactly one the winner; a refusal names the holder.
 - **Times** the store stamps itself (an entry's sending, its failure, a claim's lease) come from the application's
   clock (`useClock`), never the database's.
 - **The append wake.** A committed append of this instance — on its own or with its transaction — calls every
@@ -92,12 +107,14 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ## Limits
 
-- **Level 2 only.** The outbox and the processed-event markers are implemented; the two collections are created.
-  `deadLetters`, `control`, `external` and `sagas` throw `MessageStoreUnsupportedError`, and the other eight
-  collections of the layout arrive at levels 3 and 4.
-- **The retentions are the layout's defaults.** `sentAt_ttl` keeps sent entries 7 days and `processedAt_ttl` keeps
-  markers 30 days; the level-2 surface has no setting for either, and every instance sharing a database needs the same
-  values. MongoDB's TTL monitor deletes about once a minute, so an expired document can still be read until it does.
+- **Level 3 of the message-store ports.** The outbox, the processed-event markers, the dead letters and the processor
+  control are implemented. `external` and `sagas` throw `MessageStoreUnsupportedError`, and the other seven
+  collections of the layout arrive at level 4.
+- **The retentions are the layout's defaults.** `sentAt_ttl` keeps sent entries 7 days, `processedAt_ttl` keeps
+  markers 30 days, and a dead letter keeps its own `expireAtMs` (the caller's). The level-3 surface has no setting for
+  any of them, and every instance sharing a database needs the same values. MongoDB's TTL monitor deletes about once
+  a minute, so an expired letter can still sit in the collection until it does — but no read returns it, and a
+  letter whose expiry passed never blocks its key.
 - **The wake is in-process.** The store has no change feed, so an append committed by another instance is picked up at
   the relay's next poll; only this instance's appends wake it at once.
 - **A replica set.** MongoDB refuses a multi-document transaction on a standalone server. A deployment that runs the
@@ -107,15 +124,16 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ## Testing
 
-`tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's and the markers' fields and
-BSON types, the nulls, a reader that accepts a missing optional field, the indexes created once and idempotently, and
-`checkSchema` — and the config and the unsupported ports need no database. `tests/mongo-kit.test.mjs` starts
+`tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's, the markers' and the dead
+letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
+always-written fields, the indexes created once and idempotently, and `checkSchema` — and the config and the unsupported
+ports need no database. `tests/mongo-kit.test.mjs` starts
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) through
 `tests/support/containers.mjs`, initiates its single-node replica set through the driver (the container helper has no
-`exec`), creates a fresh database per check, runs the message-store conformance kit (all nine checks), and pins the
-store's own rules: one `findOneAndUpdate` per claimed entry, a transaction rolling back its entry and marker together,
-a duplicate marker recording `false`, the append wake, the application's clock and the SG-1 read path. Both tests skip
-without Docker locally and fail instead in CI.
+`exec`), creates a fresh database per check, runs the message-store conformance kit at level 3 (the nine level-2 checks
+and the eight level-3 ones), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a transaction
+rolling back its entry and marker together, a duplicate marker recording `false`, the append wake, the application's
+clock and the SG-1 read path. Both tests skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 

@@ -83,10 +83,10 @@ test('the config is read from the environment and refused when it cannot be used
   }
 });
 
-test('the later ports are unsupported until their levels', async () => {
+test('the dead letters and the control are level 3’s, the rest is refused until level 4', async () => {
   const store = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
   assert.equal(store.name, 'mongo');
-  for (const port of ['deadLetters', 'control', 'external', 'sagas']) {
+  for (const port of ['external', 'sagas']) {
     assert.throws(
       () => store[port],
       (error) => {
@@ -94,14 +94,19 @@ test('the later ports are unsupported until their levels', async () => {
         assert.equal(error.feature, port);
         return true;
       },
-      `${port} is unsupported at level 2`,
+      `${port} is unsupported at level 3`,
     );
   }
+  // A closed store refuses the level-3 ports too, as it refuses the level-2 ones.
+  await store.close();
+  await assert.rejects(store.deadLetters.count(), /closed/, 'a closed store refuses the dead letters');
+  await assert.rejects(store.control.get('orders'), /closed/, 'a closed store refuses the control state');
+  const closed = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
   // A claim's lease is refused before any connection: a zero or negative one would let the next relay
   // take the entry at once, which is a double publish.
   for (const leaseMs of [0, -1, Number.NaN]) {
     await assert.rejects(
-      store.outbox.claim('relay-a', leaseMs, 10),
+      closed.outbox.claim('relay-a', leaseMs, 10),
       (error) => {
         assert.ok(error instanceof MessageStoreInvalidMessageError, `a refusal, got ${error?.constructor?.name}`);
         assert.match(error.message, /positive lease/);
@@ -110,7 +115,7 @@ test('the later ports are unsupported until their levels', async () => {
       `a lease of ${leaseMs} is refused`,
     );
   }
-  await store.close();
+  await closed.close();
 });
 
 test('the layout’s documents and indexes on a real replica set', { timeout: 600_000 }, async (t) => {
@@ -468,6 +473,310 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
       }
     });
 
+    await t.test('a parked letter is the layout’s document', async () => {
+      const database = server.database();
+      const store = await open(database);
+      const client = await server.client();
+      try {
+        const letters = client.db(database).collection('dead_letters');
+        const parkedAt = 1_800_000_000_000;
+        const canonical = letter('letters', '0', '42', 'order-7', parkedAt, 'letters:snodra.events:0:41');
+        const textPosition = letter('letters', '0', 'a1', 'order-8', parkedAt + 1);
+        const binary = {
+          ...letter('letters', '1', '43', undefined, parkedAt + 2),
+          payload: new Uint8Array([0xff, 0x00, 0x01]),
+          replay: true,
+        };
+        const empty = { ...letter('letters', '2', '44', undefined, parkedAt + 3), payload: new Uint8Array(0) };
+        assert.equal(await store.deadLetters.park(canonical), 'new', 'park the canonical letter');
+        assert.equal(await store.deadLetters.park(textPosition), 'new', 'park the text-position letter');
+        assert.equal(await store.deadLetters.park(binary), 'new', 'park the binary letter');
+        assert.equal(await store.deadLetters.park(empty), 'new', 'park the empty-payload letter');
+        assert.equal(await store.deadLetters.park(canonical), 'already', 'a redelivery finds its first letter');
+
+        const stored = await letters.findOne({ _id: canonical.id });
+        assert.ok(stored !== null, 'the letter is stored');
+        assert.deepEqual(
+          Object.keys(stored).sort(),
+          [
+            '_id',
+            'attempts',
+            'blockedBy',
+            'error',
+            'eventId',
+            'eventType',
+            'expireAt',
+            'headers',
+            'key',
+            'lastAttemptAt',
+            'offset',
+            'parkedAt',
+            'partition',
+            'payload',
+            'processor',
+            'reason',
+            'topic',
+          ],
+          'exactly the layout’s fields, in camelCase, with the optional ones this letter has',
+        );
+        for (const sqlName of ['source', 'segment', 'position', 'payloadBinary', 'replay', '_class']) {
+          assert.equal(sqlName in stored, false, `${sqlName} is never written`);
+        }
+        assert.deepEqual(
+          await typesOf(letters, canonical.id, {
+            partition: '$partition',
+            offset: '$offset',
+            attempts: '$attempts',
+            parkedAt: '$parkedAt',
+            lastAttemptAt: '$lastAttemptAt',
+            expireAt: '$expireAt',
+            payload: '$payload',
+            key: '$key',
+            headers: '$headers',
+            replay: '$replay',
+            payloadBinary: '$payloadBinary',
+          }),
+          {
+            partition: 'int',
+            offset: 'long',
+            attempts: 'int',
+            parkedAt: 'date',
+            lastAttemptAt: 'date',
+            expireAt: 'date',
+            payload: 'string',
+            key: 'string',
+            headers: 'object',
+            replay: 'missing',
+            payloadBinary: 'missing',
+          },
+          'the layout’s BSON types: Int32 for the segment and attempts, Long for the position, dates for the times',
+        );
+        assert.equal(stored.payload, '{"x":1}', 'a UTF-8 payload is text');
+        assert.equal(stored.blockedBy, 'letters:snodra.events:0:41', 'a SEQUENCED letter names its head');
+        assert.equal(stored.replay === undefined, true, 'replay is written only when true');
+
+        const textual = await letters.findOne({ _id: textPosition.id });
+        assert.deepEqual(
+          await typesOf(letters, textPosition.id, { partition: '$partition', offset: '$offset' }),
+          { partition: 'int', offset: 'string' },
+          'a canonical segment is an int and a text position stays the string itself',
+        );
+        assert.equal(textual.key, 'order-8');
+
+        const storedBinary = await letters.findOne({ _id: binary.id });
+        assert.ok(storedBinary !== null);
+        assert.deepEqual(
+          await typesOf(letters, binary.id, {
+            payload: '$payload',
+            payloadBinary: '$payloadBinary',
+            replay: '$replay',
+          }),
+          { payload: 'missing', payloadBinary: 'binData', replay: 'bool' },
+          'a payload that is not UTF-8 is binData, and replay is true only when set',
+        );
+        assert.equal(storedBinary.payloadBinary.sub_type, 0, 'the binary payload is subtype 0');
+        assert.deepEqual([...storedBinary.payloadBinary.value()], [0xff, 0x00, 0x01], 'the payload byte for byte');
+        assert.equal(storedBinary.replay, true, 'a letter parked during a replay');
+
+        const storedEmpty = await letters.findOne({ _id: empty.id });
+        assert.ok(storedEmpty !== null);
+        assert.equal('payload' in storedEmpty, false, 'an empty payload takes neither field');
+        assert.equal('payloadBinary' in storedEmpty, false);
+        assert.equal('key' in storedEmpty, false, 'a record without a key takes no key field');
+        assert.equal('eventId' in storedEmpty, false, 'a letter without an id header takes no eventId');
+        assert.equal(storedEmpty.eventType, 'conformance.Happened', 'a letter with a type header keeps its eventType');
+        assert.equal('blockedBy' in storedEmpty, false, 'a letter nobody blocks takes no blockedBy');
+
+        // The letters read back as they were parked, the binary and empty payloads included.
+        const back = await store.deadLetters.get(canonical.id);
+        assert.ok(back !== undefined, 'the letter reads back');
+        const binaryBack = await store.deadLetters.get(binary.id);
+        assert.ok(binaryBack !== undefined);
+        assert.deepEqual([...binaryBack.payload], [0xff, 0x00, 0x01], 'the binary payload reads back byte for byte');
+        assert.equal(binaryBack.replay, true, 'the replay flag reads back');
+        const emptyBack = await store.deadLetters.get(empty.id);
+        assert.ok(emptyBack !== undefined);
+        assert.deepEqual([...emptyBack.payload], [], 'an empty payload reads back as empty');
+
+        // The key's letters are ordered by the stored offset: numbers by value, before strings.
+        assert.equal(await store.deadLetters.head('letters', 'order-7'), canonical.id, 'the head by offset');
+        assert.equal(
+          await store.deadLetters.earlier('letters', 'order-7', '50'),
+          canonical.id,
+          'an earlier position by value',
+        );
+        assert.equal(
+          await store.deadLetters.earlier('letters', 'order-8', 'b'),
+          textPosition.id,
+          'a text position before b',
+        );
+
+        // A recordFailure updates the letter in place and clears the block.
+        const failure = { type: 'RemoteHandler', message: 'failed again' };
+        assert.equal(await store.deadLetters.recordFailure(textPosition.id, failure, parkedAt + 10_000), true);
+        const failed = await letters.findOne({ _id: textPosition.id });
+        assert.equal(failed.attempts, 2, 'a failed retry grows the attempts by one');
+        assert.equal(failed.reason, 'HANDLER_FAILED', 'a failed retry is HANDLER_FAILED');
+        assert.deepEqual(failed.error, failure, 'the failed retry’s error');
+        assert.equal(failed.lastAttemptAt.getTime(), parkedAt + 10_000, 'the failed retry’s last attempt');
+
+        // A letter whose expiry passed is invisible to every read, whatever the TTL monitor does.
+        const storeClock = parkedAt + 60_000;
+        store.useClock(() => storeClock);
+        const expired = { ...letter('letters', '3', '9', undefined, parkedAt), expireAtMs: parkedAt - 1 };
+        assert.equal(await store.deadLetters.park(expired), 'new', 'park an expired letter');
+        assert.equal(await store.deadLetters.get(expired.id), undefined, 'an expired letter is not read');
+        assert.equal(await store.deadLetters.count('letters'), 4, 'an expired letter is not counted');
+        assert.equal(await store.deadLetters.delete(expired.id), false, 'an expired letter cannot be deleted');
+        assert.equal(
+          await store.deadLetters.head('letters', 'order-7'),
+          canonical.id,
+          'an expired letter blocks no key',
+        );
+        store.useClock(() => Date.now());
+      } finally {
+        await client.close();
+      }
+    });
+
+    await t.test('the processor control is the layout’s document', async () => {
+      const database = server.database();
+      const store = await open(database);
+      // The store's own client keeps `promoteValues: false`, so the harness reads the stored BSON
+      // types the same way (a promoted client would turn the Long into a plain number).
+      const client = await server.client({ promoteValues: false });
+      try {
+        const control = client.db(database).collection('processor_control');
+        const processor = 'orders';
+        const now = 1_800_000_000_000;
+
+        // A pause creates the document with every field, `null` and `[]` for none.
+        await store.control.setPaused(processor, true, 'control-1', now);
+        await store.control.setPaused(processor, true, 'control-1', now);
+        assert.equal(seamCountOf(await control.countDocuments({ _id: processor })), 1, 'one document per processor');
+        const pausedDoc = await control.findOne({ _id: processor });
+        assert.deepEqual(
+          Object.keys(pausedDoc).sort(),
+          ['_id', 'operation', 'paused', 'pausedAt', 'pausedBy', 'replay', 'updatedAt'],
+          'every field is always written',
+        );
+        assert.deepEqual(
+          await typesOf(control, processor, {
+            paused: '$paused',
+            pausedAt: '$pausedAt',
+            pausedBy: '$pausedBy',
+            operation: '$operation',
+            replay: '$replay',
+            updatedAt: '$updatedAt',
+          }),
+          {
+            paused: 'bool',
+            pausedAt: 'date',
+            pausedBy: 'string',
+            operation: 'null',
+            replay: 'array',
+            updatedAt: 'date',
+          },
+          'the paused document’s BSON types',
+        );
+        assert.deepEqual(pausedDoc.replay, [], 'no replay ranges is the empty array');
+        assert.equal(pausedDoc.pausedAt.getTime(), now, 'the pause time');
+        assert.equal(pausedDoc.pausedBy, 'control-1', 'the pause author');
+
+        // A lock writes the embedded operation in the layout’s field order, and a refusal names the holder.
+        const locked = await store.control.lock(processor, 'op-1', now + 30_000, now + 1_000);
+        assert.equal(locked.taken, true, 'lock while paused');
+        const lockedDoc = await control.findOne({ _id: processor });
+        assert.deepEqual(
+          Object.keys(lockedDoc.operation),
+          ['id', 'kind', 'leaseUntil', 'preparedAt'],
+          'the operation’s fields, in their order',
+        );
+        assert.equal(lockedDoc.operation.id, 'op-1');
+        assert.equal(lockedDoc.operation.kind, 'reset');
+        assert.equal(lockedDoc.operation.leaseUntil.getTime(), now + 30_000, 'the lease');
+        assert.equal(lockedDoc.operation.preparedAt.getTime(), now + 1_000, 'the prepare time');
+        assert.equal(lockedDoc.paused, true, 'a lock leaves the pause alone');
+        const busy = await store.control.lock(processor, 'op-2', now + 40_000, now + 2_000);
+        assert.equal(busy.taken, false, 'another operation while the lease runs');
+        assert.equal(busy.holder.id, 'op-1', 'the refusal names the holder');
+        assert.equal((await control.findOne({ _id: processor })).operation.id, 'op-1', 'a refusal writes nothing');
+
+        // The replay ranges are the layout’s array, `from` the range’s start.
+        const range = { source: 'orders.events', segment: '0', start: '10', until: '20' };
+        await store.control.setReplay(processor, [range], now + 3_000);
+        const replayDoc = await control.findOne({ _id: processor });
+        assert.deepEqual(
+          replayDoc.replay.map((one) => Object.keys(one)),
+          [['topic', 'partition', 'from', 'until']],
+          'the range’s fields, in their order',
+        );
+        const storedRange = replayDoc.replay[0];
+        assert.ok(storedRange.partition instanceof Int32, 'the segment is an Int32');
+        assert.ok(storedRange.from instanceof Long && storedRange.until instanceof Long, 'the two positions are Longs');
+        assert.deepEqual(
+          replayDoc.replay.map((one) => ({
+            topic: one.topic,
+            partition: one.partition,
+            from: one.from,
+            until: one.until,
+          })),
+          [
+            {
+              topic: 'orders.events',
+              partition: new Int32(0),
+              from: Long.fromString('10'),
+              until: Long.fromString('20'),
+            },
+          ],
+          'the replay range as the layout stores it, `from` the range’s start',
+        );
+        assert.equal(await store.control.removeRange(processor, range, now + 4_000), true, 'remove the range');
+        assert.deepEqual((await control.findOne({ _id: processor })).replay, [], 'the range removed');
+        assert.equal(await store.control.removeRange(processor, range, now + 5_000), false, 'removed once');
+
+        // A release clears the lock and a resume clears the pause, the other fields kept.
+        assert.equal(await store.control.release(processor, 'op-1', now + 6_000), true, 'release');
+        assert.equal(await store.control.setPaused(processor, false, 'control-2', now + 7_000), undefined);
+        const clearedDoc = await control.findOne({ _id: processor });
+        assert.equal(clearedDoc.operation, null, 'an unlocked processor holds null');
+        assert.equal(clearedDoc.paused, false, 'a resume clears the pause');
+        assert.equal(clearedDoc.pausedAt, null, 'the pause time cleared');
+        assert.equal(clearedDoc.pausedBy, null, 'the pause author cleared');
+        assert.equal(clearedDoc.updatedAt.getTime(), now + 7_000, 'the last write’s time');
+
+        // The state reads back through the port, and a processor with no document is the zero state.
+        assert.deepEqual(
+          await store.control.get(processor),
+          {
+            processor,
+            paused: false,
+            pausedAtMs: undefined,
+            pausedBy: undefined,
+            operation: undefined,
+            replay: [],
+            updatedAtMs: now + 7_000,
+          },
+          'the state through the port',
+        );
+        assert.deepEqual(
+          await store.control.get('unknown-processor'),
+          {
+            processor: 'unknown-processor',
+            paused: false,
+            pausedAtMs: undefined,
+            pausedBy: undefined,
+            operation: undefined,
+            replay: [],
+            updatedAtMs: undefined,
+          },
+          'the zero state of a processor with no document',
+        );
+      } finally {
+        await client.close();
+      }
+    });
+
     await t.test('the indexes are created once and are idempotent', async () => {
       const database = server.database();
       const store = await open(database);
@@ -475,7 +784,11 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
       try {
         const db = client.db(database);
         const names = (await db.listCollections().toArray()).map((collection) => collection.name).sort();
-        assert.deepEqual(names, ['outbox', 'processed_events'], 'initSchema creates only the two level-2 collections');
+        assert.deepEqual(
+          names,
+          ['dead_letters', 'outbox', 'processed_events'],
+          'initSchema creates the two level-2 collections and the dead letters',
+        );
         const before = await indexes(db);
         assert.deepEqual(before, {
           outbox: [
@@ -493,6 +806,25 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
           processed_events: [
             { name: '_id_', key: [['_id', 1]] },
             { name: 'processedAt_ttl', key: [['processedAt', 1]], ttl: 30 * 86_400 },
+          ],
+          dead_letters: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'dead_letters_expire', key: [['expireAt', 1]], ttl: 0 },
+            {
+              name: 'dead_letters_processor_key_offset',
+              key: [
+                ['processor', 1],
+                ['key', 1],
+                ['offset', 1],
+              ],
+            },
+            {
+              name: 'dead_letters_processor_parked',
+              key: [
+                ['processor', 1],
+                ['parkedAt', 1],
+              ],
+            },
           ],
         });
         await store.initSchema();
@@ -550,6 +882,30 @@ function entry(type, options = {}) {
   };
 }
 
+/** One dead letter of the test, in the layout's shape: a JSON payload unless it is replaced. */
+function letter(processor, segment, position, key, parkedAtMs, blockedBy = undefined) {
+  return {
+    id: `${processor}:snodra.events:${segment}:${position}`,
+    processor,
+    source: 'snodra.events',
+    segment,
+    position,
+    key,
+    eventId: key === undefined ? undefined : `event-${position}`,
+    eventType: 'conformance.Happened',
+    headers: { type: 'conformance.Happened', id: `event-${position}` },
+    payload: encoder.encode('{"x":1}'),
+    reason: 'HANDLER_FAILED',
+    error: { type: 'RemoteHandler', message: 'boom' },
+    blockedBy,
+    attempts: 1,
+    parkedAtMs,
+    lastAttemptAtMs: parkedAtMs,
+    expireAtMs: parkedAtMs + 86_400_000,
+    replay: false,
+  };
+}
+
 /** The BSON `$type` of each named projection of the document `id`. */
 async function typesOf(collection, id, projections) {
   const project = { _id: 0 };
@@ -558,6 +914,14 @@ async function typesOf(collection, id, projections) {
   }
   const [row] = await collection.aggregate([{ $match: { _id: id } }, { $project: project }]).toArray();
   return row ?? {};
+}
+
+/** A count as a number: a `promoteValues: false` client hands back an `Int32` or a `Long`. */
+function seamCountOf(value) {
+  if (value && typeof value === 'object' && typeof value.value === 'number') {
+    return value.value;
+  }
+  return Number(value);
 }
 
 /** Every collection's indexes, by name, with their keys and TTL. */
@@ -574,5 +938,9 @@ async function indexes(db) {
       })
       .sort((left, right) => left.name.localeCompare(right.name));
   };
-  return { outbox: await of('outbox'), processed_events: await of('processed_events') };
+  return {
+    outbox: await of('outbox'),
+    processed_events: await of('processed_events'),
+    dead_letters: await of('dead_letters'),
+  };
 }

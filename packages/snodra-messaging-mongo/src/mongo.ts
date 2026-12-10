@@ -24,12 +24,16 @@
  *   than published rounded.
  * - **The level-2 ports.** The outbox (append, claim under a lease, the sent/failed marks, the
  *   purge, the pending counts, the append wake) and the processed-event markers (record once,
- *   exists, the reset's range deletion, the purge). The dead letters, the processor control, the
- *   external calls and the sagas are declared by the port and throw `MessageStoreUnsupportedError`
- *   until their levels.
- * - **The schema is the indexes.** `initSchema` creates the indexes of the two level-2 collections,
- *   idempotently, which also creates the collections before the first transaction writes to them;
- *   `checkSchema` verifies them and creates nothing.
+ *   exists, the reset's range deletion, the purge).
+ * - **The level-3 ports.** The dead letters and the processor control, in their own modules
+ *   (`./dead-letters.ts`, `./control.ts`) over a seam of the store's collections, clock,
+ *   transactions and value helpers: the letters are the layout's `dead_letters` documents, expired
+ *   by their own `expireAt` through the TTL index, and the control state is the layout's
+ *   `processor_control` document, every field written. The external calls and the sagas are
+ *   declared by the port and throw `MessageStoreUnsupportedError` until level 4.
+ * - **The schema is the indexes.** `initSchema` creates the indexes of the outbox, the markers and
+ *   the dead letters, idempotently, which also creates the collections before the first transaction
+ *   writes to them; `checkSchema` verifies them and creates nothing.
  *
  * The package's runtime dependency is `mongodb` and nothing else; the core never loads it.
  */
@@ -69,6 +73,8 @@ import {
   type StoreLifecycle,
   type Tx,
 } from 'snodra-messaging';
+import { MongoControl } from './control.js';
+import { MongoDeadLetters } from './dead-letters.js';
 
 /** The store's name, for logs and errors. */
 const NAME = 'mongo';
@@ -79,6 +85,9 @@ const OUTBOX = 'outbox';
 /** The `processed_events` collection. */
 const PROCESSED_EVENTS = 'processed_events';
 
+/** The `dead_letters` collection. */
+const DEAD_LETTERS = 'dead_letters';
+
 /**
  * The ten collections of the published layout, in its order. The names are fixed: no prefix, no
  * setting changes them.
@@ -86,7 +95,7 @@ const PROCESSED_EVENTS = 'processed_events';
 export const COLLECTIONS: readonly string[] = Object.freeze([
   OUTBOX,
   PROCESSED_EVENTS,
-  'dead_letters',
+  DEAD_LETTERS,
   'processor_control',
   'external_calls',
   'sagas',
@@ -96,7 +105,11 @@ export const COLLECTIONS: readonly string[] = Object.freeze([
   'saga_failures',
 ]);
 
-/** The two collections this level creates and writes; the rest arrive at levels 3 and 4. */
+/**
+ * The two collections the level-2 ports write. Level 3 adds the dead letters (whose indexes create
+ * their collection) and the processor control (whose collection its first write creates, as it has
+ * no index besides `_id`); the other seven arrive at level 4.
+ */
 export const LEVEL2_COLLECTIONS: readonly string[] = Object.freeze([OUTBOX, PROCESSED_EVENTS]);
 
 /** The outbox TTL: the layout's default retention of 7 days, in the seconds a TTL index takes. */
@@ -155,11 +168,71 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
       ttlSeconds: IDEMPOTENCY_RETENTION_SECONDS,
     }),
   ]),
+  [DEAD_LETTERS]: Object.freeze([
+    Object.freeze({
+      name: 'dead_letters_processor_key_offset',
+      keys: Object.freeze([
+        ['processor', 1],
+        ['key', 1],
+        ['offset', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'dead_letters_processor_parked',
+      keys: Object.freeze([
+        ['processor', 1],
+        ['parkedAt', 1],
+      ] as const),
+    }),
+    // Each letter carries its own expiry: the TTL index deletes it at its `expireAt`, never after
+    // a fixed retention from a field's write.
+    Object.freeze({
+      name: 'dead_letters_expire',
+      keys: Object.freeze([['expireAt', 1]] as const),
+      ttlSeconds: 0,
+    }),
+  ]),
 });
 
 /** One document of the store's collections: every `_id` is a string, never an ObjectId. */
-interface Stored extends Document {
+export interface Stored extends Document {
   _id: string;
+}
+
+/**
+ * What the level-3 port modules borrow from the store: its collections, so a closed store refuses
+ * them; its clock and its transactions; and the value helpers its documents are written and read
+ * with, so a letter and a control document hold the same BSON types as the outbox entry does.
+ *
+ * Internal to the package: `index.ts` does not re-export it.
+ */
+export interface PortSeam {
+  /** The named collection of the store's database; refuses a closed store. */
+  collection(name: string): Collection<Stored>;
+  /** The application's clock, in epoch milliseconds. */
+  now(): number;
+  /** The session of this store's open transaction in `tx` (or the bound one); none outside one. */
+  session(tx: Tx | undefined): ClientSession | undefined;
+  /** A segment as the layout stores it: an `Int32` when it is a canonical decimal, else the string. */
+  segmentValue(segment: string): unknown;
+  /** A position as the layout stores it: a `Long` when it is a canonical decimal, else the string. */
+  positionValue(position: string): unknown;
+  /** A stored segment or position as text: a number as its digits, a string as itself. */
+  storedText(value: unknown): string;
+  /** A count as a number: `promoteValues: false` hands back an `Int32` or a `Long`. */
+  countOf(value: unknown): number;
+  /** A stored date as epoch milliseconds. */
+  instantOf(value: unknown): number;
+  /** Refuses text that is not well-formed Unicode (a BSON string cannot keep a lone surrogate). */
+  checkText(field: string, value: string): void;
+  /** A refusal of a value no store may hold, naming the field and never the value. */
+  invalid(why: string): MessageStoreInvalidMessageError;
+  /** A store failure. */
+  failed(why: string): MessageStoreFailedError;
+  /** A driver error as the store's own. */
+  translate(error: unknown): unknown;
+  /** Whether the driver error is a duplicate key (code 11000). */
+  isDuplicateKey(error: unknown): boolean;
 }
 
 /** One transaction's state, as the store's operations resolve it. */
@@ -177,6 +250,8 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   readonly name = NAME;
   readonly outbox: OutboxStore;
   readonly processed: ProcessedStore;
+  readonly deadLetters: DeadLetterStore;
+  readonly control: ProcessorControlStore;
 
   readonly #client: MongoClient;
   readonly #database: Db;
@@ -216,16 +291,26 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
       deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
       purge: (beforeMs) => this.#purgeProcessed(beforeMs),
     };
-  }
-
-  /** The dead letters are level 3's. */
-  get deadLetters(): DeadLetterStore {
-    throw new MessageStoreUnsupportedError('deadLetters');
-  }
-
-  /** The processors' control state is level 3's. */
-  get control(): ProcessorControlStore {
-    throw new MessageStoreUnsupportedError('control');
+    const seam: PortSeam = {
+      collection: (name) => {
+        this.#ensureOpen();
+        return this.#database.collection<Stored>(name);
+      },
+      now: () => this.#clock(),
+      session: (tx) => this.#resolve(tx)?.session,
+      segmentValue,
+      positionValue,
+      storedText,
+      countOf,
+      instantOf,
+      checkText,
+      invalid,
+      failed,
+      translate,
+      isDuplicateKey,
+    };
+    this.deadLetters = new MongoDeadLetters(seam);
+    this.control = new MongoControl(seam);
   }
 
   /** The external-call records are level 4's. */
@@ -336,9 +421,9 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   }
 
   /**
-   * Creates the indexes of the two level-2 collections, idempotently. Creating them also creates the
-   * collections, before any transaction writes to them: a transaction must not be a collection's
-   * first write.
+   * Creates the indexes of the outbox, the markers and the dead letters, idempotently. Creating them
+   * also creates the collections, before any transaction writes to them: a transaction must not be
+   * a collection's first write.
    */
   async initSchema(): Promise<void> {
     this.#ensureOpen();
@@ -1171,6 +1256,29 @@ function positionValue(position: string): unknown {
     return position;
   }
   return BSON.Long.fromString(position);
+}
+
+/** A stored segment or position as text: a number as its digits, a string as itself, none as empty. */
+function storedText(value: unknown): string {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value instanceof BSON.Int32) {
+    return String(value.value);
+  }
+  if (value instanceof BSON.Long) {
+    return value.toString();
+  }
+  if (value instanceof BSON.Double) {
+    return String(value.value);
+  }
+  if (typeof value === 'number') {
+    return String(value);
+  }
+  throw failed('cannot read a stored segment or position: it is not a number nor a string');
 }
 
 /** The filter of an entry neither sent nor given up on (a missing field is null). */

@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
 import { checkOutboxPayload, MessageStoreInvalidMessageError } from 'snodra-messaging';
-import { MESSAGE_STORE_CHECKS, runStoreConformance } from 'snodra-messaging/testing';
+import { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } from 'snodra-messaging/testing';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { mongo } from '../dist/index.js';
 import { startMongo } from './support.mjs';
@@ -38,10 +38,11 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
     return store;
   };
   try {
-    await t.test('all nine kit checks pass', async () => {
-      assert.equal(MESSAGE_STORE_CHECKS.length, 9, 'the kit’s nine checks');
+    await t.test('all seventeen kit checks pass', async () => {
+      assert.equal(MESSAGE_STORE_CHECKS.length, 9, 'the kit’s nine level-2 checks');
+      assert.equal(MESSAGE_STORE_L3_CHECKS.length, 8, 'the kit’s eight level-3 checks');
       const store = await open(server.database());
-      await runStoreConformance(() => store);
+      await runStoreConformance(() => store, { level: 3 });
     });
 
     await t.test('a claim is one conditional findOneAndUpdate per entry, in (createdAt, seq) order', async () => {

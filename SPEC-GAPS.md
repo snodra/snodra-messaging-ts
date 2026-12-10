@@ -557,3 +557,19 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **Question:** open: must a renewal also hold `op_lease_until > now`, so a lapsed operation re-acquires through the
   take path only and a renewal racing another operation's take loses?
 - **Wire change:** no (a conditional write's shape, not bytes).
+
+### SG-38: MongoDB dead-letter reads filter `expireAt > now`, not `>= now`
+
+- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+  says a letter is removed once its retention has elapsed (SG-33 settled `expireAtMs` as inclusive: at `expireAtMs`
+  the letter is gone). The MongoDB layout says `dead_letters_expire` (TTL, `expireAfterSeconds: 0`) deletes the
+  expired; it is silent on whether reads also filter the expiry.
+- **The released libraries:** Python (`snodra_mongo/mongo.py`) and Kotlin (`MongoDeadLetterStore.kt`) do not filter
+  `expireAt` on reads: they rely on the TTL monitor alone. The SQL stores filter `expire_at > now` because they
+  sweep expired letters themselves (the SQL layout says `expire_at > NOW()` on every read).
+- **This library:** `packages/snodra-messaging-mongo/src/dead-letters.ts` filters `expireAt: { $gt: now }` on every
+  read, matching SG-33's inclusive ruling (`$gt` means `expireAt > now`, so a letter is gone at or after its expiry).
+  This keeps the per-read promise that a TTL monitor lag cannot resurrect a letter, and it matches the SQL store's
+  SG-33 intent; it deviates from Python and Kotlin, which leave all filtering to the TTL index.
+- **Question:** open: should the MongoDB layout page require a read-time filter, or leave it to the TTL monitor?
+- **Wire change:** no (a read filter, not bytes on the hub or broker).
