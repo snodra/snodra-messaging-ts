@@ -319,6 +319,8 @@ eventsTest('the relay publishes a committed entry to the event store', async () 
     assert.equal(delivery.headers['snodra-schema-version'], '1');
     assert.equal(delivery.headers.timestamp, '2026-12-07T10:00:00.000Z');
     assert.deepEqual(JSON.parse(new TextDecoder().decode(delivery.payload)), { orderId: 'o-1', quantity: 2 });
+    // Delivery can be observed before the relay's separate markSent write settles.
+    await flush();
     assert.equal(await store.outbox.pending(), 0);
   } finally {
     await app.stop();

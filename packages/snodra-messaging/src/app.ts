@@ -47,7 +47,7 @@ import {
   ErrorCode as WireErrorCode,
   Reply as WireReply,
 } from './hubpb/hub.js';
-import { type Clock, type ClockTimer, systemClock } from './internal/clock.js';
+import { type Clock, type ClockTimer, scheduleDelay, systemClock } from './internal/clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './internal/connection.js';
 import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
 import { ProcessorControl } from './internal/control.js';
@@ -59,10 +59,12 @@ import { EventRegistry } from './internal/event-registry.js';
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
+import { LocalDispatcher } from './internal/local-dispatch.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
+import { type RawSagaRoute, SagaDispatchRelay } from './internal/saga-dispatch.js';
 import { SagaRegistry } from './internal/saga-registry.js';
 import { inSagaHandler } from './internal/saga-scope.js';
 import { SagaStage } from './internal/saga-stage.js';
@@ -309,12 +311,13 @@ interface HandlerEntry {
 interface PendingCall {
   readonly id: string;
   readonly type: string;
-  readonly reply: MessageDefinition;
+  /** A saga command waits for the reply but does not read it. */
+  readonly reply: MessageDefinition | undefined;
   /** The stream the request is waiting on now: it moves between hubs while it was not written. */
   connection: RegisteredConnection;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: unknown) => void;
-  timer: ClockTimer | undefined;
+  cancelGuard: (() => void) | undefined;
   readonly signal: AbortSignal | undefined;
   onAbort: (() => void) | undefined;
   /** The request as it was built: a hop to another hub sends it unchanged, with the same id. */
@@ -1211,6 +1214,7 @@ export class App {
   private pool: HubPool | undefined;
   private controlPlane: ProcessorControl | undefined;
   private sagaStage: SagaStage | undefined;
+  private sagaRelay: SagaDispatchRelay | undefined;
   private readonly sagaStop = new AbortController();
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
@@ -2069,10 +2073,9 @@ export class App {
     // start locally, naming the type, rather than as a hub refusal after the stream opened.
     const declared = this.declared();
     this.prepareSagaStage();
-    // The store's clock and schema come next, then the consumers that read the event store: an
-    // event that arrives before the schema is there would fail its marker.
+    // Nothing that reads or writes the store starts before its clock and schema are ready.
     await this.prepareStore();
-    await this.startConsumers();
+    if (this.state !== 'starting') return;
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
@@ -2081,6 +2084,7 @@ export class App {
       // A hubless service still consumes events, so a handler that blocks its loop is still
       // reported: with no hub the threshold is the protocol's default heartbeat interval.
       this.startDelayWatch();
+      await this.startConsumers();
       return;
     }
     const input: RegisterInput = {
@@ -2127,6 +2131,7 @@ export class App {
     this.startRelay();
     this.startBackground();
     this.startDelayWatch();
+    await this.startConsumers();
   }
 
   /**
@@ -2228,7 +2233,10 @@ export class App {
     if (!this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
       return;
     }
-    const consumers = this.events.processors().map((processor) => this.buildConsumer(processor));
+    const consumers = this.events
+      .processors()
+      .filter((processor) => this.events.types(processor).length > 0)
+      .map((processor) => this.buildConsumer(processor));
     if (consumers.length === 0) {
       return;
     }
@@ -2247,7 +2255,14 @@ export class App {
       await plane.attach(consumers);
     } catch (error) {
       this.controlPlane = undefined;
+      await Promise.allSettled(consumers.map((consumer) => consumer.stop()));
+      await this.stop();
       throw error;
+    }
+    if (this.state !== 'started') {
+      plane.detach();
+      await Promise.allSettled(consumers.map((consumer) => consumer.stop()));
+      return;
     }
     this.consumers.push(...consumers);
   }
@@ -2459,25 +2474,37 @@ export class App {
   private startRelay(): void {
     const store = this.store;
     const eventStore = this.eventStore;
-    if (store === undefined || eventStore === undefined || !this.settings.outboxEnabled) {
-      return;
+    if (store === undefined || eventStore === undefined) return;
+    if (this.settings.outboxEnabled) {
+      const relay = new OutboxRelay(
+        store.outbox,
+        eventStore,
+        {
+          source: this.settings.eventsSource,
+          service: this.settings.service,
+          pollIntervalMs: this.settings.outboxPollIntervalMs,
+          batchSize: this.settings.outboxBatchSize,
+          maxAttempts: this.settings.outboxMaxAttempts,
+          leaseMs: this.settings.outboxLeaseMs,
+        },
+        { clock: this.clock, telemetry: this.telemetry },
+      );
+      this.relay = relay;
+      this.relayStop = new AbortController();
+      this.relayTask = relay.run(this.relayStop.signal);
     }
-    const relay = new OutboxRelay(
-      store.outbox,
-      eventStore,
-      {
-        source: this.settings.eventsSource,
-        service: this.settings.service,
-        pollIntervalMs: this.settings.outboxPollIntervalMs,
-        batchSize: this.settings.outboxBatchSize,
-        maxAttempts: this.settings.outboxMaxAttempts,
-        leaseMs: this.settings.outboxLeaseMs,
-      },
-      { clock: this.clock, telemetry: this.telemetry },
-    );
-    this.relay = relay;
-    this.relayStop = new AbortController();
-    this.relayTask = relay.run(this.relayStop.signal);
+    if (this.sagaStage === undefined) return;
+    this.sagaRelay = new SagaDispatchRelay({
+      store,
+      clock: this.clock,
+      telemetry: this.telemetry,
+      settings: this.settings,
+      ...(this.random === undefined ? {} : { random: this.random }),
+      local: new LocalDispatcher({ store, registry: this.events, sagaStage: this.sagaStage, clock: this.clock }),
+      command: (type) => this.rawSagaRoute(type),
+      nextOutboxSeq: () => ++this.outboxSeq,
+    });
+    this.sagaRelay.start();
   }
 
   /** Stops the outbox relay: an in-flight send is abandoned, its entry stays pending. */
@@ -3001,7 +3028,9 @@ export class App {
     this.clearPending(pending);
     if (reply.result?.$case === 'payload') {
       try {
-        pending.resolve(decodeMessageValue(pending.reply, reply.result.payload));
+        pending.resolve(
+          pending.reply === undefined ? undefined : decodeMessageValue(pending.reply, reply.result.payload),
+        );
       } catch (error) {
         pending.reject(error);
       }
@@ -3181,10 +3210,8 @@ export class App {
   }
 
   private clearPending(pending: PendingCall): void {
-    if (pending.timer !== undefined) {
-      this.clock.clearTimeout(pending.timer);
-      pending.timer = undefined;
-    }
+    pending.cancelGuard?.();
+    pending.cancelGuard = undefined;
     if (pending.signal !== undefined && pending.onAbort !== undefined) {
       pending.signal.removeEventListener('abort', pending.onAbort);
       pending.onAbort = undefined;
@@ -3402,7 +3429,7 @@ export class App {
       const result =
         policy !== undefined && policy.maxAttempts > 1
           ? await this.retrying(kind, definition, reply, prepared, options, policy, onCallerAbort)
-          : await this.attemptCall(kind, definition, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
+          : await this.attemptCall(kind, definition.type, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
       answered = true;
       return result;
     } catch (error) {
@@ -3433,19 +3460,19 @@ export class App {
    */
   private async attemptCall(
     kind: RequestKind,
-    definition: MessageDefinition,
-    reply: MessageDefinition,
+    type: string,
+    reply: MessageDefinition | undefined,
     prepared: { readonly payload: Uint8Array; readonly headers: Record<string, string> },
     options: SendOptions,
     timeoutMs: number,
     onCallerAbort: () => void,
   ): Promise<unknown> {
-    const candidates = await this.connectionsForCall(definition.type, options, 'unary', timeoutMs);
+    const candidates = await this.connectionsForCall(type, options, 'unary', timeoutMs);
     const id = randomUUID();
     const request = Request.create({
       id,
       kind,
-      type: definition.type,
+      type,
       routingKey: options.routingKey ?? '',
       payload: prepared.payload,
       headers: prepared.headers,
@@ -3455,12 +3482,12 @@ export class App {
     return new Promise<unknown>((resolve, reject) => {
       const pending: PendingCall = {
         id,
-        type: definition.type,
+        type,
         reply,
         connection: candidates[0] as RegisteredConnection,
         resolve,
         reject,
-        timer: undefined,
+        cancelGuard: undefined,
         signal: options.signal,
         onAbort: undefined,
         request,
@@ -3487,6 +3514,51 @@ export class App {
     });
   }
 
+  /** One command attempt by wire type, without inheriting the caller or the app's retry policy. */
+  private rawSagaRoute(type: string): RawSagaRoute {
+    const local = this.localEntry(RequestKind.COMMAND, type);
+    const configured = this.settings.sagaRelaySendTimeoutMs;
+    if (local !== undefined) {
+      return {
+        throughHub: false,
+        timeoutMs: configured,
+        send: async (raw, signal) => {
+          const request = Request.create({ id: randomUUID(), kind: RequestKind.COMMAND, ...raw });
+          await this.invokeLocally(local, request, undefined, undefined, signal, true);
+        },
+      };
+    }
+    if (this.hubless()) {
+      return {
+        throughHub: false,
+        timeoutMs: configured,
+        send: async () => {
+          throw new NoHandlerError(type);
+        },
+      };
+    }
+    const timeoutMs = this.settings.requestTimeoutMs ?? 0;
+    // A hop can start just before the failover deadline. A newly acknowledged hub can name
+    // any uint32 bound, so allow that full guard; the call's actual per-hop guard still ends it.
+    const guard = (timeoutMs || 0xffffffff) + LOCAL_GUARD_MARGIN_MS;
+    const callBound = READY_TIMEOUT_MS + (timeoutMs || DEFAULT_CALL_DEADLINE_MS) + guard;
+    return {
+      throughHub: true,
+      timeoutMs: Math.max(configured, callBound + 10_000),
+      send: async (raw, signal) => {
+        await this.attemptCall(
+          RequestKind.COMMAND,
+          type,
+          undefined,
+          raw,
+          { ...(raw.routingKey === undefined ? {} : { routingKey: raw.routingKey }), signal },
+          timeoutMs,
+          () => {},
+        );
+      },
+    };
+  }
+
   /**
    * A call under a retry policy (`policy.maxAttempts` > 1): the budget is the caller's timeout,
    * else the hub's timeout for the type, else 5 s; every attempt sends what is left of it, and a
@@ -3506,7 +3578,7 @@ export class App {
     // once, because no hub will bring an owner. Nothing to retry (Python `with_retry`'s hubless
     // guard, Go `localRefusal`, Rust `no_handler_without_hub`).
     if (this.hubless()) {
-      return this.attemptCall(kind, definition, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
+      return this.attemptCall(kind, definition.type, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
     }
     const ack = this.pool?.connections()[0]?.ack;
     const budget = retryBudgetMs(ack, definition.type, prepared.timeoutMs, DEFAULT_CALL_DEADLINE_MS);
@@ -3515,7 +3587,7 @@ export class App {
     for (let attempt = 1; ; attempt += 1) {
       const remaining = Math.max(deadline - this.clock.now(), 1);
       try {
-        return await this.attemptCall(kind, definition, reply, prepared, options, remaining, onCallerAbort);
+        return await this.attemptCall(kind, definition.type, reply, prepared, options, remaining, onCallerAbort);
       } catch (error) {
         if (attempt >= policy.maxAttempts || !retryable(kind, error) || this.state !== 'started') {
           throw error;
@@ -3575,13 +3647,10 @@ export class App {
       this.movePending(pending);
       return;
     }
-    if (pending.timer !== undefined) {
-      this.clock.clearTimeout(pending.timer);
-    }
-    const guard = guardMs(connection.ack, pending.type, pending.timeoutMs);
-    pending.timer = this.clock.setTimeout(
-      () => this.cancelPending(pending.id, new MessageTimeoutError(pending.type)),
-      guard,
+    pending.cancelGuard?.();
+    const guard = pending.reply === undefined ? hubGuardMs : guardMs;
+    pending.cancelGuard = scheduleDelay(this.clock, guard(connection.ack, pending.type, pending.timeoutMs), () =>
+      this.cancelPending(pending.id, new MessageTimeoutError(pending.type)),
     );
   }
 
@@ -3702,24 +3771,32 @@ export class App {
       headers: this.outgoingHeaders(definition, reply, own),
       priority: 0,
     });
+    // The local path sees the same forwarded caller the hub path would carry.
+    const caller = this.settings.forwardJwt ? currentHandlerContext()?.caller : undefined;
+    const authorization = this.settings.forwardJwt ? currentAuthorization() : undefined;
+    const result = await this.invokeLocally(entry, request, caller, authorization, options.signal);
+    return decodeMessageValue(reply, result);
+  }
+
+  private async invokeLocally(
+    entry: HandlerEntry,
+    request: Request,
+    caller: Caller | undefined,
+    authorization: string | undefined,
+    signal?: AbortSignal,
+    recordedTrace = false,
+  ): Promise<Uint8Array> {
+    const { id, type, kind } = request;
     const refusal = refusalFor(entry, request);
     if (refusal !== undefined) {
-      throw errorFromWire(
-        definition.type,
-        WireError.create({ requestId: id, code: refusal.code, message: refusal.message }),
-      );
+      throw errorFromWire(type, WireError.create({ requestId: id, code: refusal.code, message: refusal.message }));
     }
-    // The caller the hub path would carry: the request being handled has one when `forwardJwt` is
-    // on (its token goes on with the requests the handler sends), else anonymous.
-    const parent = currentHandlerContext();
-    const caller = this.settings.forwardJwt ? parent?.caller : undefined;
-    const authorization = this.settings.forwardJwt ? currentAuthorization() : undefined;
     // An anonymous caller of a guarded handler is refused before the payload is decoded, so it
     // cannot probe payload shapes (messages.md, Forwarded identity; L1-IDENTITY) — the hub path's
     // order (`lookupAdmission`), and Go `local.go` `serveLocally` and Python `_dispatch.py` too.
     if (entry.guards.length > 0 && caller === undefined) {
       throw errorFromWire(
-        definition.type,
+        type,
         WireError.create({
           requestId: id,
           code: WireErrorCode.UNAUTHENTICATED,
@@ -3732,18 +3809,18 @@ export class App {
       payload = decodeMessageValue(entry.request, request.payload);
     } catch (error) {
       throw errorFromWire(
-        definition.type,
+        type,
         WireError.create({ requestId: id, code: WireErrorCode.INVALID_REQUEST, message: messageOf(error) }),
       );
     }
     if (!allowsGuards(entry.guards, caller, payload)) {
       throw errorFromWire(
-        definition.type,
+        type,
         WireError.create({ requestId: id, code: WireErrorCode.PERMISSION_DENIED, message: 'access denied' }),
       );
     }
     const context: HandlerContext = {
-      signal: options.signal ?? new AbortController().signal,
+      signal: signal ?? new AbortController().signal,
       correlationId: correlationOf(request),
       caller,
       headers: { ...request.headers },
@@ -3754,19 +3831,19 @@ export class App {
       // request being handled, when one is (the report's telemetry note: "a local call ... should
       // start one from the handled context").
       result = await this.telemetry.handle(
-        { type: definition.type, kind: kindLabel(kind), traceparent: undefined, tracestate: undefined },
+        recordedTrace
+          ? handlingOf(request)
+          : { type, kind: kindLabel(kind), traceparent: undefined, tracestate: undefined },
         () => runInHandlerContext(context, authorization, () => entry.handler(payload, context)),
       );
     } catch (error) {
-      throw errorFromWire(definition.type, errorToWire(id, error));
+      throw errorFromWire(type, errorToWire(id, error));
     }
-    let bytes: Uint8Array;
     try {
-      bytes = encodeMessageValue(entry.reply, result);
+      return encodeMessageValue(entry.reply, result);
     } catch (error) {
-      throw errorFromWire(definition.type, errorToWire(id, new HandlerError(messageOf(error), { cause: error })));
+      throw errorFromWire(type, errorToWire(id, new HandlerError(messageOf(error), { cause: error })));
     }
-    return decodeMessageValue(reply, bytes);
   }
 
   /**
@@ -3870,6 +3947,8 @@ export class App {
    */
   private async doStop(): Promise<void> {
     const pool = this.pool;
+    // Stop taking new saga work immediately, while already-sent commands keep their reply path.
+    const sagaDrain = this.sagaRelay?.stop();
     let failure: unknown;
     try {
       await pool?.deregister();
@@ -3887,6 +3966,11 @@ export class App {
       for (const active of this.active.values()) {
         active.controller.abort();
       }
+    } catch (error) {
+      failure ??= error;
+    }
+    try {
+      await sagaDrain;
     } catch (error) {
       failure ??= error;
     }
@@ -4136,11 +4220,15 @@ function noHandlerText(type: string): string {
  * first normally; the guard only catches a hub that never answers.
  */
 function guardMs(ack: RegisterAck, type: string, chosen: number): number {
+  return Math.min(hubGuardMs(ack, type, chosen), 0x7fffffff);
+}
+
+function hubGuardMs(ack: RegisterAck, type: string, chosen: number): number {
   const max = ack.maxTimeoutMs > 0 ? ack.maxTimeoutMs : FALLBACK_MAX_TIMEOUT_MS;
   const override = ack.typeTimeoutsMs[type];
   const limit = override !== undefined && override > 0 ? override : max;
   const bound = chosen > 0 ? Math.min(chosen, limit) : limit;
-  return Math.min(bound + LOCAL_GUARD_MARGIN_MS, 0x7fffffff);
+  return bound + LOCAL_GUARD_MARGIN_MS;
 }
 
 /** A streaming handler's value as its iterator: an async iterable or an iterator it already is. */

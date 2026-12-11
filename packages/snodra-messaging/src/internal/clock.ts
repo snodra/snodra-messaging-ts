@@ -22,3 +22,20 @@ export const systemClock: Clock = {
   setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
   clearTimeout: (timer) => clearTimeout(timer as NodeTimer),
 };
+
+/** Schedule a delay without Node turning a wait above its signed 32-bit limit into 1 ms. */
+export function scheduleDelay(clock: Clock, delayMs: number, done: () => void): () => void {
+  const maxDelay = 0x7fffffff;
+  const started = clock.now();
+  let timer: ClockTimer;
+  const schedule = (remaining: number) => {
+    timer = clock.setTimeout(remaining <= maxDelay ? done : resume, Math.min(remaining, maxDelay));
+  };
+  function resume(): void {
+    const remaining = delayMs - (clock.now() - started);
+    if (remaining <= 0) done();
+    else schedule(remaining);
+  }
+  schedule(delayMs);
+  return () => clock.clearTimeout(timer);
+}

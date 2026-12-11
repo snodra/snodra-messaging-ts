@@ -32,6 +32,7 @@ import {
   type Tx,
 } from '../store.js';
 import type { Telemetry } from '../telemetry.js';
+import { untilAborted } from './abort.js';
 import { jitterMs, nextBackoff } from './backoff.js';
 import type { Clock } from './clock.js';
 import { checkOutboxPayload } from './outbox-payload.js';
@@ -295,7 +296,7 @@ export class SagaStage {
       if (event.failure === undefined) throw new UnclaimedNotice();
       return { handled: false, started: 0, ended: 0 };
     }
-    const ended = await this.invoke(tx, saga, context, now, [invocationOf(handler, value)], owner);
+    const ended = await this.invoke(tx, saga, context, now, [invocationOf(handler, value)], owner, undefined, true);
     return { handled: true, started: 0, ended: Number(ended) };
   }
 
@@ -361,6 +362,7 @@ export class SagaStage {
     handlers: readonly Invocation[],
     doc?: SagaDocument,
     start?: Start,
+    abortHandler = false,
   ): Promise<boolean> {
     const id = doc?.id ?? randomUUID();
     const version = doc === undefined ? 0 : doc.version + 1;
@@ -369,7 +371,9 @@ export class SagaStage {
     const state =
       doc === undefined ? saga.data.initial() : decodeShapeValue(saga.data.shape, encoder.encode(doc.state));
     for (const invocation of handlers) {
-      await runInSagaHandler(() => invocation.run(state, recording.context));
+      const run = () => runInSagaHandler(() => invocation.run(state, recording.context));
+      if (abortHandler) await untilAborted(context.signal, run);
+      else await run();
       if (invocation.end) recording.context.end();
       if (recording.ended) break;
     }

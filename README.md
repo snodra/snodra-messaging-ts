@@ -140,7 +140,7 @@ What level 2 gives here:
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
-storage contracts, and the [saga event stage](#sagas) consumes events and records effects. Feature level 4 is not
+storage contracts; the [saga event stage and dispatch relay](#sagas) record and dispatch saga effects. Feature level 4 is not
 claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -847,8 +847,19 @@ on a replay or a dead-letter retry. Conflicts retry up to `SNODRA_SAGAS_MAX_ATTE
 parked with their saga marker. `SNODRA_SAGAS_ENABLED=false` validates registrations without subscribing to or
 applying saga events.
 
-The saga event stage is implemented in this checkout. Recorded effects remain in the saga store: the background
-dispatch relay and deadline scheduler are still pending. Feature level 4 is not claimed.
+The dispatch relay sends committed commands in sequence per saga, with a stable `idempotency-key` (`<sagaId>:<seq>`)
+and without caller credentials. It invokes a local command handler when present unless `alwaysRouteThroughHub`
+is enabled. It appends recorded events to the outbox in the transaction that marks those entries dispatched.
+The [relay settings](#settings) control polling, the lease, the send timeout and retry attempts and backoff.
+Leases configured below 30 ms use 30 ms at runtime so there is time to renew before expiry. Transient errors
+hold back only their own saga; exhausted or permanent command failures are recorded before its later commands run.
+
+A command given up produces `SagaCommandFailed` (`failed:<sagaId>:<seq>`). Register an ordinary
+`app.eventHandler(SagaCommandFailed, handler)` in any processor or a saga's `.commandFailed(...)` to receive it.
+The notice goes to both when present, stays inside the service, and is never published to the event store. If no
+one takes it or delivery runs out of retries, the relay logs and counts it.
+
+The deadline scheduler is pending. Feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 

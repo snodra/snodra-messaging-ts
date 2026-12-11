@@ -14,6 +14,7 @@ import type { HandlerContext } from '../context.js';
 import { ConfigurationError, InvalidContractError, RegistrationClosedError } from '../errors.js';
 import type { EventHandlerOptions } from '../events.js';
 import type { MessageDefinition } from '../message.js';
+import { SAGA_COMMAND_FAILED_TYPE } from '../saga.js';
 import type { SagaRegistry } from './saga-registry.js';
 
 /** The processor of the event handlers registered without one. */
@@ -128,7 +129,7 @@ export class EventRegistry {
   types(processor: string): string[] {
     const ordinary = this.byProcessor.get(processor)?.keys() ?? [];
     const saga = processor === DEFAULT_PROCESSOR ? (this.sagas?.eventTypes() ?? []) : [];
-    return [...new Set([...ordinary, ...saga])].sort(compare);
+    return [...new Set([...ordinary, ...saga])].filter((type) => type !== SAGA_COMMAND_FAILED_TYPE).sort(compare);
   }
 
   /** The handlers of `type` in `processor`, in registration order. */
@@ -137,7 +138,7 @@ export class EventRegistry {
   }
 
   hasHandlers(processor: string): boolean {
-    return this.byProcessor.has(processor);
+    return [...(this.byProcessor.get(processor)?.keys() ?? [])].some((type) => type !== SAGA_COMMAND_FAILED_TYPE);
   }
 
   /** The version of `type` that the handlers of `processor` consume; undefined without a handler. */

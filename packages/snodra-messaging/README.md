@@ -34,13 +34,16 @@ checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually
 In this checkout, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
 event processor. Stage 2 opens its own transaction to apply an event to a saga type and record dispatch entries
 and deadlines. As in Kotlin, a normal start is eligible only when none of that saga type's routes matched a live
-instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The background
-saga dispatch relay and deadline scheduler are pending. See the [workspace README](../../README.md#sagas).
+instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The dispatch
+relay sends committed commands and appends committed events to the outbox. A command given up produces a local
+`SagaCommandFailed` notice for ordinary event handlers and the originating live saga. The deadline scheduler is
+pending. See the [workspace README](../../README.md#sagas).
 
 ## Level 4 settings
 
 These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
-and `sagaMaxAttempts`.
+and `sagaMaxAttempts`; the relay uses the `sagaRelay*` settings. A configured relay lease under 30 ms uses an
+effective lease of 30 ms, allowing renewals before expiry on Node's millisecond clock.
 
 | `AppSettings` field | Environment variable | Default | Minimum |
 | --- | --- | --- | --- |

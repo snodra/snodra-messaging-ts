@@ -79,6 +79,7 @@ import {
 } from '../eventstore.js';
 import { SegmentStatus as HubSegmentStatus, ProcessorState, ProcessorStatus } from '../hubpb/hub.js';
 import type { MessageDefinition } from '../message.js';
+import { SAGA_COMMAND_FAILED_TYPE } from '../saga.js';
 import type { DeadLetterMode } from '../settings.js';
 import { type DeadLetter, letterId, type MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
@@ -812,7 +813,7 @@ export class EventConsumer {
       await this.cannotHandle(subscription, delivery, OTHER_TYPE, 'record without type header');
       return;
     }
-    const handlers = this.registry.handlers(this.processor, type);
+    const handlers = type === SAGA_COMMAND_FAILED_TYPE ? [] : this.registry.handlers(this.processor, type);
     const sagaVersion = this.sagaStage?.version(type);
     if (handlers.length === 0 && sagaVersion === undefined) {
       this.consumed(OTHER_TYPE, 'skipped');

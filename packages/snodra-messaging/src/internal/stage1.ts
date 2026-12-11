@@ -12,6 +12,7 @@
 import type { HandlerContext } from '../context.js';
 import type { ProcessedMarker } from '../eventstore.js';
 import type { MessageStore, Tx } from '../store.js';
+import { untilAborted } from './abort.js';
 import type { RegisteredEvent } from './event-registry.js';
 import { runInEventHandler } from './scope.js';
 
@@ -33,6 +34,8 @@ export interface StageOneInput {
   readonly userId: string;
   /** Some handlers are skipped as a replay: one warning, as the consumer logs it. */
   readonly skipping: boolean;
+  /** Local delivery can abandon a hung handler and roll back its independent transaction. */
+  readonly abortHandlers?: boolean;
   /** Runs last inside the marker's transaction: a retry's letter deletion. */
   readonly inTransaction?: (tx: Tx) => Promise<void>;
 }
@@ -55,10 +58,14 @@ export async function runStageOne(input: StageOneInput): Promise<boolean> {
         );
       }
       for (const handler of input.running) {
-        await runInEventHandler(input.context, input.userId, () =>
-          handler.handler(input.payloads[input.handlers.indexOf(handler)], input.context),
-        );
+        const run = () =>
+          runInEventHandler(input.context, input.userId, () =>
+            handler.handler(input.payloads[input.handlers.indexOf(handler)], input.context),
+          );
+        if (input.abortHandlers) await untilAborted(input.context.signal, run);
+        else await run();
       }
+      if (input.abortHandlers) input.context.signal.throwIfAborted();
       if (input.inTransaction !== undefined) {
         await input.inTransaction(tx);
       }
