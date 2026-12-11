@@ -63,9 +63,10 @@ import {
   runInTransaction,
   type SagaStores,
   type StoreLifecycle,
+  selfTrackingStorePort,
+  storeAdmission,
   type Tx,
   trackStoreOperation,
-  trackStorePort,
 } from 'snodra-messaging';
 import { SqlControl } from './control.js';
 import { SqlDeadLetters } from './dead-letters.js';
@@ -167,7 +168,7 @@ abstract class Session implements SqlSession, PortSession {
   abstract run(text: string, values?: readonly unknown[]): Promise<StatementResult>;
 
   async query<Line = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<readonly Line[]> {
-    return (await this.run(text, values)).rows as readonly Line[];
+    return (await trackStoreOperation(() => this.run(text, values))).rows as readonly Line[];
   }
 }
 
@@ -214,7 +215,9 @@ interface Handle {
 /** One transaction's state, as the store's operations resolve it. */
 interface TransactionState {
   readonly handle: Handle;
+  readonly disown: () => void;
   ended: boolean;
+  rollback?: Promise<void>;
 }
 
 /**
@@ -282,7 +285,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       });
       this.#mysql = pool;
     }
-    this.outbox = trackStorePort<OutboxStore>({
+    this.outbox = selfTrackingStorePort<OutboxStore>({
       append: (entry, tx) => this.#append(entry, tx),
       appendNow: (entry) => this.#append(entry, NO_TRANSACTION),
       claim: (owner, leaseMs, limit) => this.#claim(owner, leaseMs, limit),
@@ -294,7 +297,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       oldestPending: () => this.#oldestPending(),
       onAppend: (wake) => this.#onAppend(wake),
     });
-    this.processed = trackStorePort<ProcessedStore>({
+    this.processed = selfTrackingStorePort<ProcessedStore>({
       record: (marker, tx) => this.#record(marker, tx),
       exists: (id) => this.#exists(id),
       deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
@@ -307,8 +310,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       own: (body) => this.#own(body),
       with: (tx, body) => this.#with(tx, body),
     };
-    this.deadLetters = trackStorePort(new SqlDeadLetters(seam));
-    this.control = trackStorePort(new SqlControl(seam));
+    this.deadLetters = selfTrackingStorePort(new SqlDeadLetters(seam));
+    this.control = selfTrackingStorePort(new SqlControl(seam));
   }
 
   /** The external-call records are level 4's. */
@@ -338,15 +341,12 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async begin(): Promise<Tx<SqlSession>> {
-    return trackStoreOperation(() => this.#begin());
-  }
-
-  async #begin(): Promise<Tx<SqlSession>> {
-    this.#ensureOpen();
-    const handle = await this.#beginHandle();
-    const tx: Tx<SqlSession> = Object.freeze({ inner: handle.session, isNone: false });
-    this.#transactions.set(tx, { handle, ended: false });
-    return tx;
+    return this.#onConnection(async (handle, admission) => {
+      const tx: Tx<SqlSession> = Object.freeze({ inner: handle.session, isNone: false });
+      const disown = admission.own(() => this.rollback(tx));
+      this.#transactions.set(tx, { handle, disown, ended: false });
+      return tx;
+    });
   }
 
   async commit(tx: Tx<SqlSession>): Promise<void> {
@@ -369,24 +369,27 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       await state.handle.end(true);
     } catch (error) {
       throw storeError(error);
+    } finally {
+      state.disown();
     }
   }
 
   /** Abandons the transaction's writes; never fails, not even for another store's transaction. */
   async rollback(tx: Tx<SqlSession>): Promise<void> {
-    return trackStoreOperation(() => this.#rollback(tx));
-  }
-
-  async #rollback(tx: Tx<SqlSession>): Promise<void> {
     if (tx.isNone) {
       return;
     }
     const state = this.#transactions.get(tx);
-    if (state === undefined || state.ended) {
+    if (state === undefined) {
       return;
     }
+    if (state.ended) return state.rollback;
     state.ended = true;
-    await state.handle.end(false).catch(() => undefined);
+    state.rollback = state.handle
+      .end(false)
+      .catch(() => undefined)
+      .finally(state.disown);
+    return state.rollback;
   }
 
   plain(): Tx<SqlSession> {
@@ -754,7 +757,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     const session = this.#resolve(tx);
     if (session !== undefined) {
       try {
-        return await body(session);
+        return await trackStoreOperation(() => body(session));
       } catch (error) {
         throw storeError(error);
       }
@@ -764,59 +767,96 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
 
   /** Runs `body` in a short READ COMMITTED transaction of the store's own, and commits it. */
   async #own<Result>(body: (session: Session) => Promise<Result>): Promise<Result> {
-    this.#ensureOpen();
-    const handle = await this.#beginHandle();
-    try {
+    return this.#onConnection(async (handle) => {
       const result = await body(handle.session);
       await handle.end(true);
       return result;
-    } catch (error) {
-      await handle.end(false).catch(() => undefined);
-      throw storeError(error);
-    }
+    });
   }
 
-  /** One pooled connection in a READ COMMITTED transaction. */
-  async #beginHandle(): Promise<Handle> {
-    if (this.#driver === 'postgres') {
-      const connection = await this.#postgres?.connect();
-      if (connection === undefined) {
-        throw new MessageStoreFailedError('the SQL message store is closed');
-      }
+  /** Pool waits are not work on a connection. After checkout, the handler drain owns setup and cleanup. */
+  async #onConnection<Result>(
+    body: (handle: Handle, admission: ReturnType<typeof storeAdmission>) => Promise<Result>,
+  ): Promise<Result> {
+    this.#ensureOpen();
+    const admission = storeAdmission();
+    const checkout =
+      this.#driver === 'postgres'
+        ? this.#postgres?.connect().then((connection) => ({ connection, begin: () => this.#beginPostgres(connection) }))
+        : this.#mysql
+            ?.getConnection()
+            .then((connection) => ({ connection, begin: () => this.#beginMySQL(connection, admission.check) }));
+    const signal = admission.signal;
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => cancelled.reject(signal?.reason);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    const start = await Promise.race([checkout, cancelled.promise])
+      .catch((error: unknown) => {
+        if (signal?.aborted)
+          void checkout?.then(
+            (late) => late.connection.release(),
+            () => {},
+          );
+        throw error;
+      })
+      .finally(() => signal?.removeEventListener('abort', abort));
+    if (start === undefined) throw new MessageStoreFailedError('the SQL message store is closed');
+    try {
+      admission.check();
+      this.#ensureOpen();
+    } catch (error) {
+      start.connection.release();
+      throw error;
+    }
+    return trackStoreOperation(async () => {
+      const handle = await start.begin();
       try {
-        await connection.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+        admission.check();
+        return await body(handle, admission);
       } catch (error) {
-        connection.release();
+        await handle.end(false).catch(() => undefined);
+        admission.check();
         throw storeError(error);
       }
-      const session = new PostgresSession(connection);
-      let ended = false;
-      return {
-        session,
-        async end(commit: boolean): Promise<void> {
-          if (ended) {
-            return;
-          }
-          ended = true;
-          try {
-            await session.run(commit ? 'COMMIT' : 'ROLLBACK');
-          } finally {
-            connection.release();
-          }
-        },
-      };
+    });
+  }
+
+  async #beginPostgres(connection: PgConnection): Promise<Handle> {
+    try {
+      await connection.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    } catch (error) {
+      connection.release();
+      throw storeError(error);
     }
-    const connection = await this.#mysql?.getConnection();
-    if (connection === undefined) {
-      throw new MessageStoreFailedError('the SQL message store is closed');
-    }
+    const session = new PostgresSession(connection);
+    let ended = false;
+    return {
+      session,
+      async end(commit: boolean): Promise<void> {
+        if (ended) {
+          return;
+        }
+        ended = true;
+        try {
+          await session.run(commit ? 'COMMIT' : 'ROLLBACK');
+        } finally {
+          connection.release();
+        }
+      },
+    };
+  }
+
+  async #beginMySQL(connection: MySqlConnection, check: () => void): Promise<Handle> {
     try {
       // Both session settings are awaited here, before START TRANSACTION: a connection's very first
       // transaction is READ COMMITTED too, not only the ones after it.
       await this.#prepareMySQL(connection);
+      check();
       await connection.beginTransaction();
     } catch (error) {
       connection.release();
+      check();
       throw storeError(error);
     }
     const session = new MySQLSession(connection);

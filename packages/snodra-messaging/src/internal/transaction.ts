@@ -13,9 +13,11 @@ import { untilAborted } from './abort.js';
 
 const storage = new AsyncLocalStorage<Tx>();
 interface HandlerWork {
+  readonly signal: AbortSignal;
   readonly checkCancellation: () => void;
   readonly check: () => void;
   readonly pending: Set<Promise<void>>;
+  readonly cleanup: Set<() => Promise<void>>;
 }
 const handlerWork = new AsyncLocalStorage<HandlerWork>();
 
@@ -23,17 +25,21 @@ const handlerWork = new AsyncLocalStorage<HandlerWork>();
 export async function runRevocableHandler<Result>(signal: AbortSignal, check: () => void, run: () => Result) {
   const outer = handlerWork.getStore();
   const pending = new Set<Promise<void>>();
-  let closed = false;
+  const cleanup = new Set<() => Promise<void>>();
+  const closed = new AbortController();
+  const admissionSignal = AbortSignal.any([signal, closed.signal]);
   const checkCancellation = () => {
     outer?.checkCancellation();
     check();
   };
   const work = {
+    signal: admissionSignal,
     pending,
+    cleanup,
     checkCancellation,
     check: () => {
       checkCancellation();
-      if (closed) throw new Error('the local event handler has finished');
+      closed.signal.throwIfAborted();
     },
   };
   try {
@@ -44,10 +50,39 @@ export async function runRevocableHandler<Result>(signal: AbortSignal, check: ()
       }),
     );
   } finally {
-    closed = true;
+    closed.abort(new Error('the local event handler has finished'));
     // Keep the transaction open through acknowledgements, then let its owner commit or roll back.
     if (pending.size !== 0) await Promise.all(pending);
+    if (cleanup.size !== 0) await Promise.allSettled([...cleanup].map((close) => close()));
   }
+}
+
+/** Starts tracking only once a queued resource has arrived. A revoked checkout must be released. */
+export function storeAdmission() {
+  const work = handlerWork.getStore();
+  work?.check();
+  return {
+    check: () => work?.check(),
+    signal: work?.signal,
+    own(close: () => Promise<void>): () => void {
+      work?.cleanup.add(close);
+      return () => {
+        work?.cleanup.delete(close);
+      };
+    },
+  };
+}
+
+const selfTrackingPorts = new WeakSet<object>();
+
+/** SQL ports track issued work themselves, below pool checkout. */
+export function selfTrackingStorePort<Port extends object>(port: Port): Port {
+  selfTrackingPorts.add(port);
+  return port;
+}
+
+export function trackStorePortCall<Port extends object, Result>(port: Port, call: (port: Port) => Result): Result {
+  return selfTrackingPorts.has(port) ? call(port) : trackStoreOperation(() => call(port));
 }
 
 /** Registers an adapter operation before starting it. The adapter may finish using its transaction after revocation. */

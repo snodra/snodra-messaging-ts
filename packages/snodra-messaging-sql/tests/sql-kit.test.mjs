@@ -3,7 +3,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import mysql from 'mysql2/promise';
 import pg from 'pg';
-import { checkOutboxPayload, MessageStoreInvalidMessageError } from 'snodra-messaging';
+import {
+  App,
+  checkOutboxPayload,
+  MemoryEventStore,
+  MessageStoreInvalidMessageError,
+  message,
+  t as shape,
+} from 'snodra-messaging';
 import { runStoreConformance } from 'snodra-messaging/testing';
 import { skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { sql } from '../dist/index.js';
@@ -36,6 +43,125 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
     return store;
   };
   try {
+    for (const [driver, server] of [
+      ['postgres', postgres],
+      ['mysql', mysqlServer],
+    ]) {
+      await t.test(
+        `${driver}: aborted ingress rolls back an independently held handle`,
+        { timeout: 5000 },
+        async () => {
+          const store = sql({ driver, url: server.url(await server.createDatabase()), maxConnections: 2 });
+          stores.push(store);
+          await store.initSchema();
+          const app = new App(
+            { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+            {
+              store,
+              eventStore: new MemoryEventStore(),
+            },
+          );
+          const Event = message('orders.Placed', { shape: shape.object({}) });
+          const entered = Promise.withResolvers();
+          const released = Promise.withResolvers();
+          const controller = new AbortController();
+          let held;
+          app.eventHandler(Event, async () => {
+            held = await store.begin();
+            await store.outbox.append(outboxEntry('orders.Unwanted'), held);
+            entered.resolve();
+            await released.promise;
+            await store.rollback(held);
+          });
+          await app.start();
+          const delivery = assert.rejects(
+            app.acceptExternal('partner', 'one', Event({}), { signal: controller.signal }),
+            { name: 'AbortError' },
+          );
+          await entered.promise;
+          controller.abort();
+          let timer;
+          let first;
+          try {
+            await delivery;
+            first = await store.begin();
+            const checkout = store.begin();
+            try {
+              await Promise.race([
+                checkout,
+                new Promise((_, reject) => {
+                  timer = setTimeout(
+                    () => reject(new Error('abandoned independent handle still holds a connection')),
+                    2000,
+                  );
+                }),
+              ]);
+            } finally {
+              await store.rollback(held);
+              await store.rollback(await checkout);
+            }
+            const rows = await first.inner.query('SELECT COUNT(*) AS n FROM snodra_outbox');
+            assert.equal(Number(rows[0].n), 0);
+          } finally {
+            clearTimeout(timer);
+            if (first) await store.rollback(first);
+            released.resolve();
+            await app.stop();
+          }
+        },
+      );
+      await t.test(
+        `${driver}: aborted ingress releases its session ahead of a queued independent checkout`,
+        async () => {
+          const store = sql({ driver, url: server.url(await server.createDatabase()), maxConnections: 2 });
+          stores.push(store);
+          await store.initSchema();
+          const held = await store.begin();
+          const app = new App(
+            { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+            {
+              store,
+              eventStore: new MemoryEventStore(),
+            },
+          );
+          const Event = message('orders.Placed', { shape: shape.object({}) });
+          const queued = Promise.withResolvers();
+          const controller = new AbortController();
+          const entry = outboxEntry('orders.Unwanted');
+          app.eventHandler(Event, async () => {
+            const writing = store.outbox.appendNow(entry);
+            queued.resolve();
+            await writing;
+          });
+          await app.start();
+          const delivery = assert.rejects(
+            app.acceptExternal('partner', 'one', Event({}), { signal: controller.signal }),
+            { name: 'AbortError' },
+          );
+          await queued.promise;
+          controller.abort();
+          let timer;
+          try {
+            await Promise.race([
+              delivery,
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('outer rollback waited for queued checkout')), 2000);
+              }),
+            ]);
+            // With the other session still held, this probe also detects a leaked late checkout.
+            await store.transaction(async (tx) => {
+              const rows = await tx.inner.query('SELECT COUNT(*) AS n FROM snodra_outbox');
+              assert.equal(Number(rows[0].n), 0);
+            });
+          } finally {
+            clearTimeout(timer);
+            await store.rollback(held);
+            await delivery;
+            await app.stop();
+          }
+        },
+      );
+    }
     await t.test('PostgreSQL passes all seventeen kit checks', async () => {
       const database = await postgres.createDatabase();
       const store = open(postgres.url(database), 'postgres');

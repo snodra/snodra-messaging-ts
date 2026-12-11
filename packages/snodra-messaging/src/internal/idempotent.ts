@@ -3,11 +3,11 @@ import type { HandlerContext } from '../context.js';
 import { CancelledError, HandlerError } from '../errors.js';
 import { IDEMPOTENCY_KEY_HEADER, type IdempotencyOptions, RetryableError, UnknownOutcomeError } from '../external.js';
 import { decodeMessageValue, encodeMessageValue, type MessageDefinition } from '../message.js';
-import type { ExternalCall, ExternalCallStore } from '../store.js';
+import { type ExternalCall, type ExternalCallStore, NO_TRANSACTION, runInTransaction } from '../store.js';
 import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
-import { trackStorePort } from './transaction.js';
+import { runIndependentDelivery, trackStoreOperation } from './transaction.js';
 
 const MAX_BEGIN_ROUNDS = 3;
 const FOLLOW_UP_BOUND_MS = 5000;
@@ -45,6 +45,11 @@ export class IdempotentWork {
     this.closing.abort(new CancelledError('the app stopped waiting for the idempotent handler'));
     await Promise.allSettled(this.pending);
   }
+
+  /** Once admitted, owner-checked settlement outlives the caller's handler scope. */
+  settle<Result>(run: () => Promise<Result>): Promise<Result> {
+    return this.track(() => runIndependentDelivery(() => runInTransaction(NO_TRANSACTION, run)));
+  }
 }
 
 /** Bookkeeping uses the external port's independent writes. The body keeps the caller's context. */
@@ -67,7 +72,7 @@ export function idempotent<Value>(
     if (typeof key !== 'string' || key.trim() === '') {
       throw new HandlerError(`idempotent handler ${type} needs a non-blank idempotency key`);
     }
-    const calls = trackStorePort(getCalls());
+    const calls = getCalls();
     const label = `the call with key ${JSON.stringify(key)} (handler ${type})`;
     const retry = (message: string) => {
       telemetry.externalCall(type, 'retryable');
@@ -109,7 +114,7 @@ export function idempotent<Value>(
       // Cancellation of a body cannot tell us whether the partner acted. A marker from the
       // handler, or another failure unrelated to cancellation, can still be settled.
       if (!work.signal.aborted && !cancelledBody(context.signal, error)) {
-        await work.track(async () => {
+        await work.settle(async () => {
           if (error instanceof RetryableError) {
             await bestEffort(clock, leaseMs, label, 'reset', () => calls.reset(key, owner));
             telemetry.externalCall(type, 'retryable');
@@ -130,7 +135,7 @@ export function idempotent<Value>(
 
     // Record a finished body even if the caller cancelled after the partner acted. A port call
     // already issued can still complete after we time out; the store's owner check is the fence.
-    return work.track(async () => {
+    return work.settle(async () => {
       let bytes: Uint8Array;
       let recorded: boolean;
       try {
@@ -178,20 +183,22 @@ async function begin(
     const owner = randomUUID();
     const now = clock.now();
     if (
-      await calls.insert({
-        key,
-        status: 'IN_PROGRESS',
-        owner,
-        attempts: 1,
-        updatedAtMs: now,
-        leaseUntilMs: storedTimeAfter(now, leaseMs),
-        reply: undefined,
-        error: undefined,
-      })
+      await trackStoreOperation(() =>
+        calls.insert({
+          key,
+          status: 'IN_PROGRESS',
+          owner,
+          attempts: 1,
+          updatedAtMs: now,
+          leaseUntilMs: storedTimeAfter(now, leaseMs),
+          reply: undefined,
+          error: undefined,
+        }),
+      )
     )
       return { kind: 'run', owner };
     check();
-    const existing = await calls.find(key);
+    const existing = await trackStoreOperation(() => calls.find(key));
     check();
     if (existing === undefined) continue; // It was reset or deleted since the insert.
     switch (existing.status) {
@@ -207,9 +214,11 @@ async function begin(
           return { kind: 'retryable', message: 'is already in progress' };
         }
         if (externalIdempotent) {
-          const taken = await calls.takeOver(existing, owner, storedTimeAfter(readAt, leaseMs), readAt);
+          const taken = await trackStoreOperation(() =>
+            calls.takeOver(existing, owner, storedTimeAfter(readAt, leaseMs), readAt),
+          );
           if (taken !== undefined) return { kind: 'run', owner };
-        } else if (await calls.expire(existing, readAt)) {
+        } else if (await trackStoreOperation(() => calls.expire(existing, readAt))) {
           return { kind: 'unknown' };
         }
       }

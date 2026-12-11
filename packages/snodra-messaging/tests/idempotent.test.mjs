@@ -650,6 +650,80 @@ check('caller cancellation while running still records a completed external effe
   assert.deepEqual(await call(app, 'completed'), { number: 12 });
 });
 
+check('ingress cancellation still lets a completed idempotent effect settle and replay', async (tc) => {
+  const { app, store } = harness(tc, { eventStore: new MemoryEventStore(), settings: { consumerEnabled: false } });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let runs = 0;
+  app.idempotentEventHandler(Order, async () => {
+    runs++;
+    entered.resolve();
+    await release.promise;
+  });
+  await app.start();
+  const controller = new AbortController();
+  const deliver = (signal) =>
+    app.acceptExternal('partner', 'one', Order({ id: 'one' }), {
+      headers: { 'idempotency-key': 'completed-ingress' },
+      signal,
+    });
+  const pending = assert.rejects(deliver(controller.signal), { name: 'AbortError' });
+  await entered.promise;
+  controller.abort();
+  await pending;
+  release.resolve();
+  await until(
+    async () => (await store.external.find('completed-ingress'))?.status === 'SUCCEEDED',
+    'effect did not settle',
+  );
+  assert.equal(await deliver(), 'accepted');
+  assert.equal(runs, 1);
+});
+
+check('idempotent registration accepts a frozen external port with private receiver state', async (tc) => {
+  const store = new MemoryStore();
+  class ExternalPort {
+    #calls = store.external;
+    insert = (record) => this.#calls.insert(record);
+    find(key) {
+      return this.#calls.find(key);
+    }
+    succeed(key, owner, reply, at) {
+      return this.#calls.succeed(key, owner, reply, at);
+    }
+  }
+  store.external = Object.freeze(new ExternalPort());
+  const { app } = harness(tc, { store });
+  let runs = 0;
+  app.idempotentCommandHandler(Charge, Receipt, () => ({ number: ++runs }));
+  await app.start();
+  assert.deepEqual(await call(app, 'frozen'), { number: 1 });
+  assert.deepEqual(await call(app, 'frozen'), { number: 1 });
+});
+
+check('ingress completion after shutdown cannot start idempotent settlement', async (tc) => {
+  const { app, store } = harness(tc, { eventStore: new MemoryEventStore(), settings: { consumerEnabled: false } });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  app.idempotentEventHandler(Order, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  await app.start();
+  const delivery = assert.rejects(
+    app.acceptExternal('partner', 'one', Order({ id: 'one' }), {
+      headers: { 'idempotency-key': 'after-stop' },
+    }),
+    { name: 'AbortError' },
+  );
+  await entered.promise;
+  await app.stop();
+  await delivery;
+  release.resolve();
+  await setImmediate();
+  assert.equal((await store.external.find('after-stop')).status, 'IN_PROGRESS');
+});
+
 check('a rejected acquisition is retryable at the absolute deadline even before the timer callback', async (t) => {
   const { app, store, clock, outcomes } = harness(t);
   const started = Promise.withResolvers();

@@ -78,7 +78,7 @@ import { currentAuthorization, currentHandlerContext, runInHandlerContext } from
 import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
-import { trackStoreOperation } from './internal/transaction.js';
+import { trackStorePortCall } from './internal/transaction.js';
 import type { HubStream } from './internal/transport.js';
 import { PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEADER } from './internal/versions.js';
 import {
@@ -1765,7 +1765,7 @@ export class App {
       telemetry: this.telemetry,
     });
     const outbox = this.store.outbox;
-    await trackStoreOperation(() => outbox.append(entry));
+    await trackStorePortCall(outbox, (port) => port.append(entry));
   }
 
   /** Applies a partner event locally, then records its source and delivery key for deduplication. */

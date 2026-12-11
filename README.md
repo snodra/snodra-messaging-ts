@@ -959,6 +959,10 @@ An active delivery cannot reenter ingress with the same key, directly or through
 tracked store work, and waits for issued operations before transaction cleanup. This covers the bundled
 message-store ports and calls the library makes through the ports. A handler's own raw driver or uninstrumented
 custom store calls are outside that tracking. An uncancellable store operation can extend shutdown.
+The SQL add-on drops a revoked request for a pooled connection before starting SQL, returning any late checkout
+to the pool. Operations already using a connection and cleanup of independently held handles are drained.
+After caller cancellation, a completed idempotent effect can still settle through the adapter's bounded
+bookkeeping until app shutdown closes settlement admission.
 
 ### Stores and the in-memory implementations
 
