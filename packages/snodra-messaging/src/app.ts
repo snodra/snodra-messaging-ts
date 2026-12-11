@@ -58,7 +58,7 @@ import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
 import { EventRegistry } from './internal/event-registry.js';
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
-import { idempotent } from './internal/idempotent.js';
+import { IdempotentWork, idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
@@ -1203,6 +1203,7 @@ export class App {
   private readonly handlers = new Map<string, HandlerEntry>();
   private hasIdempotentHandlers = false;
   private externalCalls: ExternalCallStore | undefined;
+  private readonly idempotentWork = new IdempotentWork();
   private readonly sagas: SagaRegistry;
   private readonly events: EventRegistry;
   /** The reset handlers by processor (level 3); the control plane's reset execute reads them. */
@@ -1542,6 +1543,7 @@ export class App {
         clock: this.clock,
         leaseMs: this.settings.externalCallLeaseMs,
         telemetry: this.telemetry,
+        work: this.idempotentWork,
       },
       type,
       handler,
@@ -4151,6 +4153,9 @@ export class App {
       }
     }
     this.consumers.length = 0;
+    // Late handler continuations can no longer begin bookkeeping. Keep the store available
+    // for the bounded settlement chains already admitted, including their follow-up writes.
+    await this.idempotentWork.stop();
     try {
       await this.stopRelay();
     } catch (error) {

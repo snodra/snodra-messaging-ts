@@ -471,6 +471,229 @@ check('shutdown aborts a local idempotent command; a cancelled body leaves its l
   assert.deepEqual(outcomes, []);
 });
 
+check('shutdown drains a held local settlement before stopping store background work', async (t) => {
+  const { app, store, clock } = harness(t);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const succeed = store.external.succeed.bind(store.external);
+  let backgroundStopped = false;
+  store.background = (signal) =>
+    new Promise((resolve) => {
+      signal.addEventListener(
+        'abort',
+        () => {
+          backgroundStopped = true;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  store.external.succeed = async (...args) => {
+    started.resolve();
+    await release.promise;
+    assert.equal(backgroundStopped, false);
+    return succeed(...args);
+  };
+  app.idempotentCommandHandler(Charge, Receipt, () => ({ number: 12 }));
+  await app.start();
+  const pending = call(app, 'drained');
+  const result = pending.catch((error) => error);
+  await started.promise;
+  let stopped = false;
+  const stopping = app.stop().then(() => {
+    stopped = true;
+  });
+  await setImmediate();
+  const stoppedWhileHeld = stopped;
+  release.resolve();
+  await stopping;
+  assert.equal(stoppedWhileHeld, false);
+  assert.equal(backgroundStopped, true);
+  assert.deepEqual(await result, { number: 12 });
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+check(
+  'shutdown drains the separately bounded UNKNOWN follow-up without waiting for uncancellable writes',
+  async (t) => {
+    const { app, store, clock, outcomes } = harness(t);
+    const started = Promise.withResolvers();
+    const followUp = Promise.withResolvers();
+    const succeed = store.external.succeed.bind(store.external);
+    const release = Promise.withResolvers();
+    store.external.succeed = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return succeed(...args);
+    };
+    store.external.markUnknown = () => {
+      followUp.resolve();
+      return new Promise(() => {});
+    };
+    app.idempotentCommandHandler(Charge, Receipt, () => ({ number: 1 }));
+    await app.start();
+    const pending = call(app, 'follow-up').catch((error) => error);
+    await started.promise;
+    let stopped = false;
+    const stopping = app.stop().then(() => {
+      stopped = true;
+    });
+    clock.advance(100);
+    await followUp.promise;
+    clock.advance(4999);
+    await setImmediate();
+    const stoppedBeforeFollowUpExpired = stopped;
+    clock.advance(1);
+    await stopping;
+    assert.equal(stoppedBeforeFollowUpExpired, false);
+    assert.equal(isUnknownOutcome(await pending), true);
+    assert.equal(clock.pendingTimers(), 0);
+    assert.deepEqual(outcomes, [[Charge.type, 'unknown']]);
+    release.resolve();
+    await until(
+      async () => (await store.external.find('follow-up')).status === 'SUCCEEDED',
+      'an issued write can still commit',
+    );
+    assert.equal(clock.pendingTimers(), 0);
+    assert.deepEqual(outcomes, [[Charge.type, 'unknown']]);
+  },
+);
+
+for (const entryPoint of ['hub', 'event']) {
+  check(`shutdown drains ${entryPoint} settlement beyond the handler drain`, async (t) => {
+    const hub = entryPoint === 'hub' ? scriptedHub() : undefined;
+    const eventStore = entryPoint === 'event' ? new MemoryEventStore({ segments: 1 }) : undefined;
+    const { app, store, clock } = harness(t, { hub, eventStore, settings: { externalCallLeaseMs: 20_000 } });
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const succeed = store.external.succeed.bind(store.external);
+    store.external.succeed = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return succeed(...args);
+    };
+    if (hub) app.idempotentCommandHandler(Charge, Receipt, () => ({ number: 12 }));
+    else app.idempotentEventHandler(Order, () => {});
+    await app.start();
+    if (hub) {
+      await app.ready();
+      hub.send({
+        message: {
+          $case: 'request',
+          request: Request.create({
+            id: 'hub-delivery',
+            kind: RequestKind.COMMAND,
+            type: Charge.type,
+            payload: encoder.encode('{"id":"order"}'),
+            headers: { 'idempotency-key': 'drained' },
+          }),
+        },
+      });
+    } else await eventStore.publish(order('event-delivery', 'drained'));
+    await started.promise;
+    let stopped = false;
+    const stopping = app.stop().then(() => {
+      stopped = true;
+    });
+    if (hub) void hub.halfClosed.then(() => hub.end());
+    await setImmediate();
+    clock.advance(5000);
+    await setImmediate();
+    const stoppedWhileHeld = stopped;
+    release.resolve();
+    await stopping;
+    assert.equal(stoppedWhileHeld, false);
+    assert.equal((await store.external.find('drained')).status, 'SUCCEEDED');
+    assert.equal(clock.pendingTimers(), 0);
+  });
+}
+
+check('a local adapter can await its own app shutdown without admitting a late settlement', async (t) => {
+  const { app, store, clock, outcomes } = harness(t);
+  const release = Promise.withResolvers();
+  const bodyStoppedApp = Promise.withResolvers();
+  app.idempotentCommandHandler(Charge, Receipt, async () => {
+    await app.stop();
+    bodyStoppedApp.resolve();
+    await release.promise;
+    return { number: 12 };
+  });
+  await app.start();
+  const pending = call(app, 'self-stop').catch((error) => error);
+  await bodyStoppedApp.promise;
+  release.resolve();
+  const result = await pending;
+  assert.ok(result instanceof Error);
+  assert.equal((await store.external.find('self-stop')).status, 'IN_PROGRESS');
+  assert.equal(clock.pendingTimers(), 0);
+  assert.deepEqual(outcomes, []);
+});
+
+check('caller cancellation while running still records a completed external effect', async (t) => {
+  const { app, store } = harness(t);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  app.idempotentCommandHandler(Charge, Receipt, async (_, context) => {
+    started.resolve(context.signal);
+    await release.promise;
+    assert.equal(context.signal.aborted, true);
+    return { number: 12 };
+  });
+  await app.start();
+  const controller = new AbortController();
+  const pending = call(app, 'completed', 'order', controller.signal).catch(() => undefined);
+  await started.promise;
+  controller.abort();
+  release.resolve();
+  await pending;
+  assert.equal((await store.external.find('completed')).status, 'SUCCEEDED');
+  assert.deepEqual(await call(app, 'completed'), { number: 12 });
+});
+
+check('a rejected acquisition is retryable at the absolute deadline even before the timer callback', async (t) => {
+  const { app, store, clock, outcomes } = harness(t);
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  store.external.insert = () => {
+    started.resolve();
+    return write.promise;
+  };
+  app.idempotentCommandHandler(Charge, Receipt, () => assert.fail('acquisition failed'));
+  await app.start();
+  const pending = call(app, 'deadline').catch((error) => error);
+  await started.promise;
+  clock.jump(100);
+  write.reject(new Error('store rejected at deadline'));
+  assert.equal(isRetryable(await pending), true);
+  assert.deepEqual(outcomes, [[Charge.type, 'retryable']]);
+});
+
+check('an early store rejection preserves its message, and cancellation beats the acquisition deadline', async (t) => {
+  const { app, store, clock, outcomes } = harness(t);
+  store.external.insert = async () => {
+    throw new Error('store rejected early');
+  };
+  app.idempotentCommandHandler(Charge, Receipt, () => assert.fail('acquisition failed'));
+  await app.start();
+  await assert.rejects(call(app, 'early'), { code: 'HANDLER_ERROR', message: 'store rejected early' });
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  store.external.insert = () => {
+    started.resolve();
+    return write.promise;
+  };
+  const controller = new AbortController();
+  const pending = call(app, 'cancelled-at-deadline', 'order', controller.signal).catch((error) => error);
+  await started.promise;
+  clock.jump(100);
+  write.reject(new Error('store rejected at deadline'));
+  controller.abort(new Error('caller cancelled at deadline'));
+  const error = await pending;
+  assert.equal(isRetryable(error), false);
+  assert.equal(error.message, 'caller cancelled at deadline');
+  assert.deepEqual(outcomes, []);
+});
+
 function order(id, key) {
   return {
     source: 'snodra.events',

@@ -926,7 +926,14 @@ External-call records commit independently of the processor transaction; an even
 that transaction. `externalCallLeaseMs` bounds how long the adapter waits for acquisition and for settlement.
 Acquisition timeout is retryable without running the body. An already-issued store operation can still finish
 after a timeout; settlement is checked against its owner token. A finished body whose success cannot be recorded
-reports an unknown outcome, or a retryable failure if the partner deduplicates.
+reports an unknown outcome, or a retryable failure if the partner deduplicates. Before reporting that unknown
+outcome, the adapter makes a separate best-effort `UNKNOWN` write with its own five-second wait bound.
+
+Caller cancellation does not cut short settlement of a completed effect. On shutdown, `stop()` keeps the store
+available for settlement already admitted, including that follow-up, and waits only within those bounds. The
+normal handler drain still applies: an abandoned handler cannot start bookkeeping after the adapter drain closes.
+Shutdown does not wait past the bookkeeping bounds for an uncancellable store operation to finish, and leaves no
+adapter timers running.
 
 ### Stores and the in-memory implementations
 

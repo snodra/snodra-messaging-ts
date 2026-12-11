@@ -19,11 +19,36 @@ interface AdapterStore {
   readonly clock: Clock;
   readonly leaseMs: number;
   readonly telemetry: Required<Pick<Telemetry, 'externalCall'>>;
+  readonly work: IdempotentWork;
+}
+
+/** Tracks bounded bookkeeping, never the handler body or an uncancellable port promise. */
+export class IdempotentWork {
+  private readonly closing = new AbortController();
+  private readonly pending = new Set<Promise<unknown>>();
+  readonly signal: AbortSignal = this.closing.signal;
+
+  async track<Result>(run: () => Promise<Result>): Promise<Result> {
+    this.signal.throwIfAborted();
+    // Publish admission before calling out to a store or a reply codec that can reenter stop().
+    const task = Promise.resolve().then(run);
+    this.pending.add(task);
+    try {
+      return await task;
+    } finally {
+      this.pending.delete(task);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.closing.abort(new CancelledError('the app stopped waiting for the idempotent handler'));
+    await Promise.allSettled(this.pending);
+  }
 }
 
 /** Bookkeeping uses the external port's independent writes. The body keeps the caller's context. */
 export function idempotent<Value>(
-  { calls: getCalls, clock, leaseMs, telemetry }: AdapterStore,
+  { calls: getCalls, clock, leaseMs, telemetry, work }: AdapterStore,
   type: string,
   handler: (payload: Value, context: HandlerContext) => unknown,
   options: IdempotencyOptions<Value>,
@@ -31,6 +56,7 @@ export function idempotent<Value>(
 ): (payload: Value, context: HandlerContext) => Promise<Uint8Array> {
   const { key: deriveKey, externalIdempotent = false } = options;
   return async (payload, context) => {
+    work.signal.throwIfAborted();
     let key: string | undefined;
     try {
       key = deriveKey === undefined ? context.headers[IDEMPOTENCY_KEY_HEADER] : deriveKey(payload, context);
@@ -50,14 +76,11 @@ export function idempotent<Value>(
       telemetry.externalCall(type, 'unknown');
       return new UnknownOutcomeError(new Error(`${label} ${message}`));
     };
-    const signal = context.signal;
+    const signal = AbortSignal.any([context.signal, work.signal]);
     let begun: Begin;
     try {
-      begun = await boundedStore(
-        clock,
-        leaseMs,
-        (check) => begin(calls, clock, leaseMs, key, externalIdempotent, check),
-        signal,
+      begun = await work.track(() =>
+        boundedStore(clock, leaseMs, (check) => begin(calls, clock, leaseMs, key, externalIdempotent, check), signal),
       );
     } catch (error) {
       if (error === storeTimedOut) throw retry(`could not acquire its record within ${leaseMs} ms`);
@@ -84,45 +107,53 @@ export function idempotent<Value>(
     } catch (error) {
       // Cancellation of a body cannot tell us whether the partner acted. A marker from the
       // handler, or another failure unrelated to cancellation, can still be settled.
-      if (error instanceof RetryableError) {
-        await bestEffort(clock, leaseMs, label, 'reset', () => calls.reset(key, owner));
-        telemetry.externalCall(type, 'retryable');
-      } else if (error instanceof UnknownOutcomeError) {
-        await bestEffort(clock, leaseMs, label, 'mark unknown', () => calls.markUnknown(key, owner, clock.now()));
-        telemetry.externalCall(type, 'unknown');
-      } else if (!cancelledBody(signal, error)) {
-        const failure = JSON.stringify({ code: 'HANDLER_ERROR', message: messageOf(error) });
-        await bestEffort(clock, leaseMs, label, 'record failure', () => calls.fail(key, owner, failure, clock.now()));
-        telemetry.externalCall(type, 'failed');
+      if (!work.signal.aborted && !cancelledBody(context.signal, error)) {
+        await work.track(async () => {
+          if (error instanceof RetryableError) {
+            await bestEffort(clock, leaseMs, label, 'reset', () => calls.reset(key, owner));
+            telemetry.externalCall(type, 'retryable');
+          } else if (error instanceof UnknownOutcomeError) {
+            await bestEffort(clock, leaseMs, label, 'mark unknown', () => calls.markUnknown(key, owner, clock.now()));
+            telemetry.externalCall(type, 'unknown');
+          } else {
+            const failure = JSON.stringify({ code: 'HANDLER_ERROR', message: messageOf(error) });
+            await bestEffort(clock, leaseMs, label, 'record failure', () =>
+              calls.fail(key, owner, failure, clock.now()),
+            );
+            telemetry.externalCall(type, 'failed');
+          }
+        });
       }
       throw error;
     }
 
     // Record a finished body even if the caller cancelled after the partner acted. A port call
     // already issued can still complete after we time out; the store's owner check is the fence.
-    let bytes: Uint8Array;
-    let recorded: boolean;
-    try {
-      bytes = reply === undefined ? encoder.encode('{}') : encodeMessageValue(reply, result);
-      recorded = await boundedStore(clock, leaseMs, () =>
-        calls.succeed(key, owner, decoder.decode(bytes), clock.now()),
-      );
-    } catch (error) {
-      warn(`${label} ran but its success could not be recorded: ${messageOf(error)}`);
-      if (externalIdempotent)
-        throw retry('ran but its success could not be recorded; the partner de-duplicates repeats');
-      await bestEffort(clock, FOLLOW_UP_BOUND_MS, label, 'mark unknown', () =>
-        calls.markUnknown(key, owner, clock.now()),
-      );
-      throw unknown('ran but its outcome could not be recorded');
-    }
-    if (!recorded) {
-      warn(`${label} ran but no longer owns its record`);
-      if (externalIdempotent) throw retry('no longer owns its record; the partner de-duplicates repeats');
-      throw unknown('ran but no longer owns its record');
-    }
-    telemetry.externalCall(type, 'succeeded');
-    return bytes;
+    return work.track(async () => {
+      let bytes: Uint8Array;
+      let recorded: boolean;
+      try {
+        bytes = reply === undefined ? encoder.encode('{}') : encodeMessageValue(reply, result);
+        recorded = await boundedStore(clock, leaseMs, () =>
+          calls.succeed(key, owner, decoder.decode(bytes), clock.now()),
+        );
+      } catch (error) {
+        warn(`${label} ran but its success could not be recorded: ${messageOf(error)}`);
+        if (externalIdempotent)
+          throw retry('ran but its success could not be recorded; the partner de-duplicates repeats');
+        await bestEffort(clock, FOLLOW_UP_BOUND_MS, label, 'mark unknown', () =>
+          calls.markUnknown(key, owner, clock.now()),
+        );
+        throw unknown('ran but its outcome could not be recorded');
+      }
+      if (!recorded) {
+        warn(`${label} ran but no longer owns its record`);
+        if (externalIdempotent) throw retry('no longer owns its record; the partner de-duplicates repeats');
+        throw unknown('ran but no longer owns its record');
+      }
+      telemetry.externalCall(type, 'succeeded');
+      return bytes;
+    });
   };
 }
 
@@ -197,19 +228,21 @@ async function boundedStore<Result>(
   const timeout = new AbortController();
   const signal = caller === undefined ? timeout.signal : AbortSignal.any([caller, timeout.signal]);
   const check = () => {
+    caller?.throwIfAborted();
     signal.throwIfAborted();
     if (clock.now() - started >= ms) throw storeTimedOut;
   };
+  check();
   const clear = scheduleDelay(clock, ms, () => timeout.abort(storeTimedOut));
   try {
-    const result = await untilAborted(signal, () => {
+    return await untilAborted(signal, () => {
       check();
       return run(check);
     });
-    check();
-    return result;
   } finally {
     clear();
+    // Both fulfilled and rejected acknowledgements can beat a delayed timer callback.
+    check();
   }
 }
 
@@ -224,6 +257,7 @@ async function bestEffort(clock: Clock, ms: number, label: string, action: strin
 function cancelledBody(signal: AbortSignal, error: unknown): boolean {
   return (
     signal.aborted &&
+    !(error instanceof RetryableError || error instanceof UnknownOutcomeError) &&
     (error === signal.reason ||
       error instanceof CancelledError ||
       (error instanceof Error && error.name === 'AbortError'))
