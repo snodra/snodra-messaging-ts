@@ -9,7 +9,6 @@ export type {
   Updates,
 } from './app.js';
 export { App } from './app.js';
-export type { SagaFailures } from './internal/saga-failures.js';
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';
 export type { Contracts, EventContract, MessageContract } from './contracts.js';
@@ -92,7 +91,9 @@ export {
 } from './external.js';
 export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
+export { INGRESS_MARKER_PREFIX } from './internal/ingress.js';
 export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
+export type { SagaFailures } from './internal/saga-failures.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
 export type { RetryPolicyOptions } from './retry.js';
@@ -182,3 +183,5 @@ export type {
   TokenResult,
 } from './telemetry.js';
 export { NoTelemetry } from './telemetry.js';
+export type { WebhookHeaders } from './webhook.js';
+export { verifyWebhook, WEBHOOK_SECRET_HEADER, WEBHOOK_SIGNATURE_HEADER, webhookHmacHex } from './webhook.js';

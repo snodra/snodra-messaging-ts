@@ -87,7 +87,7 @@ export class LocalDispatcher {
     let applied = false;
     if (sagaStage !== undefined && sagaVersion === version) {
       try {
-        const sagaContext = { ...context, eventId: id, checkDeadline };
+        const sagaContext = { ...context, eventId: id, checkDeadline, abortHandler: true };
         applied = isNotice
           ? await sagaStage.applyNotice(payload, sagaContext)
           : await sagaStage.apply(type, payload, sagaContext);

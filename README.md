@@ -141,7 +141,7 @@ What level 2 gives here:
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
 storage contracts; the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
-and the app supports [idempotent adapters](#idempotent-adapters).
+and the app supports [idempotent adapters](#idempotent-adapters) and [webhook ingress](#webhook-ingress).
 Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -934,6 +934,24 @@ available for settlement already admitted, including that follow-up, and waits o
 normal handler drain still applies: an abandoned handler cannot start bookkeeping after the adapter drain closes.
 Shutdown does not wait past the bookkeeping bounds for an uncancellable store operation to finish, and leaves no
 adapter timers running.
+
+## Webhook ingress
+
+In this checkout, an HTTP endpoint can call `verifyWebhook(secret, previousSecret, headers, rawBody)` before
+parsing the body. It accepts a matching `X-Snodra-Webhook-Secret` or `X-Snodra-Signature` (HMAC-SHA256 hex,
+optionally prefixed with `sha256=`). The previous secret is optional for rotation. `webhookHmacHex` creates
+the signature from the same raw bytes.
+
+After verification and translation, call `app.acceptExternal(source, deliveryId, event, { headers, signal })`
+on a started app with a message store. Use a stable partner delivery ID and an event built with `message(...)`.
+The call awaits local processors and sagas; it does not publish to the event store. Extra headers can route a
+saga, but cannot supply a caller or user identity. The app supplies the event ID, source, type and schema version.
+
+Both `'accepted'` and `'duplicate'` let the sender stop retrying. Unhandled or version-skipped events are accepted
+without an ingress marker. A dispatch failure rejects so the sender can retry; committed processor and saga
+markers prevent repeating their transactional effects. Concurrent deliveries of the same key on one app are
+ordered; across instances the store's markers protect committed effects, and store conflicts can still require
+redelivery. This implements ingress and webhook verification; feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 

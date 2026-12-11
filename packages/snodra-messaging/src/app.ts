@@ -29,7 +29,7 @@ import {
 } from './errors.js';
 import type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
 import type { EventStore } from './eventstore.js';
-import type { IdempotencyOptions } from './external.js';
+import type { IdempotencyOptions, IngressResult } from './external.js';
 import type { Guard } from './guards.js';
 import {
   Cancel,
@@ -60,6 +60,7 @@ import { EventRegistry } from './internal/event-registry.js';
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
 import { IdempotentWork, idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
+import { ExternalIngress, validateIngressKey } from './internal/ingress.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
 import { OutboundStream } from './internal/outbound-stream.js';
@@ -1228,6 +1229,7 @@ export class App {
   private sagaDeadlines: SagaDeadlineScheduler | undefined;
   private sagaGauges: SagaGaugeSampler | undefined;
   private readonly sagaStop = new AbortController();
+  private ingress: ExternalIngress | undefined;
 
   private readonly sagaAdmin = sagaFailureAdministration(
     () => {
@@ -1759,6 +1761,25 @@ export class App {
       telemetry: this.telemetry,
     });
     await this.store.outbox.append(entry);
+  }
+
+  /** Applies a partner event locally, then records its source and delivery key for deduplication. */
+  async acceptExternal(
+    source: string,
+    dedupeKey: string,
+    event: unknown,
+    options: { readonly headers?: Readonly<Record<string, string>>; readonly signal?: AbortSignal } = {},
+  ): Promise<IngressResult> {
+    validateIngressKey(source, dedupeKey);
+    if (this.state !== 'started') {
+      throw new InvalidRequestError(`acceptExternal requires a started app; the app is ${this.state}`);
+    }
+    const store = this.store;
+    if (store === undefined) {
+      throw new ConfigurationError('acceptExternal needs a message store: pass store in AppOptions');
+    }
+    this.ingress ??= new ExternalIngress(this.localDispatcher(store), store.processed, this.clock);
+    return this.ingress.accept(source, dedupeKey, event, options);
   }
 
   /**
@@ -2340,6 +2361,10 @@ export class App {
     }
   }
 
+  private localDispatcher(store: MessageStore): LocalDispatcher {
+    return new LocalDispatcher({ store, registry: this.events, sagaStage: this.sagaStage, clock: this.clock });
+  }
+
   /** Hands the store its clock, then prepares or checks its schema, when it implements the lifecycle. */
   private async prepareStore(): Promise<void> {
     const store = this.store;
@@ -2642,7 +2667,7 @@ export class App {
       telemetry: this.telemetry,
       settings: this.settings,
       ...(this.random === undefined ? {} : { random: this.random }),
-      local: new LocalDispatcher({ store, registry: this.events, sagaStage: this.sagaStage, clock: this.clock }),
+      local: this.localDispatcher(store),
       command: (type) => this.rawSagaRoute(type),
       nextOutboxSeq: () => ++this.outboxSeq,
     });
@@ -4113,6 +4138,7 @@ export class App {
       this.sagaDeadlines?.stop(),
       this.sagaGauges?.stop(),
     ]);
+    const ingressDrain = this.ingress?.stop();
     let failure: unknown;
     try {
       await pool?.deregister();
@@ -4153,6 +4179,7 @@ export class App {
       }
     }
     this.consumers.length = 0;
+    await ingressDrain;
     // Late handler continuations can no longer begin bookkeeping. Keep the store available
     // for the bounded settlement chains already admitted, including their follow-up writes.
     await this.idempotentWork.stop();

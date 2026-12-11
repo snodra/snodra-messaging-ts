@@ -51,6 +51,7 @@ const SEQ_STRIDE = 1000;
 const DISPATCH_CORRELATION = 'correlation-id';
 
 export interface SagaEventContext {
+  readonly abortHandler?: boolean;
   readonly retrySignal?: AbortSignal;
   readonly checkDeadline?: (() => void) | undefined;
   readonly eventId: string;
@@ -503,8 +504,10 @@ export class SagaStage {
     }
 
     let ended = 0;
+    // Local deliveries with a guard may abandon a handler; ordinary consumer delivery keeps its existing wait.
+    const abortHandler = context.abortHandler === true;
     for (const { doc, handlers } of matched.values()) {
-      ended += Number(await this.invoke(tx, saga, context, now, handlers, doc));
+      ended += Number(await this.invoke(tx, saga, context, now, handlers, doc, undefined, abortHandler));
     }
     if (matched.size === 0 && normalStart !== undefined) {
       starts.push({ association: normalStart, startKey: sagaStartKey(saga.name, normalStart.key, normalStart.value) });
@@ -520,6 +523,7 @@ export class SagaStage {
           handlers.map(({ invocation }) => invocation),
           undefined,
           start,
+          abortHandler,
         ),
       );
     }

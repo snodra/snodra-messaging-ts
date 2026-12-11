@@ -67,6 +67,14 @@ its recorded reply. Command guards still run before lookup; event handlers keep 
 the processor transaction. See the [workspace README](../../README.md#idempotent-adapters) for the lease
 and failure rules.
 
+## Webhook ingress
+
+Verify a partner's request with `verifyWebhook` against the raw body, then use
+`app.acceptExternal(source, deliveryId, event, options?)` to apply the translated event locally. On a started
+app with a message store, ingress waits for ordinary processors and sagas, deduplicates successful deliveries
+by source and delivery ID, and leaves committed processor and saga effects in place if a later stage fails.
+See the [workspace README](../../README.md#webhook-ingress) for the header, retry and version rules.
+
 ## Level 4 settings
 
 These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
