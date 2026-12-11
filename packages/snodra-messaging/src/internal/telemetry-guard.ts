@@ -51,7 +51,9 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry & SagaTelemetr
 
   return {
     countsOutbox: telemetry.countsOutbox === true,
-    countsSagas: telemetry.countsSagas === true,
+    get countsSagas() {
+      return guard('countsSagas', () => telemetry.countsSagas === true, false);
+    },
     requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void {
       guard('requestDone', () => telemetry.requestDone(kind, type, outcome, seconds), undefined);
     },

@@ -61,9 +61,8 @@ test('NoTelemetry provides no-op saga and external hooks', () => {
   }
 });
 
-test('App guards and forwards every saga hook with its receiver and copies countsSagas', () => {
+test('App guards and forwards every saga hook with its receiver', () => {
   const telemetry = new RecordingTelemetry();
-  telemetry.countsSagas = true;
   const received = [];
   for (const [hook] of sagaHooks) {
     telemetry[hook] = function (...args) {
@@ -73,9 +72,6 @@ test('App guards and forwards every saga hook with its receiver and copies count
     };
   }
   const app = new App({ service: 'orders-service', hubEnabled: false }, { telemetry });
-  // The new hooks have no runtime producer until the saga and external stages are wired.
-  telemetry.countsSagas = false;
-  assert.equal(app.telemetry.countsSagas, true);
   const { warnings, restore } = captureWarnings();
   try {
     for (const [hook, ...args] of sagaHooks) {

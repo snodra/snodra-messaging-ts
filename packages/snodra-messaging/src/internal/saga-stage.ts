@@ -280,10 +280,16 @@ export class SagaStage {
       const reason = describe(error.error);
       const now = this.deps.clock.now();
       if (failure !== undefined) {
-        await this.transaction(
-          (tx) => this.ports.failures.failedAgain(failure.id, reason, error.attempts, now, tx),
-          context.checkDeadline,
-        );
+        try {
+          await this.transaction(
+            (tx) => this.ports.failures.failedAgain(failure.id, reason, error.attempts, now, tx),
+            context.checkDeadline,
+          );
+        } catch (bookkeepingError) {
+          // A competing retry can still own the row when this one's attempts are exhausted.
+          // Let that transaction settle without overwriting its result.
+          if (!(bookkeepingError instanceof MessageStoreConflictError)) throw bookkeepingError;
+        }
         return false;
       }
       try {

@@ -66,6 +66,8 @@ import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
 import { SagaDeadlineScheduler } from './internal/saga-deadline.js';
 import { type RawSagaRoute, SagaDispatchRelay } from './internal/saga-dispatch.js';
+import { type SagaFailures, sagaFailureAdministration } from './internal/saga-failures.js';
+import { SagaGaugeSampler } from './internal/saga-gauges.js';
 import { SagaRegistry } from './internal/saga-registry.js';
 import { inSagaHandler } from './internal/saga-scope.js';
 import { SagaStage } from './internal/saga-stage.js';
@@ -1217,7 +1219,24 @@ export class App {
   private sagaStage: SagaStage | undefined;
   private sagaRelay: SagaDispatchRelay | undefined;
   private sagaDeadlines: SagaDeadlineScheduler | undefined;
+  private sagaGauges: SagaGaugeSampler | undefined;
   private readonly sagaStop = new AbortController();
+
+  /** The administration of parked saga events. Its operations require a started app. */
+  readonly sagaFailures: SagaFailures = sagaFailureAdministration(
+    () => {
+      this.requireStartedForSagaFailures();
+      if (this.store === undefined) throw new ConfigurationError('saga failure administration needs a message store');
+      return this.store.sagas.failures;
+    },
+    async (failure) => {
+      this.requireStartedForSagaFailures();
+      if (this.sagaStage === undefined) {
+        throw new InvalidRequestError(`saga type '${failure.sagaType}' does not run in this app`);
+      }
+      return this.sagaStage.reapply(failure);
+    },
+  );
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
@@ -2078,12 +2097,14 @@ export class App {
     // Nothing that reads or writes the store starts before its clock and schema are ready.
     await this.prepareStore();
     if (this.state !== 'starting') return;
+    const countsSagas = this.telemetry.countsSagas === true;
+    if (this.state !== 'starting') return;
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
       // Telemetry can synchronously stop the app before any workers have been installed.
       if (this.state !== 'started') return;
-      this.startRelay();
+      this.startRelay(countsSagas);
       if (this.state !== 'started') return;
       this.startBackground();
       if (this.state !== 'started') return;
@@ -2136,7 +2157,7 @@ export class App {
     // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
     this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
-    this.startRelay();
+    this.startRelay(countsSagas);
     if (this.state !== 'started') return;
     this.startBackground();
     if (this.state !== 'started') return;
@@ -2206,6 +2227,12 @@ export class App {
     } catch (error) {
       if (!(error instanceof MessageStoreUnsupportedError)) throw error;
       throw new ConfigurationError(`the ${this.store.name} message store does not support sagas`, { cause: error });
+    }
+  }
+
+  private requireStartedForSagaFailures(): void {
+    if (this.state !== 'started') {
+      throw new InvalidRequestError(`saga failure administration requires a started app; the app is ${this.state}`);
     }
   }
 
@@ -2382,15 +2409,16 @@ export class App {
   private gauges(): Gauges {
     const count = this.relay?.outboxCount;
     const oldest = count?.oldestMs;
+    const sagas = this.sagaGauges?.sample;
     return {
       handlersInFlight: this.active.size,
       connectedHubs: this.pool?.liveIds().length ?? 0,
       outboxCounted: count !== undefined,
       outboxPending: count?.pending ?? 0,
       outboxOldestAgeSeconds: oldest === undefined ? 0 : Math.max(0, this.clock.now() - oldest) / 1000,
-      sagasSampled: false,
-      sagasActive: new Map(),
-      sagaDispatchPending: 0,
+      sagasSampled: sagas !== undefined,
+      sagasActive: sagas?.active ?? new Map(),
+      sagaDispatchPending: sagas?.pending ?? 0,
       deadlinesDue: this.sagaDeadlines?.deadlinesDue ?? new Map(),
       processors: processorGaugesOf(this.processorStatuses()),
     };
@@ -2481,7 +2509,7 @@ export class App {
   }
 
   /** Starts the outbox relay, when both stores are there and the setting is on. */
-  private startRelay(): void {
+  private startRelay(countsSagas: boolean): void {
     const store = this.store;
     const eventStore = this.eventStore;
     if (store === undefined || eventStore === undefined) return;
@@ -2514,15 +2542,20 @@ export class App {
       command: (type) => this.rawSagaRoute(type),
       nextOutboxSeq: () => ++this.outboxSeq,
     });
+    if (this.state !== 'started') return;
+    const ports = store.sagas;
     this.sagaDeadlines = new SagaDeadlineScheduler({
-      deadlines: store.sagas.deadlines,
+      deadlines: ports.deadlines,
       stage: this.sagaStage,
       clock: this.clock,
-      telemetry: this.telemetry,
+      telemetry: { countsSagas },
       settings: this.settings,
     });
+    if (countsSagas) this.sagaGauges = new SagaGaugeSampler(ports, this.sagas.types(), this.clock);
+    if (this.state !== 'started') return;
     this.sagaRelay.start();
     this.sagaDeadlines.start();
+    this.sagaGauges?.start();
   }
 
   /** Stops the outbox relay: an in-flight send is abandoned, its entry stays pending. */
@@ -3966,7 +3999,7 @@ export class App {
   private async doStop(): Promise<void> {
     const pool = this.pool;
     // Stop taking new saga work immediately, while already-sent commands keep their reply path.
-    const sagaDrain = Promise.allSettled([this.sagaRelay?.stop(), this.sagaDeadlines?.stop()]);
+    const sagaDrain = Promise.allSettled([this.sagaRelay?.stop(), this.sagaDeadlines?.stop(), this.sagaGauges?.stop()]);
     let failure: unknown;
     try {
       await pool?.deregister();

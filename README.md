@@ -140,7 +140,7 @@ What level 2 gives here:
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
-storage contracts; the [saga event stage, dispatch relay and deadline scheduler](#sagas) handle saga effects.
+storage contracts; the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots.
 Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -876,10 +876,22 @@ handler runs in its own saga transaction with the scheduling message's correlati
 absent), empty headers and the payload decoded by the handler's declared definition, if both are present. A failed
 transaction leaves the claim to expire so it can be claimed again. The scheduler skips leases it knows have expired
 or changed owners; the store cannot fence a commit already in progress. Deadline handling is at least once.
-Deadlines whose saga is missing or ended, or whose handler was removed, are cancelled. With `countsSagas`,
-each poll refreshes the in-memory `deadlinesDue` gauge.
+Deadlines whose saga is missing or ended, or whose handler was removed, are cancelled.
 Shutdown aborts the handler's signal and awaits an in-flight firing or issued claim before stopping the consumers;
-a claim that returns during shutdown is left to expire. Feature level 4 is not claimed.
+a claim that returns during shutdown is left to expire.
+
+While the app is started, `app.sagaFailures.list(sagaType?)` lists parked events oldest last failure first.
+`retry(id)` and `retryAll(sagaType)` reapply compatible events to the original saga type and remove each parked
+row in the transaction that applies it. A retry of a saga type this app does not run is refused. Missing handlers
+or mismatched event versions leave the parked row unchanged; a failed retry records the latest error and adds its
+attempts. `discard(id)` removes a row without applying its event. Retry and discard both preserve the event marker
+that prevents an ordinary redelivery from applying it.
+
+With enabled saga registrations and telemetry that sets `countsSagas` at startup, the runtime samples live
+instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered
+saga type is included from the first successful sample, even at zero. The scheduler separately refreshes
+`deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
+snapshots; shutdown waits for any outstanding sample. Feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 

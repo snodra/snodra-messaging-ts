@@ -49,6 +49,12 @@ Explicit plain writes and external side effects are outside that protection. The
 or has no handler for that name. Failed firings can be retried after the claim expires. The scheduler skips known
 stale claims; a commit already in progress is still awaited. Shutdown awaits an already issued claim or firing,
 and starts no further deadline work.
+
+Use `app.sagaFailures` on a started app to list, retry or discard parked saga events. A compatible retry deletes
+the parked row in the same transaction that applies the event; an incompatible row stays available to inspect or
+discard. Retry and discard keep the saga's processed-event marker. With `countsSagas`, telemetry reads cached live
+saga and pending dispatch counts sampled at startup and every 15 seconds, plus the deadline scheduler's snapshot.
+
 See the [workspace README](../../README.md#sagas).
 
 ## Level 4 settings

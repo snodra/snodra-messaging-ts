@@ -9,6 +9,7 @@ export type {
   Updates,
 } from './app.js';
 export { App } from './app.js';
+export type { SagaFailures } from './internal/saga-failures.js';
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';
 export type { Contracts, EventContract, MessageContract } from './contracts.js';

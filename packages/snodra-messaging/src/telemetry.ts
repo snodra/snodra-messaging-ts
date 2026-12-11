@@ -196,7 +196,7 @@ export interface Telemetry extends Partial<SagaTelemetryHooks> {
    * gauges. Read once, when the relay starts; `false` or absent means the relay never counts.
    */
   readonly countsOutbox?: boolean;
-  /** Whether the app should sample saga gauges. */
+  /** Whether the app should sample saga gauges for enabled saga registrations. Read once at startup. */
   readonly countsSagas?: boolean;
 }
 
