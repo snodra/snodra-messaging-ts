@@ -73,6 +73,7 @@ Verify a partner's request with `verifyWebhook` against the raw body, then use
 `app.acceptExternal(source, deliveryId, event, options?)` to apply the translated event locally. On a started
 app with a message store, ingress waits for ordinary processors and sagas, deduplicates successful deliveries
 by source and delivery ID, and leaves committed processor and saga effects in place if a later stage fails.
+An active delivery cannot reenter with the same key or stop its own app. Saga handlers cannot call ingress.
 See the [workspace README](../../README.md#webhook-ingress) for the header, retry and version rules.
 
 ## Level 4 settings

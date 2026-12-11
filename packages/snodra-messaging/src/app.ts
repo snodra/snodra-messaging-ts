@@ -78,6 +78,7 @@ import { currentAuthorization, currentHandlerContext, runInHandlerContext } from
 import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
+import { trackStoreOperation } from './internal/transaction.js';
 import type { HubStream } from './internal/transport.js';
 import { PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEADER } from './internal/versions.js';
 import {
@@ -1627,6 +1628,9 @@ export class App {
    * then fail with `OutcomeUnknownError`.
    */
   stop(): Promise<void> {
+    if (this.ingress?.inDelivery()) {
+      return Promise.reject(new InvalidRequestError('stop the app outside its active ingress delivery'));
+    }
     if (this.sagaAdmin.inRetryHandler()) {
       return Promise.reject(new SagaError('stop the app outside its saga failure retry handler'));
     }
@@ -1760,7 +1764,8 @@ export class App {
       createdAtMs: this.clock.now(),
       telemetry: this.telemetry,
     });
-    await this.store.outbox.append(entry);
+    const outbox = this.store.outbox;
+    await trackStoreOperation(() => outbox.append(entry));
   }
 
   /** Applies a partner event locally, then records its source and delivery key for deduplication. */
@@ -1770,6 +1775,11 @@ export class App {
     event: unknown,
     options: { readonly headers?: Readonly<Record<string, string>>; readonly signal?: AbortSignal } = {},
   ): Promise<IngressResult> {
+    if (inSagaHandler()) {
+      throw new SagaError(
+        'app.acceptExternal cannot be used in a saga handler; deliver external events outside the saga',
+      );
+    }
     validateIngressKey(source, dedupeKey);
     if (this.state !== 'started') {
       throw new InvalidRequestError(`acceptExternal requires a started app; the app is ${this.state}`);

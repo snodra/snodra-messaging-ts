@@ -28,7 +28,7 @@
 
 import { type ProcessedMarker, type ReplayRange, segmentOrder } from './eventstore.js';
 import { checkOutboxPayload } from './internal/outbox-payload.js';
-import { currentTransaction, runInTransaction } from './internal/transaction.js';
+import { currentTransaction, runInTransaction, trackStoreOperation, trackStorePort } from './internal/transaction.js';
 import {
   type DeadLetter,
   type DeadLetterError,
@@ -1495,17 +1495,17 @@ export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLif
   /** `clock` is the application's clock in epoch milliseconds (the wall clock by default). */
   constructor(options: { readonly clock?: () => number } = {}) {
     this.#memory = new Memory(options.clock);
-    this.outbox = new MemoryOutbox(this.#memory);
-    this.processed = new MemoryProcessed(this.#memory);
-    this.deadLetters = new MemoryDeadLetters(this.#memory);
-    this.control = new MemoryProcessorControl(this.#memory);
-    this.external = new MemoryExternalCalls(this.#memory);
+    this.outbox = trackStorePort(new MemoryOutbox(this.#memory));
+    this.processed = trackStorePort(new MemoryProcessed(this.#memory));
+    this.deadLetters = trackStorePort(new MemoryDeadLetters(this.#memory));
+    this.control = trackStorePort(new MemoryProcessorControl(this.#memory));
+    this.external = trackStorePort(new MemoryExternalCalls(this.#memory));
     this.sagas = {
-      sagas: new MemorySagaRepository(this.#memory),
-      dispatch: new MemorySagaDispatch(this.#memory),
-      deadlines: new MemoryDeadlines(this.#memory),
-      failures: new MemorySagaFailures(this.#memory),
-      markers: new MemorySagaMarkers(this.#memory),
+      sagas: trackStorePort(new MemorySagaRepository(this.#memory)),
+      dispatch: trackStorePort(new MemorySagaDispatch(this.#memory)),
+      deadlines: trackStorePort(new MemoryDeadlines(this.#memory)),
+      failures: trackStorePort(new MemorySagaFailures(this.#memory)),
+      markers: trackStorePort(new MemorySagaMarkers(this.#memory)),
     };
   }
 
@@ -1514,15 +1514,15 @@ export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLif
   }
 
   async begin(): Promise<Tx<Inner>> {
-    return this.#memory.begin<Inner>();
+    return trackStoreOperation(() => this.#memory.begin<Inner>());
   }
 
   async commit(tx: Tx<Inner>): Promise<void> {
-    this.#memory.commit(tx);
+    trackStoreOperation(() => this.#memory.commit(tx));
   }
 
   async rollback(tx: Tx<Inner>): Promise<void> {
-    this.#memory.rollback(tx);
+    trackStoreOperation(() => this.#memory.rollback(tx));
   }
 
   plain(): Tx<Inner> {

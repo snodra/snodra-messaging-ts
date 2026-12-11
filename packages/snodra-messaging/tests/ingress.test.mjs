@@ -9,13 +9,13 @@ const Order = message('orders.OrderPlaced', { shape });
 const order = Order({ id: 'one' });
 const settings = { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false };
 
-function fixture(testContext) {
+function fixture(testContext, overrides = {}) {
   const store = new MemoryStore();
   const clock = fakeClock();
   const eventStore = new MemoryEventStore();
   eventStore.publish = () => assert.fail('ingress published to the event store');
   store.outbox.append = () => assert.fail('ingress appended to the outbox');
-  const app = new App(settings, { store, clock, eventStore });
+  const app = new App({ ...settings, ...overrides }, { store, clock, eventStore });
   testContext.after(async () => {
     await app.stop();
     assert.equal(clock.pendingTimers(), 0);
@@ -319,4 +319,142 @@ test('a concurrent final marker committed by another app returns duplicate', asy
   }
   assert.equal(await first, 'duplicate');
   assert.equal(runs, 1);
+});
+
+for (const stage of ['processor', 'saga']) {
+  test(`shutdown drains an issued ${stage} store operation before rollback and refuses another`, async (tc) => {
+    const { app, store } = fixture(tc);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const attemptLate = Promise.withResolvers();
+    const late = Promise.withResolvers();
+    const record = store.processed.record.bind(store.processed);
+    let adapterCalls = 0;
+    store.processed.record = async (marker, tx) => {
+      if (!marker.id.startsWith('body-')) return record(marker, tx);
+      adapterCalls++;
+      if (marker.id === 'body-issued') {
+        // Capture the transaction at admission, as a database adapter captures its session.
+        tx = snodra.currentTransaction();
+        entered.resolve();
+        await release.promise;
+      }
+      return record(marker, tx);
+    };
+    const marker = (id) => ({ id, type: Order.type, processedAtMs: 0 });
+    const handler = async () => {
+      const issued = store.processed.record(marker('body-issued'));
+      await attemptLate.promise;
+      try {
+        await store.processed.record(marker('body-late'), snodra.NO_TRANSACTION);
+        late.resolve(undefined);
+      } catch (error) {
+        late.resolve(error);
+      }
+      await issued;
+      return new Promise(() => {});
+    };
+    if (stage === 'saga') app.saga(payment(handler));
+    else app.eventHandler(Order, handler);
+    await app.start();
+    const delivery = assert.rejects(app.acceptExternal('partner', 'one', order, { headers: { tracking: 'one' } }), {
+      name: 'AbortError',
+    });
+    await entered.promise;
+    let stopped = false;
+    let delivered = false;
+    const finishing = delivery.then(() => {
+      delivered = true;
+    });
+    const stopping = app.stop().then(() => {
+      stopped = true;
+    });
+    attemptLate.resolve();
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(stopped, false);
+      assert.equal(delivered, false);
+      assert.equal((await late.promise)?.name, 'AbortError');
+      assert.equal(adapterCalls, 1);
+    } finally {
+      release.resolve();
+      await Promise.all([finishing, stopping]);
+    }
+    assert.equal(await store.processed.exists('body-issued'), false);
+    assert.equal(await store.processed.exists('body-late'), false);
+    assert.equal(await store.processed.exists('ingress:partner:one'), false);
+  });
+}
+
+for (const indirect of [false, true]) {
+  test(`ingress refuses ${indirect ? 'indirect' : 'direct'} same-key reentry`, async (tc) => {
+    const { app } = fixture(tc);
+    const nested = Promise.withResolvers();
+    const cancellation = new AbortController();
+    const deliver = (key) => app.acceptExternal('partner', key, Order({ id: key }), { signal: cancellation.signal });
+    app.eventHandler(Order, async ({ id }) => {
+      if (id === 'outer' && indirect) {
+        await deliver('inner');
+      } else {
+        const rejection = assert.rejects(deliver('outer'), /reentrant.*ingress/i);
+        nested.resolve(rejection);
+        await rejection;
+      }
+    });
+    await app.start();
+    const outer = deliver('outer');
+    void outer.catch(() => {});
+    const result = await Promise.race([
+      nested.promise.then(
+        () => 'rejected',
+        () => 'wrong error',
+      ),
+      new Promise((resolve) => setImmediate(resolve, 'blocked')),
+    ]);
+    if (result === 'blocked') cancellation.abort();
+    await outer.catch(() => {});
+    assert.equal(result, 'rejected');
+    assert.equal(await outer, 'accepted');
+  });
+}
+
+test('a continuation of a settled ingress may deliver the same key again', async (tc) => {
+  const { app } = fixture(tc);
+  const release = Promise.withResolvers();
+  let detached;
+  app.eventHandler(Order, () => {
+    detached = release.promise.then(() => app.acceptExternal('partner', 'one', order));
+  });
+  await app.start();
+  assert.equal(await app.acceptExternal('partner', 'one', order), 'accepted');
+  release.resolve();
+  assert.equal(await detached, 'duplicate');
+});
+
+test('an ingress handler cannot stop the app that is delivering it', async (tc) => {
+  const { app } = fixture(tc);
+  app.eventHandler(Order, async () => {
+    await assert.rejects(app.stop(), /stop.*outside.*ingress/i);
+  });
+  await app.start();
+  assert.equal(await app.acceptExternal('partner', 'one', order), 'accepted');
+});
+
+test('a saga cannot commit nested ingress before its own transaction is parked', async (tc) => {
+  const { app, store } = fixture(tc, { sagaMaxAttempts: 1 });
+  const Nested = message('orders.Nested', { shape });
+  const failed = new Error('saga needs parking');
+  let nestedRuns = 0;
+  app.eventHandler(Nested, () => nestedRuns++);
+  app.saga(
+    payment(async () => {
+      await assert.rejects(app.acceptExternal('partner', 'nested', Nested({ id: 'one' })), snodra.SagaError);
+      throw failed;
+    }),
+  );
+  await app.start();
+  assert.equal(await app.acceptExternal('partner', 'one', order, { headers: { tracking: 'one' } }), 'accepted');
+  assert.equal(nestedRuns, 0);
+  assert.equal(await store.processed.exists('ingress:partner:nested'), false);
+  assert.match((await store.sagas.failures.find('orders.Payment:partner:one')).error, /saga needs parking/);
 });

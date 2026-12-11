@@ -72,6 +72,8 @@ import {
   type SagaStores,
   type StoreLifecycle,
   type Tx,
+  trackStoreOperation,
+  trackStorePort,
 } from 'snodra-messaging';
 import { MongoControl } from './control.js';
 import { MongoDeadLetters } from './dead-letters.js';
@@ -273,7 +275,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     this.#database = this.#client.db(settings.database);
     this.#outbox = this.#database.collection(OUTBOX);
     this.#processed = this.#database.collection(PROCESSED_EVENTS);
-    this.outbox = {
+    this.outbox = trackStorePort<OutboxStore>({
       append: (entry, tx) => this.#append(entry, tx),
       appendNow: (entry) => this.#appendNow(entry),
       claim: (owner, leaseMs, limit) => this.#claim(owner, leaseMs, limit),
@@ -284,13 +286,13 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
       pending: () => this.#pending(),
       oldestPending: () => this.#oldestPending(),
       onAppend: (wake) => this.#onAppend(wake),
-    };
-    this.processed = {
+    });
+    this.processed = trackStorePort<ProcessedStore>({
       record: (marker, tx) => this.#record(marker, tx),
       exists: (id) => this.#exists(id),
       deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
       purge: (beforeMs) => this.#purgeProcessed(beforeMs),
-    };
+    });
     const seam: PortSeam = {
       collection: (name) => {
         this.#ensureOpen();
@@ -309,8 +311,8 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
       translate,
       isDuplicateKey,
     };
-    this.deadLetters = new MongoDeadLetters(seam);
-    this.control = new MongoControl(seam);
+    this.deadLetters = trackStorePort(new MongoDeadLetters(seam));
+    this.control = trackStorePort(new MongoControl(seam));
   }
 
   /** The external-call records are level 4's. */
@@ -359,6 +361,10 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
 
   /** A transaction, held by the caller until it commits or rolls back. */
   async begin(): Promise<Tx<ClientSession>> {
+    return trackStoreOperation(() => this.#begin());
+  }
+
+  async #begin(): Promise<Tx<ClientSession>> {
     this.#ensureOpen();
     const session = this.#client.startSession();
     try {
@@ -374,6 +380,10 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
 
   /** Commits what `tx` wrote, all or nothing; a write conflict is `MessageStoreConflictError`. */
   async commit(tx: Tx<ClientSession>): Promise<void> {
+    return trackStoreOperation(() => this.#commit(tx));
+  }
+
+  async #commit(tx: Tx<ClientSession>): Promise<void> {
     if (tx.isNone) {
       return;
     }
@@ -399,6 +409,10 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
 
   /** Abandons the transaction's writes; never fails, not even for another store's transaction. */
   async rollback(tx: Tx<ClientSession>): Promise<void> {
+    return trackStoreOperation(() => this.#rollback(tx));
+  }
+
+  async #rollback(tx: Tx<ClientSession>): Promise<void> {
     if (tx.isNone) {
       return;
     }

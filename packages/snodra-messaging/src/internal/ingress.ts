@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { ConfigurationError, InvalidRequestError } from '../errors.js';
 import { EVENT_HEADERS } from '../eventstore.js';
 import type { IngressResult } from '../external.js';
@@ -6,6 +7,7 @@ import { NO_TRANSACTION, type ProcessedStore, runInTransaction } from '../store.
 import { untilAborted } from './abort.js';
 import type { Clock } from './clock.js';
 import type { LocalDispatcher } from './local-dispatch.js';
+import { checkHandlerCancellation, runIndependentDelivery } from './transaction.js';
 
 export const INGRESS_MARKER_PREFIX = 'ingress:';
 
@@ -28,6 +30,14 @@ interface IngressOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly signal?: AbortSignal;
 }
+
+interface DeliveryScope {
+  readonly ingress: ExternalIngress;
+  readonly id: string;
+  readonly parent: DeliveryScope | undefined;
+  active: boolean;
+}
+const deliveryScope = new AsyncLocalStorage<DeliveryScope>();
 
 /** @internal */
 export function validateIngressKey(source: string, dedupeKey: string): void {
@@ -60,6 +70,7 @@ export class ExternalIngress {
     const signal =
       options.signal === undefined ? this.stopping.signal : AbortSignal.any([options.signal, this.stopping.signal]);
     signal.throwIfAborted();
+    checkHandlerCancellation();
     const definition = definitionOfValue(event);
     if (definition === undefined) {
       throw new ConfigurationError(
@@ -67,6 +78,7 @@ export class ExternalIngress {
       );
     }
     const id = `${source}:${dedupeKey}`;
+    if (this.inDelivery(id)) throw new InvalidRequestError(`reentrant ingress for active delivery '${id}'`);
     const extra = options.headers ?? {};
     const correlationId = extra[EVENT_HEADERS.correlationId];
     const headers = {
@@ -85,11 +97,29 @@ export class ExternalIngress {
       await untilAborted(signal, () => current.catch(() => {}));
     }
     signal.throwIfAborted();
+    checkHandlerCancellation();
+    const scope = { ingress: this, id, parent: deliveryScope.getStore(), active: true };
     const delivery = Promise.resolve()
-      .then(() => runInTransaction(NO_TRANSACTION, () => this.deliver(source, id, definition, event, headers, signal)))
-      .finally(() => this.active.delete(id));
+      .then(() =>
+        deliveryScope.run(scope, () =>
+          runIndependentDelivery(() =>
+            runInTransaction(NO_TRANSACTION, () => this.deliver(source, id, definition, event, headers, signal)),
+          ),
+        ),
+      )
+      .finally(() => {
+        scope.active = false;
+        this.active.delete(id);
+      });
     this.active.set(id, delivery);
     return delivery;
+  }
+
+  inDelivery(id?: string): boolean {
+    for (let scope = deliveryScope.getStore(); scope !== undefined; scope = scope.parent) {
+      if (scope.active && scope.ingress === this && (id === undefined || id === scope.id)) return true;
+    }
+    return false;
   }
 
   async stop(): Promise<void> {

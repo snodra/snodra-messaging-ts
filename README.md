@@ -953,6 +953,13 @@ markers prevent repeating their transactional effects. Concurrent deliveries of 
 ordered; across instances the store's markers protect committed effects, and store conflicts can still require
 redelivery. This implements ingress and webhook verification; feature level 4 is not claimed.
 
+An active delivery cannot reenter ingress with the same key, directly or through another delivery. Call
+`app.stop()` outside the active ingress chain. Saga handlers cannot call `app.acceptExternal`; use
+`SagaContext` to record saga effects. On abort, the library stops waiting for the handler body, rejects new
+tracked store work, and waits for issued operations before transaction cleanup. This covers the bundled
+message-store ports and calls the library makes through the ports. A handler's own raw driver or uninstrumented
+custom store calls are outside that tracking. An uncancellable store operation can extend shutdown.
+
 ### Stores and the in-memory implementations
 
 `AppOptions.store` is a `MessageStore` and `AppOptions.eventStore` is an `EventStore`. Both ports are declared in full,

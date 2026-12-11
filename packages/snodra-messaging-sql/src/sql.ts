@@ -64,6 +64,8 @@ import {
   type SagaStores,
   type StoreLifecycle,
   type Tx,
+  trackStoreOperation,
+  trackStorePort,
 } from 'snodra-messaging';
 import { SqlControl } from './control.js';
 import { SqlDeadLetters } from './dead-letters.js';
@@ -280,7 +282,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       });
       this.#mysql = pool;
     }
-    this.outbox = {
+    this.outbox = trackStorePort<OutboxStore>({
       append: (entry, tx) => this.#append(entry, tx),
       appendNow: (entry) => this.#append(entry, NO_TRANSACTION),
       claim: (owner, leaseMs, limit) => this.#claim(owner, leaseMs, limit),
@@ -291,13 +293,13 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       pending: () => this.#pending(),
       oldestPending: () => this.#oldestPending(),
       onAppend: (wake) => this.#onAppend(wake),
-    };
-    this.processed = {
+    });
+    this.processed = trackStorePort<ProcessedStore>({
       record: (marker, tx) => this.#record(marker, tx),
       exists: (id) => this.#exists(id),
       deleteMarkers: (processor, ranges) => this.#deleteMarkers(processor, ranges),
       purge: (beforeMs) => this.#purgeProcessed(beforeMs),
-    };
+    });
     const seam: PortSeam = {
       driver: this.#driver,
       jsonType: () => this.#jsonType(),
@@ -305,8 +307,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       own: (body) => this.#own(body),
       with: (tx, body) => this.#with(tx, body),
     };
-    this.deadLetters = new SqlDeadLetters(seam);
-    this.control = new SqlControl(seam);
+    this.deadLetters = trackStorePort(new SqlDeadLetters(seam));
+    this.control = trackStorePort(new SqlControl(seam));
   }
 
   /** The external-call records are level 4's. */
@@ -336,6 +338,10 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async begin(): Promise<Tx<SqlSession>> {
+    return trackStoreOperation(() => this.#begin());
+  }
+
+  async #begin(): Promise<Tx<SqlSession>> {
     this.#ensureOpen();
     const handle = await this.#beginHandle();
     const tx: Tx<SqlSession> = Object.freeze({ inner: handle.session, isNone: false });
@@ -344,6 +350,10 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async commit(tx: Tx<SqlSession>): Promise<void> {
+    return trackStoreOperation(() => this.#commit(tx));
+  }
+
+  async #commit(tx: Tx<SqlSession>): Promise<void> {
     const state = this.#transactions.get(tx);
     if (state === undefined) {
       if (tx.isNone) {
@@ -364,6 +374,10 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
 
   /** Abandons the transaction's writes; never fails, not even for another store's transaction. */
   async rollback(tx: Tx<SqlSession>): Promise<void> {
+    return trackStoreOperation(() => this.#rollback(tx));
+  }
+
+  async #rollback(tx: Tx<SqlSession>): Promise<void> {
     if (tx.isNone) {
       return;
     }

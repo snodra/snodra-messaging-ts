@@ -39,7 +39,7 @@ import { checkOutboxPayload } from './outbox-payload.js';
 import type { RegisteredSaga, SagaRegistry } from './saga-registry.js';
 import { runInSagaHandler } from './saga-scope.js';
 import { validTraceparent } from './trace.js';
-import { withRevocableTransaction } from './transaction.js';
+import { runRevocableHandler } from './transaction.js';
 import { headerVersion, PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEADER } from './versions.js';
 
 const encoder = new TextEncoder();
@@ -554,12 +554,7 @@ export class SagaStage {
           context.checkDeadline?.();
           context.signal.throwIfAborted();
         };
-        await untilAborted(context.signal, () =>
-          withRevocableTransaction(check, () => {
-            check();
-            return run();
-          }),
-        );
+        await runRevocableHandler(context.signal, check, run);
       } else await run();
       if (invocation.end) recording.context.end();
       if (recording.ended) break;

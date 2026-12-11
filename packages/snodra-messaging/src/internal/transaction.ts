@@ -9,17 +9,102 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Tx } from '../store.js';
+import { untilAborted } from './abort.js';
 
 const storage = new AsyncLocalStorage<Tx>();
-const revocation = new AsyncLocalStorage<() => void>();
+interface HandlerWork {
+  readonly checkCancellation: () => void;
+  readonly check: () => void;
+  readonly pending: Set<Promise<void>>;
+}
+const handlerWork = new AsyncLocalStorage<HandlerWork>();
 
 /** An abandoned handler must not fall through from its rolled-back ambient transaction to plain writes. */
-export function withRevocableTransaction<Result>(check: () => void, run: () => Result): Result {
-  const outer = revocation.getStore();
-  return revocation.run(() => {
-    outer?.();
+export async function runRevocableHandler<Result>(signal: AbortSignal, check: () => void, run: () => Result) {
+  const outer = handlerWork.getStore();
+  const pending = new Set<Promise<void>>();
+  let closed = false;
+  const checkCancellation = () => {
+    outer?.checkCancellation();
     check();
-  }, run);
+  };
+  const work = {
+    pending,
+    checkCancellation,
+    check: () => {
+      checkCancellation();
+      if (closed) throw new Error('the local event handler has finished');
+    },
+  };
+  try {
+    return await untilAborted(signal, () =>
+      handlerWork.run(work, () => {
+        work.check();
+        return run();
+      }),
+    );
+  } finally {
+    closed = true;
+    // Keep the transaction open through acknowledgements, then let its owner commit or roll back.
+    if (pending.size !== 0) await Promise.all(pending);
+  }
+}
+
+/** Registers an adapter operation before starting it. The adapter may finish using its transaction after revocation. */
+export function trackStoreOperation<Result>(run: () => Result): Result {
+  const work = handlerWork.getStore();
+  if (work === undefined) return run();
+  work.check();
+  const settled = Promise.withResolvers<void>();
+  work.pending.add(settled.promise);
+  const finish = () => {
+    work.pending.delete(settled.promise);
+    settled.resolve();
+  };
+  try {
+    const result = handlerWork.exit(run);
+    void Promise.resolve(result).then(finish, finish);
+    return result;
+  } catch (error) {
+    finish();
+    throw error;
+  }
+}
+
+/** A new delivery owns its store work; it does not join the parent handler's transaction or operation drain. */
+export function runIndependentDelivery<Result>(run: () => Result): Result {
+  return handlerWork.exit(run);
+}
+
+export function checkHandlerCancellation(): void {
+  handlerWork.getStore()?.checkCancellation();
+}
+
+/** Instruments a store port's methods, preserving their receiver and return values. */
+export function trackStorePort<Port extends object>(port: Port): Port {
+  const methods = new WeakMap<object, object>();
+  return new Proxy(port, {
+    get(target, key) {
+      const method = Reflect.get(target, key, target);
+      if (typeof method !== 'function') return method;
+      let tracked = methods.get(method);
+      if (tracked === undefined) {
+        tracked = new Proxy(method, {
+          apply(fn, _receiver, args) {
+            try {
+              return trackStoreOperation(() => Reflect.apply(fn, target, args));
+            } catch (error) {
+              // All message-store port methods but onAppend are asynchronous.
+              if (key === 'onAppend') throw error;
+              return Promise.reject(error);
+            }
+          },
+        });
+        methods.set(method, tracked);
+      }
+      return tracked;
+    },
+  });
 }
 
 /**
@@ -27,7 +112,7 @@ export function withRevocableTransaction<Result>(check: () => void, run: () => R
  * that takes an optional `tx` uses the one it was given, else this one.
  */
 export function currentTransaction<Inner = unknown>(): Tx<Inner> | undefined {
-  revocation.getStore()?.();
+  handlerWork.getStore()?.check();
   return storage.getStore() as Tx<Inner> | undefined;
 }
 

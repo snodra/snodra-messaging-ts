@@ -7,6 +7,7 @@ import type { ExternalCall, ExternalCallStore } from '../store.js';
 import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
+import { trackStorePort } from './transaction.js';
 
 const MAX_BEGIN_ROUNDS = 3;
 const FOLLOW_UP_BOUND_MS = 5000;
@@ -66,7 +67,7 @@ export function idempotent<Value>(
     if (typeof key !== 'string' || key.trim() === '') {
       throw new HandlerError(`idempotent handler ${type} needs a non-blank idempotency key`);
     }
-    const calls = getCalls();
+    const calls = trackStorePort(getCalls());
     const label = `the call with key ${JSON.stringify(key)} (handler ${type})`;
     const retry = (message: string) => {
       telemetry.externalCall(type, 'retryable');

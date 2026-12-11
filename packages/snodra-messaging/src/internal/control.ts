@@ -51,6 +51,7 @@ import type { EventRegistry } from './event-registry.js';
 import { DeadLetterAdmin } from './letters.js';
 import { merged, type PositionOrder, replaying } from './reset-ranges.js';
 import type { ResetHandler, ResetRegistry } from './reset-registry.js';
+import { trackStoreOperation } from './transaction.js';
 
 /** How often the `processor_control` documents are read. */
 export const CONTROL_POLL_MS = 5_000;
@@ -467,7 +468,7 @@ export class ProcessorControl {
   }
 
   private async setPaused(slot: Slot, paused: boolean, by: string): Promise<void> {
-    await this.store.control.setPaused(slot.processor, paused, by, this.clock.now());
+    await trackStoreOperation(() => this.store.control.setPaused(slot.processor, paused, by, this.clock.now()));
     if (paused) {
       slot.consumer.pause();
     } else {
