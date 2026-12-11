@@ -59,6 +59,34 @@ export const MIN_DEAD_LETTER_RETENTION_MS = 1000;
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
 
+const sagaNumberSettings = {
+  sagaMaxAttempts: ['SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, UINT32_MAX],
+  sagaRelayPollIntervalMs: ['SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, TIMER_MAX],
+  sagaRelayLeaseMs: ['SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  sagaRelayMaxAttempts: ['SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, UINT32_MAX],
+  sagaRelayInitialBackoffMs: ['SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
+  sagaRelayMaxBackoffMs: ['SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
+  sagaRelaySendTimeoutMs: ['SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, TIMER_MAX],
+  deadlinePollIntervalMs: ['SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, TIMER_MAX],
+  deadlineLeaseMs: ['SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  externalCallLeaseMs: ['SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
+} as const;
+
+type SagaNumberField = keyof typeof sagaNumberSettings;
+type SagaNumberSettings = Readonly<Record<SagaNumberField, number>>;
+const sagaEnabledVariable = 'SNODRA_SAGAS_ENABLED';
+
+function sagaNumbers(
+  resolveNumber: (field: SagaNumberField, variable: string, fallback: number, min: number, max: number) => number,
+): SagaNumberSettings {
+  const values = {} as Record<SagaNumberField, number>;
+  for (const field of Object.keys(sagaNumberSettings) as SagaNumberField[]) {
+    const [variable, fallback, min, max] = sagaNumberSettings[field];
+    values[field] = resolveNumber(field, variable, fallback, min, max);
+  }
+  return values;
+}
+
 /**
  * What an `App` registers as and where it connects. A field left out is its default; a field
  * passed to `new App` wins over the value `settingsFromEnv()` read.
@@ -66,7 +94,7 @@ const TIMER_MAX = 0x7fffffff;
  * The field names are the library's; the `SNODRA_*` variables that feed them are the released
  * libraries' names, so one deployment configures a service of any language the same way.
  */
-export interface AppSettings {
+export interface AppSettings extends Partial<SagaNumberSettings> {
   /** `Register.service_name` (`SNODRA_SERVICE_NAME`); required. */
   readonly service: string;
   /** `Register.instance_id` (`SNODRA_INSTANCE_ID`); a fresh UUID by default. */
@@ -212,6 +240,8 @@ export interface AppSettings {
    * (`SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS`, 30 days = 2592000000 ms); at least 1000 ms.
    */
   readonly deadLetterRetentionMs?: number;
+  /** Enable registered sagas (`SNODRA_SAGAS_ENABLED`, true by default). */
+  readonly sagasEnabled?: boolean;
 }
 
 /** The OAuth2 client-credentials grant after defaults and validation. */
@@ -228,7 +258,7 @@ export interface OAuth2Settings {
 export type AppSettingsInput = Partial<AppSettings>;
 
 /** The settings after defaults and validation, with the gRPC targets the pool dials. */
-export interface ResolvedSettings {
+export interface ResolvedSettings extends SagaNumberSettings {
   readonly service: string;
   readonly instance: string;
   readonly address: string;
@@ -270,6 +300,7 @@ export interface ResolvedSettings {
   readonly consumerMaxAttempts: number;
   readonly deadLetterMode: DeadLetterMode;
   readonly deadLetterRetentionMs: number;
+  readonly sagasEnabled: boolean;
 }
 
 /**
@@ -633,6 +664,12 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     input.deadLetterMode === undefined
       ? DEFAULT_DEAD_LETTER_MODE
       : deadLetterModeOf('deadLetterMode (SNODRA_EVENTS_DEAD_LETTER_MODE)', input.deadLetterMode);
+  const sagasEnabled = input.sagasEnabled ?? true;
+  if (typeof sagasEnabled !== 'boolean') {
+    throw new ConfigurationError(
+      `sagasEnabled (${sagaEnabledVariable}) must be true or false, got ${String(sagasEnabled)}`,
+    );
+  }
   const deadLetterRetentionMs = input.deadLetterRetentionMs ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
   if (!Number.isSafeInteger(deadLetterRetentionMs) || deadLetterRetentionMs < MIN_DEAD_LETTER_RETENTION_MS) {
     throw new ConfigurationError(
@@ -680,6 +717,10 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     consumerMaxAttempts,
     deadLetterMode,
     deadLetterRetentionMs,
+    sagasEnabled,
+    ...sagaNumbers((field, variable, fallback, min, max) =>
+      checkedInt(`${field} (${variable})`, input[field] ?? fallback, min, max),
+    ),
   };
 }
 
@@ -743,6 +784,7 @@ function resolveOAuth2(input: AppSettingsInput, service: string): OAuth2Settings
  */
 export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettings {
   const service = read(env, 'SNODRA_SERVICE_NAME');
+  const sagasEnabled = read(env, sagaEnabledVariable);
   if (service === undefined) {
     throw new ConfigurationError('the service name (service, SNODRA_SERVICE_NAME) is required');
   }
@@ -887,6 +929,11 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
             MIN_DEAD_LETTER_RETENTION_MS,
             Number.MAX_SAFE_INTEGER,
           ),
+    sagasEnabled: sagasEnabled === undefined ? true : envFlag(sagaEnabledVariable, sagasEnabled),
+    ...sagaNumbers((_field, variable, fallback, min, max) => {
+      const value = read(env, variable);
+      return value === undefined ? fallback : envUint(variable, value, min, max);
+    }),
   };
 
   const resolved = resolveSettings(input);
@@ -933,5 +980,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     consumerMaxAttempts: resolved.consumerMaxAttempts,
     deadLetterMode: resolved.deadLetterMode,
     deadLetterRetentionMs: resolved.deadLetterRetentionMs,
+    sagasEnabled: resolved.sagasEnabled,
+    ...sagaNumbers((field) => resolved[field]),
   };
 }

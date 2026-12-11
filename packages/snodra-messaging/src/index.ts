@@ -72,6 +72,22 @@ export {
   segmentOrder,
 } from './eventstore.js';
 export { DEFAULT_SEGMENTS, MAX_SEGMENTS, MemoryEventStore } from './eventstore-memory.js';
+export type {
+  ExternalRecord,
+  ExternalSourceProvider,
+  ExternalTranslator,
+  IngressResult,
+  TranslatedEvent,
+} from './external.js';
+export {
+  IDEMPOTENCY_KEY_HEADER,
+  isRetryable,
+  isUnknownOutcome,
+  RetryableError,
+  retryable,
+  UnknownOutcomeError,
+  unknownOutcome,
+} from './external.js';
 export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
 export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
@@ -79,6 +95,22 @@ export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
 export type { RetryPolicyOptions } from './retry.js';
 export { RetryPolicy } from './retry.js';
+export type {
+  Payload,
+  SagaCommandFailedReason,
+  SagaCommandFailedValue,
+  SagaContext,
+  SagaDefinition,
+  SagaEventOptions,
+  SagaHandler,
+  SagaOptions,
+  SagaRoute,
+  SagaSendOptions,
+  SagaStartOptions,
+  SagaState,
+  StringField,
+} from './saga.js';
+export { SAGA_COMMAND_FAILED_TYPE, SagaCommandFailed, SagaError, saga } from './saga.js';
 export type { AppSettings, AppSettingsInput, DeadLetterMode } from './settings.js';
 export { settingsFromEnv } from './settings.js';
 export { t } from './shape.js';
@@ -139,9 +171,11 @@ export type {
   CallKind,
   CallOutcome,
   EventConsumeOutcome,
+  ExternalCallOutcome,
   Gauges,
   Handling,
   ProcessorGauges,
+  SagaEventOutcome,
   Telemetry,
   TokenResult,
 } from './telemetry.js';

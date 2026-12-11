@@ -1,6 +1,53 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigurationError, settingsFromEnv } from '../dist/index.js';
+import { resolveSettings } from '../dist/settings.js';
+
+const sagaNumbers = [
+  ['sagaMaxAttempts', 'SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, 0xffffffff],
+  ['sagaRelayPollIntervalMs', 'SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, 0x7fffffff],
+  ['sagaRelayLeaseMs', 'SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  ['sagaRelayMaxAttempts', 'SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, 0xffffffff],
+  ['sagaRelayInitialBackoffMs', 'SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
+  ['sagaRelayMaxBackoffMs', 'SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
+  ['sagaRelaySendTimeoutMs', 'SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, 0x7fffffff],
+  ['deadlinePollIntervalMs', 'SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, 0x7fffffff],
+  ['deadlineLeaseMs', 'SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  ['externalCallLeaseMs', 'SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
+];
+
+for (const [field, variable, fallback, min, max] of sagaNumbers) {
+  test(`${field} defaults and validates its setting and variable`, () => {
+    const fromEnv = (value) => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [variable]: value })[field];
+    const fromInput = (value) => resolveSettings({ service: 'svc', [field]: value })[field];
+    assert.equal(fromEnv(undefined), fallback);
+    assert.equal(fromEnv('  '), fallback);
+    assert.equal(fromInput(undefined), fallback);
+    for (const bound of [min, max]) {
+      assert.equal(fromEnv(String(bound)), bound);
+      assert.equal(fromInput(bound), bound);
+    }
+    const namesVariable = (error) => error instanceof ConfigurationError && error.message.includes(variable);
+    for (const bad of [min - 1, max + 1, 1.5, Infinity, NaN]) {
+      assert.throws(() => fromEnv(String(bad)), namesVariable);
+      assert.throws(() => fromInput(bad), namesVariable);
+    }
+  });
+}
+
+test('sagasEnabled defaults to true and accepts only a boolean or the usual flag values', () => {
+  const flag = 'SNODRA_SAGAS_ENABLED';
+  const fromEnv = (value) => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [flag]: value }).sagasEnabled;
+  const fromInput = (value) => resolveSettings({ service: 'svc', sagasEnabled: value }).sagasEnabled;
+  assert.equal(fromEnv(undefined), true);
+  assert.equal(fromEnv(' YES '), true);
+  assert.equal(fromEnv('0'), false);
+  assert.equal(fromInput(undefined), true);
+  assert.equal(fromInput(false), false);
+  const namesFlag = (error) => error instanceof ConfigurationError && error.message.includes(flag);
+  assert.throws(() => fromEnv('maybe'), namesFlag);
+  assert.throws(() => fromInput('false'), namesFlag);
+});
 
 test('reads the released libraries SNODRA_* names with their defaults', () => {
   const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
@@ -94,6 +141,17 @@ test('reads every variable this slice knows', () => {
       consumerMaxAttempts: 7,
       deadLetterMode: 'event-store',
       deadLetterRetentionMs: 3_600_000,
+      sagasEnabled: true,
+      sagaMaxAttempts: 5,
+      sagaRelayPollIntervalMs: 500,
+      sagaRelayLeaseMs: 30_000,
+      sagaRelayMaxAttempts: 10,
+      sagaRelayInitialBackoffMs: 1000,
+      sagaRelayMaxBackoffMs: 300_000,
+      sagaRelaySendTimeoutMs: 60_000,
+      deadlinePollIntervalMs: 1000,
+      deadlineLeaseMs: 30_000,
+      externalCallLeaseMs: 300_000,
     },
   );
 });

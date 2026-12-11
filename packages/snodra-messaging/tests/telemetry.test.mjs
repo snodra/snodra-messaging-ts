@@ -43,6 +43,67 @@ import { scriptedHub } from './scripted-hub.mjs';
 
 const telemetryTest = (name, fn) => test(name, { timeout: 5000 }, fn);
 
+const sagaHooks = [
+  ['sagaStarted', 'orders.Payment'],
+  ['sagaEnded', 'orders.Payment'],
+  ['sagaEvent', 'orders.Payment', 'conflict'],
+  ['deadlineFired', 'expire'],
+  ['externalCall', 'orders.Charge', 'retryable'],
+  ['sagaCommandFailure', 'orders.Charge', 'EXHAUSTED'],
+];
+
+test('NoTelemetry provides no-op saga and external hooks', () => {
+  const telemetry = new NoTelemetry();
+  assert.equal(telemetry.countsSagas, false);
+  for (const [hook, ...args] of sagaHooks) {
+    assert.equal(typeof telemetry[hook], 'function', hook);
+    assert.equal(telemetry[hook](...args), undefined);
+  }
+});
+
+test('App guards and forwards every saga hook with its receiver and copies countsSagas', () => {
+  const telemetry = new RecordingTelemetry();
+  telemetry.countsSagas = true;
+  const received = [];
+  for (const [hook] of sagaHooks) {
+    telemetry[hook] = function (...args) {
+      assert.equal(this, telemetry);
+      received.push([hook, ...args]);
+      if (hook === 'sagaEvent') throw new Error('metrics offline');
+    };
+  }
+  const app = new App({ service: 'orders-service', hubEnabled: false }, { telemetry });
+  // The new hooks have no runtime producer until the saga and external stages are wired.
+  telemetry.countsSagas = false;
+  assert.equal(app.telemetry.countsSagas, true);
+  const { warnings, restore } = captureWarnings();
+  try {
+    for (const [hook, ...args] of sagaHooks) {
+      assert.doesNotThrow(() => app.telemetry[hook](...args));
+    }
+    assert.deepEqual(received, sagaHooks);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0].warning, /sagaEvent/);
+  } finally {
+    restore();
+  }
+});
+
+test('a telemetry implementation without the new hooks remains usable', () => {
+  const app = new App({ service: 'orders-service', hubEnabled: false }, { telemetry: {} });
+  for (const [hook, ...args] of sagaHooks) {
+    app.telemetry[hook](...args);
+  }
+  assert.equal(app.telemetry.countsSagas, false);
+});
+
+const unsampledSagas = {
+  sagasSampled: false,
+  sagasActive: new Map(),
+  sagaDispatchPending: 0,
+  deadlinesDue: new Map(),
+};
+
 const resources = [];
 function track(app, hub, clock) {
   resources.push({ app, hub, clock });
@@ -384,6 +445,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    ...unsampledSagas,
     processors: [],
   });
 
@@ -395,6 +457,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    ...unsampledSagas,
     processors: [],
   });
   assert.deepEqual(telemetry.gauges(), {
@@ -403,6 +466,7 @@ telemetryTest('the gauges are registered at start and read from memory', async (
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    ...unsampledSagas,
     processors: [],
   });
 
@@ -901,6 +965,7 @@ telemetryTest('a request waiting for a handler permit is counted in flight', asy
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    ...unsampledSagas,
     processors: [],
   });
   release.resolve();
@@ -912,6 +977,7 @@ telemetryTest('a request waiting for a handler permit is counted in flight', asy
     outboxCounted: false,
     outboxPending: 0,
     outboxOldestAgeSeconds: 0,
+    ...unsampledSagas,
     processors: [],
   });
 

@@ -1171,7 +1171,7 @@ export interface ProcessorPauseOptions {
 export class App {
   private readonly settings: ResolvedSettings;
   private readonly clock: Clock;
-  private readonly telemetry: Telemetry;
+  private readonly telemetry: ReturnType<typeof guardedTelemetry>;
   private readonly store: MessageStore | undefined;
   private readonly eventStore: EventStore | undefined;
   private readonly random: (() => number) | undefined;
@@ -2315,6 +2315,10 @@ export class App {
       outboxCounted: count !== undefined,
       outboxPending: count?.pending ?? 0,
       outboxOldestAgeSeconds: oldest === undefined ? 0 : Math.max(0, this.clock.now() - oldest) / 1000,
+      sagasSampled: false,
+      sagasActive: new Map(),
+      sagaDispatchPending: 0,
+      deadlinesDue: new Map(),
       processors: processorGaugesOf(this.processorStatuses()),
     };
   }

@@ -327,6 +327,10 @@ export class Observability extends NoTelemetry {
       outboxCounted: false,
       outboxPending: 0,
       outboxOldestAgeSeconds: 0,
+      sagasSampled: false,
+      sagasActive: new Map(),
+      sagaDispatchPending: 0,
+      deadlinesDue: new Map(),
       processors: [],
     };
     if (read === undefined) {

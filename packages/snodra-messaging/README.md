@@ -28,6 +28,25 @@ in-process store for tests and local runs; it does not persist data when the pro
 `runStoreConformance(() => new MemoryStore(), { level: 4 })` from `snodra-messaging/testing` passes all 28 message-store
 checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually.
 
+## Level 4 settings
+
+These settings are implemented and validated; feature level 4 is not claimed. Their runtime consumers land with
+the corresponding features.
+
+| `AppSettings` field | Environment variable | Default | Minimum |
+| --- | --- | --- | --- |
+| `sagasEnabled` | `SNODRA_SAGAS_ENABLED` | `true` | Boolean |
+| `sagaMaxAttempts` | `SNODRA_SAGAS_MAX_ATTEMPTS` | `5` | `1` |
+| `sagaRelayPollIntervalMs` | `SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS` | `500` ms | `1` ms |
+| `sagaRelayLeaseMs` | `SNODRA_SAGAS_RELAY_LEASE_MS` | `30000` ms | `1` ms |
+| `sagaRelayMaxAttempts` | `SNODRA_SAGAS_RELAY_MAX_ATTEMPTS` | `10` | `1` |
+| `sagaRelayInitialBackoffMs` | `SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS` | `1000` ms | `0` ms |
+| `sagaRelayMaxBackoffMs` | `SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS` | `300000` ms | `0` ms |
+| `sagaRelaySendTimeoutMs` | `SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS` | `60000` ms | `1` ms |
+| `deadlinePollIntervalMs` | `SNODRA_DEADLINES_POLL_INTERVAL_MS` | `1000` ms | `1` ms |
+| `deadlineLeaseMs` | `SNODRA_DEADLINES_LEASE_MS` | `30000` ms | `1` ms |
+| `externalCallLeaseMs` | `SNODRA_EXTERNAL_CALLS_LEASE_MS` | `300000` ms | `1` ms |
+
 ## Install
 
 ```sh

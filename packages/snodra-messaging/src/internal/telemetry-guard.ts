@@ -5,6 +5,7 @@ import {
   type Gauges,
   type Handling,
   noTelemetry,
+  type SagaTelemetryHooks,
   type Telemetry,
   type TokenResult,
 } from '../telemetry.js';
@@ -23,9 +24,9 @@ import {
  * before the body runs is ignored and the body runs plainly. The default `NoTelemetry` is
  * returned as it is, so an app without telemetry pays nothing.
  */
-export function guardedTelemetry(telemetry: Telemetry): Telemetry {
+export function guardedTelemetry(telemetry: Telemetry): Telemetry & SagaTelemetryHooks {
   if (telemetry === noTelemetry) {
-    return telemetry;
+    return noTelemetry;
   }
   let warned = false;
   const warn = (method: string, error: unknown): void => {
@@ -50,6 +51,7 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry {
 
   return {
     countsOutbox: telemetry.countsOutbox === true,
+    countsSagas: telemetry.countsSagas === true,
     requestDone(kind: CallKind, type: string, outcome: CallOutcome, seconds: number): void {
       guard('requestDone', () => telemetry.requestDone(kind, type, outcome, seconds), undefined);
     },
@@ -76,6 +78,24 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry {
     },
     eventHandled(processor: string, type: string, seconds: number): void {
       guard('eventHandled', () => telemetry.eventHandled(processor, type, seconds), undefined);
+    },
+    sagaStarted(sagaType) {
+      guard('sagaStarted', () => telemetry.sagaStarted?.(sagaType), undefined);
+    },
+    sagaEnded(sagaType) {
+      guard('sagaEnded', () => telemetry.sagaEnded?.(sagaType), undefined);
+    },
+    sagaEvent(sagaType, outcome) {
+      guard('sagaEvent', () => telemetry.sagaEvent?.(sagaType, outcome), undefined);
+    },
+    deadlineFired(name) {
+      guard('deadlineFired', () => telemetry.deadlineFired?.(name), undefined);
+    },
+    externalCall(handler, outcome) {
+      guard('externalCall', () => telemetry.externalCall?.(handler, outcome), undefined);
+    },
+    sagaCommandFailure(commandType, reason) {
+      guard('sagaCommandFailure', () => telemetry.sagaCommandFailure?.(commandType, reason), undefined);
     },
     async handle<Result>(handling: Handling, run: () => Result | PromiseLike<Result>): Promise<Result> {
       // The handler's work, started at most once and always awaited here: the implementation's

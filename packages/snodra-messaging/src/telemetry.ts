@@ -14,6 +14,8 @@
  * method that reported it, so an implementation that can fail should catch its own failures.
  */
 
+import type { SagaCommandFailedReason } from './saga.js';
+
 /** The kind of a call: a command or a query (`Request.kind`). */
 export type CallKind = 'command' | 'query';
 
@@ -92,6 +94,13 @@ export interface Gauges {
   readonly outboxPending: number;
   /** The age in seconds of the oldest pending entry now; 0 when none. */
   readonly outboxOldestAgeSeconds: number;
+  /** Whether the saga gauges have been sampled yet. */
+  readonly sagasSampled: boolean;
+  /** Live instances per registered saga type, including zeroes. */
+  readonly sagasActive: ReadonlyMap<string, number>;
+  readonly sagaDispatchPending: number;
+  /** Deadlines due by name; a known name stays at zero when none are due. */
+  readonly deadlinesDue: ReadonlyMap<string, number>;
   /** One entry per event processor this instance started. */
   readonly processors: readonly ProcessorGauges[];
 }
@@ -108,11 +117,24 @@ export interface Handling {
   readonly tracestate: string | undefined;
 }
 
+export type SagaEventOutcome = 'handled' | 'no_match' | 'conflict' | 'parked';
+export type ExternalCallOutcome = 'succeeded' | 'replayed' | 'failed' | 'retryable' | 'unknown';
+
+/** Hooks that legacy telemetry implementations may omit. */
+export interface SagaTelemetryHooks {
+  sagaStarted(sagaType: string): void;
+  sagaEnded(sagaType: string): void;
+  sagaEvent(sagaType: string, outcome: SagaEventOutcome): void;
+  deadlineFired(name: string): void;
+  externalCall(handler: string, outcome: ExternalCallOutcome): void;
+  sagaCommandFailure(commandType: string, reason: SagaCommandFailedReason): void;
+}
+
 /**
  * Where the library reports what it does, for metrics and traces. See the module comment for the
  * rules an implementation must keep; subclass `NoTelemetry` to implement only some methods.
  */
-export interface Telemetry {
+export interface Telemetry extends Partial<SagaTelemetryHooks> {
   /**
    * One call through the hubs: from the call to its result, with every retry, every hop and the
    * wait for a live hub included. `seconds` is how long it took. A call that cannot reach a hub
@@ -174,6 +196,8 @@ export interface Telemetry {
    * gauges. Read once, when the relay starts; `false` or absent means the relay never counts.
    */
   readonly countsOutbox?: boolean;
+  /** Whether the app should sample saga gauges. */
+  readonly countsSagas?: boolean;
 }
 
 /**
@@ -185,6 +209,7 @@ export interface Telemetry {
 export class NoTelemetry implements Telemetry {
   /** The default counts nothing: the outbox gauges are off unless an implementation asks for them. */
   readonly countsOutbox: boolean = false;
+  readonly countsSagas: boolean = false;
 
   requestDone(_kind: CallKind, _type: string, _outcome: CallOutcome, _seconds: number): void {}
 
@@ -207,6 +232,18 @@ export class NoTelemetry implements Telemetry {
   eventConsumed(_processor: string, _type: string, _outcome: EventConsumeOutcome): void {}
 
   eventHandled(_processor: string, _type: string, _seconds: number): void {}
+
+  sagaStarted(_sagaType: string): void {}
+
+  sagaEnded(_sagaType: string): void {}
+
+  sagaEvent(_sagaType: string, _outcome: SagaEventOutcome): void {}
+
+  deadlineFired(_name: string): void {}
+
+  externalCall(_handler: string, _outcome: ExternalCallOutcome): void {}
+
+  sagaCommandFailure(_commandType: string, _reason: SagaCommandFailedReason): void {}
 }
 
 /** @internal The default telemetry of an app: the one instance every app without its own shares. */

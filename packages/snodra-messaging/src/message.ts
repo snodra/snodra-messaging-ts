@@ -157,7 +157,12 @@ function checkedDocument(name: string, bytes: Uint8Array, role: string): string 
  * The internal payload codec writes the object form, so the integer rule is the codec's own.
  */
 export function encodeMessageValue(definition: MessageDefinition, value: unknown): Uint8Array {
-  return build(definition.shape, value).bytes;
+  return encodeShapeValue(definition.shape, value);
+}
+
+/** The message codec also writes stored saga state, which has a shape but no wire contract. */
+export function encodeShapeValue(shape: t.Shape, value: unknown): Uint8Array {
+  return build(shape, value).bytes;
 }
 
 /** The definition that built `value`, when it is an object a definition returned. */
@@ -174,21 +179,23 @@ export function definitionOfValue(value: unknown): MessageDefinition | undefined
  * JSON, or does not match the shape is refused with `INVALID_REQUEST`.
  */
 export function decodeMessageValue(definition: MessageDefinition, bytes: Uint8Array): unknown {
-  const base = unwrap(definition.shape);
+  return decodeShapeValue(definition.shape, bytes);
+}
+
+export function decodeShapeValue(shape: t.Shape, bytes: Uint8Array): unknown {
+  const base = unwrap(shape);
   let wire: unknown;
   try {
     wire =
-      base.kind === 'object'
-        ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(definition.shape))
-        : decodeJsonValue(bytes);
+      base.kind === 'object' ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(shape)) : decodeJsonValue(bytes);
   } catch (error) {
     if (error instanceof InvalidRequestError) {
       throw error;
     }
     throw new InvalidRequestError(error instanceof Error ? error.message : String(error));
   }
-  const native = fromWire(definition.shape, wire, '');
-  const normalized = validateShape(definition.shape, native, '');
+  const native = fromWire(shape, wire, '');
+  const normalized = validateShape(shape, native, '');
   if (normalized === undefined) {
     throw new InvalidRequestError('the payload is undefined');
   }

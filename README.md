@@ -936,12 +936,26 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `consumerMaxAttempts` | `SNODRA_CONSUMER_MAX_ATTEMPTS` | `5` (one record's handler attempts in all) |
 | `deadLetterMode` | `SNODRA_EVENTS_DEAD_LETTER_MODE` | `collection` (where unhandleable records go: `collection`, `event-store` or `log`) |
 | `deadLetterRetentionMs` | `SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS` | `2592000000` (30 days, at least `1000`; retention before unblocking its key) |
+| `sagasEnabled` | `SNODRA_SAGAS_ENABLED` | `true` (enable registered sagas) |
+| `sagaMaxAttempts` | `SNODRA_SAGAS_MAX_ATTEMPTS` | `5` (at least `1`) |
+| `sagaRelayPollIntervalMs` | `SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS` | `500` ms (at least `1`) |
+| `sagaRelayLeaseMs` | `SNODRA_SAGAS_RELAY_LEASE_MS` | `30000` ms (at least `1`) |
+| `sagaRelayMaxAttempts` | `SNODRA_SAGAS_RELAY_MAX_ATTEMPTS` | `10` (at least `1`) |
+| `sagaRelayInitialBackoffMs` | `SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS` | `1000` ms (at least `0`) |
+| `sagaRelayMaxBackoffMs` | `SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS` | `300000` ms (at least `0`) |
+| `sagaRelaySendTimeoutMs` | `SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS` | `60000` ms (at least `1`) |
+| `deadlinePollIntervalMs` | `SNODRA_DEADLINES_POLL_INTERVAL_MS` | `1000` ms (at least `1`) |
+| `deadlineLeaseMs` | `SNODRA_DEADLINES_LEASE_MS` | `30000` ms (at least `1`) |
+| `externalCallLeaseMs` | `SNODRA_EXTERNAL_CALLS_LEASE_MS` | `300000` ms (at least `1`) |
+
+The eleven saga, deadline and external-call settings are parsed and validated (level 4 settings implemented;
+feature level 4 is not claimed). Their runtime consumers land with the corresponding features.
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
-`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the processor-control,
-saga and external-call settings. The store add-ons read their own variables (`SNODRA_KAFKA_*`, `SNODRA_RABBITMQ_*`,
+`SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the remaining processor-control
+settings. The store add-ons read their own variables (`SNODRA_KAFKA_*`, `SNODRA_RABBITMQ_*`,
 `SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. No `SNODRA_*` variable configures the
 shutdown: the reference libraries use the protocol's own bounds, and so does `stop()`.
 

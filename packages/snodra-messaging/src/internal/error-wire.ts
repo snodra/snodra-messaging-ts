@@ -17,6 +17,12 @@ import { Error as WireError, ErrorCode as WireErrorCode } from '../hubpb/hub.js'
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const LINE_BREAKS = /\r\n|\n|\r/g;
+const receivedDetails = new WeakMap<SnodraError, Uint8Array>();
+
+/** The original details for byte-sensitive markers, separate from the public parsed value. */
+export function receivedErrorDetails(error: SnodraError): Uint8Array | undefined {
+  return receivedDetails.get(error);
+}
 
 const CODE_BY_NUMBER: Readonly<Record<number, ErrorCode>> = {
   1: 'NO_HANDLER',
@@ -122,8 +128,11 @@ export function errorFromWire(type: string, error: WireError): SnodraError {
       return new MessageTimeoutError(type);
     case 'HANDLER_DISCONNECTED':
       return new HandlerDisconnectedError(type);
-    case 'HANDLER_ERROR':
-      return new RemoteHandlerError(text, parsedDetails(error.details));
+    case 'HANDLER_ERROR': {
+      const received = new RemoteHandlerError(text, parsedDetails(error.details));
+      receivedDetails.set(received, new Uint8Array(error.details));
+      return received;
+    }
     case 'UNAUTHENTICATED':
       return new UnauthenticatedError(text || 'unauthenticated');
     case 'INVALID_REQUEST':

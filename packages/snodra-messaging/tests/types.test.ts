@@ -1,6 +1,7 @@
 import {
   App,
   type AppOptions,
+  type AppSettings,
   type Assigned,
   type Association,
   type Capability,
@@ -18,6 +19,7 @@ import {
   type Delivery,
   type DispatchFailure,
   type DispatchKind,
+  saga as defineSaga,
   type EventConsumeOutcome,
   type EventHandlerOptions,
   type EventStore,
@@ -25,8 +27,11 @@ import {
   EventStoreSubscribersActiveError,
   type EventStoreSubscription,
   type ExternalCall,
+  type ExternalCallOutcome,
   type ExternalCallStatus,
   type ExternalCallStore,
+  type ExternalSourceProvider,
+  type ExternalTranslator,
   type FailureReason,
   type FailureStore,
   type Gathered,
@@ -67,6 +72,7 @@ import {
   type SagaDispatchDocument,
   type SagaDispatchStore,
   type SagaDocument,
+  type SagaEventOutcome,
   type SagaFailureDocument,
   type SagaMarkerStore,
   type SagaRepository,
@@ -82,6 +88,64 @@ import {
   type Tx,
   t,
 } from '../src/index.js';
+
+const SagaPlaced = message('orders.Placed', { shape: t.object({ orderId: t.string(), quantity: t.integer() }) });
+const PaymentState = defineSaga('orders.Payment', { state: t.object({ step: t.enum(['charging', 'charged']) }) });
+const Payment = PaymentState.initial(() => ({ step: 'charging' }));
+// @ts-expect-error the factory's enum is inferred from the shape
+PaymentState.initial(() => ({ step: 'other' }));
+Payment.start(SagaPlaced, { association: 'orderId' }, (state, event, context) => {
+  const step: 'charging' | 'charged' = state.step;
+  const quantity: number = event.quantity;
+  const id: string = event.orderId;
+  state.step = 'charged';
+  context.associate(step, `${id}:${quantity}`);
+  // @ts-expect-error state is the shape's enum, not any or string
+  state.step = 'other';
+  // @ts-expect-error event fields have their shape's types
+  const invalid: string = event.quantity;
+  void invalid;
+});
+// @ts-expect-error associations can only use string fields
+Payment.on(SagaPlaced, { association: 'quantity' }, () => {});
+Payment.deadline('timeout', { payload: SagaPlaced }, (_state, event) => {
+  const quantity: number | undefined = event?.quantity;
+  void quantity;
+});
+Payment.deadline('empty', {}, (_state, event) => {
+  const payload: undefined = event;
+  void payload;
+});
+
+// Old structural telemetry and settings implementations still satisfy the input interfaces.
+const oldTelemetry: Telemetry = {
+  requestDone() {},
+  tokenFetched() {},
+  certificateRotated() {},
+  credentialsRefreshSent() {},
+  observeGauges() {},
+  async handle(_handling, run) {
+    return run();
+  },
+  inject() {},
+  outboxPublished() {},
+  eventConsumed() {},
+  eventHandled() {},
+};
+const oldSettings: AppSettings = { service: 'orders-service' };
+new App(oldSettings, { telemetry: oldTelemetry });
+const sagaOutcome: SagaEventOutcome = 'no_match';
+const externalOutcome: ExternalCallOutcome = 'replayed';
+const translate: ExternalTranslator = async (record) => ({ event: record.payload, dedupeKey: record.position });
+const provider: ExternalSourceProvider = {
+  source: 'orders',
+  subscription: 'partner',
+  async subscribe() {
+    throw new Error('test');
+  },
+};
+void [sagaOutcome, externalOutcome, translate, provider];
+
 import {
   EVENT_STORE_CHECKS,
   EVENT_STORE_L3_CHECKS,
@@ -320,6 +384,10 @@ const gauges: Gauges = {
   handlersInFlight: 0,
   connectedHubs: 0,
   outboxCounted: false,
+  sagasSampled: false,
+  sagasActive: new Map(),
+  sagaDispatchPending: 0,
+  deadlinesDue: new Map(),
   outboxPending: 0,
   outboxOldestAgeSeconds: 0,
   processors: [],
