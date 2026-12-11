@@ -16,7 +16,7 @@ import {
 import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { jitterMs } from './backoff.js';
-import { type Clock, scheduleDelay } from './clock.js';
+import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
 import type { LocalDispatcher } from './local-dispatch.js';
 import { checkOutboxPayload } from './outbox-payload.js';
 import { validTraceparent } from './trace.js';
@@ -26,8 +26,6 @@ const BATCH_SIZE = 100;
 const PARALLEL_SAGAS = 4;
 const DRAIN_MS = 5000;
 const MIN_HEARTBEAT_MS = 10;
-// Latest millisecond shared by JS Date and the SQL DATETIME(3) layout (9999-12-31T23:59:59.999Z).
-const MAX_STORED_TIME_MS = 253_402_300_799_999;
 const encoder = new TextEncoder();
 
 export interface RawSagaCommand {
@@ -530,7 +528,7 @@ export class SagaDispatchRelay {
   }
 
   private at(now: number, delay: number): number {
-    return now + Math.min(delay, Math.max(0, MAX_STORED_TIME_MS - now));
+    return storedTimeAfter(now, delay);
   }
 
   private warn(message: string, error?: unknown): void {

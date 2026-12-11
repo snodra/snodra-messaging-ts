@@ -64,6 +64,7 @@ import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
+import { SagaDeadlineScheduler } from './internal/saga-deadline.js';
 import { type RawSagaRoute, SagaDispatchRelay } from './internal/saga-dispatch.js';
 import { SagaRegistry } from './internal/saga-registry.js';
 import { inSagaHandler } from './internal/saga-scope.js';
@@ -1215,6 +1216,7 @@ export class App {
   private controlPlane: ProcessorControl | undefined;
   private sagaStage: SagaStage | undefined;
   private sagaRelay: SagaDispatchRelay | undefined;
+  private sagaDeadlines: SagaDeadlineScheduler | undefined;
   private readonly sagaStop = new AbortController();
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
@@ -2381,7 +2383,7 @@ export class App {
       sagasSampled: false,
       sagasActive: new Map(),
       sagaDispatchPending: 0,
-      deadlinesDue: new Map(),
+      deadlinesDue: this.sagaDeadlines?.deadlinesDue ?? new Map(),
       processors: processorGaugesOf(this.processorStatuses()),
     };
   }
@@ -2505,6 +2507,14 @@ export class App {
       nextOutboxSeq: () => ++this.outboxSeq,
     });
     this.sagaRelay.start();
+    this.sagaDeadlines = new SagaDeadlineScheduler({
+      deadlines: store.sagas.deadlines,
+      stage: this.sagaStage,
+      clock: this.clock,
+      telemetry: this.telemetry,
+      settings: this.settings,
+    });
+    this.sagaDeadlines.start();
   }
 
   /** Stops the outbox relay: an in-flight send is abandoned, its entry stays pending. */
@@ -3948,7 +3958,7 @@ export class App {
   private async doStop(): Promise<void> {
     const pool = this.pool;
     // Stop taking new saga work immediately, while already-sent commands keep their reply path.
-    const sagaDrain = this.sagaRelay?.stop();
+    const sagaDrain = Promise.allSettled([this.sagaRelay?.stop(), this.sagaDeadlines?.stop()]);
     let failure: unknown;
     try {
       await pool?.deregister();
@@ -3969,10 +3979,8 @@ export class App {
     } catch (error) {
       failure ??= error;
     }
-    try {
-      await sagaDrain;
-    } catch (error) {
-      failure ??= error;
+    for (const result of await sagaDrain) {
+      if (result.status === 'rejected') failure ??= result.reason;
     }
     // The event phase, after the hub leave: the control plane detaches first (its poll timer and
     // its queues), then the consumers finish (or abandon) the record in hand and close their

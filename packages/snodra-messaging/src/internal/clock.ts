@@ -23,6 +23,12 @@ export const systemClock: Clock = {
   clearTimeout: (timer) => clearTimeout(timer as NodeTimer),
 };
 
+/** Add a duration without exceeding the latest time shared by JS Date and SQL DATETIME(3). */
+export function storedTimeAfter(now: number, delayMs: number): number {
+  const maxStoredTime = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+  return now + Math.min(delayMs, Math.max(0, maxStoredTime - now));
+}
+
 /** Schedule a delay without Node turning a wait above its signed 32-bit limit into 1 ms. */
 export function scheduleDelay(clock: Clock, delayMs: number, done: () => void): () => void {
   const maxDelay = 0x7fffffff;

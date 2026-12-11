@@ -139,11 +139,14 @@ export class SagaStage {
     return this.deliver({ saga, type: SAGA_COMMAND_FAILED_TYPE, payload, context });
   }
 
-  async applyDeadline(claimed: DeadlineDocument): Promise<'fired' | 'cancelled' | 'gone'> {
+  async applyDeadline(
+    claimed: DeadlineDocument,
+    signal: AbortSignal = this.signal,
+  ): Promise<'fired' | 'cancelled' | 'gone'> {
     this.requireSaga(claimed.sagaType);
     try {
       const result = await this.retry(
-        this.signal,
+        signal,
         () => {},
         () =>
           this.transaction(async (tx) => {
@@ -168,7 +171,7 @@ export class SagaStage {
               eventId: deadline.id,
               correlationId: deadline.correlationId || deadline.id,
               headers: {},
-              signal: this.signal,
+              signal,
             };
             // Mark before running end's cancellation so the firing itself remains FIRED.
             if (!(await this.ports.deadlines.markFired(deadline.id, now, tx))) {
@@ -182,7 +185,7 @@ export class SagaStage {
         if (result.ended) this.deps.telemetry.sagaEnded?.(claimed.sagaType);
         this.deps.telemetry.deadlineFired?.(claimed.name);
       } else if (result.outcome === 'cancelled' && result.missingHandler) {
-        warn(`saga ${claimed.sagaType} has no handler for deadline ${claimed.name}; cancelled ${claimed.id}`);
+        console.error(`saga ${claimed.sagaType} has no handler for deadline ${claimed.name}; cancelled ${claimed.id}`);
       }
       return result.outcome;
     } catch (error) {

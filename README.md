@@ -140,8 +140,8 @@ What level 2 gives here:
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
-storage contracts; the [saga event stage and dispatch relay](#sagas) record and dispatch saga effects. Feature level 4 is not
-claimed. The six packages are published on npm; `latest` is the newest release.
+storage contracts; the [saga event stage, dispatch relay and deadline scheduler](#sagas) handle saga effects.
+Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
 
@@ -871,7 +871,13 @@ signalling and abandoning them. It still awaits outstanding store operations, so
 shutdown. A rolled-back ordinary notice handler cannot resume writing through its ambient transaction in the
 bundled message stores. Explicit plain operations and external side effects are outside that transaction.
 
-The deadline scheduler is pending. Feature level 4 is not claimed.
+For enabled sagas, the deadline scheduler claims due deadlines one at a time, up to 100 per poll. A `.deadline(...)`
+handler runs in its own saga transaction with the scheduling message's correlation ID (or the deadline's ID if
+absent), empty headers and the payload decoded by the handler's declared definition, if both are present. A failed
+transaction leaves the claim to expire so a later poll can retry. Deadlines whose saga is missing or ended, or whose
+handler was removed, are cancelled. With `countsSagas`, each poll refreshes the in-memory `deadlinesDue` gauge.
+Shutdown aborts the handler's signal and awaits an in-flight firing or issued claim before stopping the consumers;
+a claim that returns during shutdown is left to expire. Feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 
@@ -994,8 +1000,8 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `deadlineLeaseMs` | `SNODRA_DEADLINES_LEASE_MS` | `30000` ms (at least `1`) |
 | `externalCallLeaseMs` | `SNODRA_EXTERNAL_CALLS_LEASE_MS` | `300000` ms (at least `1`) |
 
-The eleven saga, deadline and external-call settings are parsed and validated. `sagasEnabled` and
-`sagaMaxAttempts` are used by the saga event stage; the remaining settings take effect with their features.
+The saga runtime, dispatch relay and deadline scheduler use their respective settings. `externalCallLeaseMs` is
+parsed and validated; it takes effect with the external-call adapter.
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The
