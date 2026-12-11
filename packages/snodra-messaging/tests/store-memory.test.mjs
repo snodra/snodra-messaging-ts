@@ -180,6 +180,74 @@ test('a live start-key reservation blocks plain writers and is released on rollb
   assert.deepEqual(await sagas.findLive(first.type, 'order', 'o-1'), [second]);
 });
 
+test('a plain update retaining a live start key wins over a staged update of the same saga', async () => {
+  const store = new MemoryStore();
+  const sagas = store.sagas.sagas;
+  const original = saga('first', 'orders.Fulfilment|order=o-1');
+  const staged = { ...original, version: 1, state: '{"staged":true}' };
+  const plain = { ...original, version: 1, state: '{"plain":true}' };
+  await sagas.insert(original);
+  const tx = await store.begin();
+  assert.equal(await sagas.update(staged, 0, tx), true);
+  const competitor = await store.begin();
+  await assert.rejects(sagas.update(plain, 0, competitor), MessageStoreConflictError);
+  await store.rollback(competitor);
+  assert.equal(await sagas.update(plain, 0, store.plain()), true);
+  await assert.rejects(store.commit(tx), MessageStoreConflictError);
+  assert.deepEqual(await sagas.findById(original.id), plain);
+});
+
+test('a plain update retaining the committed start key invalidates a staged handoff', async () => {
+  const store = new MemoryStore();
+  const sagas = store.sagas.sagas;
+  const original = saga('first', 'orders.Fulfilment|order=o-1');
+  const successor = { ...original, id: 'successor' };
+  const plain = { ...original, version: 1, state: '{"plain":true}' };
+  await sagas.insert(original);
+  const tx = await store.begin();
+  assert.equal(await sagas.update({ ...original, version: 1, ended: true, endedAtMs: BASE }, 0, tx), true);
+  await sagas.insert(successor, tx);
+  await assert.rejects(sagas.insert(successor, store.plain()), MessageStoreConflictError);
+  assert.equal(await sagas.update(plain, 0, store.plain()), true);
+  await assert.rejects(store.commit(tx), MessageStoreConflictError);
+  assert.deepEqual(await sagas.findLive(original.type, 'order', 'o-1'), [plain]);
+  assert.equal(await sagas.findById(successor.id), undefined);
+});
+
+test('a plain insert and delete invalidates a staged insert of the same failure', async () => {
+  const store = new MemoryStore();
+  const { failures } = store.sagas;
+  const failure = {
+    id: 'orders.Fulfilment:event-1',
+    sagaType: 'orders.Fulfilment',
+    eventId: 'event-1',
+    eventType: 'orders.Placed',
+    payload: '{}',
+    headers: {},
+    error: 'staged error',
+    attempts: 1,
+    firstFailedAtMs: BASE,
+    lastFailedAtMs: BASE,
+  };
+  const tx = await store.begin();
+  await failures.save(failure, tx);
+  await failures.save({ ...failure, error: 'plain error' }, store.plain());
+  assert.equal(await failures.delete(failure.id, store.plain()), true);
+  assert.equal(await failures.find(failure.id), undefined);
+  assert.deepEqual(await failures.find(failure.id, tx), failure);
+  await assert.rejects(store.commit(tx), MessageStoreConflictError);
+  assert.equal(await failures.find(failure.id), undefined);
+
+  // The earlier delete does not make a new transaction stale; a staged delete stays private until commit.
+  await store.transaction(() => failures.save(failure));
+  const deleting = await store.begin();
+  assert.equal(await failures.delete(failure.id, deleting), true);
+  assert.equal(await failures.find(failure.id, deleting), undefined);
+  assert.deepEqual(await failures.find(failure.id), failure);
+  await store.commit(deleting);
+  assert.equal(await failures.find(failure.id), undefined);
+});
+
 test('saga and processed markers share a transaction and a duplicate key space', async () => {
   const store = new MemoryStore();
   const { markers } = store.sagas;

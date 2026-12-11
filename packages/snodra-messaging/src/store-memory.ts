@@ -148,6 +148,12 @@ interface DispatchLease {
   readonly untilMs: number;
 }
 
+interface Reservation {
+  readonly transaction: number;
+  /** A committed delete can leave the row absent just as it was before the staged write. */
+  deleted: boolean;
+}
+
 /** Everything the store holds, committed, and the reservations of its live transactions. */
 class Data {
   /** Counts every committed write: a record's version is this count at its last write. */
@@ -163,8 +169,8 @@ class Data {
   readonly deadlines = new Table<DeadlineDocument>();
   readonly failures = new Table<SagaFailureDocument>();
   readonly dispatchLeases = new Table<DispatchLease>();
-  /** The records a live transaction wrote: collection name, then id, to the transaction's number. */
-  readonly reserved = new Map<string, Map<string, number>>();
+  /** The records a live transaction wrote, by collection name and id. */
+  readonly reserved = new Map<string, Map<string, Reservation>>();
 }
 
 /** A copy of an entry a caller cannot change behind the store's back. */
@@ -318,7 +324,11 @@ class Memory {
     if (state === undefined || overlay === undefined) {
       this.data.version += 1;
       if (value === undefined) {
-        table.rows.delete(id);
+        const deleted = table.rows.delete(id);
+        const reservation = this.data.reserved.get(collection)?.get(id);
+        if (deleted && reservation !== undefined) {
+          reservation.deleted = true;
+        }
       } else {
         table.rows.set(id, { version: this.data.version, value });
       }
@@ -456,18 +466,17 @@ class Memory {
       holders = new Map();
       this.data.reserved.set(collection, holders);
     }
-    const holder = holders.get(id);
-    if (holder === state.number) {
+    if (holders.has(id)) {
       return;
     }
-    holders.set(id, state.number);
+    holders.set(id, { transaction: state.number, deleted: false });
     state.reserved.push([collection, id]);
   }
 
   /** Checks an entire batch before it writes, or a start key before a plain write. */
   checkReservation(state: Transaction | undefined, collection: string, id: string): void {
     const holder = this.data.reserved.get(collection)?.get(id);
-    if (holder !== undefined && holder !== state?.number) {
+    if (holder !== undefined && holder.transaction !== state?.number) {
       if (state !== undefined) {
         state.doomed = true;
       }
@@ -481,7 +490,7 @@ class Memory {
   release(state: Transaction): void {
     for (const [collection, id] of state.reserved) {
       const holders = this.data.reserved.get(collection);
-      if (holders?.get(id) === state.number) {
+      if (holders?.get(id)?.transaction === state.number) {
         holders.delete(id);
         if (holders.size === 0) {
           this.data.reserved.delete(collection);
@@ -503,8 +512,9 @@ class Memory {
   }
 
   private checkTable<T>(table: Table<T>, collection: string, overlay: Overlay<T>): void {
+    const reservations = this.data.reserved.get(collection);
     for (const [id, write] of overlay.writes) {
-      if (table.rows.get(id)?.version !== write.base) {
+      if (reservations?.get(id)?.deleted || table.rows.get(id)?.version !== write.base) {
         throw new MessageStoreConflictError(
           `write conflict: ${collection} record '${id}' changed since the transaction read it`,
         );
@@ -1150,11 +1160,16 @@ class MemorySagaRepository implements SagaRepository {
           throw new MessageStoreConflictError(`duplicate key: saga start key '${key}' is held by a live saga`);
         }
       }
-      // The row reservation alone cannot catch two inserts with distinct ids for one start key.
-      memory.checkReservation(state, 'sagas', saga.id);
       if (state === undefined) {
-        memory.checkReservation(state, 'saga start key', key);
+        // Keeping a committed key acquires nothing, even when a transaction staged a handoff.
+        // The committed row's new version makes that transaction stale instead.
+        const committed = table.get(undefined, saga.id);
+        if (committed === undefined || committed.ended || committed.startKey !== key) {
+          memory.checkReservation(state, 'saga start key', key);
+        }
       } else {
+        // The row reservation alone cannot catch two inserts with distinct ids for one start key.
+        memory.checkReservation(state, 'sagas', saga.id);
         memory.reserve(state, 'saga start key', key);
       }
     }
