@@ -10,6 +10,7 @@ import {
   message,
   NoTelemetry,
   saga,
+  SagaError,
   t,
 } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
@@ -18,6 +19,166 @@ const sagaTest = (name, body) => test(name, { timeout: 5000 }, body);
 const payment = 'orders.Payment';
 const shipping = 'orders.Shipping';
 const Order = message('orders.OrderPlaced', { shape: t.object({ id: t.string() }) });
+
+sagaTest(
+  'incompatible retries leave the row unchanged even if the store cannot begin a transaction',
+  async (context) => {
+    const { app, store, failures } = harness(context, {
+      defs: [definition(payment, () => assert.fail('handler ran'))],
+    });
+    const row = await park(store, 'incompatible', { headers: { 'snodra-schema-version': '2' } });
+    await app.start();
+    const transaction = store.transaction.bind(store);
+    let first = true;
+    context.mock.method(store, 'transaction', (body) => {
+      if (first) {
+        first = false;
+        throw new MessageStoreConflictError('cannot begin the applying transaction');
+      }
+      return transaction(body);
+    });
+    assert.equal(await app.sagaFailures.retry(row.id), false);
+    assert.deepEqual(await failures.find(row.id), row);
+  },
+);
+
+sagaTest('an exhausted delete conflict surfaces and records only the earlier execution error', async (context) => {
+  const { app, store, failures, clock } = harness(context, {
+    defs: [
+      definition(payment, () => {
+        throw new Error('actual application failure');
+      }),
+    ],
+    settings: { sagaMaxAttempts: 2 },
+  });
+  const row = await park(store, 'admission');
+  await app.start();
+  const remove = failures.delete.bind(failures);
+  const conflict = new MessageStoreConflictError('unrelated delete conflict');
+  let deletes = 0;
+  context.mock.method(failures, 'delete', (id, tx) => {
+    if (++deletes === 2) throw conflict;
+    return remove(id, tx);
+  });
+  const retry = app.sagaFailures.retry(row.id);
+  const rejected = assert.rejects(retry, (error) => error === conflict);
+  await setImmediate();
+  clock.advance(50);
+  await rejected;
+  assert.deepEqual(await failures.find(row.id), {
+    ...row,
+    attempts: 3,
+    error: 'Error: actual application failure',
+    lastFailedAtMs: 100,
+  });
+});
+
+sagaTest('a retry handler cannot await stopping its own app but may stop another app', async (context) => {
+  const other = harness(context);
+  await other.app.start();
+  const release = Promise.withResolvers();
+  let selfStop;
+  const { app, store, failures } = harness(context, {
+    defs: [
+      definition(payment, async (state) => {
+        await other.app.stop();
+        selfStop = app.stop();
+        await Promise.race([selfStop, release.promise]);
+        state.count += 1;
+      }),
+    ],
+  });
+  const row = await park(store, 'self-stop');
+  await app.start();
+  const retry = app.sagaFailures.retry(row.id);
+  // Use an event-loop turn to detect the circular wait without holding the test open on it.
+  const result = await Promise.race([retry, setImmediate('deadlocked')]);
+  release.resolve();
+  assert.equal(result, false);
+  await assert.rejects(selfStop, (error) => error instanceof SagaError && /outside/i.test(error.message));
+  assert.match((await failures.find(row.id)).error, /SagaError/);
+  assert.deepEqual(await store.sagas.sagas.countLiveByType(), {});
+  assert.equal(await store.sagas.markers.exists(`saga:${row.id}`), true);
+  await app.stop();
+});
+
+sagaTest(
+  'independent adapters account for both failed executions when the older retry loses its final delete',
+  async (context) => {
+    const first = harness(context, {
+      defs: [
+        definition(payment, () => {
+          throw new Error('older execution');
+        }),
+      ],
+      settings: { sagaMaxAttempts: 2 },
+    });
+    const competing = Promise.withResolvers();
+    const releasePeer = Promise.withResolvers();
+    const contested = Promise.withResolvers();
+    const releaseConflict = Promise.withResolvers();
+    const ports = first.store.sagas;
+    const deleteRow = ports.failures.delete.bind(ports.failures);
+    // Distinct failure-port identities model independent clients of the same transactional store.
+    const peerFailures = new Proxy(ports.failures, {
+      get(target, key) {
+        return target[key].bind(target);
+      },
+    });
+    const peerStore = new Proxy(first.store, {
+      get(target, key) {
+        if (key === 'sagas') return { ...ports, failures: peerFailures };
+        const value = target[key];
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const peer = harness(context, {
+      store: peerStore,
+      defs: [
+        definition(payment, async () => {
+          competing.resolve();
+          await releasePeer.promise;
+          throw new Error('newer execution');
+        }),
+      ],
+    });
+    const row = await park(first.store, 'independent');
+    await Promise.all([first.app.start(), peer.app.start()]);
+    context.mock.method(ports.failures, 'delete', async (id, tx) => {
+      try {
+        return await deleteRow(id, tx);
+      } catch (error) {
+        contested.resolve();
+        await releaseConflict.promise;
+        throw error;
+      }
+    });
+    const older = first.app.sagaFailures.retry(row.id);
+    const checkOlder = assert.rejects(older, MessageStoreConflictError);
+    void checkOlder.catch(() => {});
+    await setImmediate();
+    peer.clock.advance(200);
+    const newer = peer.app.sagaFailures.retry(row.id);
+    try {
+      await competing.promise;
+      first.clock.advance(50);
+      await contested.promise;
+      releasePeer.resolve();
+      assert.equal(await newer, false);
+    } finally {
+      releasePeer.resolve();
+      releaseConflict.resolve();
+      await newer;
+    }
+    await checkOlder;
+    assert.deepEqual(await ports.failures.find(row.id), {
+      ...row,
+      attempts: 4,
+      error: 'Error: newer execution',
+      lastFailedAtMs: 300,
+    });
+  },
+);
 
 for (const boundary of ['lookup', 'list', 'transactional find']) {
   sagaTest(`a replacement survives a retry suspended at ${boundary}`, async (context) => {
@@ -400,13 +561,12 @@ for (const maxAttempts of [1, 2])
     try {
       await entered.promise;
       assert.deepEqual(await first.failures.find(row.id), row, 'the delete is invisible before the applying commit');
-      const deleting = t.mock.method(first.failures, 'delete');
+      const finding = t.mock.method(first.failures, 'find');
       const competing = second.app.sagaFailures.retry(row.id);
       void competing.catch(() => {});
       await setImmediate();
-      assert.equal(deleting.mock.callCount(), 1, 'the competing retry reached the same row while held');
+      assert.equal(finding.mock.callCount(), 1, 'the competing retry read the committed row while the first was held');
       assert.equal(calls, 1);
-      if (maxAttempts === 1) assert.equal(await competing, false);
       release.resolve();
       assert.equal(await retrying, true);
       second.clock.advance(500);

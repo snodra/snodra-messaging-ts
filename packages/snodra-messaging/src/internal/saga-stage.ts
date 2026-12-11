@@ -51,6 +51,7 @@ const SEQ_STRIDE = 1000;
 const DISPATCH_CORRELATION = 'correlation-id';
 
 export interface SagaEventContext {
+  readonly retrySignal?: AbortSignal;
   readonly checkDeadline?: (() => void) | undefined;
   readonly eventId: string;
   readonly correlationId: string;
@@ -87,8 +88,8 @@ interface EventAttempt {
   readonly failure?: SagaFailureDocument;
 }
 
-// Store adapters shared by apps in this process can prove that a competing retry staged a delete.
-const applyingFailures = new WeakMap<MessageStore['sagas']['failures'], Map<string, SagaFailureDocument>>();
+// Order local retries of one row through bookkeeping. The store still arbitrates every write.
+const parkedRetries = new WeakMap<MessageStore['sagas']['failures'], Map<string, Promise<void>>>();
 
 function sameParkedEvent(
   expected: SagaFailureDocument,
@@ -112,7 +113,6 @@ function sameParkedEvent(
 class Duplicate {}
 class UnclaimedNotice {}
 class StaleDeadline {}
-class CompetingFailureRetry extends MessageStoreConflictError {}
 class AttemptsExhausted {
   constructor(
     readonly error: unknown,
@@ -243,14 +243,41 @@ export class SagaStage {
 
   async reapply(failure: SagaFailureDocument, signal: AbortSignal = this.signal): Promise<boolean> {
     const saga = this.requireSaga(failure.sagaType);
+    if (!this.compatible(saga, failure)) return false;
     const context = {
       eventId: failure.eventId,
       correlationId: failure.headers[EVENT_HEADERS.correlationId] || failure.eventId,
       headers: failure.headers,
       signal,
+      retrySignal: signal,
       checkDeadline: () => signal.throwIfAborted(),
     };
-    return this.deliver({ saga, type: failure.eventType, payload: encoder.encode(failure.payload), context, failure });
+    const port = this.ports.failures;
+    let retries = parkedRetries.get(port);
+    if (retries === undefined) {
+      retries = new Map();
+      parkedRetries.set(port, retries);
+    }
+    const previous = retries.get(failure.id) ?? Promise.resolve();
+    const done = Promise.withResolvers<void>();
+    const tail = previous.then(() => done.promise);
+    retries.set(failure.id, tail);
+    try {
+      // Only waiting for the local queue is abortable; all issued store work is drained.
+      await untilAborted(signal, () => previous);
+      return await this.deliver({
+        saga,
+        type: failure.eventType,
+        payload: encoder.encode(failure.payload),
+        context,
+        failure,
+      });
+    } finally {
+      done.resolve();
+      void tail.then(() => {
+        if (retries.get(failure.id) === tail) retries.delete(failure.id);
+      });
+    }
   }
 
   private compatible(saga: RegisteredSaga, failure: SagaFailureDocument): boolean {
@@ -267,43 +294,25 @@ export class SagaStage {
     apply: (tx: Tx) => Promise<Result>,
   ): Promise<Result | undefined> {
     const { failures } = this.ports;
-    let active = applyingFailures.get(failures);
-    if (active === undefined) {
-      active = new Map();
-      applyingFailures.set(failures, active);
-    }
-    let claimed: SagaFailureDocument | undefined;
-    try {
-      return await this.transaction(async (tx) => {
-        const current = await failures.find(failure.id, tx);
-        check();
-        if (!sameParkedEvent(failure, current) || !this.compatible(saga, current)) return undefined;
-        try {
-          if (!(await failures.delete(failure.id, tx))) return undefined;
-        } catch (error) {
-          if (error instanceof MessageStoreConflictError && sameParkedEvent(failure, active.get(failure.id))) {
-            throw new CompetingFailureRetry(error.message);
-          }
-          throw error;
-        }
-        active.set(failure.id, current);
-        claimed = current;
-        check();
-        return apply(tx);
-      }, check);
-    } finally {
-      if (claimed !== undefined && active.get(failure.id) === claimed) active.delete(failure.id);
-    }
+    return this.transaction(async (tx) => {
+      const current = await failures.find(failure.id, tx);
+      check();
+      if (!sameParkedEvent(failure, current) || !this.compatible(saga, current)) return undefined;
+      if (!(await failures.delete(failure.id, tx))) return undefined;
+      check();
+      return apply(tx);
+    }, check);
   }
 
   private async recordRetryFailure(
     failure: SagaFailureDocument,
-    exhausted: AttemptsExhausted,
+    saga: RegisteredSaga,
+    execution: { attempts: number; error: unknown; at: number },
     signal: AbortSignal,
   ): Promise<void> {
     const { failures } = this.ports;
-    const reason = describe(exhausted.error);
-    const now = this.deps.clock.now();
+    const reason = describe(execution.error);
+    const now = execution.at;
     const check = () => signal.throwIfAborted();
     for (let attempt = 0; ; attempt += 1) {
       check();
@@ -311,13 +320,13 @@ export class SagaStage {
         await this.transaction(async (tx) => {
           const current = await failures.find(failure.id, tx);
           check();
-          if (!sameParkedEvent(failure, current)) return;
+          if (!sameParkedEvent(failure, current) || !this.compatible(saga, current)) return;
           const newer =
             current.lastFailedAtMs > now || (current.lastFailedAtMs === now && current.attempts !== failure.attempts);
           await failures.failedAgain(
             failure.id,
             newer ? current.error : reason,
-            exhausted.attempts,
+            execution.attempts,
             Math.max(now, current.lastFailedAtMs),
             tx,
           );
@@ -343,7 +352,8 @@ export class SagaStage {
     const { saga, context, type, failure } = event;
     const marker = `saga:${saga.name}:${context.eventId}`;
     const telemetry = this.deps.telemetry;
-    let competingAttempts = 0;
+    const execution = { attempts: 0, error: undefined as unknown, at: 0 };
+    let applying = false;
     const apply = (tx: Tx, now = this.deps.clock.now()) => {
       return type === SAGA_COMMAND_FAILED_TYPE ? this.notice(event, now, tx) : this.event(event, now, tx);
     };
@@ -359,8 +369,21 @@ export class SagaStage {
                 await this.ports.markers.insert(marker, type, now, tx);
                 return apply(tx, now);
               }, context.checkDeadline)
-            : this.applyParked(failure, saga, () => context.signal.throwIfAborted(), apply).catch((error: unknown) => {
-                if (error instanceof CompetingFailureRetry) competingAttempts += 1;
+            : this.applyParked(
+                failure,
+                saga,
+                () => context.signal.throwIfAborted(),
+                (tx) => {
+                  applying = true;
+                  return apply(tx);
+                },
+              ).catch((error: unknown) => {
+                if (applying) {
+                  execution.attempts += 1;
+                  execution.error = error;
+                  execution.at = this.deps.clock.now();
+                }
+                applying = false;
                 throw error;
               }),
         context.checkDeadline,
@@ -380,13 +403,13 @@ export class SagaStage {
       }
       if (!(error instanceof AttemptsExhausted)) throw error;
       if (failure !== undefined) {
-        // A retry that lost the parked-row delete never got to apply the event.
-        if (error.attempts > competingAttempts) {
-          await this.recordRetryFailure(
-            failure,
-            new AttemptsExhausted(error.error, error.attempts - competingAttempts),
-            context.signal,
-          );
+        if (execution.attempts > 0) {
+          await this.recordRetryFailure(failure, saga, execution, context.signal);
+        }
+        if (error.error instanceof MessageStoreConflictError || execution.attempts === 0) {
+          const current = await this.ports.failures.find(failure.id, NO_TRANSACTION);
+          context.signal.throwIfAborted();
+          if (sameParkedEvent(failure, current)) throw error.error;
         }
         return false;
       }
@@ -517,7 +540,7 @@ export class SagaStage {
       doc === undefined ? saga.data.initial() : decodeShapeValue(saga.data.shape, encoder.encode(doc.state));
     for (const invocation of handlers) {
       context.checkDeadline?.();
-      const run = () => runInSagaHandler(() => invocation.run(state, recording.context));
+      const run = () => runInSagaHandler(() => invocation.run(state, recording.context), context.retrySignal);
       if (abortHandler) {
         const check = () => {
           context.checkDeadline?.();

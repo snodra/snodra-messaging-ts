@@ -888,6 +888,9 @@ attempts while preserving newer failure details. `discard(id)` removes a row wit
 and discard both preserve the event marker that prevents an ordinary redelivery from applying it. A retry leaves
 a replacement with different event data or first-failure time alone. Shutdown refuses new administration calls,
 signals running retries to stop, and waits for admitted operations and any already-issued store work to settle.
+A retry handler cannot stop its own app: `stop()` rejects with `SagaError`, and shutdown must be requested
+outside that handler. Concurrent retries of one row through a shared local store are ordered through failure
+bookkeeping. Exhausted store conflicts surface to the caller if the same parked row still exists.
 
 With enabled saga registrations and telemetry that sets `countsSagas` at startup, the runtime samples live
 instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered

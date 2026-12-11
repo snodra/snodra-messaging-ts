@@ -1545,6 +1545,9 @@ export class App {
    * then fail with `OutcomeUnknownError`.
    */
   stop(): Promise<void> {
+    if (this.sagaAdmin.inRetryHandler()) {
+      return Promise.reject(new SagaError('stop the app outside its saga failure retry handler'));
+    }
     switch (this.state) {
       case 'stopped':
         return Promise.resolve();

@@ -1,11 +1,21 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-const storage = new AsyncLocalStorage<boolean>();
+const storage = new AsyncLocalStorage<{ retry?: AbortSignal; active: boolean }>();
 
-export function runInSagaHandler<Result>(run: () => Result): Result {
-  return storage.run(true, run);
+export async function runInSagaHandler<Result>(run: () => Result, retry?: AbortSignal): Promise<Awaited<Result>> {
+  const scope = retry === undefined ? { active: true } : { retry, active: true };
+  try {
+    return await storage.run(scope, run);
+  } finally {
+    scope.active = false;
+  }
 }
 
 export function inSagaHandler(): boolean {
-  return storage.getStore() === true;
+  return storage.getStore() !== undefined;
+}
+
+export function inSagaRetryHandler(signal: AbortSignal): boolean {
+  const scope = storage.getStore();
+  return scope?.retry === signal && scope.active;
 }

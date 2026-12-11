@@ -1,4 +1,5 @@
 import { type FailureStore, NO_TRANSACTION, type SagaFailureDocument } from '../store.js';
+import { inSagaRetryHandler } from './saga-scope.js';
 
 /** Administration of parked saga events, available while the app is started. */
 export interface SagaFailures {
@@ -16,7 +17,7 @@ export function sagaFailureAdministration(
   failures: () => FailureStore,
   reapply: (failure: SagaFailureDocument, signal: AbortSignal) => Promise<boolean>,
   requireStarted: () => void,
-): { api: SagaFailures; stop(): Promise<void> } {
+) {
   const shutdown = new AbortController();
   const inflight = new Set<Promise<unknown>>();
   const run = async <Result>(body: () => Promise<Result>): Promise<Result> => {
@@ -36,25 +37,27 @@ export function sagaFailureAdministration(
     requireStarted();
     return reapply(failure, shutdown.signal);
   };
+  const api: SagaFailures = {
+    list: (sagaType) => run(() => failures().list(sagaType, NO_TRANSACTION)),
+    retry: (id) =>
+      run(async () => {
+        const failure = await failures().find(id, NO_TRANSACTION);
+        return failure === undefined ? false : retry(failure);
+      }),
+    retryAll: (sagaType) =>
+      run(async () => {
+        const parked = await failures().list(sagaType, NO_TRANSACTION);
+        let applied = 0;
+        for (const failure of parked) {
+          if (await retry(failure)) applied += 1;
+        }
+        return applied;
+      }),
+    discard: (id) => run(() => failures().delete(id, NO_TRANSACTION)),
+  };
   return {
-    api: {
-      list: (sagaType) => run(() => failures().list(sagaType, NO_TRANSACTION)),
-      retry: (id) =>
-        run(async () => {
-          const failure = await failures().find(id, NO_TRANSACTION);
-          return failure === undefined ? false : retry(failure);
-        }),
-      retryAll: (sagaType) =>
-        run(async () => {
-          const parked = await failures().list(sagaType, NO_TRANSACTION);
-          let applied = 0;
-          for (const failure of parked) {
-            if (await retry(failure)) applied += 1;
-          }
-          return applied;
-        }),
-      discard: (id) => run(() => failures().delete(id, NO_TRANSACTION)),
-    },
+    api,
+    inRetryHandler: () => inSagaRetryHandler(shutdown.signal),
     async stop() {
       shutdown.abort();
       await Promise.allSettled(inflight);
