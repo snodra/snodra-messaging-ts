@@ -140,7 +140,8 @@ What level 2 gives here:
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
-storage contracts; the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots.
+storage contracts; the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
+and the app supports [idempotent adapters](#idempotent-adapters).
 Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -902,6 +903,31 @@ saga type is included from the first successful sample, even at zero. The schedu
 `deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
 snapshots; shutdown waits for any outstanding sample. Feature level 4 is not claimed.
 
+## Idempotent adapters
+
+Register an adapter with `app.idempotentCommandHandler(request, reply, handler, options?)` or
+`app.idempotentEventHandler(event, handler, options?)`. Both require a message store that implements
+external calls (`MemoryStore` for local runs). Command guards and event `processor` and `replay` options
+work as in ordinary registrations.
+
+The default key is the `idempotency-key` header (`IDEMPOTENCY_KEY_HEADER`); a saga command sets it to
+`<sagaId>:<seq>`. Use `options.key(payload, context)` to derive a key, especially for events. Blank or missing
+keys fail before any record is written. One key identifies one external call across all handlers in the store;
+use distinct keys for distinct calls. Pass the same key to the partner when it supports deduplication.
+
+The first call runs the handler. A repeat replays the stored reply (or treats a successful event as handled),
+rethrows a stored failure, or reports an unknown outcome. `retryable(cause?)` resets the record so a later
+attempt can run; `unknownOutcome(cause?)` records `UNKNOWN`. Both travel as `HANDLER_ERROR` with their
+marker in `details`, so the saga relay can distinguish the outcomes. A call whose lease is still live is
+retryable. When the lease lapses, the adapter gives the call up as unknown unless `externalIdempotent: true`
+allows a new owner to run it again because the partner deduplicates by key.
+
+External-call records commit independently of the processor transaction; an event handler's body still runs in
+that transaction. `externalCallLeaseMs` bounds how long the adapter waits for acquisition and for settlement.
+Acquisition timeout is retryable without running the body. An already-issued store operation can still finish
+after a timeout; settlement is checked against its owner token. A finished body whose success cannot be recorded
+reports an unknown outcome, or a retryable failure if the partner deduplicates.
+
 ### Stores and the in-memory implementations
 
 `AppOptions.store` is a `MessageStore` and `AppOptions.eventStore` is an `EventStore`. Both ports are declared in full,
@@ -1023,8 +1049,7 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `deadlineLeaseMs` | `SNODRA_DEADLINES_LEASE_MS` | `30000` ms (at least `1`) |
 | `externalCallLeaseMs` | `SNODRA_EXTERNAL_CALLS_LEASE_MS` | `300000` ms (at least `1`) |
 
-The saga runtime, dispatch relay and deadline scheduler use their respective settings. `externalCallLeaseMs` is
-parsed and validated; it takes effect with the external-call adapter.
+The saga runtime, dispatch relay, deadline scheduler and idempotent adapters use their respective settings.
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The

@@ -77,6 +77,7 @@ export type {
   ExternalRecord,
   ExternalSourceProvider,
   ExternalTranslator,
+  IdempotencyOptions,
   IngressResult,
   TranslatedEvent,
 } from './external.js';

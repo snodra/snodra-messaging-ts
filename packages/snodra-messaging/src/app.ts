@@ -29,6 +29,7 @@ import {
 } from './errors.js';
 import type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
 import type { EventStore } from './eventstore.js';
+import type { IdempotencyOptions } from './external.js';
 import type { Guard } from './guards.js';
 import {
   Cancel,
@@ -57,6 +58,7 @@ import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
 import { EventRegistry } from './internal/event-registry.js';
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
+import { idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
@@ -95,7 +97,7 @@ import {
 import { type SagaDefinition, SagaError } from './saga.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
-import { isStoreLifecycle, type MessageStore, MessageStoreUnsupportedError } from './store.js';
+import { type ExternalCallStore, isStoreLifecycle, type MessageStore, MessageStoreUnsupportedError } from './store.js';
 import {
   type CallKind,
   type CallOutcome,
@@ -309,6 +311,8 @@ interface HandlerEntry {
     | ((payload: unknown, context: HandlerContext) => AsyncIterable<unknown> | AsyncIterator<unknown>)
     | undefined;
   readonly guards: readonly Guard[];
+  /** Idempotent commands prepare their wire reply before recording success. */
+  readonly idempotent: boolean;
 }
 
 interface PendingCall {
@@ -1197,6 +1201,8 @@ export class App {
   private readonly slots: Slots;
 
   private readonly handlers = new Map<string, HandlerEntry>();
+  private hasIdempotentHandlers = false;
+  private externalCalls: ExternalCallStore | undefined;
   private readonly sagas: SagaRegistry;
   private readonly events: EventRegistry;
   /** The reset handlers by processor (level 3); the control plane's reset execute reads them. */
@@ -1346,6 +1352,41 @@ export class App {
     handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
     options: CommandHandlerOptions = {},
   ): void {
+    this.registerCommand(request, reply, handler, options, false);
+  }
+
+  /** Registers a command adapter whose external call is recorded and replayed by key. */
+  idempotentCommandHandler<
+    RequestDefinition extends MessageDefinitionLike,
+    ReplyDefinition extends MessageDefinitionLike,
+  >(
+    request: RequestDefinition,
+    reply: ReplyDefinition,
+    handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
+    options: CommandHandlerOptions & IdempotencyOptions<HandlerPayload<RequestDefinition>> = {},
+  ): void {
+    if (this.state !== 'new') throw new RegistrationClosedError();
+    if (typeof handler !== 'function') throw new TypeError('an idempotent command handler must be a function');
+    this.registerCommand(
+      request,
+      reply,
+      this.externalAdapter(request.type, handler, options, reply as unknown as MessageDefinition),
+      options,
+      true,
+    );
+    this.hasIdempotentHandlers = true;
+  }
+
+  private registerCommand<
+    RequestDefinition extends MessageDefinitionLike,
+    ReplyDefinition extends MessageDefinitionLike,
+  >(
+    request: RequestDefinition,
+    reply: ReplyDefinition,
+    handler: (payload: HandlerPayload<RequestDefinition>, context: HandlerContext) => unknown,
+    options: CommandHandlerOptions,
+    idempotentCommand: boolean,
+  ): void {
     // A JavaScript caller can still pass `true`; the type refuses it at the call site.
     if ((options as HandlerOptions).shared === true) {
       throw new TypeError('commands are never shared: shared applies to a query');
@@ -1357,6 +1398,7 @@ export class App {
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       false,
       guardsOf(options.guard),
+      { idempotent: idempotentCommand },
     );
   }
 
@@ -1469,6 +1511,42 @@ export class App {
       definition as unknown as MessageDefinition,
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       options,
+    );
+  }
+
+  /** Registers an event adapter in its processor, using an external-call record independent of stage 1. */
+  idempotentEventHandler<Shape extends t.Shape>(
+    definition: MessageDefinition<Shape>,
+    handler: (payload: t.InferShape<Shape>, context: HandlerContext) => unknown,
+    options: EventHandlerOptions & IdempotencyOptions<t.InferShape<Shape>> = {},
+  ): void {
+    if (this.state !== 'new') throw new RegistrationClosedError();
+    if (typeof handler !== 'function') throw new TypeError('an idempotent event handler must be a function');
+    this.eventHandler(definition, this.externalAdapter(definition.type, handler, options), options);
+    this.hasIdempotentHandlers = true;
+  }
+
+  private externalAdapter<Value>(
+    type: string,
+    handler: (payload: Value, context: HandlerContext) => unknown,
+    options: IdempotencyOptions<Value>,
+    reply?: MessageDefinition,
+  ): (payload: Value, context: HandlerContext) => Promise<Uint8Array> {
+    return idempotent(
+      {
+        calls: () => {
+          if (this.externalCalls === undefined)
+            throw new ConfigurationError('idempotent handlers need a message store with external calls');
+          return this.externalCalls;
+        },
+        clock: this.clock,
+        leaseMs: this.settings.externalCallLeaseMs,
+        telemetry: this.telemetry,
+      },
+      type,
+      handler,
+      options,
+      reply,
     );
   }
 
@@ -2044,6 +2122,7 @@ export class App {
     extra: {
       readonly update?: MessageDefinition;
       readonly stream?: (payload: unknown, context: HandlerContext) => AsyncIterable<unknown> | AsyncIterator<unknown>;
+      readonly idempotent?: boolean;
     } = {},
   ): void {
     if (this.state !== 'new') {
@@ -2067,6 +2146,7 @@ export class App {
       handler,
       stream: extra.stream,
       guards,
+      idempotent: extra.idempotent ?? false,
     });
     if (kind === 'command') {
       this.commandTypes.push(request.type);
@@ -2098,6 +2178,7 @@ export class App {
         );
       }
     }
+    if (this.hasIdempotentHandlers) this.prepareExternalCalls();
     // L2-NO-ADD-ON: an event handler needs the two stores it runs on, named before anything dials.
     this.checkEventStores();
     // The contracts are built and checked before anything connects: a bad version or schema fails
@@ -2173,6 +2254,17 @@ export class App {
     if (this.state !== 'started') return;
     this.startDelayWatch();
     await this.startConsumers();
+  }
+
+  private prepareExternalCalls(): void {
+    try {
+      this.externalCalls = this.store?.external;
+    } catch (error) {
+      if (!(error instanceof MessageStoreUnsupportedError)) throw error;
+    }
+    if (this.externalCalls === undefined) {
+      throw new ConfigurationError('idempotent handlers need a message store with the external calls port');
+    }
   }
 
   /**
@@ -2877,7 +2969,7 @@ export class App {
         }
         let bytes: Uint8Array;
         try {
-          bytes = encodeMessageValue(entry.reply, result);
+          bytes = entry.idempotent ? (result as Uint8Array) : encodeMessageValue(entry.reply, result);
         } catch (error) {
           this.replyFailure(connection, request.id, new HandlerError(messageOf(error), { cause: error }));
           return;
@@ -3881,7 +3973,11 @@ export class App {
       );
     }
     const context: HandlerContext = {
-      signal: signal ?? new AbortController().signal,
+      signal: entry.idempotent
+        ? signal === undefined
+          ? this.sagaStop.signal
+          : AbortSignal.any([signal, this.sagaStop.signal])
+        : (signal ?? new AbortController().signal),
       correlationId: correlationOf(request),
       caller,
       headers: { ...request.headers },
@@ -3901,7 +3997,7 @@ export class App {
       throw errorFromWire(type, errorToWire(id, error));
     }
     try {
-      return encodeMessageValue(entry.reply, result);
+      return entry.idempotent ? (result as Uint8Array) : encodeMessageValue(entry.reply, result);
     } catch (error) {
       throw errorFromWire(type, errorToWire(id, new HandlerError(messageOf(error), { cause: error })));
     }

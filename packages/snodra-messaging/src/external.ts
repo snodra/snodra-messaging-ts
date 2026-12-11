@@ -1,8 +1,16 @@
+import type { HandlerContext } from './context.js';
 import { HandlerError, SnodraError } from './errors.js';
 import type { EventStoreSubscription } from './eventstore.js';
 import { receivedErrorDetails } from './internal/error-wire.js';
 
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
+
+export interface IdempotencyOptions<Value> {
+  /** The call's key; the `idempotency-key` header by default. A missing or blank key fails the call. */
+  readonly key?: (payload: Value, context: HandlerContext) => string;
+  /** The partner de-duplicates by the key: a lapsed call is taken over and the body runs again. */
+  readonly externalIdempotent?: boolean;
+}
 const markerDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // Kotlin JVM Char.isWhitespace: Java's isWhitespace or isSpaceChar, excluding NEL and BOM.
 const surroundingWhitespace =

@@ -37,6 +37,7 @@ import {
   type Gathered,
   type Gauges,
   HandlerError,
+  type IdempotencyOptions,
   isStoreLifecycle,
   type Locked,
   letterId,
@@ -265,6 +266,22 @@ const OrderReceipt = message('orders.OrderReceipt', {
 });
 
 const app = new App({ service: 'orders-service' });
+
+const adapterOptions: IdempotencyOptions<{ orderId: string }> = {
+  key: (value, context) => `${value.orderId}:${context.headers['idempotency-key']}`,
+  externalIdempotent: true,
+};
+app.idempotentCommandHandler(
+  PlaceOrder,
+  OrderReceipt,
+  (value) => ({ orderId: value.orderId, total: value.quantity }),
+  adapterOptions,
+);
+app.idempotentEventHandler(SagaPlaced, () => {}, {
+  key: (event) => `placed:${event.orderId}:${event.quantity.toFixed()}`,
+  processor: 'billing',
+  replay: false,
+});
 const registeredPayment = Payment.start(SagaPlaced, { association: 'orderId' }, () => {});
 app.saga(registeredPayment);
 app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {

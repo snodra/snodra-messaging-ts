@@ -57,11 +57,21 @@ saga and pending dispatch counts sampled at startup and every 15 seconds, plus t
 
 See the [workspace README](../../README.md#sagas).
 
+## Idempotent adapters
+
+Use `app.idempotentCommandHandler` or `app.idempotentEventHandler` with a message store that implements
+external calls, such as `MemoryStore` for local runs. They use the `idempotency-key` header or the `key`
+function from `IdempotencyOptions`. The key is shared across handlers, and a successful command replays
+its recorded reply. Command guards still run before lookup; event handlers keep their `processor` and
+`replay` options. External-call records survive stage-1 rollbacks even though the event body runs inside
+the processor transaction. See the [workspace README](../../README.md#idempotent-adapters) for the lease
+and failure rules.
+
 ## Level 4 settings
 
 These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
 and `sagaMaxAttempts`; the relay uses `sagaRelay*`, and the deadline scheduler uses `deadlinePollIntervalMs` and
-`deadlineLeaseMs`. A configured relay lease under 30 ms uses an
+`deadlineLeaseMs`. The idempotent adapters use `externalCallLeaseMs`. A configured relay lease under 30 ms uses an
 effective lease of 30 ms, allowing renewals before expiry on Node's millisecond clock.
 
 | `AppSettings` field | Environment variable | Default | Minimum |

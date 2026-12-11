@@ -78,7 +78,8 @@ function detailsBytes(details: unknown): Uint8Array<ArrayBuffer> {
  * `HANDLER_ERROR`, on one line and without a stack trace. A nested call's `INVALID_REQUEST` is
  * about the request the handler made, not the one it was asked; the protocol means the declared
  * code to come from the handler itself (Go honours only a `handlerError`'s code, `errors.go`).
- * Details travel only with `HANDLER_ERROR`.
+ * Details travel only with `HANDLER_ERROR`. This also encodes the two external-call error
+ * subclasses' single-property details as the exact JSON marker bytes.
  */
 export function errorToWire(requestId: string, error: unknown): WireError {
   let code: ErrorCode = 'HANDLER_ERROR';
