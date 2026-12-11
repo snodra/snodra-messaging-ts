@@ -923,6 +923,93 @@ relayTest(
   },
 );
 
+for (const lease of [60, 1]) {
+  relayTest(`a slow notice consumes both attempts and gives up under a ${lease} ms configured lease`, async (t) => {
+    const { app, store, queue, clock, counts } = appHarness(t, {
+      settings: {
+        sagaRelayLeaseMs: lease,
+        sagaRelayPollIntervalMs: 1,
+        sagaRelayMaxAttempts: 2,
+        sagaRelayInitialBackoffMs: 10,
+      },
+    });
+    const budget = lease === 1 ? 15 : 30;
+    const handlers = [];
+    const retries = [];
+    const schedule = queue.scheduleNoticeRetry.bind(queue);
+    queue.scheduleNoticeRetry = async (...args) => {
+      await schedule(...args);
+      retries.push(args);
+    };
+    app.eventHandler(SagaCommandFailed, async (_notice, context) => {
+      const release = Promise.withResolvers();
+      const finished = Promise.withResolvers();
+      handlers.push({ signal: context.signal, release, finished });
+      await release.promise;
+      try {
+        await store.processed.record({ id: 'late-effect', type: Charge.type, processedAtMs: clock.now() });
+      } catch (error) {
+        finished.resolve(error);
+        throw error;
+      }
+      finished.resolve('committed');
+      throw new Error('slow failure');
+    });
+    await queue.record([entry('a', 0)]);
+    await app.start();
+    try {
+      await until(() => handlers.length === 1, 'first attempt entered');
+      clock.advance(budget - 1);
+      await setImmediate();
+      assert.equal(handlers[0].signal.aborted, false);
+      clock.advance(1);
+      await until(() => retries.length === 1, 'timeout recorded a retry');
+      assert.equal(handlers[0].signal.aborted, true);
+      assert.deepEqual(retries, [['a:0', 1, budget + 10]]);
+      assert.deepEqual(counts, []);
+      clock.advance(9);
+      await setImmediate();
+      assert.equal(handlers.length, 1);
+      clock.advance(1);
+      await until(() => handlers.length === 2, 'second attempt entered after backoff');
+      clock.advance(budget);
+      await until(() => counts.length === 1, 'second timeout gave up');
+      assert.equal(handlers[1].signal.aborted, true);
+      assert.deepEqual(counts, [[Charge.type, 'NO_HANDLER']]);
+      assert.equal(await queue.claimDueNotice(100_000, 200_000), undefined);
+    } finally {
+      const stopping = app.stop();
+      for (const handler of handlers) handler.release.resolve();
+      await stopping;
+    }
+    for (const handler of handlers) assert.ok((await handler.finished.promise) instanceof Error);
+    assert.equal(await store.processed.exists('late-effect'), false);
+    assert.equal(clock.pendingTimers(), 0);
+  });
+}
+
+relayTest('a stalled clock does not redeliver the same expired notice within one poll', async (t) => {
+  const clock = fakeClock(0);
+  let deliveries = 0;
+  const { relay, queue, counts } = await relayHarness(t, {
+    clock,
+    settings: { sagaRelayLeaseMs: 60, sagaRelayMaxAttempts: 2 },
+    dispatch: async () => {
+      deliveries += 1;
+      clock.jump(61);
+      throw new Error('failure after the reservation');
+    },
+  });
+  await queue.record([entry('a', 0)]);
+  await queue.markFailed('a:0', { reason: 'FAILED', message: '', failedAtMs: 0, noticeAtMs: 0 });
+  await relay.runOnce();
+  assert.equal(deliveries, 1);
+  assert.deepEqual(counts, []);
+  const recovered = await queue.claimDueNotice(121, 181);
+  assert.equal(recovered?.noticeAttempts, 0);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
 relayTest('the relay waits beyond the hub guard even when the derived wait exceeds Node’s timer limit', async (t) => {
   const hub = scriptedHub({ maxTimeoutMs: nodeTimerMax });
   const clock = fakeClock(0);

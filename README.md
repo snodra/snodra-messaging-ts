@@ -858,9 +858,12 @@ A command given up produces `SagaCommandFailed` (`failed:<sagaId>:<seq>`). Regis
 `app.eventHandler(SagaCommandFailed, handler)` in any processor or a saga's `.commandFailed(...)` to receive it.
 The notice goes to both when present, stays inside the service, and is never published to the event store. If no
 one takes it or delivery runs out of retries, the relay logs and counts it. Notice delivery retries independently
-of the failed command. If the reservation expires, another relay can begin delivery while the first is still
-running. Processor and saga markers deduplicate committed transactional effects. A relay skips bookkeeping and
-telemetry after its known reservation expires; a write already issued can still race another relay.
+of the failed command. The handler wait is limited to the first half of the effective reservation (15 ms at the
+30 ms minimum), leaving the second half for rollback and bookkeeping. A timeout counts as a failed delivery.
+If a stall carries delivery past expiry, the relay leaves it pending without counting an attempt or reclaiming
+it in the same poll. A later poll or another relay can recover it, even while the old delivery is still running.
+Processor and saga markers deduplicate committed transactional effects. The store cannot fence a bookkeeping
+write already issued before expiry.
 
 At shutdown, the saga relay stops taking work and waits up to five seconds for in-flight handlers before
 signalling and abandoning them. It still awaits outstanding store operations, so slow store I/O can extend

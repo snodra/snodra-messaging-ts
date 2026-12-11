@@ -437,6 +437,8 @@ export class SagaDispatchRelay {
       const notice = await this.queue.claimDueNotice(now, reservedUntil);
       if (notice === undefined) break;
       if (this.stopping === undefined) await this.deliverNotice(notice, reservedUntil);
+      // An expired attempt is left for another poll or relay. Don't immediately reserve it again.
+      if (this.clock.now() >= reservedUntil) break;
     }
   }
 
@@ -458,7 +460,7 @@ export class SagaDispatchRelay {
           message: entry.failureMessage ?? '',
         });
         try {
-          const outcome = await this.deps.local.dispatch(
+          const outcome = await this.dispatchNotice(
             id,
             type,
             encodeMessageValue(SagaCommandFailed, notice),
@@ -468,7 +470,7 @@ export class SagaDispatchRelay {
               [EVENT_HEADERS.correlationId]: correlationOf(entry),
               [PAYLOAD_VERSION_HEADER]: String(version),
             },
-            this.drain.signal,
+            reservedUntil,
           );
           if (!canSettle()) return;
           if (outcome === 'no-interest') this.unhandled(entry, reason, 'no handler is interested in the notice');
@@ -488,6 +490,31 @@ export class SagaDispatchRelay {
       this.warn(`notice for ${entry.id} could not be settled; it is retried after its reservation expires`, error);
     } finally {
       this.deliveringNotices.delete(entry.id);
+    }
+  }
+
+  private async dispatchNotice(
+    id: string,
+    type: string,
+    payload: Uint8Array,
+    headers: Readonly<Record<string, string>>,
+    reservedUntil: number,
+  ) {
+    // Leave half the reservation for rollback and bookkeeping. A late claim acknowledgement
+    // consumes the handler's budget; it must not start a fresh wait near expiry.
+    const deadline = reservedUntil - Math.ceil(this.leaseMs / 2);
+    const timeout = new AbortController();
+    const signal = AbortSignal.any([this.drain.signal, timeout.signal]);
+    const error = new Error('failure notice delivery timed out');
+    const remaining = deadline - this.clock.now();
+    if (remaining <= 0) throw error;
+    const cancel = scheduleDelay(this.clock, remaining, () => timeout.abort(error));
+    try {
+      const outcome = await this.deps.local.dispatch(id, type, payload, headers, signal);
+      signal.throwIfAborted();
+      return outcome;
+    } finally {
+      cancel();
     }
   }
 
