@@ -174,7 +174,8 @@ What level 2 gives here:
   `runEventStoreConformance` with `EVENT_STORE_CHECKS` (the nine event-store ids) and
   `runStoreConformance` with `MESSAGE_STORE_CHECKS` (the nine message-store ids), the specification's ids one to
   one; each also runs `level: 3`, the event store's nine plus the capability checks its declarations pick (the six
-  of `EVENT_STORE_L3_CHECKS`) and the message store's nine plus the eight of `MESSAGE_STORE_L3_CHECKS`. A kit
+  of `EVENT_STORE_L3_CHECKS`) and the message store's nine plus the eight of `MESSAGE_STORE_L3_CHECKS`. The message
+  store kit also supports opt-in `level: 4`, adding the eleven checks in `MESSAGE_STORE_L4_CHECKS`. A kit
   imports Node's standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else.
 - Four store add-ons, each a workspace package with its client as its only new dependency: `snodra-messaging-kafka`
   (`@confluentinc/kafka-javascript`), `snodra-messaging-rabbitmq` (`rabbitmq-stream-js-client`),
@@ -875,10 +876,12 @@ await runStoreConformance(() => sql(config));
 ```
 
 `EVENT_STORE_CHECKS` and `MESSAGE_STORE_CHECKS` are the check lists (`checks.txt` and `store-checks.txt` in the source
-hold the same ids, and a test compares them), `EVENT_STORE_L3_CHECKS` and `MESSAGE_STORE_L3_CHECKS` the level-3 ones
-(`checks-l3.txt`, `store-checks-l3.txt`), and each kit runs them in order, stopping at the first failure with the
-check's id and the store's name. A kit imports Node's standard library and the core only, so an add-on depends on the
-core and never the reverse.
+hold the same ids, and a test compares them); `EVENT_STORE_L3_CHECKS` and `MESSAGE_STORE_L3_CHECKS` are the level-3 ones
+(`checks-l3.txt`, `store-checks-l3.txt`). The level-4 message-store kit is available, with stores still in progress.
+Use `runStoreConformance(open, { level: 4 })` for all 28 message-store checks (9 + 8 + 11), including the external
+call and saga checks in `MESSAGE_STORE_L4_CHECKS` (`store-checks-l4.txt`). `MemoryStore` still runs at levels 2 and 3.
+Each kit runs its checks in order, stopping at the first failure with the check's id and the store's name. A kit
+imports Node's standard library and the core only, so an add-on depends on the core and never the reverse.
 
 ### Settings
 

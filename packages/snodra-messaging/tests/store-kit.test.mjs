@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { MemoryStore } from '../dist/index.js';
-import { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } from '../dist/testing/index.js';
+import { MemoryStore, MessageStoreUnsupportedError } from '../dist/index.js';
+import * as storeKit from '../dist/testing/index.js';
+
+const { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } = storeKit;
 
 // The message-store conformance kit: its nine level-2 ids and its eight level-3 ids, its runs against
 // the in-memory message store, and its failure naming a broken store and the check that caught it.
@@ -35,6 +37,21 @@ const REFERENCE_CHECKS_L3 = [
   'pause_state_round_trips',
   'replay_ranges_round_trip',
   'processor_control_write_inside_rolled_back_transaction_is_kept',
+];
+
+// Every level-4 id in the public message-store-add-ons.md check table, in the reference kit's order.
+const REFERENCE_CHECKS_L4 = [
+  'external_call_idempotency_returns_first_result',
+  'saga_ports_round_trip',
+  'two_transactions_starting_one_saga_key_leave_one_live_saga',
+  'two_transactions_updating_one_saga_version_commit_once',
+  'saga_dispatch_store_refuses_an_event_the_outbox_would_refuse',
+  'due_deadline_is_claimed_once_until_its_lease_passes',
+  'an_empty_deadline_correlation_id_reads_as_absent',
+  'two_schedulers_claim_each_due_deadline_once',
+  'dispatch_hands_out_each_saga_in_seq_order',
+  'two_relays_never_hold_one_saga_lease',
+  'concurrent_notice_claims_return_each_notice_once',
 ];
 
 /** A port that delegates to `inner` and takes `overrides` in place of what it names. */
@@ -224,6 +241,30 @@ test('the kit runs every level-3 check against the in-memory message store', asy
   await runStoreConformance(() => new MemoryStore(), { level: 3 });
 });
 
+test('the eleven level-4 check ids are the specification list, in order, and store-checks-l4.txt holds them', () => {
+  assert.ok(storeKit.MESSAGE_STORE_L4_CHECKS, 'the kit exposes MESSAGE_STORE_L4_CHECKS');
+  const ids = storeKit.MESSAGE_STORE_L4_CHECKS.map((one) => one.id);
+  assert.deepEqual(ids, REFERENCE_CHECKS_L4);
+  const listed = readFileSync(new URL('../src/testing/store-checks-l4.txt', import.meta.url), 'utf8')
+    .trimEnd()
+    .split('\n');
+  assert.deepEqual(listed, REFERENCE_CHECKS_L4, 'store-checks-l4.txt is the same list');
+  for (const one of storeKit.MESSAGE_STORE_L4_CHECKS) {
+    assert.equal(typeof one.run, 'function', `${one.id} runs`);
+  }
+});
+
+test('the opt-in level-4 run reaches the first external call check on the in-memory store', async () => {
+  await assert.rejects(
+    runStoreConformance(() => new MemoryStore(), { level: 4 }),
+    {
+      message:
+        'message store conformance check `external_call_idempotency_returns_first_result` failed on message store `memory`: unsupported: external',
+      cause: new MessageStoreUnsupportedError('external'),
+    },
+  );
+});
+
 test('a check can be run by itself on a store', async () => {
   await check('appended_entry_is_claimed_in_created_seq_order').run(new MemoryStore());
 });
@@ -273,8 +314,8 @@ test('a store that breaks what a check asserts fails that check, never another',
 
 test('the kit refuses a level it does not run', async () => {
   await assert.rejects(
-    runStoreConformance(() => new MemoryStore(), { level: 4 }),
-    /the message-store kit runs level 2 or 3, not 4/,
+    runStoreConformance(() => new MemoryStore(), { level: 5 }),
+    /the message-store kit runs level 2, 3 or 4, not 5/,
   );
 });
 
@@ -289,9 +330,15 @@ test('the package subpath exports the kit, and the core entry point does not', a
     testing.MESSAGE_STORE_L3_CHECKS.map((one) => one.id),
     REFERENCE_CHECKS_L3,
   );
+  assert.ok(testing.MESSAGE_STORE_L4_CHECKS, 'the testing subpath exposes the level-4 checks');
+  assert.deepEqual(
+    testing.MESSAGE_STORE_L4_CHECKS.map((one) => one.id),
+    REFERENCE_CHECKS_L4,
+  );
   // The kit stays off the core entry point: it imports `node:assert/strict`, which a service does not.
   const core = await import('snodra-messaging');
   assert.equal('MESSAGE_STORE_CHECKS' in core, false);
   assert.equal('MESSAGE_STORE_L3_CHECKS' in core, false);
+  assert.equal('MESSAGE_STORE_L4_CHECKS' in core, false);
   assert.equal('runStoreConformance' in core, false);
 });

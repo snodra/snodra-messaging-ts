@@ -1,7 +1,7 @@
 /**
- * The message-store conformance kit: the nine checks every level-2 message-store add-on passes and,
- * at level 3, the eight more a level-3 add-on passes, a third party's included. An add-on's own test
- * hands the kit a factory over a store whose schema is ready and which holds nothing:
+ * The message-store conformance kit: nine level-2 checks, eight more at level 3, and eleven more at
+ * level 4. An add-on's own test hands the kit a factory over a store whose schema is ready and which
+ * holds nothing:
  *
  * ```ts
  * import { MemoryStore } from 'snodra-messaging';
@@ -15,14 +15,15 @@
  *   whole outbox, so each first relays whatever another check left pending and leaves nothing
  *   pending itself: the store must be the kit's alone while it runs.
  * - **Every check is public**, so a failing one can be run by itself through
- *   `MESSAGE_STORE_CHECKS` (and `MESSAGE_STORE_L3_CHECKS`); each takes the store and names itself in
- *   the runner's failure.
+ *   `MESSAGE_STORE_CHECKS`, `MESSAGE_STORE_L3_CHECKS` and `MESSAGE_STORE_L4_CHECKS`; each takes the
+ *   store and names itself in the runner's failure.
  * - **Bounded awaits.** A store call that does not answer fails its check naming the step after a
  *   minute (a racing check waits at most thirty seconds for the other relay); a store's own failure
  *   is rethrown as the store raised it, so a check can assert its error type.
  * - **The ids are the specification's**, one to one, in the order `store-checks.txt` lists them (and,
- *   for the level-3 eight, `store-checks-l3.txt`). The level-2 list is the reference kit's nine:
- *   `delete_markers_removes_only_the_range`, the first level-3 check, is not one of them.
+ *   for the higher levels, `store-checks-l3.txt` and `store-checks-l4.txt`). The level-2 list is the
+ *   reference kit's nine: `delete_markers_removes_only_the_range`, the first level-3 check, is not one
+ *   of them.
  *
  * The kit uses only `node:assert/strict`, `node:crypto` and the package's public modules: it imports
  * no store client, so a third-party store runs it as is.
@@ -43,6 +44,7 @@ import {
   type Tx,
 } from '../store.js';
 import { MESSAGE_STORE_L3_CHECKS } from './store-l3.js';
+import { MESSAGE_STORE_L4_CHECKS } from './store-l4.js';
 
 /** The longest a store call may take before the check fails naming the step. */
 const CALL_MS = 60_000;
@@ -101,20 +103,21 @@ export const MESSAGE_STORE_CHECKS: readonly StoreCheck[] = Object.freeze([
 /**
  * Runs every check in order on the store `open()` returns (called once); the first failing one
  * rejects naming itself and the store, with the check's own failure as the cause. `level` is 2 (the
- * nine level-2 checks, the default) or 3 (those nine, then the eight level-3 checks).
+ * nine level-2 checks, the default), 3 (adds eight level-3 checks), or 4 (adds eleven more).
  */
 export async function runStoreConformance(
   open: () => MessageStore,
-  options: { readonly level?: 2 | 3 } = {},
+  options: { readonly level?: 2 | 3 | 4 } = {},
 ): Promise<void> {
   const level: number = options.level ?? 2;
-  if (level !== 2 && level !== 3) {
-    throw new Error(`the message-store kit runs level 2 or 3, not ${level}`);
+  if (level !== 2 && level !== 3 && level !== 4) {
+    throw new Error(`the message-store kit runs level 2, 3 or 4, not ${level}`);
   }
   const store = open();
   const name = store.name;
-  const checks: readonly StoreCheck[] =
-    level === 3 ? [...MESSAGE_STORE_CHECKS, ...MESSAGE_STORE_L3_CHECKS] : MESSAGE_STORE_CHECKS;
+  const checks = [...MESSAGE_STORE_CHECKS];
+  if (level >= 3) checks.push(...MESSAGE_STORE_L3_CHECKS);
+  if (level === 4) checks.push(...MESSAGE_STORE_L4_CHECKS);
   for (const check of checks) {
     try {
       await check.run(store);
@@ -543,7 +546,7 @@ function stageOne(processor: string, source: string, segment: number, position: 
 }
 
 /** A JSON object `depth` deep as MySQL's `JSON_DEPTH` counts it: `{"a":{"a":...{"a":1}...}}`, `{"a":1}` being depth 2. */
-function nested(depth: number): string {
+export function nested(depth: number): string {
   const objects = depth - 1;
   return `${'{"a":'.repeat(objects)}1${'}'.repeat(objects)}`;
 }

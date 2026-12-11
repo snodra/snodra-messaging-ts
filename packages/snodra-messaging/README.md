@@ -18,6 +18,11 @@ and processor status, the leased reset the hub drives, `app.pauseProcessor`, `ap
 `app.resetHandler`, `EventHandlerOptions.replay: false` for a handler a replay must not repeat, and the three
 processor instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`).
 
+The level-4 message-store conformance kit is available; stores are still in progress. For a store implementing
+the external-call and saga ports, `runStoreConformance(open, { level: 4 })` from `snodra-messaging/testing` runs
+all 28 checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven new checks individually. Use level 2 (default) or 3 for
+the in-memory message store.
+
 ## Install
 
 ```sh
