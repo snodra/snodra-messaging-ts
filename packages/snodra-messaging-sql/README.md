@@ -57,6 +57,10 @@ should use TLS instead.
   outside one runs in a short READ COMMITTED transaction of its own. On PostgreSQL every `?` of a statement is
   rewritten to `$n`, so a service statement must not carry a literal question mark inside its SQL: pass one as a
   parameter (`… WHERE note = ?` with the value `'?'`) instead.
+- **A session ends with its transaction.** Once a commit or rollback starts, `tx.inner.query` is refused with
+  `MessageStoreFailedError`, so a retained session can never reach its connection after the pool lends it to another
+  transaction. Statements issued before that run first; a failed `COMMIT`/`ROLLBACK` destroys the connection instead
+  of returning it to the pool.
 - **The frozen schema.** `initSchema()` applies the published V1 files, byte for byte and checked against their
   published SHA-256 values, under the database lock the layout fixes — PostgreSQL's session advisory lock
   `pg_try_advisory_lock(6002810473706375245)` (retried, at most 60 s), MySQL's `GET_LOCK('snodra_schema', 60)` — so

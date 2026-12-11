@@ -8,6 +8,7 @@ import type { Clock } from './clock.js';
 import { type EventRegistry, processorMarker } from './event-registry.js';
 import type { SagaStage } from './saga-stage.js';
 import { runStageOne } from './stage1.js';
+import { runWithStoreWorkDrain, StoreWorkDrain } from './transaction.js';
 import { headerVersion, malformed } from './versions.js';
 
 export type LocalDispatchOutcome = 'handled' | 'duplicate' | 'no-interest' | 'unclaimed' | 'skipped';
@@ -28,6 +29,7 @@ export class LocalDispatcher {
     this.signal = deps.signal ?? new AbortController().signal;
   }
 
+  /** Joins the independent store work its handlers handed off once every transaction has ended. */
   async dispatch(
     id: string,
     type: string,
@@ -35,6 +37,24 @@ export class LocalDispatcher {
     headers: Readonly<Record<string, string>> = {},
     signal: AbortSignal = this.signal,
     checkDeadline?: () => void,
+  ): Promise<LocalDispatchOutcome> {
+    const drain = new StoreWorkDrain();
+    try {
+      return await runWithStoreWorkDrain(drain, () =>
+        this.dispatchStages(id, type, payload, headers, signal, checkDeadline),
+      );
+    } finally {
+      await drain.drain();
+    }
+  }
+
+  private async dispatchStages(
+    id: string,
+    type: string,
+    payload: Uint8Array,
+    headers: Readonly<Record<string, string>>,
+    signal: AbortSignal,
+    checkDeadline: (() => void) | undefined,
   ): Promise<LocalDispatchOutcome> {
     const version = headerVersion(headers);
     if (version === undefined) throw new InvalidRequestError(`the local event '${id}': ${malformed(headers)}`);

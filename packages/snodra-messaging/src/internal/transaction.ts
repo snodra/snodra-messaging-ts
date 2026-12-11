@@ -12,34 +12,97 @@ import type { Tx } from '../store.js';
 import { untilAborted } from './abort.js';
 
 const storage = new AsyncLocalStorage<Tx>();
+
+/**
+ * What a tracked store operation works on: the transaction whose session it uses, or
+ * `'independent'` for work on a connection or transaction of its own. An operation that names
+ * neither is treated as work on the handler's transaction.
+ */
+export type StoreWorkOwner = Tx | 'independent';
+
 interface HandlerWork {
   readonly signal: AbortSignal;
   readonly checkCancellation: () => void;
   readonly check: () => void;
-  readonly pending: Set<Promise<void>>;
-  readonly cleanup: Set<() => Promise<void>>;
+  track(settled: Promise<void>, owner: StoreWorkOwner | undefined): void;
+  own(close: () => Promise<void>): () => void;
 }
 const handlerWork = new AsyncLocalStorage<HandlerWork>();
 
-/** An abandoned handler must not fall through from its rolled-back ambient transaction to plain writes. */
+/**
+ * @internal Joins store work a local delivery handed off: operations on independent sessions and
+ * the cleanup of handles an abandoned handler left open. The app drains it before the store closes.
+ */
+export class StoreWorkDrain {
+  private readonly pending = new Set<Promise<unknown>>();
+
+  add(work: Promise<unknown>): void {
+    const settled = work.then(
+      () => {},
+      () => {},
+    );
+    this.pending.add(settled);
+    void settled.then(() => this.pending.delete(settled));
+  }
+
+  async drain(): Promise<void> {
+    while (this.pending.size !== 0) await Promise.allSettled([...this.pending]);
+  }
+}
+const drains = new AsyncLocalStorage<StoreWorkDrain>();
+
+/** @internal Local deliveries hand their independent store work to `drain` instead of joining it before rollback. */
+export function runWithStoreWorkDrain<Result>(drain: StoreWorkDrain, run: () => Result): Result {
+  return drains.run(drain, run);
+}
+
+/**
+ * An abandoned handler must not fall through from its rolled-back ambient transaction to plain writes.
+ *
+ * On exit only the operations on the transaction bound at entry (or of unknown owner) are awaited
+ * before its owner commits or rolls back. Handles the handler left open start rolling back at once,
+ * so the transaction never waits for a lock they hold; that cleanup and the operations on
+ * independent sessions, which may wait for this transaction's locks, go to the delivery's drain.
+ */
 export async function runRevocableHandler<Result>(signal: AbortSignal, check: () => void, run: () => Result) {
   const outer = handlerWork.getStore();
-  const pending = new Set<Promise<void>>();
+  const bound = storage.getStore();
+  const drain = drains.getStore();
+  const pending = new Map<Promise<void>, StoreWorkOwner | undefined>();
   const cleanup = new Set<() => Promise<void>>();
+  let finished = false;
   const closed = new AbortController();
   const admissionSignal = AbortSignal.any([signal, closed.signal]);
   const checkCancellation = () => {
     outer?.checkCancellation();
     check();
   };
-  const work = {
+  const work: HandlerWork = {
     signal: admissionSignal,
-    pending,
-    cleanup,
     checkCancellation,
     check: () => {
       checkCancellation();
       closed.signal.throwIfAborted();
+    },
+    track(settled, owner) {
+      if (finished) {
+        drain?.add(settled);
+        return;
+      }
+      pending.set(settled, owner);
+      void settled.then(() => pending.delete(settled));
+    },
+    own(close) {
+      if (finished) {
+        const closing = close();
+        if (drain === undefined) void closing.catch(() => {});
+        else drain.add(closing);
+        return () => {};
+      }
+      cleanup.add(close);
+      return () => {
+        cleanup.delete(close);
+      };
     },
   };
   try {
@@ -51,10 +114,53 @@ export async function runRevocableHandler<Result>(signal: AbortSignal, check: ()
     );
   } finally {
     closed.abort(new Error('the local event handler has finished'));
-    // Keep the transaction open through acknowledgements, then let its owner commit or roll back.
-    if (pending.size !== 0) await Promise.all(pending);
-    if (cleanup.size !== 0) await Promise.allSettled([...cleanup].map((close) => close()));
+    finished = true;
+    const closing = [...cleanup].map((close) => close());
+    cleanup.clear();
+    const before: Promise<void>[] = [];
+    const after: Promise<unknown>[] = [...closing];
+    for (const [settled, owner] of pending) {
+      if (owner === undefined || owner === bound || drain === undefined) before.push(settled);
+      else after.push(settled);
+    }
+    pending.clear();
+    if (drain === undefined) {
+      await Promise.allSettled([...before, ...after]);
+    } else {
+      for (const work of after) drain.add(work);
+      // Keep the transaction open through acknowledgements, then let its owner commit or roll back.
+      if (before.length !== 0) await Promise.all(before);
+    }
   }
+}
+
+/**
+ * @internal Runs independent store work (idempotency acquisition) whose nested store waits, such
+ * as a pool checkout, follow `signal` as well as the caller's cancellation. Its tracked operations
+ * never delay the caller's transaction cleanup; inside a local delivery they are joined by the
+ * delivery's drain.
+ */
+export function runIndependentStoreWork<Result>(signal: AbortSignal, run: () => Result): Result {
+  const parent = handlerWork.getStore();
+  const checkCancellation = () => {
+    parent?.checkCancellation();
+    signal.throwIfAborted();
+  };
+  const check = () => {
+    parent?.check();
+    signal.throwIfAborted();
+  };
+  const work: HandlerWork = {
+    signal: parent === undefined ? signal : AbortSignal.any([parent.signal, signal]),
+    checkCancellation,
+    check,
+    track: (settled, owner) => parent?.track(settled, owner ?? 'independent'),
+    own: (close) => parent?.own(close) ?? (() => {}),
+  };
+  check();
+  // Only the tracked operations inside are joined: an opaque custom promise around them stays
+  // under the caller's bounded wait, never under the drain.
+  return handlerWork.run(work, run);
 }
 
 /** Starts tracking only once a queued resource has arrived. A revoked checkout must be released. */
@@ -65,10 +171,7 @@ export function storeAdmission() {
     check: () => work?.check(),
     signal: work?.signal,
     own(close: () => Promise<void>): () => void {
-      work?.cleanup.add(close);
-      return () => {
-        work?.cleanup.delete(close);
-      };
+      return work?.own(close) ?? (() => {});
     },
   };
 }
@@ -85,17 +188,18 @@ export function trackStorePortCall<Port extends object, Result>(port: Port, call
   return selfTrackingPorts.has(port) ? call(port) : trackStoreOperation(() => call(port));
 }
 
-/** Registers an adapter operation before starting it. The adapter may finish using its transaction after revocation. */
-export function trackStoreOperation<Result>(run: () => Result): Result {
+/**
+ * Registers an adapter operation before starting it. The adapter may finish using its transaction after revocation.
+ * `owner` names the transaction whose session the operation uses, or `'independent'`; when it is
+ * omitted the operation is treated as work on the handler's own transaction.
+ */
+export function trackStoreOperation<Result>(run: () => Result, owner?: StoreWorkOwner): Result {
   const work = handlerWork.getStore();
   if (work === undefined) return run();
   work.check();
   const settled = Promise.withResolvers<void>();
-  work.pending.add(settled.promise);
-  const finish = () => {
-    work.pending.delete(settled.promise);
-    settled.resolve();
-  };
+  work.track(settled.promise, owner);
+  const finish = () => settled.resolve();
   try {
     const result = handlerWork.exit(run);
     void Promise.resolve(result).then(finish, finish);

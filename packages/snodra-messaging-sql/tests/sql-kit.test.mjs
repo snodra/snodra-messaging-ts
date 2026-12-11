@@ -6,7 +6,9 @@ import pg from 'pg';
 import {
   App,
   checkOutboxPayload,
+  currentTransaction,
   MemoryEventStore,
+  MemoryStore,
   MessageStoreInvalidMessageError,
   message,
   t as shape,
@@ -161,6 +163,223 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
           }
         },
       );
+      for (const direction of ['independent waits for the handler', 'handler waits for the independent']) {
+        await t.test(`${driver}: aborted ingress breaks a row-lock cycle where the ${direction}`, async () => {
+          const url = server.url(await server.createDatabase());
+          const store = sql({ driver, url, maxConnections: 4 });
+          stores.push(store);
+          await store.initSchema();
+          await lockedRow(driver, url);
+          const app = ingressApp(store);
+          const Event = message('orders.Placed', { shape: shape.object({}) });
+          const blocked = Promise.withResolvers();
+          const outcome = { issued: undefined, settled: false };
+          const controller = new AbortController();
+          let held;
+          app.eventHandler(Event, async () => {
+            const outer = currentTransaction();
+            held = await store.begin();
+            const bump = (tx) => tx.inner.query('UPDATE orders_rows SET n = n + 1 WHERE id = 1');
+            if (direction === 'independent waits for the handler') {
+              await bump(outer);
+              outcome.issued = settledOf(bump(held));
+            } else {
+              await bump(held);
+              outcome.issued = settledOf(bump(outer));
+            }
+            void outcome.issued.then(() => {
+              outcome.settled = true;
+            });
+            await waitForLockWait(driver, url);
+            blocked.resolve();
+            await outcome.issued;
+            return new Promise(() => {});
+          });
+          await app.start();
+          const delivery = assert.rejects(
+            app.acceptExternal('partner', 'one', Event({}), { signal: controller.signal }),
+            { name: 'AbortError' },
+          );
+          await blocked.promise;
+          controller.abort();
+          let timer;
+          try {
+            await Promise.race([
+              Promise.all([
+                // The delivery joins the independent statement before it settles, not only shutdown.
+                delivery.then(() => assert.equal(outcome.settled, true)),
+                app.stop(),
+              ]),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('shutdown waited on a row-lock cycle')), 5000);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          // The statement issued before cleanup finished on its own session, then both rolled back.
+          assert.equal((await outcome.issued).status, 'fulfilled');
+          await assert.rejects(held.inner.query('SELECT 1'), /already ended/);
+          assert.equal(await rowValue(driver, url), 0);
+          assert.equal(
+            Number((await rawQuery(driver, url, 'SELECT COUNT(*) AS n FROM snodra_processed_events'))[0].n),
+            0,
+          );
+        });
+      }
+      await t.test(`${driver}: a session refuses statements once its transaction ended`, async () => {
+        const url = server.url(await server.createDatabase());
+        const store = sql({ driver, url, maxConnections: 2 });
+        stores.push(store);
+        await store.initSchema();
+        await lockedRow(driver, url);
+        // One connection stays held: the next transaction gets the very backend the retained session used.
+        const other = await store.begin();
+        for (const [round, end] of ['commit', 'rollback'].entries()) {
+          const retained = await store.begin();
+          await store[end](retained);
+          const next = await store.begin();
+          try {
+            // Unfenced, this statement would run inside `next` and commit with it.
+            await assert.rejects(
+              retained.inner.query('UPDATE orders_rows SET n = n + 1 WHERE id = 1'),
+              /already ended/,
+            );
+            await next.inner.query('UPDATE orders_rows SET n = n + 10 WHERE id = 1');
+            await store.commit(next);
+          } finally {
+            await store.rollback(next);
+          }
+          assert.equal(await rowValue(driver, url), 10 * (round + 1));
+        }
+        await store.rollback(other);
+      });
+      await t.test(
+        `${driver}: a retained handle cannot write through the recycled connection after ingress cleanup`,
+        async () => {
+          const url = server.url(await server.createDatabase());
+          const store = sql({ driver, url, maxConnections: 2 });
+          stores.push(store);
+          await store.initSchema();
+          await lockedRow(driver, url);
+          const app = ingressApp(store);
+          const Event = message('orders.Placed', { shape: shape.object({}) });
+          const entered = Promise.withResolvers();
+          const controller = new AbortController();
+          let retained;
+          app.eventHandler(Event, async () => {
+            retained = await store.begin();
+            entered.resolve();
+            return new Promise(() => {});
+          });
+          await app.start();
+          try {
+            const delivery = assert.rejects(
+              app.acceptExternal('partner', 'one', Event({}), { signal: controller.signal }),
+              { name: 'AbortError' },
+            );
+            await entered.promise;
+            controller.abort();
+            await delivery;
+            // Both connections are free again; hold them so one of them is the retained session's backend.
+            const first = await store.begin();
+            const second = await store.begin();
+            try {
+              await assert.rejects(
+                retained.inner.query('UPDATE orders_rows SET n = n + 1 WHERE id = 1'),
+                /already ended/,
+              );
+              await first.inner.query('UPDATE orders_rows SET n = n + 10 WHERE id = 1');
+              await store.commit(first);
+            } finally {
+              await store.rollback(first);
+              await store.rollback(second);
+            }
+            assert.equal(await rowValue(driver, url), 10);
+          } finally {
+            await app.stop();
+          }
+        },
+      );
+      await t.test(`${driver}: aborted ingress cancels a custom idempotency port's queued checkout`, async () => {
+        const url = server.url(await server.createDatabase());
+        const sqlStore = sql({ driver, url, maxConnections: 2 });
+        stores.push(sqlStore);
+        await sqlStore.initSchema();
+        await lockedRow(driver, url);
+        const records = new MemoryStore().external;
+        const queued = Promise.withResolvers();
+        const external = Object.freeze({
+          async insert(record) {
+            const writing = sqlStore.transaction((tx) =>
+              tx.inner.query('UPDATE orders_rows SET n = n + 100 WHERE id = 1'),
+            );
+            queued.resolve();
+            await writing;
+            return records.insert(record);
+          },
+          find: (key) => records.find(key),
+          takeOver: (...args) => records.takeOver(...args),
+          expire: (...args) => records.expire(...args),
+          succeed: (...args) => records.succeed(...args),
+          fail: (...args) => records.fail(...args),
+          markUnknown: (...args) => records.markUnknown(...args),
+          reset: (...args) => records.reset(...args),
+        });
+        const store = {
+          name: sqlStore.name,
+          outbox: sqlStore.outbox,
+          processed: sqlStore.processed,
+          deadLetters: sqlStore.deadLetters,
+          control: sqlStore.control,
+          external,
+          get sagas() {
+            return sqlStore.sagas;
+          },
+          transaction: (body) => sqlStore.transaction(body),
+          begin: () => sqlStore.begin(),
+          commit: (tx) => sqlStore.commit(tx),
+          rollback: (tx) => sqlStore.rollback(tx),
+          plain: () => sqlStore.plain(),
+        };
+        const app = ingressApp(store);
+        const Event = message('orders.Placed', { shape: shape.object({}) });
+        let runs = 0;
+        app.idempotentEventHandler(Event, () => {
+          runs++;
+        });
+        await app.start();
+        // One connection is held elsewhere, the stage-one transaction takes the other.
+        const held = await sqlStore.begin();
+        const controller = new AbortController();
+        let timer;
+        try {
+          const delivery = assert.rejects(
+            app.acceptExternal('partner', 'one', Event({}), {
+              headers: { 'idempotency-key': 'custom-port' },
+              signal: controller.signal,
+            }),
+            { name: 'AbortError' },
+          );
+          await queued.promise;
+          controller.abort();
+          await Promise.race([
+            delivery,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('outer rollback waited for the custom port checkout')), 2000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+          await sqlStore.rollback(held);
+          await app.stop();
+        }
+        // The abandoned acquisition never wrote, even once a connection was free.
+        await sleep(200);
+        assert.equal(await rowValue(driver, url), 0);
+        assert.equal(await records.find('custom-port'), undefined);
+        assert.equal(runs, 0);
+      });
     }
     await t.test('PostgreSQL passes all seventeen kit checks', async () => {
       const database = await postgres.createDatabase();
@@ -678,6 +897,62 @@ async function exerciseRules({ driver, store, url, open }) {
     'the replay ranges as the layout’s JSON, `from` the range’s start',
   );
   assert.equal(Number(controlRow.updated_at), pausedAt, 'the update time in the column');
+}
+
+/** A started-later app delivering ingress locally on `store`, with no hub, consumers or relay. */
+function ingressApp(store) {
+  return new App(
+    { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+    { store, eventStore: new MemoryEventStore() },
+  );
+}
+
+/** Runs `body` on a raw connection of the test's own, outside the store's pool. */
+async function rawQuery(driver, url, text) {
+  if (driver === 'postgres') {
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    try {
+      return (await client.query(text)).rows;
+    } finally {
+      await client.end();
+    }
+  }
+  const connection = await mysql.createConnection(url);
+  try {
+    return (await connection.query(text))[0];
+  } finally {
+    await connection.end();
+  }
+}
+
+/** One row the lock tests update: `orders_rows(id = 1, n = 0)`. */
+async function lockedRow(driver, url) {
+  await rawQuery(driver, url, 'CREATE TABLE orders_rows (id INT PRIMARY KEY, n INT NOT NULL)');
+  await rawQuery(driver, url, 'INSERT INTO orders_rows (id, n) VALUES (1, 0)');
+}
+
+async function rowValue(driver, url) {
+  return Number((await rawQuery(driver, url, 'SELECT n FROM orders_rows WHERE id = 1'))[0].n);
+}
+
+/** Waits until a backend of the database is blocked on a row lock. */
+async function waitForLockWait(driver, url) {
+  const probe =
+    driver === 'postgres'
+      ? "SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+      : "SELECT COUNT(*) AS n FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'";
+  await eventually(
+    async () => Number((await rawQuery(driver, url, probe))[0].n) > 0,
+    'a backend waits on the row lock',
+  );
+}
+
+function settledOf(promise) {
+  return promise.then(
+    (value) => ({ status: 'fulfilled', value }),
+    (reason) => ({ status: 'rejected', reason }),
+  );
 }
 
 let sequence = 0;

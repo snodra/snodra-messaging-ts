@@ -7,7 +7,7 @@ import { type ExternalCall, type ExternalCallStore, NO_TRANSACTION, runInTransac
 import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
-import { runIndependentDelivery, trackStoreOperation } from './transaction.js';
+import { runIndependentDelivery, runIndependentStoreWork } from './transaction.js';
 
 const MAX_BEGIN_ROUNDS = 3;
 const FOLLOW_UP_BOUND_MS = 5000;
@@ -85,8 +85,19 @@ export function idempotent<Value>(
     const signal = AbortSignal.any([context.signal, work.signal]);
     let begun: Begin;
     try {
+      // Acquisition is independent of the caller's transaction. Its nested store waits (a bundled
+      // store's pool checkout inside a custom port) follow the caller's cancellation and the lease
+      // bound, and its issued operations never hold the caller's transaction cleanup open.
       begun = await work.track(() =>
-        boundedStore(clock, leaseMs, (check) => begin(calls, clock, leaseMs, key, externalIdempotent, check), signal),
+        boundedStore(
+          clock,
+          leaseMs,
+          (check, bound) =>
+            runIndependentStoreWork(bound, () =>
+              runInTransaction(NO_TRANSACTION, () => begin(calls, clock, leaseMs, key, externalIdempotent, check)),
+            ),
+          signal,
+        ),
       );
     } catch (error) {
       if (error === storeTimedOut) throw retry(`could not acquire its record within ${leaseMs} ms`);
@@ -183,22 +194,20 @@ async function begin(
     const owner = randomUUID();
     const now = clock.now();
     if (
-      await trackStoreOperation(() =>
-        calls.insert({
-          key,
-          status: 'IN_PROGRESS',
-          owner,
-          attempts: 1,
-          updatedAtMs: now,
-          leaseUntilMs: storedTimeAfter(now, leaseMs),
-          reply: undefined,
-          error: undefined,
-        }),
-      )
+      await calls.insert({
+        key,
+        status: 'IN_PROGRESS',
+        owner,
+        attempts: 1,
+        updatedAtMs: now,
+        leaseUntilMs: storedTimeAfter(now, leaseMs),
+        reply: undefined,
+        error: undefined,
+      })
     )
       return { kind: 'run', owner };
     check();
-    const existing = await trackStoreOperation(() => calls.find(key));
+    const existing = await calls.find(key);
     check();
     if (existing === undefined) continue; // It was reset or deleted since the insert.
     switch (existing.status) {
@@ -214,11 +223,9 @@ async function begin(
           return { kind: 'retryable', message: 'is already in progress' };
         }
         if (externalIdempotent) {
-          const taken = await trackStoreOperation(() =>
-            calls.takeOver(existing, owner, storedTimeAfter(readAt, leaseMs), readAt),
-          );
+          const taken = await calls.takeOver(existing, owner, storedTimeAfter(readAt, leaseMs), readAt);
           if (taken !== undefined) return { kind: 'run', owner };
-        } else if (await trackStoreOperation(() => calls.expire(existing, readAt))) {
+        } else if (await calls.expire(existing, readAt)) {
           return { kind: 'unknown' };
         }
       }
@@ -231,7 +238,7 @@ async function begin(
 async function boundedStore<Result>(
   clock: Clock,
   ms: number,
-  run: (check: () => void) => Promise<Result>,
+  run: (check: () => void, signal: AbortSignal) => Promise<Result>,
   caller?: AbortSignal,
 ): Promise<Result> {
   const started = clock.now();
@@ -247,7 +254,7 @@ async function boundedStore<Result>(
   try {
     return await untilAborted(signal, () => {
       check();
-      return run(check);
+      return run(check, signal);
     });
   } finally {
     clear();

@@ -74,8 +74,10 @@ Verify a partner's request with `verifyWebhook` against the raw body, then use
 app with a message store, ingress waits for ordinary processors and sagas, deduplicates successful deliveries
 by source and delivery ID, and leaves committed processor and saga effects in place if a later stage fails.
 An active delivery cannot reenter with the same key or stop its own app. Saga handlers cannot call ingress.
-On cancellation, issued store work is drained. The SQL add-on releases revoked pool checkouts without running
-the queued work. Completed idempotent effects can still settle within the adapter's bounds while it admits work.
+On cancellation, issued work on the handler's transaction settles before it rolls back; handles the handler began
+roll back at once, and independent store work is joined afterwards, so a row lock between them cannot hold
+shutdown open. The SQL add-on releases revoked pool checkouts without running the queued work, including those
+made inside a custom idempotency port, and refuses statements on a session whose transaction has ended. Completed idempotent effects can still settle within the adapter's bounds while it admits work.
 See the [workspace README](../../README.md#webhook-ingress) for the header, retry and version rules.
 
 ## Level 4 settings

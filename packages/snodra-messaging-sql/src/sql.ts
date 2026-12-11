@@ -63,6 +63,7 @@ import {
   runInTransaction,
   type SagaStores,
   type StoreLifecycle,
+  type StoreWorkOwner,
   selfTrackingStorePort,
   storeAdmission,
   type Tx,
@@ -163,12 +164,37 @@ const POSTGRES_SCHEMA_LOCK_POLL_MS = 200;
 const POSTGRES_SCHEMA_URL = new URL('./schema/postgresql/V1__snodra.sql', import.meta.url);
 const MYSQL_SCHEMA_URL = new URL('./schema/mysql/V1__snodra.sql', import.meta.url);
 
-/** The store's normalized session over one pooled connection. */
+/**
+ * The store's normalized session over one pooled connection. Once its transaction starts ending
+ * it is fenced: a later statement is refused instead of reaching the connection after the pool
+ * lends it to someone else. Statements issued before the fence run ahead of the cleanup.
+ */
 abstract class Session implements SqlSession, PortSession {
-  abstract run(text: string, values?: readonly unknown[]): Promise<StatementResult>;
+  /** The transaction this session serves, or `'independent'` for a short transaction of the store's own. */
+  owner: StoreWorkOwner = 'independent';
+  #fenced = false;
+
+  protected abstract execute(text: string, values: readonly unknown[]): Promise<StatementResult>;
+
+  /** Refuses every later statement; the cleanup statements go through {@link Session.cleanup}. */
+  fence(): void {
+    this.#fenced = true;
+  }
+
+  run(text: string, values: readonly unknown[] = []): Promise<StatementResult> {
+    if (this.#fenced) {
+      return Promise.reject(new MessageStoreFailedError('the SQL message store’s transaction has already ended'));
+    }
+    return this.execute(text, values);
+  }
+
+  /** A statement of the session's own cleanup, after the fence. */
+  cleanup(text: string): Promise<StatementResult> {
+    return this.execute(text, []);
+  }
 
   async query<Line = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<readonly Line[]> {
-    return (await trackStoreOperation(() => this.run(text, values))).rows as readonly Line[];
+    return (await trackStoreOperation(() => this.run(text, values), this.owner)).rows as readonly Line[];
   }
 }
 
@@ -181,7 +207,7 @@ class PostgresSession extends Session {
     this.#connection = connection;
   }
 
-  async run(text: string, values: readonly unknown[] = []): Promise<StatementResult> {
+  protected async execute(text: string, values: readonly unknown[]): Promise<StatementResult> {
     const result = await this.#connection.query({ text: numbered(text), values: [...values] });
     return { rows: result.rows as Row[], affected: result.rowCount ?? 0 };
   }
@@ -196,7 +222,7 @@ class MySQLSession extends Session {
     this.#connection = connection;
   }
 
-  async run(text: string, values: readonly unknown[] = []): Promise<StatementResult> {
+  protected async execute(text: string, values: readonly unknown[]): Promise<StatementResult> {
     const [rows] = await this.#connection.query(text, [...values]);
     if (Array.isArray(rows)) {
       return { rows: rows as Row[], affected: 0 };
@@ -343,6 +369,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   async begin(): Promise<Tx<SqlSession>> {
     return this.#onConnection(async (handle, admission) => {
       const tx: Tx<SqlSession> = Object.freeze({ inner: handle.session, isNone: false });
+      handle.session.owner = tx;
       const disown = admission.own(() => this.rollback(tx));
       this.#transactions.set(tx, { handle, disown, ended: false });
       return tx;
@@ -350,7 +377,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   async commit(tx: Tx<SqlSession>): Promise<void> {
-    return trackStoreOperation(() => this.#commit(tx));
+    return trackStoreOperation(() => this.#commit(tx), tx);
   }
 
   async #commit(tx: Tx<SqlSession>): Promise<void> {
@@ -757,7 +784,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     const session = this.#resolve(tx);
     if (session !== undefined) {
       try {
-        return await trackStoreOperation(() => body(session));
+        return await trackStoreOperation(() => body(session), session.owner);
       } catch (error) {
         throw storeError(error);
       }
@@ -774,7 +801,11 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     });
   }
 
-  /** Pool waits are not work on a connection. After checkout, the handler drain owns setup and cleanup. */
+  /**
+   * Pool waits are not work on a connection. After checkout, the handler drain owns setup and
+   * cleanup, as work independent of the handler's own transaction: it may wait for that
+   * transaction's locks, so the transaction is never held open for it.
+   */
   async #onConnection<Result>(
     body: (handle: Handle, admission: ReturnType<typeof storeAdmission>) => Promise<Result>,
   ): Promise<Result> {
@@ -819,7 +850,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         admission.check();
         throw storeError(error);
       }
-    });
+    }, 'independent');
   }
 
   async #beginPostgres(connection: PgConnection): Promise<Handle> {
@@ -838,11 +869,16 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
           return;
         }
         ended = true;
+        // Statements already issued run first on the connection; nothing after this reaches it.
+        session.fence();
         try {
-          await session.run(commit ? 'COMMIT' : 'ROLLBACK');
-        } finally {
-          connection.release();
+          await session.cleanup(commit ? 'COMMIT' : 'ROLLBACK');
+        } catch (error) {
+          // The session's state is unknown: the pool destroys the connection instead of reusing it.
+          connection.release(error instanceof Error ? error : true);
+          throw error;
         }
+        connection.release();
       },
     };
   }
@@ -868,15 +904,20 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
           return;
         }
         ended = true;
+        // Statements already issued run first on the connection; nothing after this reaches it.
+        session.fence();
         try {
           if (commit) {
             await connection.commit();
           } else {
             await connection.rollback();
           }
-        } finally {
-          connection.release();
+        } catch (error) {
+          // The session's state is unknown: never lend the connection again.
+          connection.destroy();
+          throw error;
         }
+        connection.release();
       },
     };
   }

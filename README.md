@@ -955,12 +955,21 @@ redelivery. This implements ingress and webhook verification; feature level 4 is
 
 An active delivery cannot reenter ingress with the same key, directly or through another delivery. Call
 `app.stop()` outside the active ingress chain. Saga handlers cannot call `app.acceptExternal`; use
-`SagaContext` to record saga effects. On abort, the library stops waiting for the handler body, rejects new
-tracked store work, and waits for issued operations before transaction cleanup. This covers the bundled
+`SagaContext` to record saga effects. On abort, the library stops waiting for the handler body and rejects new
+tracked store work. Issued operations on the handler's own transaction settle before that transaction rolls back.
+Transactions the handler began itself start rolling back at the same moment, and operations on independent
+sessions (other transactions, the store's own short writes) are joined after the handler's transaction has ended,
+before `acceptExternal` settles and before shutdown closes the store. A row lock held either way between the
+handler's transaction and an independent one therefore cannot hold shutdown open. This covers the bundled
 message-store ports and calls the library makes through the ports. A handler's own raw driver or uninstrumented
-custom store calls are outside that tracking. An uncancellable store operation can extend shutdown.
+custom store calls are outside that tracking, and an operation that waits on something else (a lock held outside
+the app, an unresponsive database) can still extend shutdown: the ports cannot cancel it.
 The SQL add-on drops a revoked request for a pooled connection before starting SQL, returning any late checkout
-to the pool. Operations already using a connection and cleanup of independently held handles are drained.
+to the pool. A SQL session refuses statements once its transaction starts ending, so a retained `tx.inner` cannot
+reach a recycled connection. Idempotency acquisition runs independently of the caller's transaction: a bundled
+store call made inside a custom `ExternalCallStore` follows the caller's cancellation and the lease bound, so a
+queued pool checkout there is dropped without writing. A custom port's own driver promise is not cancelled; the
+adapter only stops waiting for it.
 After caller cancellation, a completed idempotent effect can still settle through the adapter's bounded
 bookkeeping until app shutdown closes settlement admission.
 

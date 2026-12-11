@@ -94,6 +94,7 @@ export { authenticated, callerMatches, messageMatches, role } from './guards.js'
 export { INGRESS_MARKER_PREFIX } from './internal/ingress.js';
 export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
 export type { SagaFailures } from './internal/saga-failures.js';
+export type { StoreWorkOwner } from './internal/transaction.js';
 export { selfTrackingStorePort, storeAdmission, trackStoreOperation, trackStorePort } from './internal/transaction.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
