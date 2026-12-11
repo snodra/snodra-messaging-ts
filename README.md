@@ -835,6 +835,11 @@ definition with `app.saga(definition)` before startup. Use `.start(...)` to crea
 association. The handler mutates the state and uses `SagaContext` to manage associations, end an instance, and
 record commands, events and deadlines. Direct `App` sends, publishes and queries are refused in a saga handler.
 
+As in Kotlin, only the first eligible normal start creates an instance, and only when none of this saga type's
+routes matched a live instance. Every eligible `forceNew` start creates its own instance. A new instance runs
+only the handlers matching its start association, in registration order. Use `.commandFailed()` for saga notices;
+the reserved `snodra.SagaCommandFailed` type cannot be used in `.start()` or `.on()`.
+
 Sagas require a saga-capable message store and an event store. They consume on `default`, even without ordinary
 event handlers. For each saga type, the event marker, state and recorded effects commit in one transaction.
 This separate stage runs even if the ordinary handlers fail or are sequenced behind a dead letter; it never runs
@@ -870,7 +875,8 @@ so a third-party add-on compiles once against the level-2 surface:
   by its members, `lag`, and `admin(spec)`'s members, plan and apply (the store declares `replay`). Neither is
   durable: `MemoryEventStore` warns once that it is not, and `MemoryStore` does not warn. Both are
   for tests and local runs. `MemoryEventStore` takes `{ segments }`; `MemoryStore` takes `{ clock }`.
-  `MemoryStore` also implements the level-4 message-store ports: saga work joins the caller's transaction, while
+  `MemoryStore` also implements the level-4 message-store ports: direct calls to the transactional saga ports may
+  join the caller's transaction (the saga event stage opens its own), while
   external-call writes, dispatch relay bookkeeping and deadline claims commit independently.
 
 The four add-ons in this workspace implement the ports against real infrastructure: `snodra-messaging-kafka` and

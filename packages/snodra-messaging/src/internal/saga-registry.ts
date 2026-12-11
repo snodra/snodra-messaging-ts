@@ -1,5 +1,5 @@
 import type { DeclaredEvent } from '../contracts.js';
-import { SAGA_COMMAND_FAILED_TYPE, type SagaDefinition, SagaError, validateSagaDefinition } from '../saga.js';
+import { type SagaDefinition, SagaError, validateSagaDefinition } from '../saga.js';
 
 export interface RegisteredSaga {
   readonly name: string;
@@ -25,7 +25,6 @@ export class SagaRegistry {
     const registered: RegisteredSaga = { name, data };
     this.byName.set(name, registered);
     for (const type of new Set(data.events.map(({ event }) => event.type))) {
-      if (type === SAGA_COMMAND_FAILED_TYPE) continue;
       const interested = this.byEvent.get(type) ?? [];
       interested.push(registered);
       this.byEvent.set(type, interested);
@@ -62,12 +61,10 @@ export class SagaRegistry {
 
   consumers(): DeclaredEvent[] {
     return [...this.byName.values()].flatMap(({ name, data }) =>
-      data.events
-        .filter(({ event }) => event.type !== SAGA_COMMAND_FAILED_TYPE)
-        .map(({ event, handler }) => ({
-          definition: event,
-          label: `${handler.name || '<anonymous>'} in saga '${name}'`,
-        })),
+      data.events.map(({ event, handler }) => ({
+        definition: event,
+        label: `${handler.name || '<anonymous>'} in saga '${name}'`,
+      })),
     );
   }
 }

@@ -32,6 +32,18 @@ test('rejects a non-object state shape and a non-function initial factory', () =
   assert.throws(() => build(null), isSagaError);
 });
 
+test('reserved notice routes must use commandFailed, even when sagas are disabled', () => {
+  const app = new snodra.App({ service: 'orders-service', hubEnabled: false, sagasEnabled: false });
+  const NoticeV2 = message(snodra.SagaCommandFailed.type, { version: 2, shape: t.object({ id: t.string() }) });
+  for (const method of ['start', 'on']) {
+    assert.throws(
+      () => app.saga(start(build())[method](NoticeV2, { association: 'id' }, handle)),
+      (error) => isSagaError(error) && /\.commandFailed\(\)/.test(error.message),
+    );
+  }
+  app.saga(start(build()).commandFailed({}, handle));
+});
+
 test('rejects missing, mixed and invalid event routes', () => {
   const definition = build();
   for (const route of [
@@ -107,11 +119,10 @@ test('registration validation checks initial encoding without running a handler'
   assert.equal(calls, 1);
   assert.throws(() => validateSagaDefinition(start(build(() => ({ step: 'invalid' })))), isSagaError);
 
-  // The message codec writes explicit null for a nullable integer but refuses that token on read.
   const nullable = saga('orders.Nullable', { state: t.object({ count: t.nullable(t.integer()) }) }).initial(() => ({
     count: null,
   }));
-  assert.throws(() => validateSagaDefinition(start(nullable)), isSagaError);
+  validateSagaDefinition(start(nullable));
 
   const typed = saga('orders.Typed', {
     state: t.object({ at: t.timestamp(), labels: t.set(t.string()), data: t.bytes() }),

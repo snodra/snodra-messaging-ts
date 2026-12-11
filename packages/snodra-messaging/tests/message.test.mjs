@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { InvalidRequestError } from '../dist/internal/errors.js';
-import { encodeMessageValue, message } from '../dist/message.js';
+import { decodeMessageValue, encodeMessageValue, message } from '../dist/message.js';
 import { t } from '../dist/shape.js';
 
 const placeOrderShape = t.object({
@@ -17,6 +17,23 @@ const placeOrderShape = t.object({
   extra: t.anyJson(),
 });
 const PlaceOrder = message('fixtures.PlaceOrder', { version: 2, shape: placeOrderShape });
+
+test('top-level integer decoding accepts explicit null only on nullable shapes and still checks exact tokens', () => {
+  const nullable = message('fixtures.NullableCount', {
+    shape: t.object({ count: t.optional(t.nullable(t.integer())) }),
+  });
+  const optional = message('fixtures.OptionalCount', { shape: t.object({ count: t.optional(t.integer()) }) });
+  const required = message('fixtures.RequiredCount', { shape: t.object({ count: t.integer() }) });
+  const decode = (definition, token) => decodeMessageValue(definition, Buffer.from(`{"count":${token}}`));
+  assert.deepEqual(decodeMessageValue(nullable, encodeMessageValue(nullable, nullable({ count: null }))), {
+    count: null,
+  });
+  for (const definition of [required, optional]) assert.throws(() => decode(definition, 'null'), InvalidRequestError);
+  for (const token of ['"null"', '"1"', '1.00000000000000001', '9007199254740993e0']) {
+    assert.throws(() => decode(nullable, token), InvalidRequestError, token);
+  }
+  assert.deepEqual(decode(nullable, '9.007199254740991e15'), { count: Number.MAX_SAFE_INTEGER });
+});
 
 const validOrder = () => ({
   orderId: 'o-1',

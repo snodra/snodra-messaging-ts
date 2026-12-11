@@ -117,7 +117,7 @@ stageTest('handlers route independently by field, header, or derivation; blank v
   assert.equal(seen.length, 3);
 });
 
-stageTest('a normal start uses its own route even if another route matched a live saga', async () => {
+stageTest('an existing match suppresses a normal start on an unrelated route', async () => {
   let continued;
   const def = definition()
     .start(Order, { association: 'id' }, () => {})
@@ -130,9 +130,22 @@ stageTest('a normal start uses its own route even if another route matched a liv
   const [original] = await live(store);
   await deliver(stage, 'both', 'o-1', Remove, { tracking: 'new' });
   assert.equal(continued, original.id);
-  const [started] = await live(store, 'new', 'tracking');
-  assert.equal(started.startKey, 'orders.Payment|tracking=new');
-  assert.notEqual(started.id, original.id);
+  assert.deepEqual(await live(store, 'new', 'tracking'), []);
+});
+
+stageTest('only the first eligible normal route starts when none match, independently of forced starts', async () => {
+  const calls = [];
+  const def = definition()
+    .start(Order, { header: 'tracking' }, () => calls.push('first'))
+    .start(Order, { association: 'id' }, () => calls.push('second'))
+    .on(Order, { header: 'tracking' }, () => calls.push('same association'))
+    .start(Order, { header: 'force', forceNew: true }, () => calls.push('forced'));
+  const { stage, store } = await setup(def);
+  await deliver(stage, 'start', 'o-1', Order, { tracking: 'ref', force: 'other' });
+  assert.deepEqual(calls, ['forced', 'first', 'same association']);
+  assert.deepEqual(await live(store), []);
+  assert.equal((await live(store, 'ref', 'tracking'))[0]?.startKey, 'orders.Payment|tracking=ref');
+  assert.equal((await live(store, 'other', 'force')).length, 1);
 });
 
 stageTest('stage 2 commits independently of an ambient message-store transaction', async () => {
@@ -333,22 +346,62 @@ stageTest(
   },
 );
 
-stageTest('a nullable integer written as null cannot corrupt stored saga state', async () => {
+stageTest('a nullable integer written as null persists and can be continued', async () => {
   const def = saga('orders.Payment', { state: t.object({ count: t.nullable(t.integer()) }) })
     .initial(() => ({ count: 1 }))
-    .start(Order, { association: 'id' }, () => {})
+    .start(Order, { association: 'id' }, (state) => {
+      if (state.count === null) state.count = 2;
+    })
     .on(Remove, { association: 'id' }, (state, event, ctx) => {
       state.count = null;
       ctx.send(Charge(event));
     });
   const { stage, store } = await setup(def);
   await deliver(stage, 'seed');
-  await deliver(stage, 'bad-state', 'o-1', Remove);
+  await deliver(stage, 'null-state', 'o-1', Remove);
   const [doc] = await live(store);
-  assert.equal(doc.version, 0);
-  assert.deepEqual(JSON.parse(doc.state), { count: 1 });
-  assert.equal(await store.sagas.dispatch.pending(), 0);
-  assert.ok(await store.sagas.failures.find('orders.Payment:bad-state'));
+  assert.equal(doc.version, 1);
+  assert.deepEqual(JSON.parse(doc.state), { count: null });
+  await deliver(stage, 'continued');
+  const continued = await store.sagas.sagas.findById(doc.id);
+  assert.equal(continued.version, 2);
+  assert.deepEqual(JSON.parse(continued.state), { count: 2 });
+  assert.equal(await store.sagas.dispatch.pending(), 1);
+  assert.deepEqual(await store.sagas.failures.list(), []);
+});
+
+stageTest('reapply keeps incompatible parked events and completes a compatible no-match', async () => {
+  const calls = [];
+  const def = definition()
+    .start(Order, { association: 'id' }, () => calls.push('start'))
+    .on(Remove, { association: 'id' }, () => calls.push('on'));
+  const { stage, store } = await setup(def);
+  const cases = [
+    ['removed', 'orders.Removed', '1'],
+    ['old-version', Order.type, '2'],
+    ['bad-version', Order.type, 'bogus'],
+    ['removed-notice', SagaCommandFailed.type, '1'],
+    ['no-match', Remove.type, '1'],
+  ];
+  for (const [eventId, eventType, version] of cases) {
+    const failure = {
+      id: `orders.Payment:${eventId}`,
+      sagaType: 'orders.Payment',
+      eventId,
+      eventType,
+      payload: '{"id":"missing"}',
+      headers: { 'snodra-schema-version': version },
+      error: 'original',
+      attempts: 2,
+      firstFailedAtMs: 1,
+      lastFailedAtMs: 2,
+    };
+    await store.sagas.failures.save(failure);
+    const compatible = eventId === 'no-match';
+    assert.equal(await stage.reapply(failure), compatible, eventId);
+    assert.deepEqual(await store.sagas.failures.find(failure.id), compatible ? undefined : failure, eventId);
+  }
+  assert.deepEqual(calls, []);
 });
 
 stageTest('the stage can reapply a parked event once and fires deadlines and notices transactionally', async () => {

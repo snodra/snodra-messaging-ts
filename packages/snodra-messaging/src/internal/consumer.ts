@@ -847,6 +847,14 @@ export class EventConsumer {
       await this.ack(subscription, delivery);
       return;
     }
+    // A keyed record waiting behind a live letter must not attempt ordinary decoding yet.
+    if (handlers.length > 0 && this.deadLetterMode === 'collection' && delivery.key !== undefined) {
+      const sequenced = await this.sequenced(subscription, delivery, type, replaying, stageTwo);
+      if (sequenced !== undefined) {
+        await sequenced();
+        return;
+      }
+    }
     let payloads: unknown[];
     const decodeStartedAt = performance.now();
     try {
@@ -869,15 +877,6 @@ export class EventConsumer {
       );
       await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
       return;
-    }
-    // The collection mode sequences a key: while a live letter of the record's key is parked, the
-    // record waits behind it without running its handlers.
-    if (handlers.length > 0 && this.deadLetterMode === 'collection' && delivery.key !== undefined) {
-      const sequenced = await this.sequenced(subscription, delivery, type, replaying, stageTwo);
-      if (sequenced !== undefined) {
-        await sequenced();
-        return;
-      }
     }
     const running = handlers.filter((handler) => handler.replay || !replaying);
     const userId = delivery.headers[EVENT_HEADERS.userId] ?? '';

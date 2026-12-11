@@ -37,6 +37,57 @@ function shippingSaga(handler) {
     .start(OrderPlaced, { association: 'orderId' }, handler);
 }
 
+consumerTest('sequencing precedes ordinary decoding and still lets the saga apply a keyed record', async () => {
+  const state = { acks: [] };
+  const clock = fakeClock(0);
+  const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = watchingEventStore(new MemoryEventStore({ segments: 1 }), state);
+  const registry = new EventRegistry();
+  const ordinary = [];
+  registry.add(OrderPlaced, (value) => {
+    ordinary.push(value.quantity);
+    throw new Error('head failed');
+  });
+  const { SagaStage } = await import('../dist/internal/saga-stage.js');
+  const { SagaRegistry } = await import('../dist/internal/saga-registry.js');
+  const sagaRegistry = new SagaRegistry();
+  const sagaEvents = [];
+  const LenientOrder = message(OrderPlaced.type, { shape: t.object({ orderId: t.string(), quantity: t.anyJson() }) });
+  sagaRegistry.add(
+    saga('orders.Shipping', { state: t.object({}) })
+      .initial(() => ({}))
+      .start(
+        LenientOrder,
+        { key: 'orderId', value: (value) => (typeof value.quantity === 'string' ? value.orderId : undefined) },
+        (_state, value) => sagaEvents.push(value.quantity),
+      ),
+  );
+  const telemetry = new RecordingTelemetry();
+  const sagaStage = new SagaStage({ store, registry: sagaRegistry, clock, maxAttempts: 1, telemetry });
+  const { consumer } = consumerHarness({ clock, store, eventStore, registry, telemetry, sagaStage });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'head', key: 'same' }));
+    await waitFor(() => state.acks.length === 1, 'the head letter');
+    await eventStore.publish(
+      event(OrderPlaced.type, { orderId: 'o-1', quantity: 'valid for saga' }, { id: 'second', key: 'same' }),
+    );
+    await waitFor(() => state.acks.length === 2, 'the sequenced letter');
+    const letters = await lettersOf(store);
+    assert.deepEqual(
+      letters.map(({ reason }) => reason),
+      ['HANDLER_FAILED', 'SEQUENCED'],
+    );
+    assert.equal(letters[1].blockedBy, letters[0].id);
+    assert.equal(letters[1].attempts, 0);
+    assert.deepEqual(ordinary, [1]);
+    assert.deepEqual(sagaEvents, ['valid for saga']);
+    assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:second'), true);
+  } finally {
+    await consumer.stop();
+  }
+});
+
 consumerTest(
   'a saga-only app joins default, accepts its event version and refuses App operations in the saga scope',
   async () => {
@@ -1770,6 +1821,7 @@ function consumerHarness({
   maxAttempts = 1,
   deadLetterMode = 'collection',
   telemetry = new RecordingTelemetry(),
+  sagaStage,
 } = {}) {
   const consumer = new EventConsumer({
     processor,
@@ -1778,6 +1830,7 @@ function consumerHarness({
     store,
     events: eventStore,
     registry,
+    sagaStage,
     maxAttempts,
     deadLetterMode,
     deadLetterRetentionMs: 30 * 24 * 60 * 60 * 1000,

@@ -188,6 +188,12 @@ export class SagaStage {
 
   async reapply(failure: SagaFailureDocument): Promise<boolean> {
     const saga = this.requireSaga(failure.sagaType);
+    const version = headerVersion(failure.headers);
+    const compatible =
+      failure.eventType === SAGA_COMMAND_FAILED_TYPE
+        ? saga.data.failure !== undefined && version === SagaCommandFailed.version
+        : saga.data.events.some(({ event }) => event.type === failure.eventType && event.version === version);
+    if (!compatible) return false;
     const context = {
       eventId: failure.eventId,
       correlationId: failure.headers[EVENT_HEADERS.correlationId] || failure.eventId,
@@ -301,7 +307,7 @@ export class SagaStage {
     const matched = new Map<string, { doc: SagaDocument; handlers: Invocation[] }>();
     const routed: { association: Association; invocation: Invocation }[] = [];
     const starts: Start[] = [];
-    const keyedStarts = new Set<string>();
+    let normalStart: Association | undefined;
     for (const route of routes) {
       if (!decoded.has(route.event)) decoded.set(route.event, decodeMessageValue(route.event, payload));
       const value = decoded.get(route.event);
@@ -311,12 +317,10 @@ export class SagaStage {
       const invocation = invocationOf(route, value);
       routed.push({ association, invocation });
       const live = await this.ports.sagas.findLive(saga.name, association.key, association.value, tx);
-      if (route.start && (route.forceNew || live.length === 0)) {
-        const startKey = sagaStartKey(saga.name, association.key, association.value, route.forceNew);
-        if (startKey === undefined || !keyedStarts.has(startKey)) {
-          if (startKey !== undefined) keyedStarts.add(startKey);
-          starts.push({ association, startKey });
-        }
+      if (route.forceNew) {
+        starts.push({ association, startKey: undefined });
+      } else if (route.start) {
+        normalStart ??= association;
       }
       for (const doc of live) {
         const existing = matched.get(doc.id);
@@ -328,6 +332,9 @@ export class SagaStage {
     let ended = 0;
     for (const { doc, handlers } of matched.values()) {
       ended += Number(await this.invoke(tx, saga, context, now, handlers, doc));
+    }
+    if (matched.size === 0 && normalStart !== undefined) {
+      starts.push({ association: normalStart, startKey: sagaStartKey(saga.name, normalStart.key, normalStart.value) });
     }
     for (const start of starts) {
       const handlers = routed.filter(({ association }) => sameAssociation(association, start.association));

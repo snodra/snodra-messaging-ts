@@ -128,16 +128,17 @@ function readIntegers(
   payload: Record<string, unknown>,
   sources: Map<string, string> | undefined,
   integerFields: IntegerField,
-  allowMissing: boolean,
+  deferMissingAndNullToShape: boolean,
 ): void {
   for (const field of integerFields) {
     if (!Object.hasOwn(payload, field)) {
-      if (allowMissing) {
+      if (deferMissingAndNullToShape) {
         continue;
       }
       throw new TypeError(`integer field ${JSON.stringify(field)} is missing`);
     }
     const token = sources?.get(field);
+    if (deferMissingAndNullToShape && token === 'null') continue;
     const integer = token === undefined ? undefined : integerFromToken(token);
     if (integer === undefined) {
       // TODO(spec-gap): SG-1: an unsafe integer is refused on read, never rounded.
@@ -157,9 +158,8 @@ export function decodeObjectPayload(bytes: Uint8Array, integerFields: IntegerFie
 }
 
 /**
- * Reads a payload object, checking every named integer field that is present. A field that is
- * absent is left for the shape validator, which knows whether it is optional; this is the read a
- * handler's payload takes before the shape is checked.
+ * Reads a payload object, checking the exact token of every named integer field except absent
+ * fields and explicit nulls. The shape validator decides which are optional or nullable.
  */
 export function decodeObjectPayloadOptional(bytes: Uint8Array, integerFields: IntegerField): Record<string, unknown> {
   const { payload, sources } = parseObjectPayload(bytes);

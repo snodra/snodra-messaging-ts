@@ -263,6 +263,9 @@ function buildDefinition<State>(name: string, data: DefinitionData<State>): Saga
     handler: SagaHandler<State, never>,
     start: boolean,
   ): SagaDefinition<State> => {
+    if (event?.type === SAGA_COMMAND_FAILED_TYPE) {
+      throw new SagaError(`saga ${name} must use .commandFailed() to handle ${SAGA_COMMAND_FAILED_TYPE}`);
+    }
     const route = routeFor(name, event, options);
     const entry = Object.freeze({
       ...route,

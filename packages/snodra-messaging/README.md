@@ -21,8 +21,9 @@ processor instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra
 ## In-memory message store
 
 `MemoryStore` implements the external-call records and the saga ports (instances, dispatch, deadlines, failures and
-markers) in addition to the outbox, processed events, dead letters and processor control. Saga work joins the caller's
-transaction; external-call writes, dispatch relay bookkeeping and deadline claims commit independently. It is an
+markers) in addition to the outbox, processed events, dead letters and processor control. Direct calls to the
+transactional saga ports may join the caller's transaction. External-call writes, dispatch relay bookkeeping and
+deadline claims commit independently. It is an
 in-process store for tests and local runs; it does not persist data when the process exits.
 
 `runStoreConformance(() => new MemoryStore(), { level: 4 })` from `snodra-messaging/testing` passes all 28 message-store
@@ -31,8 +32,10 @@ checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually
 ## Sagas
 
 In this checkout, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
-event processor. Stage 2 applies events, tracks saga state and records dispatch entries and deadlines in a separate
-transaction. The background saga dispatch relay and deadline scheduler are pending. See the [workspace README](../../README.md#sagas).
+event processor. Stage 2 opens its own transaction to apply an event to a saga type and record dispatch entries
+and deadlines. As in Kotlin, a normal start is eligible only when none of that saga type's routes matched a live
+instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The background
+saga dispatch relay and deadline scheduler are pending. See the [workspace README](../../README.md#sagas).
 
 ## Level 4 settings
 
