@@ -299,6 +299,51 @@ function buildDefinition<State>(name: string, data: DefinitionData<State>): Saga
   return Object.freeze(definition);
 }
 
+/** Copy the parts of a structural shape read by the codec, including inherited descriptor values. */
+function snapshotShape(shape: t.Shape, copies: WeakMap<t.Shape, t.Shape>): t.Shape {
+  if (shape === null || typeof shape !== 'object') return shape;
+  const cached = copies.get(shape);
+  if (cached !== undefined) return cached;
+
+  // Memoize before descending: a shared descriptor stays shared, and the codec retains its own
+  // validation of recursive shapes when they are used.
+  const copy = { kind: shape.kind } as t.Shape;
+  copies.set(shape, copy);
+  switch (shape.kind) {
+    case 'object': {
+      const { fields } = shape;
+      if (fields === null || typeof fields !== 'object') {
+        Object.assign(copy, { fields });
+        break;
+      }
+      const fieldCopy: Record<string, t.Shape> = Object.create(Object.getPrototypeOf(fields));
+      for (const name of Object.getOwnPropertyNames(fields)) {
+        Object.defineProperty(fieldCopy, name, {
+          value: snapshotShape(fields[name] as t.Shape, copies),
+          enumerable: Object.propertyIsEnumerable.call(fields, name),
+        });
+      }
+      Object.assign(copy, { fields: Object.freeze(fieldCopy) });
+      break;
+    }
+    case 'array':
+    case 'set':
+      Object.assign(copy, { item: snapshotShape(shape.item, copies) });
+      break;
+    case 'map':
+      Object.assign(copy, { value: snapshotShape(shape.value, copies) });
+      break;
+    case 'optional':
+    case 'nullable':
+      Object.assign(copy, { inner: snapshotShape(shape.inner, copies) });
+      break;
+    case 'enum':
+      Object.assign(copy, { values: Array.isArray(shape.values) ? Object.freeze([...shape.values]) : shape.values });
+      break;
+  }
+  return Object.freeze(copy);
+}
+
 /** Declares a saga with the object shape used to store and restore its state. */
 export function saga<StateShape extends t.ObjectShape>(
   name: string,
@@ -316,11 +361,12 @@ export function saga<StateShape extends t.ObjectShape>(
   ) {
     throw new SagaError(`saga ${name} state must be a t.object shape`);
   }
+  const stateShape = snapshotShape(shape, new WeakMap()) as t.ObjectShape;
   const state: SagaState<t.InferShape<StateShape>> = {
     initial(factory) {
       if (typeof factory !== 'function') throw new SagaError(`saga ${name} initial state needs a factory function`);
       return buildDefinition<t.InferShape<StateShape>>(name, {
-        shape,
+        shape: stateShape,
         initial: factory,
         events: Object.freeze([]),
         deadlines: Object.freeze([]),

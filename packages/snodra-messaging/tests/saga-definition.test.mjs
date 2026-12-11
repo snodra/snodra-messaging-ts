@@ -3,6 +3,7 @@ import test from 'node:test';
 import { ErrorCode } from '../dist/hubpb/hub.js';
 import * as snodra from '../dist/index.js';
 import { errorFromWire, errorToWire } from '../dist/internal/error-wire.js';
+import { decodeShapeValue, encodeShapeValue } from '../dist/message.js';
 
 const sagaModule = new URL('../dist/saga.js', import.meta.url);
 const scopeModule = new URL('../dist/internal/saga-scope.js', import.meta.url);
@@ -118,6 +119,57 @@ test('registration validation checks initial encoding without running a handler'
   validateSagaDefinition(start(typed));
 });
 
+test('saga snapshots the state field table when declared, before initial is called', async () => {
+  const { validateSagaDefinition } = await import(sagaModule);
+  const fields = Object.assign(Object.create(null), { ['__proto__']: t.string(), constructor: t.integer() });
+  Object.defineProperty(fields, 'hidden', { value: t.string(), configurable: true });
+  const shape = { kind: 'object', fields };
+  const declaration = saga('orders.Structural', { state: shape });
+  Reflect.set(fields, '__proto__', t.boolean());
+  delete fields.constructor;
+  delete fields.hidden;
+  shape.fields = {};
+
+  const value = { ['__proto__']: 'id', constructor: 7 };
+  const definition = start(declaration.initial(() => value));
+  const { shape: storedShape } = validateSagaDefinition(definition);
+  assert.equal(Object.getPrototypeOf(storedShape.fields), null);
+  assert.ok(Object.hasOwn(storedShape.fields, 'hidden'));
+  assert.ok(!Object.propertyIsEnumerable.call(storedShape.fields, 'hidden'));
+  assert.equal(Buffer.from(encodeShapeValue(storedShape, value)).toString(), '{"__proto__":"id","constructor":7}');
+});
+
+test('saga snapshots nested structural descriptors and enum arrays', async () => {
+  const { sagaDefinitionData, validateSagaDefinition } = await import(sagaModule);
+  const values = ['charging', 'charged'];
+  const enumShape = Object.assign(Object.create({ kind: 'enum' }), { values });
+  const optional = { kind: 'optional', inner: enumShape };
+  const map = { kind: 'map', value: optional };
+  const set = { kind: 'set', item: map };
+  const array = { kind: 'array', item: set };
+  const nested = { kind: 'object', fields: { list: array } };
+  const value = { nested: { list: [new Set([{ step: 'charging' }])] } };
+  const definition = start(saga('orders.Nested', { state: t.object({ nested }) }).initial(() => value));
+
+  values.splice(0, 1, 'other');
+  const storedShape = sagaDefinitionData(definition).shape;
+  const storedEnum = storedShape.fields.nested.fields.list.item.item.value.inner;
+  assert.deepEqual(storedEnum.values, ['charging', 'charged']);
+  assert.ok(Object.isFrozen(storedEnum.values));
+  assert.ok(Object.isFrozen(storedEnum));
+
+  array.item = t.string();
+  set.item = t.boolean();
+  map.value = t.string();
+  optional.inner = t.integer();
+  delete nested.fields.list;
+  assert.equal(enumShape.values[0], 'other');
+  validateSagaDefinition(definition);
+  const bytes = encodeShapeValue(storedShape, value);
+  assert.equal(Buffer.from(bytes).toString(), '{"nested":{"list":[[{"step":"charging"}]]}}');
+  assert.deepEqual(decodeShapeValue(storedShape, bytes), value);
+});
+
 test('a string-map event can route by one of its keys', async () => {
   const { sagaDefinitionData } = await import(sagaModule);
   const Labels = message('orders.Labels', { shape: t.map(t.string()) });
@@ -211,5 +263,41 @@ for (const [marker, classifier] of [
       details.fill(0);
       assert.equal(classifier(received), expected, JSON.stringify(text));
     }
+  });
+
+  test(`received ${marker} trims exactly the Kotlin JVM whitespace boundaries`, () => {
+    const text = `{"snodra":"${marker}"}`;
+    const classify = (details) =>
+      classifier(errorFromWire('orders.Charge', { code: ErrorCode.HANDLER_ERROR, message: 'failed', details }));
+    const whitespace = [
+      0x09,
+      0x0a,
+      0x0b,
+      0x0c,
+      0x0d,
+      0x1c,
+      0x1d,
+      0x1e,
+      0x1f,
+      0x20,
+      0xa0,
+      0x1680,
+      ...Array.from({ length: 11 }, (_, i) => 0x2000 + i),
+      0x2028,
+      0x2029,
+      0x202f,
+      0x205f,
+      0x3000,
+    ];
+    for (const codePoint of [...whitespace, 0x85, 0xfeff]) {
+      const character = String.fromCodePoint(codePoint);
+      const expected = whitespace.includes(codePoint);
+      for (const padded of [`${character}${text}`, `${text}${character}`]) {
+        assert.equal(classify(Buffer.from(padded)), expected, `U+${codePoint.toString(16)}: ${JSON.stringify(padded)}`);
+      }
+    }
+    assert.equal(classify(Buffer.from(`{\u001c"snodra":"${marker}"}`)), false);
+    assert.equal(classify(Buffer.concat([Buffer.of(0xff), Buffer.from(text)])), false);
+    assert.equal(classify(Buffer.concat([Buffer.from(text), Buffer.of(0xff)])), false);
   });
 }

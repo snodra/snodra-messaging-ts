@@ -4,7 +4,10 @@ import { receivedErrorDetails } from './internal/error-wire.js';
 
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 const markerDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const surroundingWhitespace = /^\p{White_Space}+|\p{White_Space}+$/gu;
+// Kotlin JVM Char.isWhitespace: Java's isWhitespace or isSpaceChar, excluding NEL and BOM.
+const surroundingWhitespace =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Kotlin trims these control characters.
+  /^[\u0009-\u000d\u001c-\u001f\p{Separator}]+|[\u0009-\u000d\u001c-\u001f\p{Separator}]+$/gu;
 
 /** A transient external failure: the call can be retried. */
 export class RetryableError extends HandlerError {
