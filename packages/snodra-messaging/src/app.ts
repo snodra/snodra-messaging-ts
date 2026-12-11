@@ -1222,21 +1222,24 @@ export class App {
   private sagaGauges: SagaGaugeSampler | undefined;
   private readonly sagaStop = new AbortController();
 
-  /** The administration of parked saga events. Its operations require a started app. */
-  readonly sagaFailures: SagaFailures = sagaFailureAdministration(
+  private readonly sagaAdmin = sagaFailureAdministration(
     () => {
-      this.requireStartedForSagaFailures();
       if (this.store === undefined) throw new ConfigurationError('saga failure administration needs a message store');
-      return this.store.sagas.failures;
-    },
-    async (failure) => {
+      const failures = this.store.sagas.failures;
       this.requireStartedForSagaFailures();
+      return failures;
+    },
+    async (failure, signal) => {
       if (this.sagaStage === undefined) {
         throw new InvalidRequestError(`saga type '${failure.sagaType}' does not run in this app`);
       }
-      return this.sagaStage.reapply(failure);
+      return this.sagaStage.reapply(failure, signal);
     },
+    () => this.requireStartedForSagaFailures(),
   );
+
+  /** The administration of parked saga events. Its operations require a started app. */
+  readonly sagaFailures: SagaFailures = this.sagaAdmin.api;
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
@@ -1554,10 +1557,14 @@ export class App {
         this.notifyStopped();
         return Promise.resolve();
       case 'starting':
-      case 'started':
+      case 'started': {
         this.state = 'stopping';
-        this.stopPromise = this.doStop();
+        // Publish the shared promise before abort listeners or adapters can reenter stop().
+        const stopping = Promise.withResolvers<void>();
+        this.stopPromise = stopping.promise;
+        void this.doStop().then(stopping.resolve, stopping.reject);
         return this.stopPromise;
+      }
     }
   }
 
@@ -3999,7 +4006,12 @@ export class App {
   private async doStop(): Promise<void> {
     const pool = this.pool;
     // Stop taking new saga work immediately, while already-sent commands keep their reply path.
-    const sagaDrain = Promise.allSettled([this.sagaRelay?.stop(), this.sagaDeadlines?.stop(), this.sagaGauges?.stop()]);
+    const sagaDrain = Promise.allSettled([
+      this.sagaAdmin.stop(),
+      this.sagaRelay?.stop(),
+      this.sagaDeadlines?.stop(),
+      this.sagaGauges?.stop(),
+    ]);
     let failure: unknown;
     try {
       await pool?.deregister();

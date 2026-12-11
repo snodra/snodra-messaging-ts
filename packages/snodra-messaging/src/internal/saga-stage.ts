@@ -87,9 +87,32 @@ interface EventAttempt {
   readonly failure?: SagaFailureDocument;
 }
 
+// Store adapters shared by apps in this process can prove that a competing retry staged a delete.
+const applyingFailures = new WeakMap<MessageStore['sagas']['failures'], Map<string, SagaFailureDocument>>();
+
+function sameParkedEvent(
+  expected: SagaFailureDocument,
+  current: SagaFailureDocument | undefined,
+): current is SagaFailureDocument {
+  return (
+    current !== undefined &&
+    expected.id === current.id &&
+    expected.sagaType === current.sagaType &&
+    expected.eventId === current.eventId &&
+    expected.eventType === current.eventType &&
+    expected.payload === current.payload &&
+    expected.firstFailedAtMs === current.firstFailedAtMs &&
+    Object.keys(expected.headers).length === Object.keys(current.headers).length &&
+    Object.entries(expected.headers).every(
+      ([name, value]) => Object.hasOwn(current.headers, name) && current.headers[name] === value,
+    )
+  );
+}
+
 class Duplicate {}
 class UnclaimedNotice {}
 class StaleDeadline {}
+class CompetingFailureRetry extends MessageStoreConflictError {}
 class AttemptsExhausted {
   constructor(
     readonly error: unknown,
@@ -218,21 +241,96 @@ export class SagaStage {
     }
   }
 
-  async reapply(failure: SagaFailureDocument): Promise<boolean> {
+  async reapply(failure: SagaFailureDocument, signal: AbortSignal = this.signal): Promise<boolean> {
     const saga = this.requireSaga(failure.sagaType);
-    const version = headerVersion(failure.headers);
-    const compatible =
-      failure.eventType === SAGA_COMMAND_FAILED_TYPE
-        ? saga.data.failure !== undefined && version === SagaCommandFailed.version
-        : saga.data.events.some(({ event }) => event.type === failure.eventType && event.version === version);
-    if (!compatible) return false;
     const context = {
       eventId: failure.eventId,
       correlationId: failure.headers[EVENT_HEADERS.correlationId] || failure.eventId,
       headers: failure.headers,
-      signal: this.signal,
+      signal,
+      checkDeadline: () => signal.throwIfAborted(),
     };
     return this.deliver({ saga, type: failure.eventType, payload: encoder.encode(failure.payload), context, failure });
+  }
+
+  private compatible(saga: RegisteredSaga, failure: SagaFailureDocument): boolean {
+    const version = headerVersion(failure.headers);
+    return failure.eventType === SAGA_COMMAND_FAILED_TYPE
+      ? saga.data.failure !== undefined && version === SagaCommandFailed.version
+      : saga.data.events.some(({ event }) => event.type === failure.eventType && event.version === version);
+  }
+
+  private async applyParked<Result>(
+    failure: SagaFailureDocument,
+    saga: RegisteredSaga,
+    check: () => void,
+    apply: (tx: Tx) => Promise<Result>,
+  ): Promise<Result | undefined> {
+    const { failures } = this.ports;
+    let active = applyingFailures.get(failures);
+    if (active === undefined) {
+      active = new Map();
+      applyingFailures.set(failures, active);
+    }
+    let claimed: SagaFailureDocument | undefined;
+    try {
+      return await this.transaction(async (tx) => {
+        const current = await failures.find(failure.id, tx);
+        check();
+        if (!sameParkedEvent(failure, current) || !this.compatible(saga, current)) return undefined;
+        try {
+          if (!(await failures.delete(failure.id, tx))) return undefined;
+        } catch (error) {
+          if (error instanceof MessageStoreConflictError && sameParkedEvent(failure, active.get(failure.id))) {
+            throw new CompetingFailureRetry(error.message);
+          }
+          throw error;
+        }
+        active.set(failure.id, current);
+        claimed = current;
+        check();
+        return apply(tx);
+      }, check);
+    } finally {
+      if (claimed !== undefined && active.get(failure.id) === claimed) active.delete(failure.id);
+    }
+  }
+
+  private async recordRetryFailure(
+    failure: SagaFailureDocument,
+    exhausted: AttemptsExhausted,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { failures } = this.ports;
+    const reason = describe(exhausted.error);
+    const now = this.deps.clock.now();
+    const check = () => signal.throwIfAborted();
+    for (let attempt = 0; ; attempt += 1) {
+      check();
+      try {
+        await this.transaction(async (tx) => {
+          const current = await failures.find(failure.id, tx);
+          check();
+          if (!sameParkedEvent(failure, current)) return;
+          const newer =
+            current.lastFailedAtMs > now || (current.lastFailedAtMs === now && current.attempts !== failure.attempts);
+          await failures.failedAgain(
+            failure.id,
+            newer ? current.error : reason,
+            exhausted.attempts,
+            Math.max(now, current.lastFailedAtMs),
+            tx,
+          );
+        }, check);
+        return;
+      } catch (error) {
+        if (!(error instanceof MessageStoreConflictError)) throw error;
+        check();
+        const current = await failures.find(failure.id, NO_TRANSACTION);
+        if (!sameParkedEvent(failure, current)) return;
+        if (attempt === 2) throw error;
+      }
+    }
   }
 
   private requireSaga(type: string): RegisteredSaga {
@@ -245,22 +343,26 @@ export class SagaStage {
     const { saga, context, type, failure } = event;
     const marker = `saga:${saga.name}:${context.eventId}`;
     const telemetry = this.deps.telemetry;
+    let competingAttempts = 0;
+    const apply = (tx: Tx, now = this.deps.clock.now()) => {
+      return type === SAGA_COMMAND_FAILED_TYPE ? this.notice(event, now, tx) : this.event(event, now, tx);
+    };
     try {
       const result = await this.retry(
         context.signal,
         () => telemetry.sagaEvent?.(saga.name, 'conflict'),
         () =>
-          this.transaction(async (tx) => {
-            const now = this.deps.clock.now();
-            if (failure === undefined) {
-              if (await this.ports.markers.exists(marker, tx)) throw new Duplicate();
-              await this.ports.markers.insert(marker, type, now, tx);
-            } else if (!(await this.ports.failures.delete(failure.id, tx))) {
-              return undefined;
-            }
-            if (type === SAGA_COMMAND_FAILED_TYPE) return this.notice(event, now, tx);
-            return this.event(event, now, tx);
-          }, context.checkDeadline),
+          failure === undefined
+            ? this.transaction(async (tx) => {
+                const now = this.deps.clock.now();
+                if (await this.ports.markers.exists(marker, tx)) throw new Duplicate();
+                await this.ports.markers.insert(marker, type, now, tx);
+                return apply(tx, now);
+              }, context.checkDeadline)
+            : this.applyParked(failure, saga, () => context.signal.throwIfAborted(), apply).catch((error: unknown) => {
+                if (error instanceof CompetingFailureRetry) competingAttempts += 1;
+                throw error;
+              }),
         context.checkDeadline,
       );
       if (result === undefined) return false;
@@ -277,21 +379,19 @@ export class SagaStage {
         return false;
       }
       if (!(error instanceof AttemptsExhausted)) throw error;
-      const reason = describe(error.error);
-      const now = this.deps.clock.now();
       if (failure !== undefined) {
-        try {
-          await this.transaction(
-            (tx) => this.ports.failures.failedAgain(failure.id, reason, error.attempts, now, tx),
-            context.checkDeadline,
+        // A retry that lost the parked-row delete never got to apply the event.
+        if (error.attempts > competingAttempts) {
+          await this.recordRetryFailure(
+            failure,
+            new AttemptsExhausted(error.error, error.attempts - competingAttempts),
+            context.signal,
           );
-        } catch (bookkeepingError) {
-          // A competing retry can still own the row when this one's attempts are exhausted.
-          // Let that transaction settle without overwriting its result.
-          if (!(bookkeepingError instanceof MessageStoreConflictError)) throw bookkeepingError;
         }
         return false;
       }
+      const reason = describe(error.error);
+      const now = this.deps.clock.now();
       try {
         await this.transaction(async (tx) => {
           if (await this.ports.markers.exists(marker, tx)) throw new Duplicate();
@@ -360,7 +460,9 @@ export class SagaStage {
       const association = { key: route.key, value: associated };
       const invocation = invocationOf(route, value);
       routed.push({ association, invocation });
+      context.checkDeadline?.();
       const live = await this.ports.sagas.findLive(saga.name, association.key, association.value, tx);
+      context.checkDeadline?.();
       if (route.forceNew) {
         starts.push({ association, startKey: undefined });
       } else if (route.start) {

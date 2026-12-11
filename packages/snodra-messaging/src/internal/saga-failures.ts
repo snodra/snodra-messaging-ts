@@ -14,26 +14,50 @@ export interface SagaFailures {
 
 export function sagaFailureAdministration(
   failures: () => FailureStore,
-  reapply: (failure: SagaFailureDocument) => Promise<boolean>,
-): SagaFailures {
+  reapply: (failure: SagaFailureDocument, signal: AbortSignal) => Promise<boolean>,
+  requireStarted: () => void,
+): { api: SagaFailures; stop(): Promise<void> } {
+  const shutdown = new AbortController();
+  const inflight = new Set<Promise<unknown>>();
+  const run = async <Result>(body: () => Promise<Result>): Promise<Result> => {
+    requireStarted();
+    const work = Promise.resolve().then(() => {
+      requireStarted();
+      return body();
+    });
+    inflight.add(work);
+    try {
+      return await work;
+    } finally {
+      inflight.delete(work);
+    }
+  };
+  const retry = (failure: SagaFailureDocument) => {
+    requireStarted();
+    return reapply(failure, shutdown.signal);
+  };
   return {
-    async list(sagaType) {
-      return failures().list(sagaType, NO_TRANSACTION);
+    api: {
+      list: (sagaType) => run(() => failures().list(sagaType, NO_TRANSACTION)),
+      retry: (id) =>
+        run(async () => {
+          const failure = await failures().find(id, NO_TRANSACTION);
+          return failure === undefined ? false : retry(failure);
+        }),
+      retryAll: (sagaType) =>
+        run(async () => {
+          const parked = await failures().list(sagaType, NO_TRANSACTION);
+          let applied = 0;
+          for (const failure of parked) {
+            if (await retry(failure)) applied += 1;
+          }
+          return applied;
+        }),
+      discard: (id) => run(() => failures().delete(id, NO_TRANSACTION)),
     },
-    async retry(id) {
-      const failure = await failures().find(id, NO_TRANSACTION);
-      return failure === undefined ? false : reapply(failure);
-    },
-    async retryAll(sagaType) {
-      const parked = await failures().list(sagaType, NO_TRANSACTION);
-      let applied = 0;
-      for (const failure of parked) {
-        if (await reapply(failure)) applied += 1;
-      }
-      return applied;
-    },
-    async discard(id) {
-      return failures().delete(id, NO_TRANSACTION);
+    async stop() {
+      shutdown.abort();
+      await Promise.allSettled(inflight);
     },
   };
 }

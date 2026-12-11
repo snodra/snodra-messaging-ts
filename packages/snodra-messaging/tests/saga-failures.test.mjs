@@ -6,6 +6,7 @@ import {
   InvalidRequestError,
   MemoryEventStore,
   MemoryStore,
+  MessageStoreConflictError,
   message,
   NoTelemetry,
   saga,
@@ -17,6 +18,204 @@ const sagaTest = (name, body) => test(name, { timeout: 5000 }, body);
 const payment = 'orders.Payment';
 const shipping = 'orders.Shipping';
 const Order = message('orders.OrderPlaced', { shape: t.object({ id: t.string() }) });
+
+for (const boundary of ['lookup', 'list', 'transactional find']) {
+  sagaTest(`a replacement survives a retry suspended at ${boundary}`, async (context) => {
+    let calls = 0;
+    const { app, store, failures } = harness(context, {
+      defs: [
+        definition(payment, () => {
+          calls += 1;
+        }),
+      ],
+    });
+    const row = await park(store, 'replace');
+    const method = boundary === 'list' ? 'list' : 'find';
+    const read = failures[method].bind(failures);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    context.mock.method(failures, method, async (id, tx) => {
+      const result = await read(id, tx);
+      if (boundary !== 'transactional find' || (tx && !tx.isNone)) {
+        entered.resolve();
+        await release.promise;
+      }
+      return result;
+    });
+    await app.start();
+    const retry = boundary === 'list' ? app.sagaFailures.retryAll(payment) : app.sagaFailures.retry(row.id);
+    const replacement = { ...row, headers: { 'snodra-schema-version': '2' } };
+    try {
+      await Promise.race([entered.promise, retry]);
+      assert.equal(calls, 0, 'retry reached the read barrier before invoking the handler');
+      await app.sagaFailures.discard(row.id);
+      await failures.save(replacement);
+    } finally {
+      release.resolve();
+      await retry;
+    }
+    assert.equal(await retry, boundary === 'list' ? 0 : false);
+    assert.deepEqual(await failures.find(row.id), replacement);
+    assert.equal(calls, 0);
+  });
+}
+
+for (const change of ['newer update', 'replacement', 'unrelated conflict']) {
+  sagaTest(`held failedAgain cannot hide or clobber a ${change}`, async (context) => {
+    const { app, store, failures } = harness(context, {
+      defs: [
+        definition(payment, () => {
+          throw new Error('old retry');
+        }),
+      ],
+    });
+    const row = await park(store, 'failed');
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const update = failures.failedAgain.bind(failures);
+    let first = true;
+    const conflict = new MessageStoreConflictError('unrelated bookkeeping failure');
+    context.mock.method(failures, 'failedAgain', async (...args) => {
+      if (change === 'unrelated conflict') throw conflict;
+      if (first) {
+        first = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return update(...args);
+    });
+    await app.start();
+    if (change === 'unrelated conflict') {
+      await assert.rejects(app.sagaFailures.retry(row.id), (error) => error === conflict);
+      return;
+    }
+    const retry = app.sagaFailures.retry(row.id);
+    const replacement = { ...row, firstFailedAtMs: 200, lastFailedAtMs: 200 };
+    try {
+      await entered.promise;
+      if (change === 'replacement') {
+        await failures.delete(row.id);
+        await failures.save(replacement);
+      } else {
+        await update(row.id, 'newer', 7, 200);
+      }
+    } finally {
+      release.resolve();
+      assert.equal(await retry, false);
+    }
+    assert.deepEqual(
+      await failures.find(row.id),
+      change === 'replacement'
+        ? replacement
+        : {
+            ...row,
+            error: 'newer',
+            lastFailedAtMs: 200,
+            attempts: 10,
+          },
+    );
+  });
+}
+
+for (const boundary of ['list', 'find', 'delete', 'handler', 'failedAgain']) {
+  sagaTest(`app stop drains admitted administration at ${boundary}`, async (context) => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let calls = 0;
+    let signal;
+    let reentered;
+    const { app, store, failures } = harness(context, {
+      defs: [
+        definition(payment, async (_state, _event, ctx) => {
+          calls += 1;
+          signal = ctx.signal;
+          signal.addEventListener(
+            'abort',
+            () => {
+              reentered = app.stop();
+            },
+            { once: true },
+          );
+          if (boundary === 'failedAgain') throw new Error('again');
+          entered.resolve();
+          await release.promise;
+        }),
+      ],
+    });
+    const row = await park(store, 'shutdown');
+    let stopping;
+    if (boundary !== 'handler') {
+      const operation = failures[boundary].bind(failures);
+      context.mock.method(failures, boundary, (...args) => {
+        // A synchronous adapter can ask the app to stop on the very first issued operation.
+        if (boundary === 'list') stopping = app.stop();
+        entered.resolve();
+        return release.promise.then(() => operation(...args));
+      });
+    }
+    await app.start();
+    const admin =
+      boundary === 'list'
+        ? app.sagaFailures.list()
+        : boundary === 'delete'
+          ? app.sagaFailures.discard(row.id)
+          : app.sagaFailures.retry(row.id);
+    const settled = Promise.allSettled([admin]);
+    let stopped = false;
+    try {
+      await entered.promise;
+      const shutdown = stopping ?? app.stop();
+      stopping = shutdown.then(() => {
+        stopped = true;
+      });
+      await setImmediate();
+      assert.equal(stopped, false);
+      await assert.rejects(app.sagaFailures.list(), /stopping/);
+      if (boundary === 'handler') {
+        assert.equal(signal.aborted, true);
+        assert.equal(reentered, shutdown);
+      }
+    } finally {
+      release.resolve();
+      await Promise.all([stopping, settled]);
+    }
+    assert.equal(calls, Number(boundary === 'handler' || boundary === 'failedAgain'));
+    if (boundary === 'handler') assert.deepEqual(await failures.find(row.id), row);
+  });
+}
+
+sagaTest('app stop drains an issued applying commit without changing its result', async (context) => {
+  const { app, store, failures } = harness(context);
+  const row = await park(store, 'committing');
+  const committing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const transaction = store.transaction.bind(store);
+  context.mock.method(store, 'transaction', (body) =>
+    transaction(async (tx) => {
+      const result = await body(tx);
+      committing.resolve();
+      await release.promise;
+      return result;
+    }),
+  );
+  await app.start();
+  const admin = app.sagaFailures.retry(row.id);
+  let stopping;
+  try {
+    await committing.promise;
+    let stopped = false;
+    stopping = app.stop().then(() => {
+      stopped = true;
+    });
+    await setImmediate();
+    assert.equal(stopped, false);
+  } finally {
+    release.resolve();
+    await Promise.all([stopping, admin]);
+  }
+  assert.equal(await admin, true);
+  assert.equal(await failures.find(row.id), undefined);
+});
 
 function definition(name, handle = () => {}) {
   return saga(name, { state: t.object({ count: t.integer() }) })

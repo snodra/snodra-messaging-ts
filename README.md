@@ -884,8 +884,10 @@ While the app is started, `app.sagaFailures.list(sagaType?)` lists parked events
 `retry(id)` and `retryAll(sagaType)` reapply compatible events to the original saga type and remove each parked
 row in the transaction that applies it. A retry of a saga type this app does not run is refused. Missing handlers
 or mismatched event versions leave the parked row unchanged; a failed retry records the latest error and adds its
-attempts. `discard(id)` removes a row without applying its event. Retry and discard both preserve the event marker
-that prevents an ordinary redelivery from applying it.
+attempts while preserving newer failure details. `discard(id)` removes a row without applying its event. Retry
+and discard both preserve the event marker that prevents an ordinary redelivery from applying it. A retry leaves
+a replacement with different event data or first-failure time alone. Shutdown refuses new administration calls,
+signals running retries to stop, and waits for admitted operations and any already-issued store work to settle.
 
 With enabled saga registrations and telemetry that sets `countsSagas` at startup, the runtime samples live
 instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered

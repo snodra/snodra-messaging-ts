@@ -141,6 +141,7 @@ interface Transaction {
   readonly dispatch: Overlay<SagaDispatchDocument>;
   readonly deadlines: Overlay<DeadlineDocument>;
   readonly failures: Overlay<SagaFailureDocument>;
+  readonly failureReads: Map<string, number | undefined>;
 }
 
 interface DispatchLease {
@@ -216,6 +217,7 @@ class Memory {
       dispatch: new Overlay(),
       deadlines: new Overlay(),
       failures: new Overlay(),
+      failureReads: new Map(),
     };
     this.data.nextTx += 1;
     const handle: Tx<Inner> = Object.freeze({ inner: undefined, isNone: false });
@@ -1415,7 +1417,12 @@ class MemorySagaFailures implements FailureStore {
   constructor(private readonly memory: Memory) {}
 
   async find(id: string, tx?: Tx): Promise<SagaFailureDocument | undefined> {
-    const failure = this.memory.data.failures.get(this.memory.resolve(tx)?.failures, id);
+    const state = this.memory.resolve(tx);
+    const table = this.memory.data.failures;
+    if (state !== undefined && !state.failureReads.has(id)) {
+      state.failureReads.set(id, table.rows.get(id)?.version);
+    }
+    const failure = table.get(state?.failures, id);
     return failure === undefined ? undefined : copyFailure(failure);
   }
 
@@ -1450,7 +1457,13 @@ class MemorySagaFailures implements FailureStore {
   }
 
   #write(id: string, failure: SagaFailureDocument | undefined, state: Transaction | undefined): void {
-    this.memory.write(this.memory.data.failures, 'failures', state?.failures, state, id, failure);
+    const table = this.memory.data.failures;
+    // A transactional find guards the subsequent write, even if a plain mutation slipped between them.
+    if (state?.failureReads.has(id) && state.failureReads.get(id) !== table.rows.get(id)?.version) {
+      state.doomed = true;
+      throw new MessageStoreConflictError(`write conflict: failures record '${id}' changed since it was read`);
+    }
+    this.memory.write(table, 'failures', state?.failures, state, id, failure);
   }
 }
 
