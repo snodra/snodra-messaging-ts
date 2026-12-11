@@ -1318,7 +1318,7 @@ function isJsonObject(payload: Uint8Array): boolean {
 }
 
 /** Resolves true when `call` settles within `ms`, false when the bound passes first. */
-function settleWithin(clock: Clock, call: Promise<unknown>, ms: number): Promise<boolean> {
+export function settleWithin(clock: Clock, call: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
     let timer: ClockTimer | undefined;

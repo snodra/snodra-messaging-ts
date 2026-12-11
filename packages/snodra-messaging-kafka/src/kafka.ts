@@ -210,6 +210,18 @@ export class KafkaEventStore implements EventStore {
     if (!validTopic(spec.source)) {
       throw new EventStoreInvalidError(`the topic ${JSON.stringify(spec.source)} cannot exist`);
     }
+    return this.join(spec, {});
+  }
+
+  /**
+   * Joins `spec` with the consumer's start position and topic creation chosen by the caller: a
+   * partner source starts where its configuration says and never lets the broker create the
+   * topic. @internal
+   */
+  async join(spec: SubscriptionSpec, options: JoinOptions): Promise<EventStoreSubscription> {
+    if (this.#closed) {
+      throw new EventStoreFailedError('the event store is closed');
+    }
     this.#instances += 1;
     const subscription = new KafkaSubscription(
       this,
@@ -217,6 +229,7 @@ export class KafkaEventStore implements EventStore {
       spec,
       this.#config,
       clientIdOf(this.#config.clientId, spec.name, this.#instances),
+      options,
     );
     await subscription.start();
     return subscription;
@@ -368,6 +381,14 @@ export class KafkaEventStore implements EventStore {
   }
 }
 
+/** How a subscription's consumer starts and whether its metadata requests may create the topic. @internal */
+export interface JoinOptions {
+  /** Where a group with no committed offset starts; `true` (the earliest offset) by default. */
+  readonly fromBeginning?: boolean;
+  /** Sets the client's `allow.auto.create.topics`; the client's own default when absent. */
+  readonly allowAutoTopicCreation?: boolean;
+}
+
 /** One instance's subscription of a processor: a consumer of the group and what it fetched. */
 class KafkaSubscription implements EventStoreSubscription {
   readonly #store: KafkaEventStore;
@@ -408,6 +429,7 @@ class KafkaSubscription implements EventStoreSubscription {
     spec: SubscriptionSpec,
     config: ResolvedConfig,
     clientId: string,
+    options: JoinOptions = {},
   ) {
     this.#store = store;
     this.#spec = spec;
@@ -418,7 +440,10 @@ class KafkaSubscription implements EventStoreSubscription {
       'client.id': clientId,
       kafkaJS: {
         groupId: spec.name,
-        fromBeginning: true,
+        fromBeginning: options.fromBeginning ?? true,
+        ...(options.allowAutoTopicCreation === undefined
+          ? {}
+          : { allowAutoTopicCreation: options.allowAutoTopicCreation }),
         autoCommit: false,
         sessionTimeout: config.sessionTimeoutMs,
         // The classic group protocol (the client's default) and `range`, the assignor the other
@@ -944,8 +969,8 @@ export function clientIdOf(base: string, name: string, instance: number): string
   return bytes.subarray(0, MAX_CLIENT_ID_BYTES).toString('utf8');
 }
 
-/** Whether `name` is a topic Kafka can have: 1 to 249 characters of `[a-zA-Z0-9._-]`. */
-function validTopic(name: string): boolean {
+/** Whether `name` is a topic Kafka can have: 1 to 249 characters of `[a-zA-Z0-9._-]`. @internal */
+export function validTopic(name: string): boolean {
   return name.length > 0 && name.length <= 249 && /^[a-zA-Z0-9._-]+$/.test(name) && name !== '.' && name !== '..';
 }
 

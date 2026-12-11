@@ -123,6 +123,10 @@ the version instead of being mis-patched.
   two are the same.
 - **`lag` is a lower bound until a partition delivered something.** The add-on knows a partition's head from the
   records it saw; before the first delivery it counts the records it holds, not the ones the stream has.
+- **No partner source.** The core reads partner sources (`app.externalSource`), but this add-on ships no provider for a
+  partner's RabbitMQ stream: no reference library has one (Kotlin, Go, Python and Rust ship a Kafka partner source
+  only), and every official library ships the same set. Use `snodra-messaging-kafka`'s `kafkaExternalSource` for a
+  partner's Kafka topic, or `app.acceptExternal` from your own reader.
 - **No stream is created.** The infrastructure does (`rabbitmq-streams add_super_stream snodra.events --partitions 6`,
   and `rabbitmqadmin declare queue --name snodra.events.dlt --type stream --durable true`).
 

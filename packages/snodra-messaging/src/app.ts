@@ -29,7 +29,7 @@ import {
 } from './errors.js';
 import type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
 import type { EventStore } from './eventstore.js';
-import type { IdempotencyOptions, IngressResult } from './external.js';
+import type { ExternalSourceProvider, ExternalTranslator, IdempotencyOptions, IngressResult } from './external.js';
 import type { Guard } from './guards.js';
 import {
   Cancel,
@@ -57,6 +57,7 @@ import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
 import { EventRegistry } from './internal/event-registry.js';
+import { type ExternalSource, ExternalSources, validateExternalSource } from './internal/external-source.js';
 import { DEFAULT_HEARTBEAT_INTERVAL_MS } from './internal/heartbeat.js';
 import { IdempotentWork, idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
@@ -1231,6 +1232,8 @@ export class App {
   private sagaGauges: SagaGaugeSampler | undefined;
   private readonly sagaStop = new AbortController();
   private ingress: ExternalIngress | undefined;
+  private readonly externalSources: ExternalSource[] = [];
+  private sourceReaders: ExternalSources | undefined;
 
   private readonly sagaAdmin = sagaFailureAdministration(
     () => {
@@ -1553,6 +1556,34 @@ export class App {
       options,
       reply,
     );
+  }
+
+  /**
+   * Registers the partner source `name`: from `start()` to `stop()` one reader joins the provider's
+   * subscription, translates each record and dispatches the event locally as `acceptExternal` does,
+   * whatever `consumerEnabled` says. `name` is stable: it prefixes the dedupe ids
+   * (`<name>:<dedupeKey>`, else `<name>:<segment>:<position>`). A blank name, surrounding spaces, a
+   * reserved name (`processor`, `saga`, `ingress`, `failed`), a name registered twice, a provider
+   * whose `name` differs and an app without a message store are refused with `ConfigurationError`.
+   * Registration closes at `start()`.
+   */
+  externalSource(name: string, provider: ExternalSourceProvider, translator: ExternalTranslator): void {
+    if (this.state !== 'new') throw new RegistrationClosedError();
+    validateExternalSource(name, provider, translator, this.externalSources);
+    if (this.store === undefined) {
+      throw new ConfigurationError(
+        `external source '${name}' needs a message store, which keeps its markers: pass store in AppOptions`,
+      );
+    }
+    this.externalSources.push({ name, provider, translate: translator });
+  }
+
+  /**
+   * The partner sources whose reader an error outside the translator and the handlers ended, sorted:
+   * nothing reads them until the app is started again.
+   */
+  stoppedSources(): readonly string[] {
+    return this.sourceReaders?.stoppedSources() ?? [];
   }
 
   /** Registers a saga in the default event processor. Registration closes at `start()`. */
@@ -2236,6 +2267,7 @@ export class App {
       // reported: with no hub the threshold is the protocol's default heartbeat interval.
       this.startDelayWatch();
       await this.startConsumers();
+      this.startSources();
       return;
     }
     const input: RegisterInput = {
@@ -2287,6 +2319,22 @@ export class App {
     if (this.state !== 'started') return;
     this.startDelayWatch();
     await this.startConsumers();
+    this.startSources();
+  }
+
+  /** Starts one reader per partner source after the consumers, whatever `consumerEnabled` says. */
+  private startSources(): void {
+    const store = this.store;
+    if (this.state !== 'started' || store === undefined || this.externalSources.length === 0) return;
+    const readers = new ExternalSources({
+      sources: this.externalSources,
+      dispatcher: this.localDispatcher(store),
+      clock: this.clock,
+      maxAttempts: this.settings.consumerMaxAttempts,
+      backoff: DEFAULT_EVENT_BACKOFF,
+    });
+    this.sourceReaders = readers;
+    readers.start();
   }
 
   private prepareExternalCalls(): void {
@@ -4178,6 +4226,9 @@ export class App {
     // store's own background work ends — each bounded — before the connection closes.
     const plane = this.controlPlane;
     this.controlPlane = undefined;
+    // The sources stop reading before the saga stage refuses work, so a record whose saga stage is
+    // cut short is left unacknowledged rather than given up.
+    const sourcesStopping = this.sourceReaders?.stop();
     this.sagaStop.abort();
     const planeConsumers = plane?.detach() ?? [];
     const stopping = new Set<EventConsumer>([...this.consumers, ...planeConsumers]);
@@ -4189,6 +4240,11 @@ export class App {
       }
     }
     this.consumers.length = 0;
+    try {
+      await sourcesStopping;
+    } catch (error) {
+      failure ??= error;
+    }
     await ingressDrain;
     // Late handler continuations can no longer begin bookkeeping. Keep the store available
     // for the bounded settlement chains already admitted, including their follow-up writes.

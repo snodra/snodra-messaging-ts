@@ -40,6 +40,39 @@ const app = new App(settingsFromEnv(), {
 `kafka()` refuses a blank bootstrap or client id, a client id over 255 bytes, a request timeout not longer than the
 session timeout, and a non-positive bound, with `EventStoreInvalidError`.
 
+## Partner sources
+
+`kafkaExternalSource(name, service, { topic })` reads a partner's Kafka topic into the service's own events: an
+`ExternalSourceProvider` the core reads when it is registered under the same name with `app.externalSource`.
+
+```ts
+import { App, settingsFromEnv } from 'snodra-messaging';
+import { kafkaExternalSource } from 'snodra-messaging-kafka';
+
+const app = new App(settingsFromEnv(), { store: yourMessageStore });
+app.externalSource(
+  'partner',
+  kafkaExternalSource('partner', 'orders-service', { topic: 'partner.orders' }),
+  (record) => ({ event: OrderPlaced(JSON.parse(new TextDecoder().decode(record.payload))) }),
+);
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `topic` | required | the partner's topic; never created by the source |
+| `groupId` | `<service>.external.<name>` | the consumer group the source reads in |
+| `bootstrapServers` | the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP`) | the partner's cluster |
+| `startAt` | `earliest` | where a group with no committed offset starts: `earliest` or `latest` |
+
+The topic is read as a processor's subscription is: the partition in decimal is the segment, the offset in decimal the
+position, and the group commits an offset only after the core applied, ignored or gave up the record. The translator,
+the retries (`SNODRA_CONSUMER_MAX_ATTEMPTS`, one second apart), the dedupe id (`<name>:<partition>:<offset>` unless the
+translator gives a `dedupeKey`, then `<name>:<dedupeKey>`) and the local dispatch (the ordinary handlers of every
+processor, then the sagas; never the event store) are the core's. A record is never dead-lettered. The source's
+consumer runs with `allow.auto.create.topics=false`; a topic that does not exist yet is read once it exists. A blank
+name, topic, group id or bootstrap list, a topic name Kafka cannot have, no service without a group id and an unknown
+`startAt` are refused with `EventStoreInvalidError`. The app closes the source's clients when it stops.
+
 ## What it guarantees
 
 The add-on declares the capabilities **`lag`**, **`native-dead-letter`** and **`replay`**. It has no event browser and
@@ -94,12 +127,18 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 - **The subscription's assignment is polled.** The client has no rebalance callback (`consumer.events` throws
   `ERR__NOT_IMPLEMENTED`), so the add-on reads `consumer.assignment()` every 100 ms and reports the changes; the
   assignment of a new instance, empty included, is announced within the specification's 10 s.
+- **A partner source has no TLS or SASL settings yet.** It takes a bootstrap list only; a partner cluster that needs
+  authentication cannot be read through it.
 - **No topic is created.** The infrastructure does (`snodra.events`, and `snodra.events.dlt` for the dead-letter mode
   `event-store`).
 
 ## Testing
 
-`tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
+`tests/external-source.test.mjs` pins the partner source: its configuration refusals, the consumer options it passes
+(`allowAutoTopicCreation: false`, the start position) without a broker, and against the pinned broker (started with
+`auto.create.topics.enable=true`) that subscribing to a missing topic creates none, that records dispatch as
+`partner:<partition>:<offset>` in the group `orders-service.external.partner`, and that an offset is committed only
+after the core acknowledged its record. `tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
 the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
 `tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
@@ -120,5 +159,6 @@ npm run build
 node --test packages/snodra-messaging-kafka/tests/offsets.test.mjs
 node --test packages/snodra-messaging-kafka/tests/kafka-kit.test.mjs   # needs Docker
 node --test packages/snodra-messaging-kafka/tests/admin.test.mjs      # needs Docker
+node --test packages/snodra-messaging-kafka/tests/external-source.test.mjs   # needs Docker
 npm run check
 ```

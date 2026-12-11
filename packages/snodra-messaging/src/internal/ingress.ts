@@ -11,7 +11,7 @@ import { checkHandlerCancellation, runIndependentDelivery } from './transaction.
 
 export const INGRESS_MARKER_PREFIX = 'ingress:';
 
-const RESERVED_SOURCES = new Set(['processor', 'saga', 'ingress', 'failed']);
+export const RESERVED_SOURCES: ReadonlySet<string> = new Set(['processor', 'saga', 'ingress', 'failed']);
 const INGRESS_OWNED_HEADERS = new Set(
   [
     'authorization',
@@ -53,6 +53,28 @@ export function validateIngressKey(source: string, dedupeKey: string): void {
   }
 }
 
+/**
+ * @internal The headers of an event from outside the suite (ingress and partner sources): the
+ * partner's own headers without a caller, a user or any header the app supplies itself, then the
+ * event's id, type, source, version and correlation id (the partner's, else the event id).
+ */
+export function externalEventHeaders(
+  extra: Readonly<Record<string, string>>,
+  id: string,
+  definition: MessageDefinition,
+  source: string,
+): Record<string, string> {
+  const correlationId = extra[EVENT_HEADERS.correlationId];
+  return {
+    ...Object.fromEntries(Object.entries(extra).filter(([name]) => !INGRESS_OWNED_HEADERS.has(name.toLowerCase()))),
+    [EVENT_HEADERS.id]: id,
+    [EVENT_HEADERS.type]: definition.type,
+    [EVENT_HEADERS.source]: source,
+    [EVENT_HEADERS.schemaVersion]: String(definition.version),
+    [EVENT_HEADERS.correlationId]: correlationId?.trim() ? correlationId : id,
+  };
+}
+
 /** @internal Local webhook deliveries. An ingress marker is written only after dispatch has settled successfully. */
 export class ExternalIngress {
   private readonly stopping = new AbortController();
@@ -79,16 +101,7 @@ export class ExternalIngress {
     }
     const id = `${source}:${dedupeKey}`;
     if (this.inDelivery(id)) throw new InvalidRequestError(`reentrant ingress for active delivery '${id}'`);
-    const extra = options.headers ?? {};
-    const correlationId = extra[EVENT_HEADERS.correlationId];
-    const headers = {
-      ...Object.fromEntries(Object.entries(extra).filter(([name]) => !INGRESS_OWNED_HEADERS.has(name.toLowerCase()))),
-      [EVENT_HEADERS.id]: id,
-      [EVENT_HEADERS.type]: definition.type,
-      [EVENT_HEADERS.source]: source,
-      [EVENT_HEADERS.schemaVersion]: String(definition.version),
-      [EVENT_HEADERS.correlationId]: correlationId?.trim() ? correlationId : id,
-    };
+    const headers = externalEventHeaders(options.headers ?? {}, id, definition, source);
 
     // Let a failed or skipped delivery release the key, then recheck the store. A waiting
     // delivery has its own signal and must not cancel the delivery already running.

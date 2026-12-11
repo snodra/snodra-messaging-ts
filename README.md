@@ -40,7 +40,7 @@ depend on `snodra-messaging`.
 
 | Package | Kind | Capabilities |
 |---|---|---|
-| `snodra-messaging-kafka` | event store | `lag`, `native-dead-letter`, `replay`; no `browse` |
+| `snodra-messaging-kafka` | event store; partner source (`kafkaExternalSource`) | `lag`, `native-dead-letter`, `replay`; no `browse` |
 | `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
 | `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events, dead letters, processor control; level 4 absent |
 | `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control; level 4 absent |
@@ -141,7 +141,8 @@ What level 2 gives here:
 
 **Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
 storage contracts; the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
-and the app supports [idempotent adapters](#idempotent-adapters) and [webhook ingress](#webhook-ingress).
+and the app supports [idempotent adapters](#idempotent-adapters), [webhook ingress](#webhook-ingress) and
+[partner sources](#partner-sources).
 Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
@@ -972,6 +973,26 @@ queued pool checkout there is dropped without writing. A custom port's own drive
 adapter only stops waiting for it.
 After caller cancellation, a completed idempotent effect can still settle through the adapter's bounded
 bookkeeping until app shutdown closes settlement admission.
+
+## Partner sources
+
+`app.externalSource(name, provider, translator)` registers a partner's event stream, read from `start()` to `stop()`
+by one reader per source whatever `consumerEnabled` says. The provider is an add-on's subscription over the partner's
+source (`kafkaExternalSource` in `snodra-messaging-kafka`); the translator turns each `ExternalRecord` (source, key,
+headers, payload, segment, position) into `{ event, dedupeKey? }`, or `undefined` to ignore it. The event is dispatched
+locally as `acceptExternal` dispatches it (the ordinary handlers of every processor, then the sagas; no caller, no user)
+under the id `<name>:<dedupeKey>`, else `<name>:<segment>:<position>`, and the record is acknowledged once applied,
+ignored or given up. A translator or handler error retries the record up to `consumerMaxAttempts` invocations, one
+second apart, then logs it (never the payload) and skips it; an `InvalidRequestError` or
+`MessageStoreInvalidMessageError` skips it at once. An event of another version than its handlers and sagas consume is
+acknowledged without running anything. Nothing is dead-lettered. A failed subscription is closed and joined again after
+a backoff (1 s doubling to 30 s); a reader ended by an error outside the translator and the handlers stays stopped and
+is listed by `app.stoppedSources()`. `stop()` aborts the record in hand (it is not acknowledged and comes again), leaves
+the subscriptions and closes the providers.
+
+The name is stable: it prefixes the dedupe ids. A blank name, surrounding spaces, `processor`, `saga`, `ingress`,
+`failed`, a name registered twice, a provider whose `name` differs and an app without a message store are refused with
+`ConfigurationError`. This implements partner sources; feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 

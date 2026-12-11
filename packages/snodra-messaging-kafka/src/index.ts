@@ -15,5 +15,6 @@
  * <https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#kafka-wire-rules>.
  */
 
+export { type KafkaExternalSourceConfig, kafkaExternalSource } from './external-source.js';
 export { type KafkaConfig, KafkaEventStore, kafka, kafkaConfigFromEnv } from './kafka.js';
 export { murmur2, partitionFor } from './offsets.js';

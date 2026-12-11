@@ -80,6 +80,15 @@ shutdown open. The SQL add-on releases revoked pool checkouts without running th
 made inside a custom idempotency port, and refuses statements on a session whose transaction has ended. Completed idempotent effects can still settle within the adapter's bounds while it admits work.
 See the [workspace README](../../README.md#webhook-ingress) for the header, retry and version rules.
 
+## Partner sources
+
+`app.externalSource(name, provider, translator)` reads a partner's event stream from `start()` to `stop()`, whatever
+`consumerEnabled` says, and dispatches each translated record locally as ingress does, under the dedupe id
+`<name>:<dedupeKey>` or `<name>:<segment>:<position>`. Failures retry up to `consumerMaxAttempts`, then the record is
+skipped; nothing is dead-lettered. `app.stoppedSources()` lists the readers an error outside the translator and the
+handlers ended. The Kafka add-on provides `kafkaExternalSource`. See the
+[workspace README](../../README.md#partner-sources) for the full rules.
+
 ## Level 4 settings
 
 These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
