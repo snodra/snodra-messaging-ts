@@ -874,8 +874,10 @@ bundled message stores. Explicit plain operations and external side effects are 
 For enabled sagas, the deadline scheduler claims due deadlines one at a time, up to 100 per poll. A `.deadline(...)`
 handler runs in its own saga transaction with the scheduling message's correlation ID (or the deadline's ID if
 absent), empty headers and the payload decoded by the handler's declared definition, if both are present. A failed
-transaction leaves the claim to expire so a later poll can retry. Deadlines whose saga is missing or ended, or whose
-handler was removed, are cancelled. With `countsSagas`, each poll refreshes the in-memory `deadlinesDue` gauge.
+transaction leaves the claim to expire so it can be claimed again. The scheduler skips leases it knows have expired
+or changed owners; the store cannot fence a commit already in progress. Deadline handling is at least once.
+Deadlines whose saga is missing or ended, or whose handler was removed, are cancelled. With `countsSagas`,
+each poll refreshes the in-memory `deadlinesDue` gauge.
 Shutdown aborts the handler's signal and awaits an in-flight firing or issued claim before stopping the consumers;
 a claim that returns during shutdown is left to expire. Feature level 4 is not claimed.
 

@@ -167,9 +167,11 @@ export class SagaDispatchRelay {
 
   private pollOnce(): Promise<readonly Promise<void>[]> {
     if (this.stopping !== undefined) return Promise.resolve([]);
-    this.poll ??= runInTransaction(NO_TRANSACTION, () => this.loadWork()).finally(() => {
-      this.poll = undefined;
-    });
+    this.poll ??= Promise.resolve()
+      .then(() => (this.stopping === undefined ? runInTransaction(NO_TRANSACTION, () => this.loadWork()) : []))
+      .finally(() => {
+        this.poll = undefined;
+      });
     return this.poll;
   }
 

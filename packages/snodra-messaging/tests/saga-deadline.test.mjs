@@ -57,11 +57,11 @@ async function harness(t, def, { counts = true, lease = 20, now = 0 } = {}) {
   registry.add(def);
   const stage = new SagaStage({ store, registry, clock, maxAttempts: 1, telemetry, replyVersion: () => undefined });
   const deadlines = store.sagas.deadlines;
-  function scheduler() {
+  function scheduler(workerClock = clock) {
     const worker = new SagaDeadlineScheduler({
       deadlines,
       stage,
-      clock,
+      clock: workerClock,
       telemetry,
       settings: { deadlineLeaseMs: lease, deadlinePollIntervalMs: 100 },
     });
@@ -71,12 +71,13 @@ async function harness(t, def, { counts = true, lease = 20, now = 0 } = {}) {
   return { store, clock, fired, deadlines, scheduler };
 }
 
-function appHarness(t, def, { store = new MemoryStore(), clock = fakeClock(), settings = {} } = {}) {
+function appHarness(t, def, { store = new MemoryStore(), clock = fakeClock(), settings = {}, observe, dial } = {}) {
   const telemetry = new NoTelemetry();
   telemetry.countsSagas = true;
   let gauges;
   telemetry.observeGauges = (read) => {
     gauges = read;
+    observe?.(app);
   };
   const app = new App(
     {
@@ -86,7 +87,7 @@ function appHarness(t, def, { store = new MemoryStore(), clock = fakeClock(), se
       outboxEnabled: false,
       ...settings,
     },
-    { store, clock, eventStore: new MemoryEventStore(), telemetry },
+    { store, clock, eventStore: new MemoryEventStore(), telemetry, ...(dial === undefined ? {} : { dial }) },
   );
   if (def !== undefined) app.saga(def);
   t.after(async () => {
@@ -132,6 +133,257 @@ deadlineTest('two schedulers overlap without firing the same live claim', async 
   assert.deepEqual([...second.deadlinesDue], [['timeout', 0]]);
   assert.equal((await deadlines.findScheduled('future')).claimedBy, undefined);
 });
+
+for (const hubEnabled of [false, true]) {
+  deadlineTest(`stop from observeGauges does not start workers (hubEnabled: ${hubEnabled})`, async (t) => {
+    let stopping;
+    let dials = 0;
+    const { app, store, deadlines, clock } = appHarness(t, payment(), {
+      settings: { hubEnabled, ...(hubEnabled ? { address: 'static://hub:7000' } : {}), outboxEnabled: true },
+      observe: (started) => {
+        stopping = started.stop();
+      },
+      dial: () => {
+        dials += 1;
+        throw new Error('unexpected dial');
+      },
+    });
+    const claims = t.mock.method(deadlines, 'claimDue');
+    const counts = t.mock.method(deadlines, 'countOverdueByName');
+    const dispatch = t.mock.method(store.sagas.dispatch, 'dueSagas');
+    const outbox = t.mock.method(store.outbox, 'onAppend');
+    await app.start();
+    assert.ok(stopping);
+    await stopping;
+    await setImmediate();
+    assert.deepEqual(
+      [dials, claims, counts, dispatch, outbox].map((item) => item.mock?.callCount() ?? item),
+      [0, 0, 0, 0, 0],
+    );
+    assert.equal(clock.pendingTimers(), 0);
+  });
+}
+
+deadlineTest('stop from the outbox subscription hook prevents later startup work', async (t) => {
+  let stopping;
+  const { app, store, deadlines } = appHarness(t, payment(), { settings: { outboxEnabled: true } });
+  const subscribe = store.outbox.onAppend.bind(store.outbox);
+  t.mock.method(store.outbox, 'onAppend', (listener) => {
+    stopping = app.stop();
+    return subscribe(listener);
+  });
+  const claims = t.mock.method(deadlines, 'claimDue');
+  const dispatch = t.mock.method(store.sagas.dispatch, 'dueSagas');
+  await app.start();
+  assert.ok(stopping);
+  await stopping;
+  await setImmediate();
+  assert.equal(claims.mock.callCount(), 0);
+  assert.equal(dispatch.mock.callCount(), 0);
+});
+
+for (const method of ['findScheduled', 'findById', 'markFired']) {
+  deadlineTest(`stop waits for ${method} and skips the remaining firing work`, async (t) => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let calls = 0;
+    const { app, store, deadlines } = appHarness(
+      t,
+      payment().deadline('timeout', {}, () => (calls += 1)),
+    );
+    await seed(store);
+    await deadlines.insert(deadline('due'));
+    const port = method === 'findById' ? store.sagas.sagas : deadlines;
+    const operation = port[method].bind(port);
+    t.mock.method(port, method, async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return operation(...args);
+    });
+    const next =
+      method === 'findScheduled'
+        ? t.mock.method(store.sagas.sagas, 'findById')
+        : method === 'findById'
+          ? t.mock.method(deadlines, 'markFired')
+          : undefined;
+    await app.start();
+    let stopped = false;
+    let stopping;
+    try {
+      await entered.promise;
+      stopping = app.stop().then(() => {
+        stopped = true;
+      });
+      await setImmediate();
+      assert.equal(stopped, false);
+    } finally {
+      release.resolve();
+      await (stopping ?? app.stop());
+    }
+    assert.equal(calls, 0);
+    assert.equal(next?.mock.callCount() ?? 0, 0);
+    assert.ok(await deadlines.findScheduled('due'));
+    assert.equal((await store.sagas.sagas.findById('payment')).version, 0);
+  });
+}
+
+deadlineTest('stop waits for an issued commit and keeps its successful result', async (t) => {
+  const committing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { app, store, deadlines } = appHarness(
+    t,
+    payment().deadline('timeout', {}, (state) => {
+      state.count += 1;
+    }),
+  );
+  await seed(store);
+  await deadlines.insert(deadline('due'));
+  const transaction = store.transaction.bind(store);
+  t.mock.method(store, 'transaction', (body) =>
+    transaction(async (tx) => {
+      const result = await body(tx);
+      committing.resolve();
+      await release.promise;
+      return result;
+    }),
+  );
+  await app.start();
+  let stopping;
+  let stopped = false;
+  try {
+    await committing.promise;
+    stopping = app.stop().then(() => {
+      stopped = true;
+    });
+    await setImmediate();
+    assert.equal(stopped, false);
+  } finally {
+    release.resolve();
+    await (stopping ?? app.stop());
+  }
+  assert.equal((await store.sagas.sagas.findById('payment')).version, 1);
+  assert.equal(await deadlines.findScheduled('due'), undefined);
+});
+
+deadlineTest('unprintable poll and handler failures leave the scheduler running', async (t) => {
+  const def = payment().deadline('timeout', {}, (_state, _payload, ctx) => {
+    if (ctx.correlationId === 'bad') throw Object.create(null);
+  });
+  const { store, deadlines, scheduler, clock, fired } = await harness(t, def, { lease: 1000 });
+  await seed(store);
+  await deadlines.insert(deadline('bad'));
+  await deadlines.insert(deadline('good'));
+  const claimDue = deadlines.claimDue.bind(deadlines);
+  let first = true;
+  t.mock.method(deadlines, 'claimDue', async (...args) => {
+    if (first) {
+      first = false;
+      throw Object.create(null);
+    }
+    return claimDue(...args);
+  });
+  const worker = scheduler();
+  worker.start();
+  await setImmediate();
+  assert.equal(clock.pendingTimers(), 1);
+  clock.advance(100);
+  await setImmediate();
+  assert.deepEqual(fired, ['timeout']);
+  assert.ok(await deadlines.findScheduled('bad'));
+  assert.equal(await deadlines.findScheduled('good'), undefined);
+  await worker.stop();
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+deadlineTest('timer arming failure stops automatic polls without a rejected task or retry spin', async (t) => {
+  const { clock, deadlines, scheduler } = await harness(t, payment());
+  const claim = t.mock.method(deadlines, 'claimDue');
+  const arm = t.mock.method(clock, 'setTimeout', () => {
+    throw Object.create(null);
+  });
+  const worker = scheduler();
+  worker.start();
+  await setImmediate();
+  clock.advance(10_000);
+  await setImmediate();
+  assert.equal(arm.mock.callCount(), 1);
+  assert.equal(claim.mock.callCount(), 1);
+  await worker.stop();
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+for (const boundary of ['claimDue', 'findScheduled', 'peer owner', 'findById', 'markFired', 'handler']) {
+  deadlineTest(`expired work does not fire or settle after ${boundary} returns`, async (t) => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let calls = 0;
+    const def = payment().deadline('timeout', {}, async (state) => {
+      calls += 1;
+      if (boundary === 'handler' && calls === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      state.count += 1;
+    });
+    const { store, clock, deadlines, scheduler, fired } = await harness(t, def);
+    await seed(store);
+    await deadlines.insert(deadline('due'));
+    const first = scheduler();
+    const second = scheduler(boundary === 'peer owner' ? fakeClock(21) : clock);
+    let firstOwner;
+    let firstClaim = true;
+    const claimDue = deadlines.claimDue.bind(deadlines);
+    t.mock.method(deadlines, 'claimDue', async (owner, now, until) => {
+      // Observe the result of the original transaction before allowing a fresh claim in these cases.
+      if (!firstClaim && owner === firstOwner && (boundary === 'markFired' || boundary === 'handler')) return;
+      const claim = await claimDue(owner, now, until);
+      firstClaim = false;
+      if (firstOwner === undefined) {
+        firstOwner = owner;
+        if (boundary === 'claimDue') {
+          entered.resolve();
+          await release.promise;
+        }
+      }
+      // Let the peer claim, but keep the deadline scheduled so stale work can't pass by finding it gone.
+      return owner === firstOwner ? claim : undefined;
+    });
+    if (boundary !== 'claimDue' && boundary !== 'handler') {
+      const method = boundary === 'peer owner' ? 'findScheduled' : boundary;
+      const port = method === 'findById' ? store.sagas.sagas : deadlines;
+      const operation = port[method].bind(port);
+      let firstCall = true;
+      t.mock.method(port, method, async (...args) => {
+        if (firstCall) {
+          firstCall = false;
+          entered.resolve();
+          await release.promise;
+        }
+        return operation(...args);
+      });
+    }
+    const pending = first.runOnce();
+    const peerMayClaim = ['claimDue', 'findScheduled', 'peer owner', 'findById'].includes(boundary);
+    try {
+      await entered.promise;
+      if (boundary !== 'peer owner') {
+        clock.advance(20);
+        if (peerMayClaim) assert.equal(await claimDue('peer-at-equality', 20, 40), undefined);
+        clock.advance(1);
+      }
+      if (peerMayClaim) await second.runOnce();
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    assert.equal(calls, boundary === 'handler' ? 1 : 0);
+    assert.deepEqual(fired, []);
+    assert.equal((await store.sagas.sagas.findById('payment')).version, 0);
+    const claim = await deadlines.findScheduled('due');
+    assert.ok(claim);
+    if (peerMayClaim) assert.notEqual(claim.claimedBy, firstOwner);
+  });
+}
 
 deadlineTest('firing uses a separate transaction, declared payload, fallback correlation and no trace', async (t) => {
   const seen = [];

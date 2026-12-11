@@ -59,11 +59,17 @@ export class SagaDeadlineScheduler {
 
   private tick(): void {
     this.cancelDelay = undefined;
-    void this.runOnce().then(() => {
-      if (!this.shutdown.signal.aborted) {
-        this.cancelDelay = scheduleDelay(this.deps.clock, this.deps.settings.deadlinePollIntervalMs, () => this.tick());
-      }
-    });
+    void this.runOnce()
+      .then(() => {
+        if (this.shutdown.signal.aborted) return;
+        const cancel = scheduleDelay(this.deps.clock, this.deps.settings.deadlinePollIntervalMs, () => this.tick());
+        if (this.shutdown.signal.aborted) cancel();
+        else this.cancelDelay = cancel;
+      })
+      .catch((error: unknown) => {
+        this.running = false;
+        warn('automatic deadline polls stopped', error);
+      });
   }
 
   private async pollDeadlines(): Promise<void> {
@@ -72,11 +78,14 @@ export class SagaDeadlineScheduler {
     try {
       for (let claimed = 0; claimed < BATCH_SIZE && !signal.aborted; claimed += 1) {
         const now = clock.now();
-        const deadline = await deadlines.claimDue(this.owner, now, storedTimeAfter(now, settings.deadlineLeaseMs));
+        const until = storedTimeAfter(now, settings.deadlineLeaseMs);
+        const deadline = await deadlines.claimDue(this.owner, now, until);
         // The claim cannot be cancelled. Leave it to expire if shutdown began while it was issued.
         if (deadline === undefined || signal.aborted) break;
+        // A claim is still held at equality, as in the repositories' strict expiry comparison.
+        if (deadline.claimedBy !== this.owner || (deadline.claimedUntilMs ?? until) < clock.now()) break;
         try {
-          await stage.applyDeadline(deadline, signal);
+          await stage.applyDeadline(deadline, signal, this.owner);
         } catch (error) {
           warn(`deadline ${deadline.id} (${deadline.name}) failed; its claim will expire`, error);
         }
@@ -97,8 +106,11 @@ export class SagaDeadlineScheduler {
 }
 
 function warn(message: string, error: unknown): void {
-  process.emitWarning(message, {
-    code: 'SNODRA_SAGA_DEADLINE',
-    detail: error instanceof Error ? error.message || error.name : String(error),
-  });
+  let detail: string;
+  try {
+    detail = String(error instanceof Error ? error.message || error.name : error);
+  } catch {
+    detail = 'unprintable error';
+  }
+  process.emitWarning(message, { code: 'SNODRA_SAGA_DEADLINE', detail });
 }

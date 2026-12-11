@@ -2081,8 +2081,12 @@ export class App {
     if (this.hubless()) {
       this.state = 'started';
       this.telemetry.observeGauges(() => this.gauges());
+      // Telemetry can synchronously stop the app before any workers have been installed.
+      if (this.state !== 'started') return;
       this.startRelay();
+      if (this.state !== 'started') return;
       this.startBackground();
+      if (this.state !== 'started') return;
       // A hubless service still consumes events, so a handler that blocks its loop is still
       // reported: with no hub the threshold is the protocol's default heartbeat interval.
       this.startDelayWatch();
@@ -2126,12 +2130,16 @@ export class App {
     // The gauges are registered before the first stream opens, under no library lock: the
     // implementation reads them whenever it collects (`observeGauges`).
     this.telemetry.observeGauges(() => this.gauges());
+    if (this.state !== 'started') return;
     this.pool.start();
+    if (this.state !== 'started') return;
     // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
     this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
     this.startRelay();
+    if (this.state !== 'started') return;
     this.startBackground();
+    if (this.state !== 'started') return;
     this.startDelayWatch();
     await this.startConsumers();
   }
@@ -2232,7 +2240,7 @@ export class App {
   private async startConsumers(): Promise<void> {
     const store = this.store;
     const eventStore = this.eventStore;
-    if (!this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
+    if (this.state !== 'started' || !this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
       return;
     }
     const consumers = this.events
@@ -2495,7 +2503,7 @@ export class App {
       this.relayStop = new AbortController();
       this.relayTask = relay.run(this.relayStop.signal);
     }
-    if (this.sagaStage === undefined) return;
+    if (this.state !== 'started' || this.sagaStage === undefined) return;
     this.sagaRelay = new SagaDispatchRelay({
       store,
       clock: this.clock,
@@ -2506,7 +2514,6 @@ export class App {
       command: (type) => this.rawSagaRoute(type),
       nextOutboxSeq: () => ++this.outboxSeq,
     });
-    this.sagaRelay.start();
     this.sagaDeadlines = new SagaDeadlineScheduler({
       deadlines: store.sagas.deadlines,
       stage: this.sagaStage,
@@ -2514,6 +2521,7 @@ export class App {
       telemetry: this.telemetry,
       settings: this.settings,
     });
+    this.sagaRelay.start();
     this.sagaDeadlines.start();
   }
 

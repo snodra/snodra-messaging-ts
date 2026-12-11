@@ -89,6 +89,7 @@ interface EventAttempt {
 
 class Duplicate {}
 class UnclaimedNotice {}
+class StaleDeadline {}
 class AttemptsExhausted {
   constructor(
     readonly error: unknown,
@@ -142,22 +143,39 @@ export class SagaStage {
   async applyDeadline(
     claimed: DeadlineDocument,
     signal: AbortSignal = this.signal,
+    owner?: string,
   ): Promise<'fired' | 'cancelled' | 'gone'> {
     this.requireSaga(claimed.sagaType);
+    const check = (deadline: DeadlineDocument) => {
+      signal.throwIfAborted();
+      if (
+        owner !== undefined &&
+        (deadline.claimedBy !== owner ||
+          deadline.claimedUntilMs === undefined ||
+          deadline.claimedUntilMs < this.deps.clock.now())
+      )
+        throw new StaleDeadline();
+    };
     try {
       const result = await this.retry(
         signal,
         () => {},
         () =>
           this.transaction(async (tx) => {
+            check(claimed);
             const deadline = await this.ports.deadlines.findScheduled(claimed.id, tx);
+            check(claimed);
             if (deadline === undefined) return { outcome: 'gone' } as const;
+            const checkDeadline = () => check(deadline);
+            checkDeadline();
             const saga = this.requireSaga(deadline.sagaType);
             const now = this.deps.clock.now();
             const doc = await this.ports.sagas.findById(deadline.sagaId, tx);
+            checkDeadline();
             const handler = saga.data.deadlines.find(({ name }) => name === deadline.name);
             if (doc === undefined || doc.ended || doc.type !== saga.name || handler === undefined) {
               await this.ports.deadlines.cancel(deadline.sagaId, deadline.id, now, tx);
+              checkDeadline();
               return {
                 outcome: 'cancelled',
                 missingHandler: doc !== undefined && !doc.ended && handler === undefined,
@@ -172,14 +190,19 @@ export class SagaStage {
               correlationId: deadline.correlationId || deadline.id,
               headers: {},
               signal,
+              checkDeadline,
             };
             // Mark before running end's cancellation so the firing itself remains FIRED.
+            checkDeadline();
             if (!(await this.ports.deadlines.markFired(deadline.id, now, tx))) {
               throw new MessageStoreConflictError(`deadline ${deadline.id} changed while firing`);
             }
+            checkDeadline();
             const ended = await this.invoke(tx, saga, context, now, [invocationOf(handler, value)], doc);
+            checkDeadline();
             return { outcome: 'fired', ended } as const;
           }),
+        () => check(claimed),
       );
       if (result.outcome === 'fired') {
         if (result.ended) this.deps.telemetry.sagaEnded?.(claimed.sagaType);
@@ -189,6 +212,7 @@ export class SagaStage {
       }
       return result.outcome;
     } catch (error) {
+      if (error instanceof StaleDeadline) return 'gone';
       if (error instanceof AttemptsExhausted) throw error.error;
       throw error;
     }
@@ -384,6 +408,7 @@ export class SagaStage {
     const state =
       doc === undefined ? saga.data.initial() : decodeShapeValue(saga.data.shape, encoder.encode(doc.state));
     for (const invocation of handlers) {
+      context.checkDeadline?.();
       const run = () => runInSagaHandler(() => invocation.run(state, recording.context));
       if (abortHandler) {
         const check = () => {
@@ -421,13 +446,23 @@ export class SagaStage {
       createdAtMs: doc?.createdAtMs ?? now,
       updatedAtMs: now,
     };
+    context.checkDeadline?.();
     if (doc === undefined) await this.ports.sagas.insert(next, tx);
     else if (!(await this.ports.sagas.update(next, doc.version, tx))) {
       throw new MessageStoreConflictError(`saga ${id} is no longer at version ${doc.version}`);
     }
-    for (const op of recording.deadlineOps) await op(this.ports.deadlines, tx);
-    if (recording.entries.length > 0) await this.ports.dispatch.record(recording.entries, tx);
-    if (ended) await this.ports.deadlines.cancelAll(id, now, tx);
+    for (const op of recording.deadlineOps) {
+      context.checkDeadline?.();
+      await op(this.ports.deadlines, tx);
+    }
+    if (recording.entries.length > 0) {
+      context.checkDeadline?.();
+      await this.ports.dispatch.record(recording.entries, tx);
+    }
+    if (ended) {
+      context.checkDeadline?.();
+      await this.ports.deadlines.cancelAll(id, now, tx);
+    }
     return ended;
   }
 
@@ -446,7 +481,8 @@ export class SagaStage {
         return await attempt();
       } catch (error) {
         checkDeadline?.();
-        if (error instanceof Duplicate || error instanceof UnclaimedNotice) throw error;
+        if (error instanceof Duplicate || error instanceof UnclaimedNotice || error instanceof StaleDeadline)
+          throw error;
         signal.throwIfAborted();
         if (error instanceof MessageStoreConflictError) {
           conflict();

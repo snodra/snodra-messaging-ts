@@ -46,8 +46,9 @@ bounds handler waits; outstanding store operations are
 awaited. An abandoned ordinary notice handler cannot reuse its rolled-back ambient transaction in the bundled stores.
 Explicit plain writes and external side effects are outside that protection. The deadline scheduler claims at most
 100 due deadlines per poll. It fires each in its own saga transaction or cancels it if its saga is missing or ended,
-or has no handler for that name. Failed firings can be retried after the claim expires. Shutdown awaits an already
-issued claim or firing, and starts no further deadline work.
+or has no handler for that name. Failed firings can be retried after the claim expires. The scheduler skips known
+stale claims; a commit already in progress is still awaited. Shutdown awaits an already issued claim or firing,
+and starts no further deadline work.
 See the [workspace README](../../README.md#sagas).
 
 ## Level 4 settings
