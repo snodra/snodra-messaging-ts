@@ -253,6 +253,24 @@ sagaTest(
   },
 );
 
+sagaTest('a microtask scheduled by a synchronous retry handler can retry after it returns', async (context) => {
+  const detached = Promise.withResolvers();
+  const { app, store } = harness(context, {
+    defs: [
+      definition(payment, () => {
+        queueMicrotask(() => detached.resolve(app.sagaFailures.retryAll(shipping)));
+      }),
+      definition(shipping),
+    ],
+  });
+  const outer = await park(store, 'outer');
+  await park(store, 'detached', { sagaType: shipping });
+  await app.start();
+
+  assert.deepEqual(await Promise.all([app.sagaFailures.retry(outer.id), detached.promise]), [true, 1]);
+  assert.deepEqual(await app.sagaFailures.list(), []);
+});
+
 for (const boundary of ['lookup', 'list', 'transactional find']) {
   sagaTest(`a replacement survives a retry suspended at ${boundary}`, async (context) => {
     let calls = 0;
