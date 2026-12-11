@@ -398,34 +398,75 @@ async function refusesInvalidSagaEvent(store: MessageStore): Promise<void> {
     '[1]',
     'null',
     '42',
+    'true',
+    '"text"',
     '{not json',
+    '\uFEFF{}',
+    '{"n":9007199254740992}',
+    '{"n":-9007199254740992}',
     '{"n":18446744073709551615}',
     '{"n":-9223372036854775809}',
     '{"n":123456789012345678901234567890}',
     '{"n":1e400}',
+    '{"n":-1e400}',
     '{"s":"\\ud800"}',
+    '{"s":"x\\udc00"}',
+    '{"\\udc00":1}',
     nested(MAX_PAYLOAD_DEPTH + 1),
   ];
   for (const payload of refused) {
-    const sagaId = randomUUID();
-    const fine = dispatchDocument(sagaId, 1000, 'EVENT', '{"ok":true}', now);
-    const invalid = dispatchDocument(sagaId, 1001, 'EVENT', payload, now);
-    await rolledBackTransaction(store, async () => {
+    for (const inCallerTransaction of [true, false]) {
+      const sagaId = randomUUID();
+      const fine = dispatchDocument(sagaId, 1000, 'EVENT', '{"ok":true}', now);
+      const invalid = dispatchDocument(sagaId, 1001, 'EVENT', payload, now);
+      const record = async () => bounded('dispatch.record event', queue.record([fine, invalid]));
+      const context = inCallerTransaction ? 'in a caller transaction' : 'without a caller transaction';
+      const shown = `${JSON.stringify(payload)} ${context}`;
       await assert.rejects(
-        bounded('dispatch.record event', queue.record([fine, invalid])),
+        inCallerTransaction ? inTransaction(store, record) : record(),
         MessageStoreInvalidMessageError,
-        payload,
+        shown,
       );
-    });
-    assert.equal(
-      await bounded('dispatch.nextPending', queue.nextPending(sagaId)),
-      undefined,
-      `nothing recorded for ${payload}`,
-    );
+      assert.equal(
+        await bounded('dispatch.nextPending', queue.nextPending(sagaId)),
+        undefined,
+        `nothing recorded for ${shown}`,
+      );
+    }
   }
   const command = dispatchDocument(randomUUID(), 1000, 'COMMAND', 'null', now);
   await inTransaction(store, () => bounded('dispatch.record command', queue.record([command])));
   await bounded('dispatch.markDispatched', queue.markDispatched(command.id, now));
+}
+
+/** Count all returned ids, including those outside the fixture, before asking for another claim. */
+function trackClaim(seen: Set<string>, id: string, limit: number, step: string): void {
+  assert.ok(!seen.has(id), `${step}: claimed ${id} twice`);
+  seen.add(id);
+  assert.ok(seen.size <= limit, `${step}: exceeded the ${limit} claim limit`);
+}
+
+/** Stop the peer on the first failure, and let its current bounded call settle before returning. */
+async function runClaimWorkers<Result>(
+  first: (signal: AbortSignal) => Promise<Result>,
+  second: (signal: AbortSignal) => Promise<Result>,
+): Promise<[Result, Result]> {
+  const stop = new AbortController();
+  let firstFailure: unknown;
+  const run = async (work: typeof first) => {
+    try {
+      return await work(stop.signal);
+    } catch (error) {
+      if (!stop.signal.aborted) {
+        firstFailure = error;
+        stop.abort();
+      }
+      throw error;
+    }
+  };
+  const [a, b] = await Promise.allSettled([run(first), run(second)]);
+  if (a.status === 'fulfilled' && b.status === 'fulfilled') return [a.value, b.value];
+  throw firstFailure;
 }
 
 async function dueDeadlineLease(store: MessageStore): Promise<void> {
@@ -440,9 +481,12 @@ async function dueDeadlineLease(store: MessageStore): Promise<void> {
   const later = deadline(firstName, now + MINUTE);
   const overdue = (at: number) => bounded('deadlines.countOverdueByName', deadlines.countOverdueByName(at));
   const claim = async (owner: string, at: number, until: number) => {
+    const seen = new Set<string>();
     for (;;) {
       const doc = await bounded('deadlines.claimDue', deadlines.claimDue(owner, at, until));
-      if (!doc || doc.sagaId === sagaId) return doc;
+      if (!doc) return undefined;
+      trackClaim(seen, doc.id, 3, 'deadlines.claimDue'); // Three fixture rows; earlier checks leave no due rows.
+      if (doc.sagaId === sagaId) return doc;
     }
   };
   await inTransaction(store, async () => {
@@ -508,28 +552,26 @@ async function concurrentDeadlineClaims(store: MessageStore): Promise<void> {
 
   const { promise: start, resolve: release } = Promise.withResolvers<void>();
   const bothFirstClaims = firstClaimsBarrier();
-  const scheduler = async (owner: string): Promise<Set<string>> => {
+  const seen = new Set<string>();
+  const scheduler = async (owner: string, signal: AbortSignal): Promise<Set<string>> => {
     await start;
     const claimed = new Set<string>();
     const claim = () => bounded(`deadlines.claimDue ${owner}`, deadlines.claimDue(owner, now, now + MINUTE));
     let doc = await claim();
-    await bothFirstClaims();
-    while (doc) {
-      if (doc.sagaId === sagaId) {
-        assert.ok(!claimed.has(doc.id), `${owner} claimed ${doc.id} twice`);
-        claimed.add(doc.id);
-      }
+    await bothFirstClaims(signal);
+    while (doc && !signal.aborted) {
+      trackClaim(seen, doc.id, documents.length, `deadlines.claimDue ${owner}`);
+      if (doc.sagaId === sagaId) claimed.add(doc.id);
       doc = await claim();
     }
     return claimed;
   };
-  const claims = Promise.all([scheduler('scheduler-a'), scheduler('scheduler-b')]);
+  const claims = runClaimWorkers(
+    (signal) => scheduler('scheduler-a', signal),
+    (signal) => scheduler('scheduler-b', signal),
+  );
   release();
   const [a, b] = await claims;
-  assert.ok(
-    [...a].every((id) => !b.has(id)),
-    'no deadline is claimed by both schedulers',
-  );
   assert.deepEqual(new Set([...a, ...b]), new Set(documents.map(({ id }) => id)), 'every due deadline is claimed');
   assert.ok(a.size > 0 && b.size > 0, 'both schedulers claimed a deadline');
   await inTransaction(store, () => bounded('deadlines.cancelAll', deadlines.cancelAll(sagaId, now)));
@@ -612,9 +654,12 @@ async function dispatchOrder(store: MessageStore): Promise<void> {
   );
   assert.equal(await next(newer), undefined, 'a failed entry is not pending');
   const claimNotice = async (at: number, reserve: number, id: string) => {
+    const seen = new Set<string>();
     for (;;) {
       const entry = await bounded('dispatch.claimDueNotice', queue.claimDueNotice(at, reserve));
-      if (!entry || entry.id === id) return entry;
+      if (!entry) return undefined;
+      trackClaim(seen, entry.id, 1, 'dispatch.claimDueNotice'); // One notice fixture; no earlier check schedules notices.
+      if (entry.id === id) return entry;
     }
   };
   const reserve = now + 90_000;
@@ -667,16 +712,23 @@ async function dispatchOrder(store: MessageStore): Promise<void> {
 async function concurrentSagaLeases(store: MessageStore): Promise<void> {
   const queue = store.sagas.dispatch;
   const now = FIXED_TIME;
-  const ids = Array.from({ length: 40 }, () => randomUUID());
-  const relay = async (owner: string, order: readonly string[]): Promise<Set<string>> => {
+  const shared = randomUUID();
+  const remaining = Array.from({ length: 39 }, () => randomUUID());
+  const ids = [shared, ...remaining];
+  const relay = async (owner: string, order: readonly string[], signal: AbortSignal): Promise<Set<string>> => {
     const held = new Set<string>();
     for (const id of order) {
+      if (signal.aborted) break;
       if (await bounded(`dispatch.claimLease ${owner}`, queue.claimLease(id, owner, now, now + MINUTE))) held.add(id);
       await Promise.resolve();
     }
     return held;
   };
-  const [a, b] = await Promise.all([relay('relay-a', ids), relay('relay-b', ids.toReversed())]);
+  // Both relays contend for a fresh lease before taking opposite paths through the rest.
+  const [a, b] = await runClaimWorkers(
+    (signal) => relay('relay-a', ids, signal),
+    (signal) => relay('relay-b', [shared, ...remaining.toReversed()], signal),
+  );
   assert.ok(
     [...a].every((id) => !b.has(id)),
     'no lease is held by both relays',
@@ -707,22 +759,18 @@ async function concurrentNoticeClaims(store: MessageStore): Promise<void> {
     );
   }
   const ids = new Set(entries.map(({ id }) => id));
-  const relay = async (): Promise<Set<string>> => {
+  const seen = new Set<string>();
+  const relay = async (signal: AbortSignal): Promise<Set<string>> => {
     const claimed = new Set<string>();
-    for (;;) {
+    while (!signal.aborted) {
       const entry = await bounded('dispatch.claimDueNotice', queue.claimDueNotice(now, now + MINUTE));
-      if (!entry) return claimed;
-      if (ids.has(entry.id)) {
-        assert.ok(!claimed.has(entry.id), `${entry.id} was claimed twice by one relay`);
-        claimed.add(entry.id);
-      }
+      if (!entry || signal.aborted) break;
+      trackClaim(seen, entry.id, ids.size, 'dispatch.claimDueNotice');
+      if (ids.has(entry.id)) claimed.add(entry.id);
     }
+    return claimed;
   };
-  const [a, b] = await Promise.all([relay(), relay()]);
-  assert.ok(
-    [...a].every((id) => !b.has(id)),
-    'no notice was claimed by both relays',
-  );
+  const [a, b] = await runClaimWorkers(relay, relay);
   assert.equal(a.size + b.size, ids.size, 'every notice from this check was claimed');
   for (const id of ids) await bounded('dispatch.clearNotice', queue.clearNotice(id));
 }

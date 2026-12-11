@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { MemoryStore, MessageStoreUnsupportedError } from '../dist/index.js';
+import { checkOutboxPayload, MemoryStore, MessageStoreUnsupportedError } from '../dist/index.js';
 import * as storeKit from '../dist/testing/index.js';
 
 const { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } = storeKit;
@@ -263,6 +263,178 @@ test('the opt-in level-4 run reaches the first external call check on the in-mem
       cause: new MessageStoreUnsupportedError('external'),
     },
   );
+});
+
+function level4Check(id) {
+  const found = storeKit.MESSAGE_STORE_L4_CHECKS.find((one) => one.id === id);
+  assert.ok(found, `the kit exposes ${id}`);
+  return found;
+}
+
+test('the saga-lease check catches a read-then-write race on the first shared id', async () => {
+  const held = new Set();
+  const dispatch = {
+    async claimLease(id) {
+      if (held.has(id)) return false;
+      await Promise.resolve();
+      held.add(id);
+      return true;
+    },
+    async releaseLease(id) {
+      held.delete(id);
+    },
+  };
+  await assert.rejects(
+    level4Check('two_relays_never_hold_one_saga_lease').run({ sagas: { dispatch } }),
+    /no lease is held by both relays/,
+  );
+});
+
+test('the saga-event check detects a valid batch prefix left outside a caller transaction', async () => {
+  const committed = new Map();
+  let writes = committed;
+  const dispatch = {
+    async record(entries) {
+      for (const entry of entries) {
+        if (entry.kind === 'EVENT') checkOutboxPayload(entry.type, new TextEncoder().encode(entry.payload));
+        writes.set(entry.sagaId, entry);
+      }
+    },
+    async nextPending(id) {
+      return committed.get(id);
+    },
+    async markDispatched(id) {
+      committed.delete(id.split(':')[0]);
+    },
+  };
+  const store = {
+    sagas: { dispatch },
+    async transaction(body) {
+      writes = new Map();
+      try {
+        await body();
+        for (const [id, entry] of writes) committed.set(id, entry);
+      } finally {
+        writes = committed;
+      }
+    },
+  };
+  await assert.rejects(
+    level4Check('saga_dispatch_store_refuses_an_event_the_outbox_would_refuse').run(store),
+    /nothing recorded.*without a caller transaction/,
+  );
+});
+
+for (const payload of ['\uFEFF{}', '{"\\udc00":1}', '{"n":9007199254740992}']) {
+  test(`the saga-event check rejects a store accepting ${JSON.stringify(payload)}`, async () => {
+    const dispatch = {
+      async record(entries) {
+        for (const entry of entries) {
+          if (entry.kind === 'EVENT' && entry.payload !== payload) {
+            checkOutboxPayload(entry.type, new TextEncoder().encode(entry.payload));
+          }
+        }
+      },
+      async nextPending() {},
+      async markDispatched() {},
+    };
+    await assert.rejects(
+      level4Check('saga_dispatch_store_refuses_an_event_the_outbox_would_refuse').run({
+        sagas: { dispatch },
+        transaction: (body) => body(),
+      }),
+      /Missing expected rejection/,
+    );
+  });
+}
+
+test('the deadline lease check stops on a repeated foreign id or an endless stream of distinct ids', async () => {
+  for (const repeated of [true, false]) {
+    let calls = 0;
+    const deadlines = {
+      async insert() {},
+      async countOverdueByName() {
+        return new Proxy({}, { get: () => 1 });
+      },
+      async claimDue() {
+        calls += 1;
+        assert.ok(calls <= 6, 'the fake had to stop the drain');
+        return { id: repeated ? 'foreign' : `foreign-${calls}`, sagaId: 'foreign' };
+      },
+    };
+    await assert.rejects(
+      level4Check('due_deadline_is_claimed_once_until_its_lease_passes').run({
+        sagas: { deadlines },
+        transaction: (body) => body(),
+      }),
+      repeated ? /claimed foreign twice/ : /exceeded the .* claim limit/,
+    );
+  }
+});
+
+test('the deadline race releases a stranded first-claim barrier when its peer fails', async (t) => {
+  const set = t.mock.method(globalThis, 'setTimeout');
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  const failure = new Error('first claim failed');
+  let calls = 0;
+  const deadlines = {
+    async insert() {},
+    async claimDue(owner) {
+      calls += 1;
+      if (owner === 'scheduler-a') return { id: 'foreign', sagaId: 'foreign' };
+      // Let scheduler A finish its first call and reach the barrier.
+      await new Promise((resolve) => setImmediate(resolve));
+      throw failure;
+    },
+  };
+  const run = level4Check('two_schedulers_claim_each_due_deadline_once').run({
+    sagas: { deadlines },
+    transaction: (body) => body(),
+  });
+  try {
+    await assert.rejects(run, (error) => error === failure);
+    assert.equal(calls, 2);
+    const barrier = set.mock.calls.find((call) => call.arguments[1] === 30_000);
+    assert.ok(barrier, 'scheduler A waited at the barrier');
+    assert.ok(
+      clear.mock.calls.some((call) => call.arguments[0] === barrier.result),
+      'the barrier timer was cleared',
+    );
+  } finally {
+    // Keep the regression run against the old kit from waiting for its stranded timer.
+    for (const call of set.mock.calls) clearTimeout(call.result);
+  }
+});
+
+test('the notice race stops its peer after two claims of the same foreign notice', async () => {
+  const foreign = { id: 'foreign' };
+  const { promise: held, resolve: finish } = Promise.withResolvers();
+  let peerSettled = false;
+  let calls = 0;
+  const dispatch = {
+    async record() {},
+    async markFailed() {},
+    async claimDueNotice() {
+      calls += 1;
+      if (calls === 2) {
+        setImmediate(() => finish({ id: 'late' }));
+        const late = await held;
+        peerSettled = true;
+        return late;
+      }
+      assert.ok(calls <= 3, 'the fake had to stop the drain');
+      return foreign;
+    },
+  };
+  await assert.rejects(
+    level4Check('concurrent_notice_claims_return_each_notice_once').run({
+      sagas: { dispatch },
+      transaction: (body) => body(),
+    }),
+    /claimed foreign twice/,
+  );
+  assert.ok(peerSettled, 'the check waited for the other worker to settle');
+  assert.equal(calls, 3, 'the peer did not claim again after its in-flight call completed');
 });
 
 test('a check can be run by itself on a store', async () => {
