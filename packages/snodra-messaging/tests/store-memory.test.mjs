@@ -8,7 +8,6 @@ import {
   MessageStoreConflictError,
   MessageStoreFailedError,
   MessageStoreInvalidMessageError,
-  MessageStoreUnsupportedError,
 } from '../dist/index.js';
 
 // The in-memory message store: real transactions (a write is visible only at its commit, a rollback
@@ -89,7 +88,7 @@ function letter(
   };
 }
 
-test('the store is the memory store, with its level-3 ports, and the level-4 ones refuse', async () => {
+test('the memory store needs no setup and starts empty', async () => {
   const store = new MemoryStore();
   assert.equal(store.name, 'memory');
   assert.equal(isStoreLifecycle(store), true);
@@ -98,18 +97,179 @@ test('the store is the memory store, with its level-3 ports, and the level-4 one
   await store.checkSchema();
   assert.deepEqual(await store.deadLetters.list(), [], 'no dead letter at the start');
   assert.equal((await store.control.get('orders.projector')).paused, false, 'no processor is paused at the start');
-  for (const port of ['external', 'sagas']) {
-    assert.throws(
-      () => store[port],
-      (error) => error instanceof MessageStoreUnsupportedError && error.feature === port,
-      `${port} is refused until its level`,
-    );
-  }
   // The handle carries no object a caller may read: the store keeps its state beside it.
   const tx = await store.begin();
   assert.equal(tx.isNone, false);
   assert.equal(tx.inner, undefined);
   await store.rollback(tx);
+});
+
+test('external-call changes survive rollback and a stale snapshot or owner cannot settle them', async () => {
+  const store = new MemoryStore();
+  const calls = store.external;
+  const call = {
+    key: 'order-1',
+    status: 'IN_PROGRESS',
+    reply: undefined,
+    error: undefined,
+    attempts: 1,
+    updatedAtMs: BASE,
+    leaseUntilMs: BASE + 10,
+    owner: 'first',
+  };
+  const abort = new Error('rollback');
+  await assert.rejects(
+    store.transaction(async () => {
+      assert.equal(await calls.insert(call), true);
+      const stale = { ...call, attempts: 0 };
+      assert.equal(await calls.expire(stale, BASE + 11), false);
+      assert.equal(await calls.takeOver(stale, 'second', BASE + 20, BASE + 11), undefined);
+      const taken = await calls.takeOver({ ...call }, 'second', BASE + 20, BASE + 11);
+      assert.equal(taken.attempts, 2);
+      assert.equal(await calls.expire(call, BASE + 11), false);
+      assert.equal(await calls.reset(call.key, 'first'), false);
+      assert.equal(await calls.succeed(call.key, 'first', '{}', BASE + 12), false);
+      assert.equal(await calls.succeed(call.key, 'second', '{"ok":true}', BASE + 12), true);
+      throw abort;
+    }),
+    abort,
+  );
+  assert.deepEqual(await calls.find(call.key), {
+    ...call,
+    status: 'SUCCEEDED',
+    attempts: 2,
+    updatedAtMs: BASE + 12,
+    reply: '{"ok":true}',
+    owner: undefined,
+    leaseUntilMs: undefined,
+  });
+  assert.equal(await calls.insert(call), false);
+});
+
+function saga(id, startKey) {
+  return {
+    id,
+    type: 'orders.Fulfilment',
+    state: '{}',
+    associations: [{ key: 'order', value: 'o-1' }],
+    startKey,
+    ended: false,
+    endedAtMs: undefined,
+    version: 0,
+    createdAtMs: BASE,
+    updatedAtMs: BASE,
+  };
+}
+
+test('a live start-key reservation blocks plain writers and is released on rollback or when its saga ends', async () => {
+  const store = new MemoryStore();
+  const sagas = store.sagas.sagas;
+  const first = saga('first', 'orders.Fulfilment|order=o-1');
+  const second = { ...first, id: 'second' };
+  const tx = await store.begin();
+  await sagas.insert(first, tx);
+  assert.deepEqual(await sagas.findLive(first.type, 'order', 'o-1', tx), [first]);
+  assert.deepEqual(await sagas.findLive(first.type, 'order', 'o-1'), []);
+  await assert.rejects(sagas.insert(second), MessageStoreConflictError);
+  await store.rollback(tx);
+  await sagas.insert(first);
+  await store.transaction(async () => {
+    assert.equal(await sagas.update({ ...first, ended: true, endedAtMs: BASE, version: 1 }, 0), true);
+    await sagas.insert(second);
+  });
+  assert.deepEqual(await sagas.findLive(first.type, 'order', 'o-1'), [second]);
+});
+
+test('saga and processed markers share a transaction and a duplicate key space', async () => {
+  const store = new MemoryStore();
+  const { markers } = store.sagas;
+  const first = marker('saga:orders.Fulfilment:event-1');
+  const second = marker('saga:orders.Fulfilment:event-2');
+  const tx = await store.begin();
+  await markers.insert(first.id, first.type, BASE, tx);
+  assert.equal(await markers.exists(first.id, tx), true);
+  assert.equal(await store.processed.record(first, tx), false);
+  assert.equal(await store.processed.exists(first.id), false);
+  assert.equal(await store.processed.record(second, tx), true);
+  await assert.rejects(markers.insert(second.id, second.type, BASE, tx), MessageStoreConflictError);
+  await store.commit(tx);
+  assert.equal(await store.processed.exists(first.id), true);
+  assert.equal(await markers.exists(second.id), true);
+});
+
+test('a deadline claim commits independently and makes a concurrent cancellation stale', async () => {
+  const store = new MemoryStore();
+  const { deadlines } = store.sagas;
+  const deadline = {
+    id: 'd-1',
+    sagaType: 'orders.Fulfilment',
+    sagaId: 's-1',
+    name: 'timeout',
+    payload: undefined,
+    payloadType: undefined,
+    dueAtMs: BASE,
+    status: 'SCHEDULED',
+    claimedBy: undefined,
+    claimedUntilMs: undefined,
+    finishedAtMs: undefined,
+    correlationId: '',
+  };
+  await deadlines.insert(deadline);
+  await assert.rejects(
+    store.transaction(async () => {
+      await deadlines.cancelByName(deadline.sagaId, deadline.name, BASE);
+      assert.equal(await deadlines.findScheduled(deadline.id), undefined);
+      const claimed = await deadlines.claimDue('scheduler', BASE, BASE + 100);
+      assert.equal(claimed.id, deadline.id);
+      assert.equal(claimed.correlationId, undefined);
+      await store.outbox.append(entry('must-rollback'));
+    }),
+    MessageStoreConflictError,
+  );
+  assert.equal((await deadlines.findScheduled(deadline.id)).claimedBy, 'scheduler');
+  assert.equal(await deadlines.claimDue('other', BASE + 1, BASE + 100), undefined);
+  assert.equal(await store.outbox.pending(), 0);
+});
+
+test('dispatch relay reads committed rows and its retry and lease survive a rollback', async () => {
+  const store = new MemoryStore();
+  const { dispatch } = store.sagas;
+  const command = {
+    id: 's-1:0',
+    sagaId: 's-1',
+    seq: 0,
+    kind: 'COMMAND',
+    type: 'orders.Reserve',
+    payload: '{}',
+    headers: {},
+    routingKey: undefined,
+    createdAtMs: BASE,
+    dispatchedAtMs: undefined,
+    attempts: 0,
+    nextAttemptAtMs: undefined,
+    failedAtMs: undefined,
+    failureReason: undefined,
+    failureMessage: undefined,
+    noticePending: undefined,
+    noticeAttempts: undefined,
+    noticeNextAtMs: undefined,
+  };
+  await dispatch.record([command]);
+  const abort = new Error('rollback');
+  await assert.rejects(
+    store.transaction(async () => {
+      await dispatch.markDispatched(command.id, BASE);
+      assert.deepEqual(await dispatch.nextPending(command.sagaId), command);
+      assert.deepEqual(await dispatch.dueSagas(BASE, [], 1), [command.sagaId]);
+      await dispatch.scheduleRetry(command.id, 1, BASE + 10);
+      assert.equal(await dispatch.claimLease(command.sagaId, 'relay-a', BASE, BASE + 20), true);
+      throw abort;
+    }),
+    abort,
+  );
+  assert.deepEqual(await dispatch.nextPending(command.sagaId), { ...command, attempts: 1, nextAttemptAtMs: BASE + 10 });
+  assert.deepEqual(await dispatch.dueSagas(BASE, [], 1), []);
+  assert.equal(await dispatch.claimLease(command.sagaId, 'relay-b', BASE + 10, BASE + 30), false);
 });
 
 test('a transaction that rolls back leaves no entry, and a committed one does', async () => {

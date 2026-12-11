@@ -15,8 +15,8 @@
  * - **The dead letters and the processor control** implement their level-3 contract: the letters
  *   sequenced per `(processor, key)` and gone once their retention passed, each write its own
  *   except a retry's delete; the pause, the reset lock and the replay ranges, each write its own.
- * - **The later ports** (the external calls and the sagas) are declared in the port and refused
- *   here until the level that gives them behaviour.
+ * - **External calls and sagas** implement the level-4 store contract. External calls, relay
+ *   bookkeeping and scheduler claims commit on their own; saga work joins the caller's transaction.
  * - **Times** the store stamps itself (an entry's sending, a claim's lease) and the instant a dead
  *   letter's retention passes are the application's clock in epoch milliseconds: the `clock` option,
  *   replaced by `useClock`. Nothing else in the store reads a clock.
@@ -34,13 +34,18 @@ import {
   type DeadLetterError,
   type DeadLetterStore,
   type DeadLetterSummary,
+  type DeadlineDocument,
+  type DeadlineStore,
+  type DispatchFailure,
+  type ExternalCall,
+  type ExternalCallStatus,
   type ExternalCallStore,
+  type FailureStore,
   type Locked,
   type MessageStore,
   MessageStoreConflictError,
   MessageStoreFailedError,
   MessageStoreInvalidMessageError,
-  MessageStoreUnsupportedError,
   NO_TRANSACTION,
   type OutboxEntry,
   type OutboxStore,
@@ -49,6 +54,12 @@ import {
   type ProcessorControlState,
   type ProcessorControlStore,
   RESET_KIND,
+  type SagaDispatchDocument,
+  type SagaDispatchStore,
+  type SagaDocument,
+  type SagaFailureDocument,
+  type SagaMarkerStore,
+  type SagaRepository,
   type SagaStores,
   type StoreLifecycle,
   type Tx,
@@ -56,6 +67,7 @@ import {
 
 /** The store's name, for logs and errors. */
 const NAME = 'memory';
+const encoder = new TextEncoder();
 
 /** One committed row and the version of its last committed write. */
 interface Row<T> {
@@ -71,6 +83,21 @@ class Table<T> {
   get(overlay: Overlay<T> | undefined, id: string): T | undefined {
     const write = overlay?.writes.get(id);
     return write === undefined ? this.rows.get(id)?.value : write.value;
+  }
+
+  *values(overlay?: Overlay<T>): IterableIterator<T> {
+    for (const [id, row] of this.rows) {
+      if (!overlay?.writes.has(id)) {
+        yield row.value;
+      }
+    }
+    if (overlay !== undefined) {
+      for (const { value } of overlay.writes.values()) {
+        if (value !== undefined) {
+          yield value;
+        }
+      }
+    }
   }
 }
 
@@ -110,6 +137,15 @@ interface Transaction {
   readonly outbox: Overlay<OutboxRow>;
   readonly processed: Overlay<ProcessedMarker>;
   readonly deadLetters: Overlay<DeadLetter>;
+  readonly sagas: Overlay<SagaDocument>;
+  readonly dispatch: Overlay<SagaDispatchDocument>;
+  readonly deadlines: Overlay<DeadlineDocument>;
+  readonly failures: Overlay<SagaFailureDocument>;
+}
+
+interface DispatchLease {
+  readonly owner: string;
+  readonly untilMs: number;
 }
 
 /** Everything the store holds, committed, and the reservations of its live transactions. */
@@ -121,6 +157,12 @@ class Data {
   readonly processed = new Table<ProcessedMarker>();
   readonly deadLetters = new Table<DeadLetter>();
   readonly control = new Table<ProcessorControlState>();
+  readonly external = new Table<ExternalCall>();
+  readonly sagas = new Table<SagaDocument>();
+  readonly dispatch = new Table<SagaDispatchDocument>();
+  readonly deadlines = new Table<DeadlineDocument>();
+  readonly failures = new Table<SagaFailureDocument>();
+  readonly dispatchLeases = new Table<DispatchLease>();
   /** The records a live transaction wrote: collection name, then id, to the transaction's number. */
   readonly reserved = new Map<string, Map<string, number>>();
 }
@@ -132,7 +174,7 @@ function copyEntry(entry: OutboxEntry): OutboxEntry {
 
 /**
  * The store's state and the operations its ports share: transactions, records, the clock and the
- * append listeners. Only `MemoryStore` and the two port objects hold one.
+ * append listeners. Only `MemoryStore` and its port objects hold one.
  */
 class Memory {
   readonly data = new Data();
@@ -164,6 +206,10 @@ class Memory {
       outbox: new Overlay(),
       processed: new Overlay(),
       deadLetters: new Overlay(),
+      sagas: new Overlay(),
+      dispatch: new Overlay(),
+      deadlines: new Overlay(),
+      failures: new Overlay(),
     };
     this.data.nextTx += 1;
     const handle: Tx<Inner> = Object.freeze({ inner: undefined, isNone: false });
@@ -236,6 +282,10 @@ class Memory {
     state.outbox.writes.clear();
     state.processed.writes.clear();
     state.deadLetters.writes.clear();
+    state.sagas.writes.clear();
+    state.dispatch.writes.clear();
+    state.deadlines.writes.clear();
+    state.failures.writes.clear();
     this.release(state);
   }
 
@@ -399,7 +449,8 @@ class Memory {
   }
 
   /** Reserves `id` of `collection` for `state`; a conflict when another live transaction holds it. */
-  private reserve(state: Transaction, collection: string, id: string): void {
+  reserve(state: Transaction, collection: string, id: string): void {
+    this.checkReservation(state, collection, id);
     let holders = this.data.reserved.get(collection);
     if (holders === undefined) {
       holders = new Map();
@@ -409,14 +460,21 @@ class Memory {
     if (holder === state.number) {
       return;
     }
-    if (holder !== undefined) {
-      state.doomed = true;
+    holders.set(id, state.number);
+    state.reserved.push([collection, id]);
+  }
+
+  /** Checks an entire batch before it writes, or a start key before a plain write. */
+  checkReservation(state: Transaction | undefined, collection: string, id: string): void {
+    const holder = this.data.reserved.get(collection)?.get(id);
+    if (holder !== undefined && holder !== state?.number) {
+      if (state !== undefined) {
+        state.doomed = true;
+      }
       throw new MessageStoreConflictError(
         `write conflict: ${collection} record '${id}' is written by another transaction`,
       );
     }
-    holders.set(id, state.number);
-    state.reserved.push([collection, id]);
   }
 
   /** Lets go of the records `state` reserved. */
@@ -435,24 +493,20 @@ class Memory {
 
   /** Refuses a commit when a record it wrote changed since the transaction saw it. */
   private checkStale(state: Transaction): void {
-    for (const [id, write] of state.outbox.writes) {
-      if (this.data.outbox.rows.get(id)?.version !== write.base) {
+    this.checkTable(this.data.outbox, 'outbox', state.outbox);
+    this.checkTable(this.data.processed, 'processed', state.processed);
+    this.checkTable(this.data.deadLetters, 'deadLetters', state.deadLetters);
+    this.checkTable(this.data.sagas, 'sagas', state.sagas);
+    this.checkTable(this.data.dispatch, 'dispatch', state.dispatch);
+    this.checkTable(this.data.deadlines, 'deadlines', state.deadlines);
+    this.checkTable(this.data.failures, 'failures', state.failures);
+  }
+
+  private checkTable<T>(table: Table<T>, collection: string, overlay: Overlay<T>): void {
+    for (const [id, write] of overlay.writes) {
+      if (table.rows.get(id)?.version !== write.base) {
         throw new MessageStoreConflictError(
-          `write conflict: outbox record '${id}' changed since the transaction read it`,
-        );
-      }
-    }
-    for (const [id, write] of state.processed.writes) {
-      if (this.data.processed.rows.get(id)?.version !== write.base) {
-        throw new MessageStoreConflictError(
-          `write conflict: processed record '${id}' changed since the transaction read it`,
-        );
-      }
-    }
-    for (const [id, write] of state.deadLetters.writes) {
-      if (this.data.deadLetters.rows.get(id)?.version !== write.base) {
-        throw new MessageStoreConflictError(
-          `write conflict: dead letter '${id}' changed since the transaction read it`,
+          `write conflict: ${collection} record '${id}' changed since the transaction read it`,
         );
       }
     }
@@ -460,14 +514,18 @@ class Memory {
 
   /** Commits the transaction's writes, each with a fresh version. */
   private apply(state: Transaction): void {
-    for (const [id, write] of state.outbox.writes) {
-      this.write(this.data.outbox, 'outbox', undefined, undefined, id, write.value);
-    }
-    for (const [id, write] of state.processed.writes) {
-      this.write(this.data.processed, 'processed', undefined, undefined, id, write.value);
-    }
-    for (const [id, write] of state.deadLetters.writes) {
-      this.write(this.data.deadLetters, 'deadLetters', undefined, undefined, id, write.value);
+    this.applyTable(this.data.outbox, 'outbox', state.outbox);
+    this.applyTable(this.data.processed, 'processed', state.processed);
+    this.applyTable(this.data.deadLetters, 'deadLetters', state.deadLetters);
+    this.applyTable(this.data.sagas, 'sagas', state.sagas);
+    this.applyTable(this.data.dispatch, 'dispatch', state.dispatch);
+    this.applyTable(this.data.deadlines, 'deadlines', state.deadlines);
+    this.applyTable(this.data.failures, 'failures', state.failures);
+  }
+
+  private applyTable<T>(table: Table<T>, collection: string, overlay: Overlay<T>): void {
+    for (const [id, write] of overlay.writes) {
+      this.write(table, collection, undefined, undefined, id, write.value);
     }
   }
 }
@@ -920,6 +978,481 @@ class MemoryProcessorControl implements ProcessorControlStore {
   }
 }
 
+/** External-call records are always read and written in committed state. */
+class MemoryExternalCalls implements ExternalCallStore {
+  constructor(private readonly memory: Memory) {}
+
+  async insert(call: ExternalCall): Promise<boolean> {
+    if (this.#get(call.key) !== undefined) {
+      return false;
+    }
+    this.#write(call.key, { ...call });
+    return true;
+  }
+
+  async find(key: string): Promise<ExternalCall | undefined> {
+    const call = this.#get(key);
+    return call === undefined ? undefined : { ...call };
+  }
+
+  async takeOver(
+    seen: ExternalCall,
+    owner: string,
+    leaseUntilMs: number,
+    nowMs: number,
+  ): Promise<ExternalCall | undefined> {
+    const current = this.#asRead(seen);
+    if (current === undefined) {
+      return undefined;
+    }
+    const taken = { ...current, owner, leaseUntilMs, updatedAtMs: nowMs, attempts: current.attempts + 1 };
+    this.#write(taken.key, taken);
+    return { ...taken };
+  }
+
+  async expire(seen: ExternalCall, nowMs: number): Promise<boolean> {
+    return this.#settle(this.#asRead(seen), 'UNKNOWN', nowMs);
+  }
+
+  async succeed(key: string, owner: string, reply: string, nowMs: number): Promise<boolean> {
+    return this.#settle(this.#owned(key, owner), 'SUCCEEDED', nowMs, { reply, error: undefined });
+  }
+
+  async fail(key: string, owner: string, error: string, nowMs: number): Promise<boolean> {
+    return this.#settle(this.#owned(key, owner), 'FAILED', nowMs, { error });
+  }
+
+  async markUnknown(key: string, owner: string, nowMs: number): Promise<boolean> {
+    return this.#settle(this.#owned(key, owner), 'UNKNOWN', nowMs);
+  }
+
+  async reset(key: string, owner: string): Promise<boolean> {
+    if (this.#owned(key, owner) === undefined) {
+      return false;
+    }
+    this.#write(key, undefined);
+    return true;
+  }
+
+  #get(key: string): ExternalCall | undefined {
+    return this.memory.data.external.get(undefined, key);
+  }
+
+  #write(key: string, call: ExternalCall | undefined): void {
+    this.memory.write(this.memory.data.external, 'external', undefined, undefined, key, call);
+  }
+
+  #owned(key: string, owner: string): ExternalCall | undefined {
+    const current = this.#get(key);
+    return current?.status === 'IN_PROGRESS' && current.owner === owner ? current : undefined;
+  }
+
+  #asRead(seen: ExternalCall): ExternalCall | undefined {
+    const current = this.#get(seen.key);
+    if (
+      current?.status === 'IN_PROGRESS' &&
+      current.status === seen.status &&
+      current.owner === seen.owner &&
+      current.leaseUntilMs === seen.leaseUntilMs &&
+      current.updatedAtMs === seen.updatedAtMs &&
+      current.attempts === seen.attempts &&
+      current.reply === seen.reply &&
+      current.error === seen.error
+    ) {
+      return current;
+    }
+    return undefined;
+  }
+
+  #settle(
+    call: ExternalCall | undefined,
+    status: ExternalCallStatus,
+    nowMs: number,
+    outcome: Partial<Pick<ExternalCall, 'reply' | 'error'>> = {},
+  ): boolean {
+    if (call === undefined) {
+      return false;
+    }
+    this.#write(call.key, {
+      ...call,
+      ...outcome,
+      status,
+      updatedAtMs: nowMs,
+      owner: undefined,
+      leaseUntilMs: undefined,
+    });
+    return true;
+  }
+}
+
+function copySaga(saga: SagaDocument): SagaDocument {
+  return { ...saga, associations: saga.associations.map((association) => ({ ...association })) };
+}
+
+function countBy<T>(values: Iterable<T>, key: (value: T) => string): Readonly<Record<string, number>> {
+  const counts = new Map<string, number>();
+  for (const value of values) {
+    const name = key(value);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return Object.fromEntries(counts);
+}
+
+class MemorySagaRepository implements SagaRepository {
+  constructor(private readonly memory: Memory) {}
+
+  async findById(id: string, tx?: Tx): Promise<SagaDocument | undefined> {
+    const saga = this.memory.data.sagas.get(this.memory.resolve(tx)?.sagas, id);
+    return saga === undefined ? undefined : copySaga(saga);
+  }
+
+  async findLive(type: string, key: string, value: string, tx?: Tx): Promise<readonly SagaDocument[]> {
+    return [...this.memory.data.sagas.values(this.memory.resolve(tx)?.sagas)]
+      .filter(
+        (saga) =>
+          !saga.ended && saga.type === type && saga.associations.some((a) => a.key === key && a.value === value),
+      )
+      .sort((a, b) => a.createdAtMs - b.createdAtMs || compareIds(a.id, b.id))
+      .map(copySaga);
+  }
+
+  async insert(saga: SagaDocument, tx?: Tx): Promise<void> {
+    const state = this.memory.resolve(tx);
+    if (this.memory.data.sagas.get(state?.sagas, saga.id) !== undefined) {
+      throw new MessageStoreConflictError(`duplicate key: a saga '${saga.id}' exists`);
+    }
+    this.#save(saga, state);
+  }
+
+  async update(saga: SagaDocument, expectedVersion: number, tx?: Tx): Promise<boolean> {
+    const state = this.memory.resolve(tx);
+    if (this.memory.data.sagas.get(state?.sagas, saga.id)?.version !== expectedVersion) {
+      return false;
+    }
+    this.#save(saga, state);
+    return true;
+  }
+
+  async countLiveByType(): Promise<Readonly<Record<string, number>>> {
+    return countBy(
+      [...this.memory.data.sagas.values()].filter((saga) => !saga.ended),
+      (saga) => saga.type,
+    );
+  }
+
+  #save(saga: SagaDocument, state: Transaction | undefined): void {
+    const memory = this.memory;
+    const table = memory.data.sagas;
+    const key = saga.startKey;
+    if (!saga.ended && key !== undefined) {
+      for (const other of table.values(state?.sagas)) {
+        if (other.id !== saga.id && !other.ended && other.startKey === key) {
+          throw new MessageStoreConflictError(`duplicate key: saga start key '${key}' is held by a live saga`);
+        }
+      }
+      // The row reservation alone cannot catch two inserts with distinct ids for one start key.
+      memory.checkReservation(state, 'sagas', saga.id);
+      if (state === undefined) {
+        memory.checkReservation(state, 'saga start key', key);
+      } else {
+        memory.reserve(state, 'saga start key', key);
+      }
+    }
+    memory.write(table, 'sagas', state?.sagas, state, saga.id, copySaga(saga));
+  }
+}
+
+function copyDispatch(entry: SagaDispatchDocument): SagaDispatchDocument {
+  return { ...entry, headers: { ...entry.headers } };
+}
+
+function dispatchPending(entry: SagaDispatchDocument): boolean {
+  return entry.dispatchedAtMs === undefined && entry.failedAtMs === undefined;
+}
+
+class MemorySagaDispatch implements SagaDispatchStore {
+  constructor(private readonly memory: Memory) {}
+
+  async record(entries: readonly SagaDispatchDocument[], tx?: Tx): Promise<void> {
+    const memory = this.memory;
+    const state = memory.resolve(tx);
+    const table = memory.data.dispatch;
+    const ids = new Set<string>();
+    // Validate the entire batch before writing a prefix, even when called outside a transaction.
+    for (const entry of entries) {
+      if (entry.kind === 'EVENT') {
+        checkOutboxPayload(entry.type, encoder.encode(entry.payload));
+      }
+      if (ids.has(entry.id) || table.get(state?.dispatch, entry.id) !== undefined) {
+        throw new MessageStoreConflictError(`duplicate key: a saga dispatch entry '${entry.id}' exists`);
+      }
+      if (state !== undefined) {
+        memory.checkReservation(state, 'dispatch', entry.id);
+      }
+      ids.add(entry.id);
+    }
+    for (const entry of entries) {
+      memory.write(table, 'dispatch', state?.dispatch, state, entry.id, copyDispatch(entry));
+    }
+  }
+
+  async dueSagas(nowMs: number, exceptSagas: readonly string[], limit: number): Promise<readonly string[]> {
+    if (!(limit > 0)) {
+      return [];
+    }
+    const excluded = new Set(exceptSagas);
+    const heads = new Map<string, SagaDispatchDocument>();
+    for (const entry of this.memory.data.dispatch.values()) {
+      if (!dispatchPending(entry) || excluded.has(entry.sagaId)) {
+        continue;
+      }
+      const head = heads.get(entry.sagaId);
+      if (head === undefined || entry.seq < head.seq) {
+        heads.set(entry.sagaId, entry);
+      }
+    }
+    return [...heads.values()]
+      .filter((entry) => entry.nextAttemptAtMs === undefined || entry.nextAttemptAtMs <= nowMs)
+      .sort((a, b) => a.createdAtMs - b.createdAtMs || compareIds(a.sagaId, b.sagaId))
+      .slice(0, limit)
+      .map((entry) => entry.sagaId);
+  }
+
+  async nextPending(sagaId: string): Promise<SagaDispatchDocument | undefined> {
+    let head: SagaDispatchDocument | undefined;
+    for (const entry of this.memory.data.dispatch.values()) {
+      if (entry.sagaId === sagaId && dispatchPending(entry) && (head === undefined || entry.seq < head.seq)) {
+        head = entry;
+      }
+    }
+    return head === undefined ? undefined : copyDispatch(head);
+  }
+
+  async markDispatched(id: string, nowMs: number, tx?: Tx): Promise<void> {
+    this.#update(id, { dispatchedAtMs: nowMs }, this.memory.resolve(tx));
+  }
+
+  async scheduleRetry(id: string, attempts: number, nextAttemptAtMs: number): Promise<void> {
+    this.#update(id, { attempts, nextAttemptAtMs });
+  }
+
+  async markFailed(id: string, failure: DispatchFailure): Promise<void> {
+    const notice = failure.noticeAtMs !== undefined;
+    this.#update(id, {
+      ...(failure.attempts === undefined ? {} : { attempts: failure.attempts }),
+      failedAtMs: failure.failedAtMs,
+      failureReason: failure.reason,
+      failureMessage: failure.message,
+      noticePending: notice ? true : undefined,
+      noticeAttempts: notice ? 0 : undefined,
+      noticeNextAtMs: failure.noticeAtMs,
+    });
+  }
+
+  async claimDueNotice(nowMs: number, reserveUntilMs: number): Promise<SagaDispatchDocument | undefined> {
+    const due = [...this.memory.data.dispatch.values()]
+      .filter(
+        (entry) =>
+          entry.noticePending === true && (entry.noticeNextAtMs === undefined || entry.noticeNextAtMs <= nowMs),
+      )
+      .sort((a, b) => (a.noticeNextAtMs ?? -Infinity) - (b.noticeNextAtMs ?? -Infinity) || compareIds(a.id, b.id))[0];
+    if (due === undefined) {
+      return undefined;
+    }
+    const claimed = { ...due, noticeNextAtMs: reserveUntilMs };
+    this.memory.write(this.memory.data.dispatch, 'dispatch', undefined, undefined, due.id, claimed);
+    return copyDispatch(claimed);
+  }
+
+  async clearNotice(id: string): Promise<void> {
+    this.#update(id, { noticePending: undefined, noticeAttempts: undefined, noticeNextAtMs: undefined });
+  }
+
+  async scheduleNoticeRetry(id: string, noticeAttempts: number, nextAtMs: number): Promise<void> {
+    this.#update(id, { noticeAttempts, noticeNextAtMs: nextAtMs });
+  }
+
+  async claimLease(sagaId: string, owner: string, nowMs: number, untilMs: number): Promise<boolean> {
+    const lease = this.memory.data.dispatchLeases.get(undefined, sagaId);
+    if (lease !== undefined && lease.untilMs >= nowMs) {
+      return false;
+    }
+    this.#writeLease(sagaId, { owner, untilMs });
+    return true;
+  }
+
+  async renewLease(sagaId: string, owner: string, untilMs: number): Promise<boolean> {
+    if (this.memory.data.dispatchLeases.get(undefined, sagaId)?.owner !== owner) {
+      return false;
+    }
+    this.#writeLease(sagaId, { owner, untilMs });
+    return true;
+  }
+
+  async releaseLease(sagaId: string, owner: string): Promise<void> {
+    if (this.memory.data.dispatchLeases.get(undefined, sagaId)?.owner === owner) {
+      this.#writeLease(sagaId, undefined);
+    }
+  }
+
+  async pending(): Promise<number> {
+    return [...this.memory.data.dispatch.values()].filter(dispatchPending).length;
+  }
+
+  #update(id: string, change: Partial<SagaDispatchDocument>, state?: Transaction): void {
+    const table = this.memory.data.dispatch;
+    const entry = table.get(state?.dispatch, id);
+    if (entry !== undefined) {
+      this.memory.write(table, 'dispatch', state?.dispatch, state, id, { ...entry, ...change });
+    }
+  }
+
+  #writeLease(id: string, lease: DispatchLease | undefined): void {
+    this.memory.write(this.memory.data.dispatchLeases, 'dispatch leases', undefined, undefined, id, lease);
+  }
+}
+
+class MemoryDeadlines implements DeadlineStore {
+  constructor(private readonly memory: Memory) {}
+
+  async insert(deadline: DeadlineDocument, tx?: Tx): Promise<void> {
+    const state = this.memory.resolve(tx);
+    if (this.memory.data.deadlines.get(state?.deadlines, deadline.id) !== undefined) {
+      throw new MessageStoreConflictError(`duplicate key: a deadline '${deadline.id}' exists`);
+    }
+    this.#write({ ...deadline, correlationId: deadline.correlationId || undefined }, state);
+  }
+
+  async findScheduled(id: string, tx?: Tx): Promise<DeadlineDocument | undefined> {
+    const deadline = this.memory.data.deadlines.get(this.memory.resolve(tx)?.deadlines, id);
+    return deadline?.status === 'SCHEDULED' ? { ...deadline } : undefined;
+  }
+
+  async cancel(sagaId: string, deadlineId: string, nowMs: number, tx?: Tx): Promise<void> {
+    this.#cancelWhere(sagaId, nowMs, (deadline) => deadline.id === deadlineId, tx);
+  }
+
+  async cancelByName(sagaId: string, name: string, nowMs: number, tx?: Tx): Promise<void> {
+    this.#cancelWhere(sagaId, nowMs, (deadline) => deadline.name === name, tx);
+  }
+
+  async cancelAll(sagaId: string, nowMs: number, tx?: Tx): Promise<void> {
+    this.#cancelWhere(sagaId, nowMs, () => true, tx);
+  }
+
+  async markFired(id: string, nowMs: number, tx?: Tx): Promise<boolean> {
+    const state = this.memory.resolve(tx);
+    const deadline = this.memory.data.deadlines.get(state?.deadlines, id);
+    if (deadline?.status !== 'SCHEDULED') {
+      return false;
+    }
+    this.#write({ ...deadline, status: 'FIRED', finishedAtMs: nowMs }, state);
+    return true;
+  }
+
+  async claimDue(owner: string, nowMs: number, claimedUntilMs: number): Promise<DeadlineDocument | undefined> {
+    const due = this.#due(nowMs)
+      .filter((deadline) => deadline.claimedUntilMs === undefined || deadline.claimedUntilMs < nowMs)
+      .sort((a, b) => a.dueAtMs - b.dueAtMs || compareIds(a.id, b.id))[0];
+    if (due === undefined) {
+      return undefined;
+    }
+    const claimed = { ...due, claimedBy: owner, claimedUntilMs };
+    this.#write(claimed);
+    return { ...claimed };
+  }
+
+  async countOverdueByName(nowMs: number): Promise<Readonly<Record<string, number>>> {
+    return countBy(this.#due(nowMs), (deadline) => deadline.name);
+  }
+
+  #due(nowMs: number): DeadlineDocument[] {
+    return [...this.memory.data.deadlines.values()].filter(
+      (deadline) => deadline.status === 'SCHEDULED' && deadline.dueAtMs <= nowMs,
+    );
+  }
+
+  #cancelWhere(sagaId: string, nowMs: number, matches: (deadline: DeadlineDocument) => boolean, tx?: Tx): void {
+    const state = this.memory.resolve(tx);
+    const deadlines = [...this.memory.data.deadlines.values(state?.deadlines)].filter(
+      (deadline) => deadline.sagaId === sagaId && deadline.status === 'SCHEDULED' && matches(deadline),
+    );
+    if (state !== undefined) {
+      for (const deadline of deadlines) {
+        this.memory.checkReservation(state, 'deadlines', deadline.id);
+      }
+    }
+    for (const deadline of deadlines) {
+      this.#write({ ...deadline, status: 'CANCELLED', finishedAtMs: nowMs }, state);
+    }
+  }
+
+  #write(deadline: DeadlineDocument, state?: Transaction): void {
+    this.memory.write(this.memory.data.deadlines, 'deadlines', state?.deadlines, state, deadline.id, deadline);
+  }
+}
+
+function copyFailure(failure: SagaFailureDocument): SagaFailureDocument {
+  return { ...failure, headers: { ...failure.headers } };
+}
+
+class MemorySagaFailures implements FailureStore {
+  constructor(private readonly memory: Memory) {}
+
+  async find(id: string, tx?: Tx): Promise<SagaFailureDocument | undefined> {
+    const failure = this.memory.data.failures.get(this.memory.resolve(tx)?.failures, id);
+    return failure === undefined ? undefined : copyFailure(failure);
+  }
+
+  async save(failure: SagaFailureDocument, tx?: Tx): Promise<void> {
+    this.#write(failure.id, copyFailure(failure), this.memory.resolve(tx));
+  }
+
+  async delete(id: string, tx?: Tx): Promise<boolean> {
+    const state = this.memory.resolve(tx);
+    if (this.memory.data.failures.get(state?.failures, id) === undefined) {
+      return false;
+    }
+    this.#write(id, undefined, state);
+    return true;
+  }
+
+  async failedAgain(id: string, error: string, attempts: number, nowMs: number, tx?: Tx): Promise<boolean> {
+    const state = this.memory.resolve(tx);
+    const failure = this.memory.data.failures.get(state?.failures, id);
+    if (failure === undefined) {
+      return false;
+    }
+    this.#write(id, { ...failure, error, attempts: failure.attempts + attempts, lastFailedAtMs: nowMs }, state);
+    return true;
+  }
+
+  async list(sagaType?: string, tx?: Tx): Promise<readonly SagaFailureDocument[]> {
+    return [...this.memory.data.failures.values(this.memory.resolve(tx)?.failures)]
+      .filter((failure) => sagaType === undefined || failure.sagaType === sagaType)
+      .sort((a, b) => a.lastFailedAtMs - b.lastFailedAtMs || compareIds(a.id, b.id))
+      .map(copyFailure);
+  }
+
+  #write(id: string, failure: SagaFailureDocument | undefined, state: Transaction | undefined): void {
+    this.memory.write(this.memory.data.failures, 'failures', state?.failures, state, id, failure);
+  }
+}
+
+class MemorySagaMarkers implements SagaMarkerStore {
+  constructor(private readonly memory: Memory) {}
+
+  async exists(id: string, tx?: Tx): Promise<boolean> {
+    return this.memory.data.processed.get(this.memory.resolve(tx)?.processed, id) !== undefined;
+  }
+
+  async insert(id: string, type: string, nowMs: number, tx?: Tx): Promise<void> {
+    if (!this.memory.recordMarker({ id, type, processedAtMs: nowMs }, this.memory.resolve(tx))) {
+      throw new MessageStoreConflictError(`duplicate key: a processed marker '${id}' exists`);
+    }
+  }
+}
+
 /** The in-memory message store: see the module comment. */
 export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLifecycle {
   readonly name = NAME;
@@ -927,6 +1460,8 @@ export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLif
   readonly processed: ProcessedStore;
   readonly deadLetters: DeadLetterStore;
   readonly control: ProcessorControlStore;
+  readonly external: ExternalCallStore;
+  readonly sagas: SagaStores;
   readonly #memory: Memory;
 
   /** `clock` is the application's clock in epoch milliseconds (the wall clock by default). */
@@ -936,16 +1471,14 @@ export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLif
     this.processed = new MemoryProcessed(this.#memory);
     this.deadLetters = new MemoryDeadLetters(this.#memory);
     this.control = new MemoryProcessorControl(this.#memory);
-  }
-
-  /** The external-call records are level 4's. */
-  get external(): ExternalCallStore {
-    throw new MessageStoreUnsupportedError('external');
-  }
-
-  /** The saga ports are level 4's. */
-  get sagas(): SagaStores {
-    throw new MessageStoreUnsupportedError('sagas');
+    this.external = new MemoryExternalCalls(this.#memory);
+    this.sagas = {
+      sagas: new MemorySagaRepository(this.#memory),
+      dispatch: new MemorySagaDispatch(this.#memory),
+      deadlines: new MemoryDeadlines(this.#memory),
+      failures: new MemorySagaFailures(this.#memory),
+      markers: new MemorySagaMarkers(this.#memory),
+    };
   }
 
   transaction<Result>(body: (tx: Tx<Inner>) => Promise<Result>): Promise<Result> {

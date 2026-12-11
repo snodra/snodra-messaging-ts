@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { checkOutboxPayload, MemoryStore, MessageStoreUnsupportedError } from '../dist/index.js';
+import { checkOutboxPayload, MemoryStore } from '../dist/index.js';
 import * as storeKit from '../dist/testing/index.js';
 
 const { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } = storeKit;
@@ -254,15 +254,8 @@ test('the eleven level-4 check ids are the specification list, in order, and sto
   }
 });
 
-test('the opt-in level-4 run reaches the first external call check on the in-memory store', async () => {
-  await assert.rejects(
-    runStoreConformance(() => new MemoryStore(), { level: 4 }),
-    {
-      message:
-        'message store conformance check `external_call_idempotency_returns_first_result` failed on message store `memory`: unsupported: external',
-      cause: new MessageStoreUnsupportedError('external'),
-    },
-  );
+test('the kit runs all 28 message-store checks against the in-memory store at level 4', async () => {
+  await runStoreConformance(() => new MemoryStore(), { level: 4 });
 });
 
 function level4Check(id) {

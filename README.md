@@ -6,8 +6,8 @@
 > interop run. Published on npm:
 > [`snodra-messaging`](https://www.npmjs.com/package/snodra-messaging),
 > [`snodra-messaging-observability`](https://www.npmjs.com/package/snodra-messaging-observability) and the four
-> add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1, and level 4 is not
-> implemented.
+> add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1. The library does not
+> claim level 4.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -139,8 +139,9 @@ What level 2 gives here:
 - **The stores interop run:** the TypeScript probe serves the profile's level-3 processor-control commands, and the
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
-**Not implemented: level 4** — sagas, deadlines and idempotent external calls. The six packages are published on npm;
-`latest` is the newest release.
+**Level-4 store support in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
+storage contracts; the application runtime for those features and the persistent stores' level-4 ports are still in
+progress. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
 
@@ -155,15 +156,14 @@ What level 2 gives here:
   `EventStoreSubscribersActiveError` classes.
 - A public message-store port (`packages/snodra-messaging/src/store.ts`): `MessageStore` with the outbox, the
   processed-event markers, the level-3 ports (dead letters, processor control) and the level-4 ones (external calls,
-  sagas), declared so a third-party add-on compiles once — the level-4 pair throws `MessageStoreUnsupportedError`
-  until level 4 gives it behaviour. `transaction(body)` binds a transaction to the current context (a nested call
-  joins it), `Tx.inner` is the add-on's own session type, and
+  sagas), declared so a third-party add-on compiles once. `transaction(body)` binds a transaction to the current
+  context (a nested call joins it), `Tx.inner` is the add-on's own session type, and
   `StoreLifecycle` (`useClock`, `initSchema`, `checkSchema`, `background`) is what the app calls around the store's life.
 - The in-memory implementations (`packages/snodra-messaging/src/eventstore-memory.ts` and `store-memory.ts`):
   `MemoryEventStore` (one log per source in four segments, one subscription per name shared by its members, `lag` and
   the reset `admin`, not durable, warns once) and `MemoryStore` (real transactions with reservations and conflicts,
-  the outbox and marker contract, the dead letters and the processors' control state, not durable). Both are for tests
-  and local runs.
+  the outbox and marker contract, dead letters, processor control, external-call records and saga ports, not durable).
+  Both are for tests and local runs.
 - The event runtime (`packages/snodra-messaging/src/events.ts` and `internal/{event-registry,event-build,outbox,
   consumer,outbox-payload,versions,control,letters,stage1}.ts`): the event registry and its contracts, the seven
   headers an event carries, `app.publish` into the outbox inside the bound transaction, the relay (claim under a lease,
@@ -844,7 +844,7 @@ so a third-party add-on compiles once against the level-2 surface:
 - **`MessageStore`** (`packages/snodra-messaging/src/store.ts`): `name`, `transaction(body)` (a nested call joins the
   bound transaction; `begin`/`commit`/`rollback`/`plain` are the manual forms, `Tx.inner` is the add-on's session type),
   and the ports `outbox`, `processed`, `deadLetters`, `control`, `external` and `sagas`. `external` and `sagas` are
-  level 4 and throw `MessageStoreUnsupportedError` here; the other four carry levels 2 and 3. A store may also
+  implemented at level 4; the other four carry levels 2 and 3. A store may also
   implement `StoreLifecycle` (`useClock`, `initSchema`, `checkSchema`, `background`), which the app calls around its life.
 - **`MemoryStore` and `MemoryEventStore`** run the level-2 and level-3 contract and the in-memory reset in one
   process: real transactions (a second live transaction writing a record is a `MessageStoreConflictError`), the outbox
@@ -853,6 +853,8 @@ so a third-party add-on compiles once against the level-2 surface:
   by its members, `lag`, and `admin(spec)`'s members, plan and apply (the store declares `replay`). Neither is
   durable: `MemoryEventStore` warns once that it is not, and `MemoryStore` does not warn. Both are
   for tests and local runs. `MemoryEventStore` takes `{ segments }`; `MemoryStore` takes `{ clock }`.
+  `MemoryStore` also implements the level-4 message-store ports: saga work joins the caller's transaction, while
+  external-call writes, dispatch relay bookkeeping and deadline claims commit independently.
 
 The four add-ons in this workspace implement the ports against real infrastructure: `snodra-messaging-kafka` and
 `snodra-messaging-rabbitmq` are event stores, `snodra-messaging-sql` and `snodra-messaging-mongo` are message stores.
@@ -877,9 +879,9 @@ await runStoreConformance(() => sql(config));
 
 `EVENT_STORE_CHECKS` and `MESSAGE_STORE_CHECKS` are the check lists (`checks.txt` and `store-checks.txt` in the source
 hold the same ids, and a test compares them); `EVENT_STORE_L3_CHECKS` and `MESSAGE_STORE_L3_CHECKS` are the level-3 ones
-(`checks-l3.txt`, `store-checks-l3.txt`). The level-4 message-store kit is available, with stores still in progress.
+(`checks-l3.txt`, `store-checks-l3.txt`).
 Use `runStoreConformance(open, { level: 4 })` for all 28 message-store checks (9 + 8 + 11), including the external
-call and saga checks in `MESSAGE_STORE_L4_CHECKS` (`store-checks-l4.txt`). `MemoryStore` still runs at levels 2 and 3.
+call and saga checks in `MESSAGE_STORE_L4_CHECKS` (`store-checks-l4.txt`). `MemoryStore` passes all 28.
 Each kit runs its checks in order, stopping at the first failure with the check's id and the store's name. A kit
 imports Node's standard library and the core only, so an add-on depends on the core and never the reverse.
 
@@ -1027,7 +1029,8 @@ add-ons implement the ports against real brokers and databases and are published
 dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
 `pauseProcessor`/`resumeProcessor`/`resetHandler` surface, the SQL and MongoDB stores' dead letters and processor
 control, the Kafka reset side, the RabbitMQ Streams add-on's level-3 kit run with no `replay`, and the level-3 interop
-profile, while sagas, deadlines and idempotent external calls (level 4) are not implemented.
+profile. The in-memory message store passes all 28 level-4 store checks; the corresponding application runtime and
+persistent store ports are still in progress.
 `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

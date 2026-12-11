@@ -4,7 +4,7 @@
 > level 3 (processors) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
 > proved by the add-on kits, the stores interop run and the library's own tests; the conformance runner proves level 1
 > and does not check level 2 yet. Level 3 (processors) is claimed and proved by the add-ons' level-3 kits and the
-> level-3 stores interop run; level 4 is not implemented.
+> level-3 stores interop run. The library does not claim level 4.
 
 The Snodra messaging library for services that talk to a Snodra hub, for TypeScript on Node.js: commands, queries
 (point, scatter-gather, streaming and subscriptions), handlers with guards and a verified caller, several hubs with
@@ -18,10 +18,15 @@ and processor status, the leased reset the hub drives, `app.pauseProcessor`, `ap
 `app.resetHandler`, `EventHandlerOptions.replay: false` for a handler a replay must not repeat, and the three
 processor instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`).
 
-The level-4 message-store conformance kit is available; stores are still in progress. For a store implementing
-the external-call and saga ports, `runStoreConformance(open, { level: 4 })` from `snodra-messaging/testing` runs
-all 28 checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven new checks individually. Use level 2 (default) or 3 for
-the in-memory message store.
+## In-memory message store
+
+`MemoryStore` implements the external-call records and the saga ports (instances, dispatch, deadlines, failures and
+markers) in addition to the outbox, processed events, dead letters and processor control. Saga work joins the caller's
+transaction; external-call writes, dispatch relay bookkeeping and deadline claims commit independently. It is an
+in-process store for tests and local runs; it does not persist data when the process exits.
+
+`runStoreConformance(() => new MemoryStore(), { level: 4 })` from `snodra-messaging/testing` passes all 28 message-store
+checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually.
 
 ## Install
 
