@@ -15,7 +15,7 @@ export function inSagaHandler(): boolean {
   return storage.getStore() !== undefined;
 }
 
-export function inSagaRetryHandler(signal: AbortSignal): boolean {
+export function inSagaRetryHandler(signal?: AbortSignal): boolean {
   const scope = storage.getStore();
-  return scope?.retry === signal && scope.active;
+  return scope?.retry !== undefined && scope.active && (signal === undefined || scope.retry === signal);
 }

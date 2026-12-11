@@ -1,3 +1,4 @@
+import { SagaError } from '../saga.js';
 import { type FailureStore, NO_TRANSACTION, type SagaFailureDocument } from '../store.js';
 import { inSagaRetryHandler } from './saga-scope.js';
 
@@ -37,15 +38,19 @@ export function sagaFailureAdministration(
     requireStarted();
     return reapply(failure, shutdown.signal);
   };
+  const runRetry = async <Result>(body: () => Promise<Result>): Promise<Result> => {
+    if (inSagaRetryHandler()) throw new SagaError('retry parked events outside the active saga failure retry handler');
+    return run(body);
+  };
   const api: SagaFailures = {
     list: (sagaType) => run(() => failures().list(sagaType, NO_TRANSACTION)),
     retry: (id) =>
-      run(async () => {
+      runRetry(async () => {
         const failure = await failures().find(id, NO_TRANSACTION);
         return failure === undefined ? false : retry(failure);
       }),
     retryAll: (sagaType) =>
-      run(async () => {
+      runRetry(async () => {
         const parked = await failures().list(sagaType, NO_TRANSACTION);
         let applied = 0;
         for (const failure of parked) {

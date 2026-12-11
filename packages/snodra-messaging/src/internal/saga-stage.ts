@@ -314,6 +314,7 @@ export class SagaStage {
     const reason = describe(execution.error);
     const now = execution.at;
     const check = () => signal.throwIfAborted();
+    let wait = CONFLICT_INITIAL_MS;
     for (let attempt = 0; ; attempt += 1) {
       check();
       try {
@@ -338,6 +339,9 @@ export class SagaStage {
         const current = await failures.find(failure.id, NO_TRANSACTION);
         if (!sameParkedEvent(failure, current)) return;
         if (attempt === 2) throw error;
+        check();
+        await sleep(this.deps.clock, jitterMs(wait, CONFLICT_MAX_MS, (this.deps.random ?? Math.random)()), signal);
+        wait = nextBackoff(wait, CONFLICT_INITIAL_MS, CONFLICT_MAX_MS);
       }
     }
   }
@@ -770,16 +774,19 @@ function invocationOf<Value>(entry: { handler: SagaHandler<unknown, Value>; end:
 }
 
 function sleep(clock: Clock, ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = clock.setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
       clock.clearTimeout(timer);
       resolve();
     };
     signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
   });
 }
 

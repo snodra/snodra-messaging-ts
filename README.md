@@ -891,6 +891,10 @@ signals running retries to stop, and waits for admitted operations and any alrea
 A retry handler cannot stop its own app: `stop()` rejects with `SagaError`, and shutdown must be requested
 outside that handler. Concurrent retries of one row through a shared local store are ordered through failure
 bookkeeping. Exhausted store conflicts surface to the caller if the same parked row still exists.
+Bookkeeping retries a store conflict up to twice with backoff; if the store still rejects the write, the call
+rejects and the unrecorded attempt is not guaranteed durable. `retry` and `retryAll` reject with `SagaError`
+when called from any active saga failure retry handler, across apps and parked IDs. Work that runs after
+the originating handler has returned can retry normally.
 
 With enabled saga registrations and telemetry that sets `countsSagas` at startup, the runtime samples live
 instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered

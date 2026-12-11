@@ -116,7 +116,7 @@ sagaTest(
     const competing = Promise.withResolvers();
     const releasePeer = Promise.withResolvers();
     const contested = Promise.withResolvers();
-    const releaseConflict = Promise.withResolvers();
+    const bookkeepingConflict = Promise.withResolvers();
     const ports = first.store.sagas;
     const deleteRow = ports.failures.delete.bind(ports.failures);
     // Distinct failure-port identities model independent clients of the same transactional store.
@@ -149,7 +149,15 @@ sagaTest(
         return await deleteRow(id, tx);
       } catch (error) {
         contested.resolve();
-        await releaseConflict.promise;
+        throw error;
+      }
+    });
+    const update = ports.failures.failedAgain.bind(ports.failures);
+    context.mock.method(ports.failures, 'failedAgain', async (...args) => {
+      try {
+        return await update(...args);
+      } catch (error) {
+        bookkeepingConflict.resolve(error);
         throw error;
       }
     });
@@ -163,11 +171,14 @@ sagaTest(
       await competing.promise;
       first.clock.advance(50);
       await contested.promise;
+      assert.ok((await bookkeepingConflict.promise) instanceof MessageStoreConflictError);
+      await setImmediate();
+      assert.equal(ports.failures.failedAgain.mock.callCount(), 1, 'bookkeeping waits while the peer holds the row');
       releasePeer.resolve();
       assert.equal(await newer, false);
+      first.clock.advance(500);
     } finally {
       releasePeer.resolve();
-      releaseConflict.resolve();
       await newer;
     }
     await checkOlder;
@@ -177,6 +188,68 @@ sagaTest(
       error: 'Error: newer execution',
       lastFailedAtMs: 300,
     });
+  },
+);
+
+sagaTest('shutdown cancels bookkeeping backoff before another write', async (context) => {
+  const { app, store, failures, clock } = harness(context, {
+    defs: [
+      definition(payment, () => {
+        throw new Error('application failure');
+      }),
+    ],
+  });
+  const row = await park(store, 'cancel-bookkeeping');
+  const writes = context.mock.method(failures, 'failedAgain', () => {
+    throw new MessageStoreConflictError('busy');
+  });
+  await app.start();
+  const retry = app.sagaFailures.retry(row.id);
+  const settled = Promise.allSettled([retry]);
+  await setImmediate();
+  assert.equal(writes.mock.callCount(), 1);
+  await app.stop();
+  assert.equal((await settled)[0].reason.name, 'AbortError');
+  assert.equal(clock.pendingTimers(), 0);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.deepEqual(await failures.find(row.id), row);
+});
+
+sagaTest(
+  'active retry handlers cannot start nested retries; detached work can after the handler returns',
+  async (context) => {
+    const release = Promise.withResolvers();
+    const detached = Promise.withResolvers();
+    const attempts = [];
+    let peer;
+    const { app, store } = harness(context, {
+      defs: [
+        definition(payment, async (_state, event) => {
+          if (event.id !== 'outer') return;
+          await Promise.resolve();
+          for (const call of [
+            () => app.sagaFailures.retry(`${payment}:outer`),
+            () => app.sagaFailures.retryAll(payment),
+            () => peer.app.sagaFailures.retry(`${payment}:different`),
+          ]) {
+            const result = await Promise.race([call().catch((error) => error), setImmediate('queued')]);
+            attempts.push(result);
+          }
+          void release.promise.then(() => detached.resolve(app.sagaFailures.retry(`${payment}:detached`)));
+        }),
+      ],
+    });
+    peer = harness(context, { store });
+    const outer = await park(store, 'outer');
+    const different = await park(store, 'different');
+    await park(store, 'detached');
+    await Promise.all([app.start(), peer.app.start()]);
+    assert.equal(await app.sagaFailures.retry(outer.id), true);
+    release.resolve();
+    assert.equal(await detached.promise, true);
+    assert.equal(attempts.length, 3);
+    for (const result of attempts) assert.ok(result instanceof SagaError);
+    assert.deepEqual(await app.sagaFailures.list(), [different]);
   },
 );
 
@@ -223,7 +296,7 @@ for (const boundary of ['lookup', 'list', 'transactional find']) {
 
 for (const change of ['newer update', 'replacement', 'unrelated conflict']) {
   sagaTest(`held failedAgain cannot hide or clobber a ${change}`, async (context) => {
-    const { app, store, failures } = harness(context, {
+    const { app, store, failures, clock } = harness(context, {
       defs: [
         definition(payment, () => {
           throw new Error('old retry');
@@ -247,7 +320,15 @@ for (const change of ['newer update', 'replacement', 'unrelated conflict']) {
     });
     await app.start();
     if (change === 'unrelated conflict') {
-      await assert.rejects(app.sagaFailures.retry(row.id), (error) => error === conflict);
+      const rejected = assert.rejects(app.sagaFailures.retry(row.id), (error) => error === conflict);
+      for (const calls of [1, 2]) {
+        await setImmediate();
+        assert.equal(failures.failedAgain.mock.callCount(), calls);
+        clock.advance(500);
+      }
+      await rejected;
+      assert.equal(failures.failedAgain.mock.callCount(), 3);
+      assert.deepEqual(await failures.find(row.id), row);
       return;
     }
     const retry = app.sagaFailures.retry(row.id);
@@ -262,6 +343,8 @@ for (const change of ['newer update', 'replacement', 'unrelated conflict']) {
       }
     } finally {
       release.resolve();
+      await setImmediate();
+      clock.advance(500);
       assert.equal(await retry, false);
     }
     assert.deepEqual(
