@@ -50,7 +50,10 @@ export type SagaHandler<State, Value> = (state: State, value: Value, context: Sa
 export interface SagaDefinition<in out State> {
   /** The saga type stored on instances and used in event markers and start keys. */
   readonly name: string;
-  /** An event matching no live instance by this route starts one. */
+  /**
+   * Handles matching live instances and can create one. The first eligible normal route creates an
+   * instance only when no route for this event matched a live instance. `forceNew` creates one independently.
+   */
   start<Definition extends MessageDefinitionLike>(
     event: Definition,
     options: SagaStartOptions<Payload<Definition>>,
