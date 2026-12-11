@@ -28,10 +28,16 @@ in-process store for tests and local runs; it does not persist data when the pro
 `runStoreConformance(() => new MemoryStore(), { level: 4 })` from `snodra-messaging/testing` passes all 28 message-store
 checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually.
 
+## Sagas
+
+In this checkout, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
+event processor. Stage 2 applies events, tracks saga state and records dispatch entries and deadlines in a separate
+transaction. The background saga dispatch relay and deadline scheduler are pending. See the [workspace README](../../README.md#sagas).
+
 ## Level 4 settings
 
-These settings are implemented and validated; feature level 4 is not claimed. Their runtime consumers land with
-the corresponding features.
+These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
+and `sagaMaxAttempts`.
 
 | `AppSettings` field | Environment variable | Default | Minimum |
 | --- | --- | --- | --- |

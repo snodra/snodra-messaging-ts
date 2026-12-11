@@ -48,7 +48,7 @@ export class ResetRegistry {
         `the reset handler names the processor ${JSON.stringify(processor)}: a processor name matches [a-z0-9][a-z0-9-]{0,47}`,
       );
     }
-    if (!this.events.processors().includes(processor)) {
+    if (!this.events.hasHandlers(processor)) {
       throw new ConfigurationError(
         `the reset handler of processor '${processor}' needs an event handler in it: a reset handler clears what a replay rebuilds`,
       );

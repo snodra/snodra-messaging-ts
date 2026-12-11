@@ -178,7 +178,7 @@ export function definitionOfValue(value: unknown): MessageDefinition | undefined
  * form, validating it against the definition's shape. A payload that is not valid UTF-8, is not
  * JSON, or does not match the shape is refused with `INVALID_REQUEST`.
  */
-export function decodeMessageValue(definition: MessageDefinition, bytes: Uint8Array): unknown {
+export function decodeMessageValue(definition: MessageDefinitionLike, bytes: Uint8Array): unknown {
   return decodeShapeValue(definition.shape, bytes);
 }
 

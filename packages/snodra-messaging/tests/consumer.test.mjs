@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { ProcessorState, Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
-import { App, ConfigurationError, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
+import { ControlRequest, ProcessorState, Request, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
+import {
+  App,
+  ConfigurationError,
+  EVENT_HEADERS,
+  MemoryEventStore,
+  MemoryStore,
+  message,
+  SagaError,
+  saga,
+  settingsFromEnv,
+  t,
+} from '../dist/index.js';
 import { DEFAULT_EVENT_BACKOFF, EventConsumer, FAILING_WINDOW_MS } from '../dist/internal/consumer.js';
 import { DEAD_LETTER_SAMPLE_MS } from '../dist/internal/control.js';
 import { EventRegistry } from '../dist/internal/event-registry.js';
@@ -19,6 +30,273 @@ const OrderPlaced = message('orders.OrderPlaced', {
   shape: t.object({ orderId: t.string(), quantity: t.integer() }),
 });
 const OrderShipped = message('orders.OrderShipped', { shape: t.object({ orderId: t.string() }) });
+
+function shippingSaga(handler) {
+  return saga('orders.Shipping', { state: t.object({}) })
+    .initial(() => ({}))
+    .start(OrderPlaced, { association: 'orderId' }, handler);
+}
+
+consumerTest(
+  'a saga-only app joins default, accepts its event version and refuses App operations in the saga scope',
+  async () => {
+    const state = { acks: [] };
+    const { app, store, eventStore } = newApp({ eventStore: watchingEventStore(new MemoryEventStore(), state) });
+    let ran = 0;
+    app.saga(
+      shippingSaga(async (_state, value) => {
+        await Promise.resolve();
+        assert.throws(() => app.send(value, OrderShipped), SagaError);
+        assert.throws(() => app.query(value, OrderShipped), SagaError);
+        assert.throws(() => app.stream(value, OrderShipped), SagaError);
+        await assert.rejects(app.publish(value), SagaError);
+        await assert.rejects(app.gather(value, OrderShipped), SagaError);
+        await assert.rejects(app.subscribe(value, OrderShipped, OrderShipped), SagaError);
+        ran += 1;
+      }),
+    );
+    try {
+      await app.start();
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'wrong', version: 2 }));
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'right' }));
+      await waitFor(() => state.acks.length === 2, 'the saga-only subscription to acknowledge both versions');
+      assert.equal(ran, 1);
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:wrong'), false);
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:right'), true);
+      assert.equal(await store.processed.exists('processor:default:right'), false);
+    } finally {
+      await app.stop();
+    }
+  },
+);
+
+consumerTest(
+  'a registered saga requires both add-ons; disabling it still validates and reserves its name',
+  async () => {
+    const settings = { service: 'orders-service', hubEnabled: false };
+    const def = shippingSaga(() => assert.fail('disabled saga ran'));
+    for (const [options, missing] of [
+      [{ eventStore: new MemoryEventStore() }, /message store/],
+      [{ store: new MemoryStore() }, /event store/],
+    ]) {
+      const app = new App(settings, options);
+      app.saga(def);
+      await assert.rejects(app.start(), { name: 'ConfigurationError', message: missing });
+    }
+    const disabled = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_SAGAS_ENABLED: 'false' });
+    const app = new App({ ...disabled, ...settings });
+    assert.throws(() => app.saga(saga('orders.Bad', { state: t.object({}) }).initial(() => ({}))), SagaError);
+    assert.throws(
+      () =>
+        app.saga(
+          saga('orders.Bad', { state: t.object({ count: t.integer() }) })
+            .initial(() => ({ count: null }))
+            .start(OrderPlaced, { association: 'orderId' }, () => {}),
+        ),
+      /round-trip/,
+    );
+    app.saga(def);
+    assert.throws(() => app.saga(def), SagaError);
+    await app.start();
+    try {
+      assert.deepEqual(app.contracts().events, []);
+    } finally {
+      await app.stop();
+    }
+    const state = { acks: [] };
+    const running = newApp({
+      settings: { sagasEnabled: disabled.sagasEnabled },
+      eventStore: watchingEventStore(new MemoryEventStore(), state),
+    });
+    running.app.saga(def);
+    running.app.eventHandler(OrderPlaced, () => {});
+    try {
+      await running.app.start();
+      await running.eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'disabled' }));
+      await waitFor(() => state.acks.length === 1, 'the ordinary handler to acknowledge');
+      assert.equal(await running.store.sagas.markers.exists('saga:orders.Shipping:disabled'), false);
+      assert.deepEqual(await running.store.sagas.failures.list(), []);
+    } finally {
+      await running.app.stop();
+    }
+  },
+);
+
+consumerTest(
+  'stage 2 commits despite stage-1 failure and sequencing, and a dead-letter retry runs stage 1 only',
+  async () => {
+    const clock = fakeClock(0);
+    const hub = scriptedHub();
+    const store = new MemoryStore();
+    const state = { acks: [] };
+    const eventStore = watchingEventStore(new MemoryEventStore({ segments: 1 }), state);
+    const telemetry = new RecordingTelemetry();
+    const app = new App(
+      { service: 'orders-service', address: 'static://hub:7000', outboxEnabled: false, consumerMaxAttempts: 2 },
+      { store, eventStore, clock, telemetry, dial: () => hub.client },
+    );
+    const order = [];
+    let failing = true;
+    app.eventHandler(OrderPlaced, (value) => {
+      order.push(`ordinary-${value.quantity}`);
+      if (failing) throw new Error('ordinary failed');
+    });
+    app.saga(
+      shippingSaga((_state, value) => {
+        order.push(`saga-${value.quantity}`);
+      }),
+    );
+    try {
+      await app.start();
+      await app.ready();
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'first', key: 'same' }));
+      await waitFor(() => store.sagas.markers.exists('saga:orders.Shipping:first'), 'stage 2 before stage-1 retry');
+      assert.deepEqual(order, ['ordinary-1', 'saga-1']);
+      assert.deepEqual(telemetry.consumed, []);
+      clock.advance(1000);
+      await waitFor(() => state.acks.length === 1, 'stage 1 to exhaust its attempts');
+      const [head] = await lettersOf(store);
+      assert.equal(head.reason, 'HANDLER_FAILED');
+      assert.equal(head.attempts, 2);
+      // The durable marker must be present before the acknowledgment of the sequenced record.
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 2 }, { id: 'second', key: 'same' }));
+      await waitFor(() => state.acks.length === 2, 'the sequenced letter');
+      const letters = await lettersOf(store);
+      const sequenced = letters.find((letter) => letter.reason === 'SEQUENCED');
+      assert.equal(sequenced.eventId, 'second');
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:second'), true);
+      assert.deepEqual(order, ['ordinary-1', 'saga-1', 'ordinary-1', 'saga-2']);
+      // Seed a letter whose saga marker is absent: a stray stage-2 call on retry would be visible.
+      await store.deadLetters.park({
+        ...head,
+        id: 'default:snodra.events:0:8',
+        position: '8',
+        key: 'other',
+        eventId: 'letter-only',
+        headers: { ...head.headers, id: 'letter-only' },
+      });
+      failing = false;
+      hub.send(
+        ServerMessage.create({
+          message: {
+            $case: 'control',
+            control: ControlRequest.create({
+              controlId: 'retry',
+              processor: 'default',
+              action: { $case: 'deadLetterRetry', deadLetterRetry: { letterId: 'default:snodra.events:0:8' } },
+            }),
+          },
+        }),
+      );
+      await waitFor(async () => (await lettersOf(store)).length === 2, 'the dead letter to be retried and deleted');
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:letter-only'), false);
+      assert.deepEqual(order, ['ordinary-1', 'saga-1', 'ordinary-1', 'saga-2', 'ordinary-1']);
+      assert.deepEqual(
+        telemetry.consumed.map(({ outcome }) => outcome),
+        ['parked', 'parked'],
+      );
+    } finally {
+      const stopping = app.stop();
+      await hub.halfClosed;
+      hub.end();
+      await stopping;
+    }
+  },
+);
+
+consumerTest('a replay does not run stage 2, including a replay sequenced behind a live dead letter', async () => {
+  const state = { acks: [] };
+  const { app, store, eventStore } = newApp({
+    eventStore: watchingEventStore(new MemoryEventStore({ segments: 1 }), state),
+    settings: { consumerMaxAttempts: 1 },
+  });
+  const ordinary = [];
+  const sagas = [];
+  app.eventHandler(OrderPlaced, (value) => {
+    ordinary.push(value.quantity);
+    if (value.quantity === 1) throw new Error('make a head letter');
+  });
+  app.saga(
+    shippingSaga((_state, value) => {
+      sagas.push(value.quantity);
+    }),
+  );
+  await store.control.setReplay('default', [{ source: 'snodra.events', segment: '0', start: '0', until: '3' }], 0);
+  try {
+    await app.start();
+    for (const quantity of [1, 2, 3]) {
+      await eventStore.publish(
+        event(
+          OrderPlaced.type,
+          { orderId: 'o-1', quantity },
+          { id: `e-${quantity}`, key: quantity === 3 ? 'other' : 'same' },
+        ),
+      );
+    }
+    await waitFor(() => state.acks.length === 3, 'all replayed records');
+    assert.deepEqual(ordinary, [1, 3]);
+    assert.deepEqual(sagas, []);
+    assert.deepEqual(
+      (await lettersOf(store)).map(({ reason, replay }) => [reason, replay]),
+      [
+        ['HANDLER_FAILED', true],
+        ['SEQUENCED', true],
+      ],
+    );
+    assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:e-3'), false);
+  } finally {
+    await app.stop();
+  }
+});
+
+consumerTest(
+  'an exhausted saga-only infrastructure failure is counted once and skipped without dead-lettering',
+  async () => {
+    const store = new MemoryStore();
+    let parkingAttempts = 0;
+    store.sagas.failures.save = () => {
+      parkingAttempts += 1;
+      throw new Error('parking unavailable');
+    };
+    const state = { acks: [] };
+    const telemetry = new RecordingTelemetry();
+    const { app, clock, eventStore } = newApp({
+      store,
+      telemetry,
+      settings: { consumerMaxAttempts: 2, sagaMaxAttempts: 1 },
+      eventStore: watchingEventStore(new MemoryEventStore({ segments: 1 }), state),
+    });
+    let ordinary = 0;
+    app.eventHandler(OrderPlaced, () => {
+      ordinary += 1;
+    });
+    app.saga(
+      shippingSaga((_state, value) => {
+        if (value.quantity === 1) throw new Error('saga failed');
+      }),
+    );
+    try {
+      await app.start();
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'first' }));
+      await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-2', quantity: 2 }, { id: 'next' }));
+      await waitFor(() => parkingAttempts === 1, 'the first failed park');
+      assert.deepEqual(state.acks, []);
+      clock.advance(1000);
+      await waitFor(() => state.acks.length === 2, 'the failed record to be skipped and the next record to be handled');
+      assert.equal(parkingAttempts, 2);
+      assert.equal(ordinary, 2, 'stage 1 was deduplicated on the retry');
+      assert.deepEqual(await lettersOf(store), []);
+      assert.deepEqual(
+        telemetry.consumed.map(({ outcome }) => outcome),
+        ['failed', 'handled'],
+      );
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:first'), false);
+      assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:next'), true);
+    } finally {
+      await app.stop();
+    }
+  },
+);
 
 /** An event as the event store delivers it: the seven headers, an id and a JSON object payload. */
 function event(type, payload, options = {}) {

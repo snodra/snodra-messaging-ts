@@ -139,9 +139,9 @@ What level 2 gives here:
 - **The stores interop run:** the TypeScript probe serves the profile's level-3 processor-control commands, and the
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
-**Level-4 store support in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
-storage contracts; the application runtime for those features and the persistent stores' level-4 ports are still in
-progress. The six packages are published on npm; `latest` is the newest release.
+**Level-4 implementation in progress.** `MemoryStore` implements the saga, deadline and idempotent external-call
+storage contracts, and the [saga event stage](#sagas) consumes events and records effects. Feature level 4 is not
+claimed. The six packages are published on npm; `latest` is the newest release.
 
 ## What is in this repository
 
@@ -749,8 +749,7 @@ The owner's D-29 rules decide which calls this instance answers itself:
   spreads it over every owner), and so does every multi-part call (`gather`, `stream`, `subscribe`).
 - **No hub** (`hubEnabled: false`, `SNODRA_SERVER_ENABLED=false`, or an explicitly empty address), flag off: a command,
   a point query, and a shared query of a type this instance serves are all answered in-process. A type it does not
-  serve fails `NO_HANDLER`; `gather`, `stream` and `subscribe` fail `NEVER_SENT` (no hub can take them). A saga command
-  to an own type is answered the same way once sagas land; they do not exist in this library yet.
+  serve fails `NO_HANDLER`; `gather`, `stream` and `subscribe` fail `NEVER_SENT` (no hub can take them).
 
 A local call goes through the same mode table, decoding, guards, caller and error mapping a forwarded request does,
 with the headers a request through the hub would carry (both schema versions, the handled request's correlation id and
@@ -827,6 +826,24 @@ of the same name. A subscription that fails is closed and joined again on 1 s do
 receive the decoded event and a `HandlerContext` filled from the record: its `correlationId` header, its headers, no
 caller (an event carries a `userId`, never a token), and a `signal` aborted at shutdown. A processor handles one record
 at a time, and `stop()` drains the record in hand (at most 5 s) before it closes the subscription.
+
+### Sagas
+
+Define the state's shape and initial factory with `saga(name, { state }).initial(factory)`, then register the
+definition with `app.saga(definition)` before startup. Use `.start(...)` to create or continue an instance and
+`.on(...)` to handle events for existing instances. Each handler routes by its own event field, header or derived
+association. The handler mutates the state and uses `SagaContext` to manage associations, end an instance, and
+record commands, events and deadlines. Direct `App` sends, publishes and queries are refused in a saga handler.
+
+Sagas require a saga-capable message store and an event store. They consume on `default`, even without ordinary
+event handlers. For each saga type, the event marker, state and recorded effects commit in one transaction.
+This separate stage runs even if the ordinary handlers fail or are sequenced behind a dead letter; it never runs
+on a replay or a dead-letter retry. Conflicts retry up to `SNODRA_SAGAS_MAX_ATTEMPTS`; repeated failures are
+parked with their saga marker. `SNODRA_SAGAS_ENABLED=false` validates registrations without subscribing to or
+applying saga events.
+
+The saga event stage is implemented in this checkout. Recorded effects remain in the saga store: the background
+dispatch relay and deadline scheduler are still pending. Feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 
@@ -948,8 +965,8 @@ first session: call `settingsFromEnv()` once per app, or give each app its own `
 | `deadlineLeaseMs` | `SNODRA_DEADLINES_LEASE_MS` | `30000` ms (at least `1`) |
 | `externalCallLeaseMs` | `SNODRA_EXTERNAL_CALLS_LEASE_MS` | `300000` ms (at least `1`) |
 
-The eleven saga, deadline and external-call settings are parsed and validated (level 4 settings implemented;
-feature level 4 is not claimed). Their runtime consumers land with the corresponding features.
+The eleven saga, deadline and external-call settings are parsed and validated. `sagasEnabled` and
+`sagaMaxAttempts` are used by the saga event stage; the remaining settings take effect with their features.
 
 One credential kind per app: a token or token file, an OAuth2 grant, or a client certificate. A client certificate
 implies TLS and cannot be combined with a token; the OAuth2 settings need their token URI and a client secret. The

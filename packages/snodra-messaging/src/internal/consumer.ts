@@ -18,6 +18,9 @@
  *   writes (an event they publish included) commit together, and the record is acknowledged only
  *   after the commit. An existing marker makes the delivery a duplicate: the handlers are skipped
  *   and the record is acknowledged.
+ * - **Sagas in `default`** run in a separate stage after stage 1, even if it failed or was
+ *   sequenced. They never run for replayed records. An exhausted saga-stage infrastructure
+ *   failure alone is logged and skipped; it does not become a dead letter.
  * - **A failing handler** is retried up to `maxAttempts`, one fixed second apart as every released
  *   consumer waits. A record that exhausts them goes where `SNODRA_EVENTS_DEAD_LETTER_MODE` says:
  *   `collection` (the default) parks it `HANDLER_FAILED` in the message store's dead letters,
@@ -81,8 +84,9 @@ import { type DeadLetter, letterId, type MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
 import { nextBackoff } from './backoff.js';
 import type { Clock, ClockTimer } from './clock.js';
-import { type EventRegistry, processorMarker, processorSubscription, type RegisteredEvent } from './event-registry.js';
+import { DEFAULT_PROCESSOR, type EventRegistry, processorMarker, processorSubscription } from './event-registry.js';
 import { deadLetterFailure, invalidError, LetterRuntime } from './letters.js';
+import type { SagaStage } from './saga-stage.js';
 import { runStageOne } from './stage1.js';
 import { headerVersion, malformed } from './versions.js';
 
@@ -160,6 +164,7 @@ export interface EventConsumerDeps {
   readonly store: MessageStore;
   readonly events: EventStore;
   readonly registry: EventRegistry;
+  readonly sagaStage?: SagaStage;
   /** The attempts one record's handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
   readonly maxAttempts: number;
   /** Where a record the processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`, `collection`). */
@@ -192,6 +197,7 @@ export class EventConsumer {
   private readonly store: MessageStore;
   private readonly events: EventStore;
   private readonly registry: EventRegistry;
+  private readonly sagaStage: SagaStage | undefined;
   private readonly maxAttempts: number;
   private readonly deadLetterMode: DeadLetterMode;
   private readonly letters: LetterRuntime;
@@ -253,6 +259,7 @@ export class EventConsumer {
     this.store = deps.store;
     this.events = deps.events;
     this.registry = deps.registry;
+    this.sagaStage = deps.processor === DEFAULT_PROCESSOR ? deps.sagaStage : undefined;
     this.maxAttempts = deps.maxAttempts;
     this.deadLetterMode = deps.deadLetterMode;
     this.letters = new LetterRuntime({
@@ -806,7 +813,8 @@ export class EventConsumer {
       return;
     }
     const handlers = this.registry.handlers(this.processor, type);
-    if (handlers.length === 0) {
+    const sagaVersion = this.sagaStage?.version(type);
+    if (handlers.length === 0 && sagaVersion === undefined) {
       this.consumed(OTHER_TYPE, 'skipped');
       await this.ack(subscription, delivery);
       return;
@@ -816,7 +824,7 @@ export class EventConsumer {
       await this.cannotHandle(subscription, delivery, type, malformed(delivery.headers));
       return;
     }
-    const registered = this.registry.version(this.processor, type);
+    const registered = this.registry.version(this.processor, type) ?? sagaVersion;
     if (registered !== undefined && registered !== version) {
       this.skipVersion(delivery, type, eventId, version, registered);
       this.consumed(type, 'skipped');
@@ -825,6 +833,18 @@ export class EventConsumer {
     }
     if (!isJsonObject(delivery.payload)) {
       await this.cannotHandle(subscription, delivery, type, 'payload is not a JSON object');
+      return;
+    }
+    const replaying = this.inReplay(delivery.segment, delivery.position);
+    const context = this.contextOf(delivery, eventId);
+    const stage = replaying ? undefined : this.sagaStage;
+    const stageTwo =
+      stage !== undefined && sagaVersion === version
+        ? () => stage.apply(type, delivery.payload, { ...context, eventId })
+        : undefined;
+    if (handlers.length === 0 && stageTwo === undefined) {
+      this.consumed(type, 'skipped');
+      await this.ack(subscription, delivery);
       return;
     }
     let payloads: unknown[];
@@ -838,7 +858,9 @@ export class EventConsumer {
       // attempt: every released consumer records one handler duration for a record it cannot
       // decode, so the histogram sees the attempt, not only the count.
       this.telemetry.eventHandled(this.processor, type, (performance.now() - decodeStartedAt) / 1000);
-      const letter = this.letters.park(delivery, deadLetterFailure(error), 1);
+      // The stage-1 decode error is permanent, but it does not hide this record from sagas.
+      if (stageTwo !== undefined && !(await this.runStageTwoAlone(stageTwo, type, eventId))) return;
+      const letter = this.letters.park(delivery, deadLetterFailure(error), 1, replaying);
       this.failedTotal += 1n;
       this.failing(detail(error));
       warn(
@@ -850,14 +872,37 @@ export class EventConsumer {
     }
     // The collection mode sequences a key: while a live letter of the record's key is parked, the
     // record waits behind it without running its handlers.
-    if (this.deadLetterMode === 'collection' && delivery.key !== undefined) {
-      const sequenced = await this.sequenced(subscription, delivery, type);
+    if (handlers.length > 0 && this.deadLetterMode === 'collection' && delivery.key !== undefined) {
+      const sequenced = await this.sequenced(subscription, delivery, type, replaying, stageTwo);
       if (sequenced !== undefined) {
         await sequenced();
         return;
       }
     }
-    await this.attempt(subscription, delivery, type, eventId, handlers, payloads);
+    const running = handlers.filter((handler) => handler.replay || !replaying);
+    const userId = delivery.headers[EVENT_HEADERS.userId] ?? '';
+    const marker = markerOf(this.processor, this.source, delivery, type, eventId, this.clock.now());
+    const stageOne =
+      handlers.length === 0
+        ? undefined
+        : async () => {
+            const startedAt = performance.now();
+            try {
+              return await runStageOne({
+                store: this.store,
+                marker,
+                handlers,
+                running,
+                payloads,
+                context,
+                userId,
+                skipping: replaying && running.length < handlers.length,
+              });
+            } finally {
+              this.telemetry.eventHandled(this.processor, type, (performance.now() - startedAt) / 1000);
+            }
+          };
+    await this.attempt(subscription, delivery, type, eventId, replaying, stageOne, stageTwo);
   }
 
   /** Runs the handlers with the record's attempts and backoff, then acknowledges it. */
@@ -866,32 +911,41 @@ export class EventConsumer {
     delivery: Delivery,
     type: string,
     eventId: string,
-    handlers: readonly RegisteredEvent[],
-    payloads: readonly unknown[],
+    replaying: boolean,
+    stageOne: (() => Promise<boolean>) | undefined,
+    stageTwo: (() => Promise<boolean>) | undefined,
   ): Promise<void> {
-    const replaying = this.inReplay(delivery.segment, delivery.position);
-    const running = handlers.filter((handler) => handler.replay || !replaying);
-    const skipping = replaying && running.length < handlers.length;
-    const context = this.contextOf(delivery, eventId);
-    const userId = delivery.headers[EVENT_HEADERS.userId] ?? '';
-    const marker = markerOf(this.processor, this.source, delivery, type, eventId, this.clock.now());
     for (let attempt = 1; ; attempt += 1) {
-      const startedAt = performance.now();
       let duplicate = false;
+      let failed: { error: unknown; stage: 'ordinary' | 'saga' } | undefined;
       try {
-        duplicate = await this.stageOne(marker, handlers, running, payloads, context, userId, skipping);
+        duplicate = (await stageOne?.()) ?? false;
       } catch (error) {
+        failed = { error, stage: 'ordinary' };
+      }
+      try {
+        if (stageTwo !== undefined && (await stageTwo())) duplicate = false;
+      } catch (error) {
+        failed ??= { error, stage: 'saga' };
+      }
+      if (failed !== undefined) {
         if (this.stopController.signal.aborted) {
           // Stopping: the record is not acknowledged and comes again to the next subscription.
           return;
         }
         if (attempt >= this.maxAttempts) {
-          await this.exhausted(subscription, delivery, type, error, attempt);
+          if (failed.stage === 'ordinary') {
+            await this.exhausted(subscription, delivery, type, failed.error, attempt, replaying);
+          } else {
+            this.sagaExhausted(type, eventId, failed.error, attempt);
+            this.consumed(type, 'failed');
+            await this.ack(subscription, delivery);
+          }
           return;
         }
         warn(
           `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${this.backoff.attemptMs} ms`,
-          detail(error),
+          detail(failed.error),
         );
         // One fixed second between two attempts, as every released consumer waits (SG-23): the
         // retries run in place on the read loop, so a doubling wait would stall the segment longer
@@ -900,8 +954,6 @@ export class EventConsumer {
           return;
         }
         continue;
-      } finally {
-        this.telemetry.eventHandled(this.processor, type, (performance.now() - startedAt) / 1000);
       }
       this.consumed(type, duplicate ? 'duplicate' : 'handled');
       this.processedTotal += 1n;
@@ -910,30 +962,30 @@ export class EventConsumer {
     }
   }
 
-  /**
-   * Records the marker and runs the handlers in one transaction; whether the marker was there
-   * already. A duplicate rolls the transaction back, as the port asks. A handler skipped by the
-   * replay flag leaves only its payload unused.
-   */
-  private async stageOne(
-    marker: ProcessedMarker,
-    handlers: readonly RegisteredEvent[],
-    running: readonly RegisteredEvent[],
-    payloads: readonly unknown[],
-    context: HandlerContext,
-    userId: string,
-    skipping: boolean,
-  ): Promise<boolean> {
-    return runStageOne({
-      store: this.store,
-      marker,
-      handlers,
-      running,
-      payloads,
-      context,
-      userId,
-      skipping,
-    });
+  /** Stage 1 is sequenced or cannot decode; stage 2 still has its own consumer attempts. */
+  private async runStageTwoAlone(run: () => Promise<boolean>, type: string, eventId: string): Promise<boolean> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await run();
+        return true;
+      } catch (error) {
+        if (this.stopController.signal.aborted) return false;
+        if (attempt >= this.maxAttempts) {
+          this.sagaExhausted(type, eventId, error, attempt);
+          return true;
+        }
+        if (!(await this.sleep(this.backoff.attemptMs))) return false;
+      }
+    }
+  }
+
+  private sagaExhausted(type: string, eventId: string, error: unknown, attempts: number): void {
+    this.failedTotal += 1n;
+    this.failing(detail(error));
+    warn(
+      `the saga stage of ${type} event ${eventId} failed on every one of its ${attempts} attempts; skipping it`,
+      detail(error),
+    );
   }
 
   /** The level-1 handler context of a delivered event: its headers, no caller, the stop's signal. */
@@ -978,6 +1030,7 @@ export class EventConsumer {
     type: string,
     failure: unknown,
     attempts: number,
+    replaying: boolean,
   ): Promise<void> {
     const eventId = eventIdOf(delivery, this.source);
     if (this.deadLetterMode === 'log') {
@@ -1004,7 +1057,7 @@ export class EventConsumer {
       });
       return;
     }
-    const letter = this.letters.park(delivery, deadLetterFailure(failure), attempts);
+    const letter = this.letters.park(delivery, deadLetterFailure(failure), attempts, replaying);
     this.failedTotal += 1n;
     this.failing(detail(failure));
     warn(
@@ -1046,7 +1099,7 @@ export class EventConsumer {
       });
       return;
     }
-    const letter = this.letters.parkInvalid(delivery, why);
+    const letter = this.letters.parkInvalid(delivery, why, this.inReplay(delivery.segment, delivery.position));
     this.failedTotal += 1n;
     this.failing(`cannot be handled (${why})`);
     warn(`the record at ${where} of type ${type} cannot be handled (${why}); parked as dead letter ${letter.id}`);
@@ -1114,6 +1167,8 @@ export class EventConsumer {
     subscription: EventStoreSubscription,
     delivery: Delivery,
     type: string,
+    replaying: boolean,
+    stageTwo: (() => Promise<boolean>) | undefined,
   ): Promise<(() => Promise<void>) | undefined> {
     const key = delivery.key as string;
     const known = !this.keysUnknown.has(delivery.segment);
@@ -1145,11 +1200,15 @@ export class EventConsumer {
         await this.ack(subscription, delivery);
       };
     }
-    const letter = this.letters.parkSequenced(delivery, head);
-    warn(
-      `the record at ${this.source}-${delivery.segment}@${delivery.position} of type ${type} is parked SEQUENCED in processor ${this.processor} behind ${head}`,
-    );
-    return () => this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
+    return async () => {
+      if (stageTwo !== undefined && !(await this.runStageTwoAlone(stageTwo, type, eventIdOf(delivery, this.source))))
+        return;
+      const letter = this.letters.parkSequenced(delivery, head, replaying);
+      warn(
+        `the record at ${this.source}-${delivery.segment}@${delivery.position} of type ${type} is parked SEQUENCED in processor ${this.processor} behind ${head}`,
+      );
+      await this.sink(subscription, delivery, type, this.parkWork(delivery, letter));
+    };
   }
 
   private consumed(type: string, outcome: EventConsumeOutcome): void {

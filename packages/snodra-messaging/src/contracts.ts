@@ -5,6 +5,7 @@ import {
   type MessageContract as WireMessageContract,
 } from './hubpb/hub.js';
 import type { MessageDefinitionLike } from './message.js';
+import { SAGA_COMMAND_FAILED_TYPE } from './saga.js';
 import { canonicalJson, checkSchemaDocument, generateSubscriptionSchema, type Json } from './schema.js';
 
 const encoder = new TextEncoder();
@@ -154,6 +155,7 @@ function declareEvents(events: readonly DeclaredEvent[]): {
   const byType = new Map<string, DeclaredEvent[]>();
   for (const event of events) {
     const type = event.definition.type;
+    if (type === SAGA_COMMAND_FAILED_TYPE) continue; // This notice is delivered locally, never under a wire contract.
     const group = byType.get(type);
     if (group === undefined) {
       byType.set(type, [event]);

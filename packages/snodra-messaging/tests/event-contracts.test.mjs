@@ -8,6 +8,8 @@ import {
   MemoryStore,
   message,
   RegistrationClosedError,
+  SagaCommandFailed,
+  saga,
   t,
 } from '../dist/index.js';
 import { EventRegistry } from '../dist/internal/event-registry.js';
@@ -21,6 +23,54 @@ const OrderPlaced = message('orders.OrderPlaced', { shape: t.object({ orderId: t
 const OrderShipped = message('orders.OrderShipped', {
   version: 2,
   shape: t.object({ orderId: t.string() }),
+});
+
+contractsTest(
+  'Register includes saga event contracts but excludes the local failure notice, even with an ordinary handler',
+  async () => {
+    const hub = scriptedHub();
+    const app = newApp(hub);
+    app.saga(
+      saga('orders.Shipping', { state: t.object({}) })
+        .initial(() => ({}))
+        .start(OrderShipped, { association: 'orderId' }, () => {})
+        .commandFailed({}, () => {}),
+    );
+    app.eventHandler(OrderPlaced, () => {});
+    app.eventHandler(SagaCommandFailed, () => {});
+    try {
+      await app.start();
+      await flush();
+      assert.deepEqual(
+        hub.registers[0].eventContracts.map((contract) => [contract.type, contract.payloadVersion]),
+        [
+          [OrderPlaced.type, 1],
+          [OrderShipped.type, 2],
+        ],
+      );
+      assert.deepEqual(
+        app.contracts().events.map((contract) => contract.type),
+        [OrderPlaced.type, OrderShipped.type],
+      );
+      assert.throws(() => app.saga(undefined), RegistrationClosedError);
+    } finally {
+      await stopApp(app, hub);
+    }
+  },
+);
+
+contractsTest('a saga contract cannot disagree with an ordinary handler’s document', () => {
+  const app = newApp(scriptedHub());
+  app.saga(
+    saga('orders.Shipping', { state: t.object({}) })
+      .initial(() => ({}))
+      .start(OrderPlaced, { association: 'orderId' }, () => {}),
+  );
+  app.eventHandler(message(OrderPlaced.type, { shape: t.object({ tracking: t.string() }) }), () => {});
+  assert.throws(() => app.contracts(), {
+    name: 'InvalidContractError',
+    message: /orders\.Shipping.*different schemas/,
+  });
 });
 
 function newApp(hub, overrides = {}) {

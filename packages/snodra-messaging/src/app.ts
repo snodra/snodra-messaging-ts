@@ -63,6 +63,9 @@ import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
+import { SagaRegistry } from './internal/saga-registry.js';
+import { inSagaHandler } from './internal/saga-scope.js';
+import { SagaStage } from './internal/saga-stage.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { guardedTelemetry } from './internal/telemetry-guard.js';
 import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
@@ -84,9 +87,10 @@ import {
   retryBudgetMs,
   retryPolicyOf,
 } from './retry.js';
+import { type SagaDefinition, SagaError } from './saga.js';
 import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
-import { isStoreLifecycle, type MessageStore } from './store.js';
+import { isStoreLifecycle, type MessageStore, MessageStoreUnsupportedError } from './store.js';
 import {
   type CallKind,
   type CallOutcome,
@@ -1187,9 +1191,10 @@ export class App {
   private readonly slots: Slots;
 
   private readonly handlers = new Map<string, HandlerEntry>();
-  private readonly events = new EventRegistry();
+  private readonly sagas: SagaRegistry;
+  private readonly events: EventRegistry;
   /** The reset handlers by processor (level 3); the control plane's reset execute reads them. */
-  private readonly resets = new ResetRegistry(this.events);
+  private readonly resets: ResetRegistry;
   private readonly commandTypes: string[] = [];
   private readonly queryTypes: string[] = [];
   private readonly sharedQueryTypes: string[] = [];
@@ -1205,6 +1210,8 @@ export class App {
 
   private pool: HubPool | undefined;
   private controlPlane: ProcessorControl | undefined;
+  private sagaStage: SagaStage | undefined;
+  private readonly sagaStop = new AbortController();
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
@@ -1225,6 +1232,9 @@ export class App {
   constructor(settings: AppSettingsInput, options: AppOptions);
   constructor(settings: AppSettingsInput, options: AppOptions | InternalAppOptions = {}) {
     this.settings = resolveSettings(settings);
+    this.sagas = new SagaRegistry(this.settings.sagasEnabled);
+    this.events = new EventRegistry(this.sagas);
+    this.resets = new ResetRegistry(this.events);
     this.clock = (options as InternalAppOptions).clock ?? systemClock;
     // A telemetry implementation that throws must not fail a call, a handler or a send: every
     // method is isolated, and the first failure is warned about once (`guardedTelemetry`).
@@ -1434,6 +1444,12 @@ export class App {
     );
   }
 
+  /** Registers a saga in the default event processor. Registration closes at `start()`. */
+  saga<State>(definition: SagaDefinition<State>): void {
+    if (this.state !== 'new') throw new RegistrationClosedError();
+    this.sagas.add(definition);
+  }
+
   /**
    * Registers a reset handler: what a reset of one processor clears before its replay rebuilds the
    * rest. The handler runs before any marker or position moves, in registration order with the
@@ -1552,6 +1568,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<t.InferShape<ReplyShape>> {
+    refuseInSaga('send', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1571,6 +1588,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<t.InferShape<ReplyShape>> {
+    refuseInSaga('query', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1598,6 +1616,7 @@ export class App {
    * is refused too, because the event type cannot be recovered from it.
    */
   async publish(value: unknown, options: PublishOptions = {}): Promise<void> {
+    refuseInSaga('publish', 'publish');
     if (this.store === undefined) {
       throw new ConfigurationError(
         'publishing an event needs a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)',
@@ -1640,6 +1659,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<Gathered<t.InferShape<ReplyShape>>> {
+    refuseInSaga('gather', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1716,6 +1736,7 @@ export class App {
     item: MessageDefinition<ItemShape>,
     options: SendOptions = {},
   ): AsyncIterableIterator<t.InferShape<ItemShape>> {
+    refuseInSaga('stream', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1738,6 +1759,7 @@ export class App {
     update: MessageDefinition<UpdateShape>,
     options: SendOptions = {},
   ): Promise<Subscription<t.InferShape<InitialShape>, t.InferShape<UpdateShape>>> {
+    refuseInSaga('subscribe', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1973,7 +1995,7 @@ export class App {
         reply: entry.reply,
         ...(entry.update === undefined ? {} : { update: entry.update }),
       })),
-      this.events.consumers().map((consumer) => ({ definition: consumer.definition, label: consumer.label })),
+      [...this.events.consumers(), ...this.sagas.consumers()],
     );
   }
 
@@ -2046,6 +2068,7 @@ export class App {
     // The contracts are built and checked before anything connects: a bad version or schema fails
     // start locally, naming the type, rather than as a hub refusal after the stream opened.
     const declared = this.declared();
+    this.prepareSagaStage();
     // The store's clock and schema come next, then the consumers that read the event store: an
     // event that arrives before the schema is there would fail its marker.
     await this.prepareStore();
@@ -2124,14 +2147,16 @@ export class App {
         }
       }
     }
+    const requirement =
+      this.sagas.size > 0 ? 'registered sagas need' : `the event handler for ${first ?? '<unknown>'} needs`;
     if (this.store === undefined) {
       throw new ConfigurationError(
-        `the event handler for ${first ?? '<unknown>'} needs a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)`,
+        `${requirement} a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)`,
       );
     }
     if (this.eventStore === undefined) {
       throw new ConfigurationError(
-        `the event handler for ${first ?? '<unknown>'} needs an event store: pass eventStore in AppOptions (MemoryEventStore runs the in-memory one, not durable: tests and local runs)`,
+        `${requirement} an event store: pass eventStore in AppOptions (MemoryEventStore runs the in-memory one, not durable: tests and local runs)`,
       );
     }
     // The event-store dead-letter mode needs an event store that takes its records into a
@@ -2144,6 +2169,28 @@ export class App {
       throw new ConfigurationError(
         `the dead-letter mode event-store (SNODRA_EVENTS_DEAD_LETTER_MODE) needs an event store with the capability native-dead-letter: ${this.eventStore.name} does not declare it`,
       );
+    }
+  }
+
+  private prepareSagaStage(): void {
+    if (this.sagas.size === 0 || this.store === undefined) return;
+    try {
+      this.sagaStage = new SagaStage({
+        store: this.store,
+        registry: this.sagas,
+        clock: this.clock,
+        telemetry: this.telemetry,
+        maxAttempts: this.settings.sagaMaxAttempts,
+        signal: this.sagaStop.signal,
+        ...(this.random === undefined ? {} : { random: this.random }),
+        replyVersion: (type) => {
+          const entry = this.handlers.get(type);
+          return entry?.kind === 'command' ? entry.reply.version : undefined;
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof MessageStoreUnsupportedError)) throw error;
+      throw new ConfigurationError(`the ${this.store.name} message store does not support sagas`, { cause: error });
     }
   }
 
@@ -2221,6 +2268,7 @@ export class App {
       store,
       events: eventStore,
       registry: this.events,
+      ...(this.sagaStage === undefined ? {} : { sagaStage: this.sagaStage }),
       maxAttempts: this.settings.consumerMaxAttempts,
       deadLetterMode: this.settings.deadLetterMode,
       deadLetterRetentionMs: this.settings.deadLetterRetentionMs,
@@ -3581,7 +3629,7 @@ export class App {
    *
    * A kind the type is not served in is undefined, so the hub path (or `NO_HANDLER` without one)
    * decides; a streaming or subscription type is returned so the mode table answers
-   * `INVALID_REQUEST`. A saga command has no counterpart here until sagas land.
+   * `INVALID_REQUEST`.
    */
   private localEntry(kind: RequestKind, type: string): HandlerEntry | undefined {
     if (this.settings.alwaysRouteThroughHub) {
@@ -3848,6 +3896,7 @@ export class App {
     // store's own background work ends — each bounded — before the connection closes.
     const plane = this.controlPlane;
     this.controlPlane = undefined;
+    this.sagaStop.abort();
     const planeConsumers = plane?.detach() ?? [];
     const stopping = new Set<EventConsumer>([...this.consumers, ...planeConsumers]);
     for (const consumer of stopping) {
@@ -4152,7 +4201,7 @@ function kindName(kind: number): string {
  * always explicit also for version 1 (`library-authors/contracts.md`, Request headers), the
  * handled request's correlation id, its valid `traceparent` (with its `tracestate`) and, when
  * `forwardJwt` is on, its `authorization` (`library-authors/messages.md`, Forwarded identity and
- * Trace context; a saga's commands and events carry no token, and events do not exist yet).
+ * Trace context; a saga's recorded commands and events carry no token).
  */
 function outgoingHeaders(
   request: MessageDefinition,
@@ -4336,5 +4385,13 @@ function processorStateOf(state: ProcessorState): ProcessorGauges['state'] {
       return 'running';
     default:
       return 'stopped';
+  }
+}
+
+function refuseInSaga(operation: string, contextMethod: 'send' | 'publish'): void {
+  if (inSagaHandler()) {
+    throw new SagaError(
+      `app.${operation} cannot be used in a saga handler; use SagaContext.${contextMethod} to record an effect`,
+    );
   }
 }

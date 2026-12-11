@@ -14,6 +14,7 @@ import type { HandlerContext } from '../context.js';
 import { ConfigurationError, InvalidContractError, RegistrationClosedError } from '../errors.js';
 import type { EventHandlerOptions } from '../events.js';
 import type { MessageDefinition } from '../message.js';
+import type { SagaRegistry } from './saga-registry.js';
 
 /** The processor of the event handlers registered without one. */
 export const DEFAULT_PROCESSOR = 'default';
@@ -44,6 +45,8 @@ export interface RegisteredEvent {
 export class EventRegistry {
   private readonly byProcessor = new Map<string, Map<string, RegisteredEvent[]>>();
   private closed = false;
+
+  constructor(private readonly sagas?: SagaRegistry) {}
 
   /** No handler is registered from now on. */
   close(): void {
@@ -112,24 +115,29 @@ export class EventRegistry {
     return registered;
   }
 
-  /** Every processor with a handler, `default` first, then the others by name. */
+  /** Every processor with a handler or saga interest, `default` first, then the others by name. */
   processors(): string[] {
     const names = [...this.byProcessor.keys()].sort(compare);
-    if (names.includes(DEFAULT_PROCESSOR)) {
-      names.splice(names.indexOf(DEFAULT_PROCESSOR), 1);
-      names.unshift(DEFAULT_PROCESSOR);
+    if (names.includes(DEFAULT_PROCESSOR) || (this.sagas?.size ?? 0) > 0) {
+      return [DEFAULT_PROCESSOR, ...names.filter((name) => name !== DEFAULT_PROCESSOR)];
     }
     return names;
   }
 
-  /** The event types with a handler in `processor`, sorted. */
+  /** The event types consumed in `processor`, sorted. */
   types(processor: string): string[] {
-    return [...(this.byProcessor.get(processor)?.keys() ?? [])].sort(compare);
+    const ordinary = this.byProcessor.get(processor)?.keys() ?? [];
+    const saga = processor === DEFAULT_PROCESSOR ? (this.sagas?.eventTypes() ?? []) : [];
+    return [...new Set([...ordinary, ...saga])].sort(compare);
   }
 
   /** The handlers of `type` in `processor`, in registration order. */
   handlers(processor: string, type: string): readonly RegisteredEvent[] {
     return this.byProcessor.get(processor)?.get(type) ?? [];
+  }
+
+  hasHandlers(processor: string): boolean {
+    return this.byProcessor.has(processor);
   }
 
   /** The version of `type` that the handlers of `processor` consume; undefined without a handler. */

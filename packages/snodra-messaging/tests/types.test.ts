@@ -265,6 +265,8 @@ const OrderReceipt = message('orders.OrderReceipt', {
 });
 
 const app = new App({ service: 'orders-service' });
+const registeredPayment = Payment.start(SagaPlaced, { association: 'orderId' }, () => {});
+app.saga(registeredPayment);
 app.commandHandler(PlaceOrder, OrderReceipt, async (cmd, ctx) => {
   const orderId: string = cmd.orderId;
   const signal: AbortSignal = ctx.signal;

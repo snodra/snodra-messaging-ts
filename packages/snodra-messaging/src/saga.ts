@@ -46,7 +46,8 @@ export type SagaStartOptions<Event> = SagaEventOptions<Event> & {
 
 export type SagaHandler<State, Value> = (state: State, value: Value, context: SagaContext) => void | Promise<void>;
 
-export interface SagaDefinition<State> {
+// The recursive builder carries the exact mutable state type through registration.
+export interface SagaDefinition<in out State> {
   /** The saga type stored on instances and used in event markers and start keys. */
   readonly name: string;
   /** An event matching no live instance by this route starts one. */
