@@ -857,7 +857,15 @@ hold back only their own saga; exhausted or permanent command failures are recor
 A command given up produces `SagaCommandFailed` (`failed:<sagaId>:<seq>`). Register an ordinary
 `app.eventHandler(SagaCommandFailed, handler)` in any processor or a saga's `.commandFailed(...)` to receive it.
 The notice goes to both when present, stays inside the service, and is never published to the event store. If no
-one takes it or delivery runs out of retries, the relay logs and counts it.
+one takes it or delivery runs out of retries, the relay logs and counts it. Notice delivery retries independently
+of the failed command. If the reservation expires, another relay can begin delivery while the first is still
+running. Processor and saga markers deduplicate committed transactional effects. A relay skips bookkeeping and
+telemetry after its known reservation expires; a write already issued can still race another relay.
+
+At shutdown, the saga relay stops taking work and waits up to five seconds for in-flight handlers before
+signalling and abandoning them. It still awaits outstanding store operations, so slow store I/O can extend
+shutdown. A rolled-back ordinary notice handler cannot resume writing through its ambient transaction in the
+bundled message stores. Explicit plain operations and external side effects are outside that transaction.
 
 The deadline scheduler is pending. Feature level 4 is not claimed.
 

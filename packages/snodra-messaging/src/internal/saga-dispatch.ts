@@ -125,7 +125,7 @@ export class SagaDispatchRelay {
   constructor(private readonly deps: RelayDeps) {
     this.queue = deps.store.sagas.dispatch;
     this.clock = deps.clock;
-    // At 1 ms neither Node nor an integer-ms store clock can renew meaningfully before expiration.
+    // TODO(spec-gap): SG-39. A 1 ms lease expires before the 10 ms heartbeat floor.
     // Keep at least three heartbeat ticks in the effective lease, without refusing small settings.
     this.leaseMs = Math.max(deps.settings.sagaRelayLeaseMs, 3 * MIN_HEARTBEAT_MS);
   }
@@ -149,6 +149,7 @@ export class SagaDispatchRelay {
   }
 
   private async finish(): Promise<void> {
+    // Bound the wait on handlers, not store operations: an issued write must settle before stop returns.
     const cancelDrain = scheduleDelay(this.clock, DRAIN_MS, () => this.drain.abort());
     try {
       await this.poll;
@@ -217,9 +218,10 @@ export class SagaDispatchRelay {
 
   private async dispatchSaga(id: string): Promise<void> {
     const now = this.clock.now();
-    if (!(await this.queue.claimLease(id, this.owner, now, this.at(now, this.leaseMs)))) return;
+    const expiresAt = this.at(now, this.leaseMs);
+    if (!(await this.queue.claimLease(id, this.owner, now, expiresAt))) return;
     const lost = new AbortController();
-    const heartbeat = this.keepLease(id, lost);
+    const heartbeat = this.keepLease(id, lost, expiresAt);
     try {
       while (this.stopping === undefined && !lost.signal.aborted) {
         const entry = await this.queue.nextPending(id);
@@ -227,7 +229,7 @@ export class SagaDispatchRelay {
         if (!(await heartbeat.renew()) || this.stopping !== undefined) break;
         const more =
           entry.kind === 'EVENT'
-            ? await this.appendEvent(entry, lost.signal)
+            ? await this.appendEvent(entry, heartbeat)
             : await this.send(entry, lost.signal, heartbeat.renew);
         if (!more) break;
       }
@@ -241,26 +243,46 @@ export class SagaDispatchRelay {
     }
   }
 
-  private keepLease(id: string, lost: AbortController): { renew(): Promise<boolean>; stop(): Promise<void> } {
+  private keepLease(
+    id: string,
+    lost: AbortController,
+    expiresAt: number,
+  ): {
+    renew(): Promise<boolean>;
+    current(): boolean;
+    stop(): Promise<void>;
+  } {
     const period = Math.max(Math.floor(this.leaseMs / 3), MIN_HEARTBEAT_MS);
     let cancel: (() => void) | undefined;
     let renewal: Promise<boolean> | undefined;
     let stopped = false;
-    const renew = (): Promise<boolean> => {
-      if (lost.signal.aborted) return Promise.resolve(false);
+    const lose = (): false => {
+      if (!lost.signal.aborted) {
+        this.warn(`lost the dispatch lease of saga ${id}`);
+        lost.abort();
+      }
+      return false;
+    };
+    const current = () => !stopped && !lost.signal.aborted && (this.clock.now() < expiresAt || lose());
+    const renew = async (): Promise<boolean> => {
+      if (stopped || lost.signal.aborted) return false;
+      if (renewal === undefined && this.clock.now() >= expiresAt) return lose();
       renewal ??= (async () => {
+        const requestedExpiry = this.at(this.clock.now(), this.leaseMs);
         try {
-          if (await this.queue.renewLease(id, this.owner, this.at(this.clock.now(), this.leaseMs))) return true;
-          this.warn(`lost the dispatch lease of saga ${id}`);
+          const held = await this.queue.renewLease(id, this.owner, requestedExpiry);
+          if (stopped || lost.signal.aborted) return false;
+          if (!held || this.clock.now() >= requestedExpiry) return lose();
+          expiresAt = requestedExpiry;
+          return true;
         } catch (error) {
           this.warn(`could not confirm the dispatch lease of saga ${id}`, error);
+          return lose();
         }
-        lost.abort();
-        return false;
       })().finally(() => {
         renewal = undefined;
       });
-      return renewal;
+      return (await renewal) && current();
     };
     const beat = () => {
       cancel = scheduleDelay(this.clock, period, () => {
@@ -272,6 +294,7 @@ export class SagaDispatchRelay {
     beat();
     return {
       renew,
+      current,
       stop: async () => {
         stopped = true;
         cancel?.();
@@ -280,13 +303,20 @@ export class SagaDispatchRelay {
     };
   }
 
-  private async appendEvent(entry: SagaDispatchDocument, lost: AbortSignal): Promise<boolean> {
+  private async appendEvent(
+    entry: SagaDispatchDocument,
+    lease: { current(): boolean; renew(): Promise<boolean> },
+  ): Promise<boolean> {
+    const leaseLost = new Error('dispatch lease expired during the outbox transaction');
+    const verify = () => {
+      if (!lease.current()) throw leaseLost;
+    };
     try {
       const version = versionOf(entry, PAYLOAD_VERSION_HEADER);
       const payload = encoder.encode(entry.payload);
       checkOutboxPayload(entry.type, payload);
       await this.deps.store.transaction(async (tx) => {
-        if (lost.aborted) return;
+        verify();
         await this.deps.store.outbox.append(
           {
             id: randomUUID(),
@@ -305,13 +335,14 @@ export class SagaDispatchRelay {
           },
           tx,
         );
-        lost.throwIfAborted();
+        verify();
         await this.queue.markDispatched(entry.id, this.clock.now(), tx);
-        lost.throwIfAborted();
+        verify();
       });
     } catch (error) {
-      if (lost.aborted) return false;
+      if (error === leaseLost) return false;
       if (!(error instanceof MessageStoreInvalidMessageError || error instanceof InvalidRequestError)) throw error;
+      if (!(await lease.renew())) return false;
       await this.queue.markFailed(entry.id, {
         attempts: undefined,
         reason: 'INVALID',
@@ -319,9 +350,9 @@ export class SagaDispatchRelay {
         failedAtMs: this.clock.now(),
         noticeAtMs: undefined,
       });
-      this.unhandled(entry, 'INVALID', `event could not be appended: ${describe(error)}`);
+      if (lease.current()) this.unhandled(entry, 'INVALID', `event could not be appended: ${describe(error)}`);
     }
-    return !lost.aborted;
+    return true;
   }
 
   private async send(entry: SagaDispatchDocument, lost: AbortSignal, renew: () => Promise<boolean>): Promise<boolean> {
@@ -385,27 +416,34 @@ export class SagaDispatchRelay {
     attempts?: number,
   ): Promise<void> {
     const now = this.clock.now();
+    const reservedUntil = this.at(now, this.leaseMs);
     await this.queue.markFailed(entry.id, {
       attempts,
       reason,
       message,
       failedAtMs: now,
-      noticeAtMs: this.at(now, this.leaseMs),
+      noticeAtMs: reservedUntil,
     });
-    await this.deliverNotice({ ...entry, failureReason: reason, failureMessage: message, noticeAttempts: 0 });
+    await this.deliverNotice(
+      { ...entry, failureReason: reason, failureMessage: message, noticeAttempts: 0 },
+      reservedUntil,
+    );
   }
 
   private async deliverDueNotices(): Promise<void> {
     for (let count = 0; count < BATCH_SIZE && this.stopping === undefined; count += 1) {
       const now = this.clock.now();
-      const notice = await this.queue.claimDueNotice(now, this.at(now, this.leaseMs));
+      const reservedUntil = this.at(now, this.leaseMs);
+      const notice = await this.queue.claimDueNotice(now, reservedUntil);
       if (notice === undefined) break;
-      if (this.stopping === undefined) await this.deliverNotice(notice);
+      if (this.stopping === undefined) await this.deliverNotice(notice, reservedUntil);
     }
   }
 
-  private async deliverNotice(entry: SagaDispatchDocument): Promise<void> {
-    if (this.drain.signal.aborted || this.deliveringNotices.has(entry.id)) return;
+  private async deliverNotice(entry: SagaDispatchDocument, reservedUntil: number): Promise<void> {
+    // The port does not fence these writes; skip bookkeeping we already know would be stale.
+    const canSettle = () => !this.drain.signal.aborted && this.clock.now() < reservedUntil;
+    if (!canSettle() || this.deliveringNotices.has(entry.id)) return;
     this.deliveringNotices.add(entry.id);
     try {
       const reason = entry.failureReason;
@@ -432,10 +470,11 @@ export class SagaDispatchRelay {
             },
             this.drain.signal,
           );
+          if (!canSettle()) return;
           if (outcome === 'no-interest') this.unhandled(entry, reason, 'no handler is interested in the notice');
           if (outcome === 'unclaimed') this.unhandled(entry, reason, 'no live saga instance took the notice');
         } catch (error) {
-          if (this.drain.signal.aborted) return;
+          if (!canSettle()) return;
           const attempts = (entry.noticeAttempts ?? 0) + 1;
           if (attempts < this.deps.settings.sagaRelayMaxAttempts) {
             await this.queue.scheduleNoticeRetry(entry.id, attempts, this.retryAt(attempts));
@@ -444,7 +483,7 @@ export class SagaDispatchRelay {
           this.unhandled(entry, reason, `notice delivery failed after ${attempts} attempts: ${describe(error)}`);
         }
       }
-      await this.queue.clearNotice(entry.id);
+      if (canSettle()) await this.queue.clearNotice(entry.id);
     } catch (error) {
       this.warn(`notice for ${entry.id} could not be settled; it is retried after its reservation expires`, error);
     } finally {

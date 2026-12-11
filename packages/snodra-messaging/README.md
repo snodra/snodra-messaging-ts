@@ -36,8 +36,13 @@ event processor. Stage 2 opens its own transaction to apply an event to a saga t
 and deadlines. As in Kotlin, a normal start is eligible only when none of that saga type's routes matched a live
 instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The dispatch
 relay sends committed commands and appends committed events to the outbox. A command given up produces a local
-`SagaCommandFailed` notice for ordinary event handlers and the originating live saga. The deadline scheduler is
-pending. See the [workspace README](../../README.md#sagas).
+`SagaCommandFailed` notice for ordinary event handlers and the originating live saga. A notice retries independently
+of the command, and deliveries may overlap after a reservation expires; committed effects are deduplicated by
+transactional markers. The relay skips stale bookkeeping once it knows the reservation has expired, but cannot
+fence writes already issued. During shutdown, five seconds bounds handler waits; outstanding store operations are
+awaited. An abandoned ordinary notice handler cannot reuse its rolled-back ambient transaction in the bundled stores.
+Explicit plain writes and external side effects are outside that protection. The deadline scheduler is pending.
+See the [workspace README](../../README.md#sagas).
 
 ## Level 4 settings
 

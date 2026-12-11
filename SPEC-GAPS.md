@@ -584,3 +584,18 @@ is settled; where an entry is settled its behaviour is the specification. The co
   SG-33 intent; it deviates from Python and Kotlin, which leave all filtering to the TTL index.
 - **Question:** open: should the MongoDB layout page require a read-time filter, or leave it to the TTL monitor?
 - **Wire change:** no (a read filter, not bytes on the hub or broker).
+
+### SG-39: saga dispatch leases shorter than the heartbeat floor
+
+- **Specification:** [writing a library, Sagas](https://snodra.damoreira.com/docs/library-authors/writing-a-library/#sagas)
+  requires a relay to dispatch each saga under a lease, but does not give a minimum lease or heartbeat interval.
+- **The released Kotlin library:** `SagaDispatchRelay.kt` accepts a positive 1 ms lease and schedules its first
+  heartbeat after `max(lease / 3, 10 ms)`. A second relay can take a literal 1 ms lease at 2 ms, before the first
+  heartbeat. The TypeScript deterministic two-relay test attempts this claim and then advances through multiple
+  heartbeats while the original send is blocked.
+- **This library:** `packages/snodra-messaging/src/internal/saga-dispatch.ts` keeps the supported setting range
+  and uses a 30 ms effective minimum, allowing three nominal 10 ms heartbeat intervals. Short configurations
+  can therefore delay takeover by up to 29 ms. Stalls can still cause expiry. An expired renewal acknowledgement
+  cannot authorize settlement, and the store ports cannot atomically fence a write already issued.
+- **Question:** open: should the specification require a lease a minimum number of heartbeat intervals long?
+- **Wire change:** no (local scheduling and stored lease timing only).

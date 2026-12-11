@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { ErrorCode } from '../dist/hubpb/hub.js';
 import {
   App,
+  InvalidRequestError,
   MemoryEventStore,
   MemoryStore,
   message,
@@ -526,6 +527,117 @@ relayTest('a reply arriving after a lease takeover cannot mark the old entry sen
   assert.equal((await queue.nextPending('a')).id, 'a:0');
 });
 
+for (const outcome of ['success', 'retry', 'permanent']) {
+  relayTest(`an expired renewal acknowledgement cannot settle command ${outcome}`, async (t) => {
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const renewed = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    const { relay, queue, clock } = await relayHarness(t, {
+      settings: { sagaRelayLeaseMs: 60 },
+      send: (_request, signal) => {
+        entered.resolve(signal);
+        return reply.promise;
+      },
+    });
+    const renew = queue.renewLease.bind(queue);
+    queue.renewLease = async (id, owner, untilMs) => {
+      const held = await renew(id, owner, untilMs);
+      if (untilMs === 80) {
+        renewed.resolve(held);
+        await acknowledge.promise;
+      }
+      return held;
+    };
+    await queue.record([entry('a', 0), entry('a', 1)]);
+    const running = relay.runOnce();
+    const signal = await entered.promise;
+    try {
+      clock.advance(20);
+      assert.equal(await renewed.promise, true);
+      clock.jump(61);
+      assert.equal(await queue.claimLease('a', 'other', 81, 141), true);
+      if (outcome === 'success') reply.resolve();
+      else reply.reject(outcome === 'retry' ? new Error('again') : new InvalidRequestError('invalid'));
+      await setImmediate();
+    } finally {
+      acknowledge.resolve();
+      await running;
+    }
+    assert.equal((await queue.nextPending('a')).id, 'a:0');
+    assert.equal((await queue.nextPending('a')).attempts, 0);
+    assert.equal(signal.aborted, true);
+    assert.equal(await queue.claimDueNotice(100, 160), undefined);
+  });
+}
+
+for (const refused of [false, true]) {
+  relayTest(`a late outbox ${refused ? 'refusal' : 'append'} cannot settle the event after takeover`, async (t) => {
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const { relay, queue, store, clock, counts } = await relayHarness(t, { settings: { sagaRelayLeaseMs: 60 } });
+    const append = store.outbox.append.bind(store.outbox);
+    store.outbox.append = async (record, tx) => {
+      if (!refused) await append(record, tx);
+      entered.resolve();
+      await reply.promise;
+      if (refused) throw new MessageStoreInvalidMessageError('late refusal');
+    };
+    await queue.record([entry('a', 0, { kind: 'EVENT' })]);
+    const running = relay.runOnce();
+    await entered.promise;
+    try {
+      clock.jump(61);
+      assert.equal(await queue.claimLease('a', 'other', 61, 121), true);
+    } finally {
+      reply.resolve();
+      await running;
+    }
+    assert.equal((await queue.nextPending('a')).id, 'a:0');
+    assert.equal(await store.outbox.pending(), 0);
+    assert.deepEqual(counts, []);
+  });
+}
+
+relayTest(
+  'stop awaits a held store poll beyond the handler deadline and does not start the returned work',
+  async (t) => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const { relay, queue, clock } = await relayHarness(t, { send: () => assert.fail('send after stop') });
+    const claims = [];
+    const dueSagas = queue.dueSagas.bind(queue);
+    const claimLease = queue.claimLease.bind(queue);
+    queue.dueSagas = async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return dueSagas(...args);
+    };
+    queue.claimLease = (...args) => {
+      claims.push(args[0]);
+      return claimLease(...args);
+    };
+    await queue.record([entry('a', 0)]);
+    relay.start();
+    await entered.promise;
+    let stopped = false;
+    const stopping = relay.stop().then(() => {
+      stopped = true;
+    });
+    try {
+      clock.advance(5001);
+      await setImmediate();
+      assert.equal(stopped, false);
+    } finally {
+      release.resolve();
+      await stopping;
+    }
+    assert.deepEqual(claims, []);
+    assert.equal(await queue.pending(), 1);
+    assert.equal(clock.pendingTimers(), 0);
+  },
+);
+
 relayTest('the relay starts a newly committed saga while another saga’s send remains blocked', async (t) => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -720,10 +832,18 @@ relayTest(
 relayTest('shutdown abandons a hung ordinary notice delivery and keeps its marker and notice retryable', async (t) => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
+  const lateWrite = Promise.withResolvers();
   const { app, store, queue, clock } = appHarness(t);
-  app.eventHandler(SagaCommandFailed, (_notice, context) => {
+  app.eventHandler(SagaCommandFailed, async (_notice, context) => {
     entered.resolve(context.signal);
-    return release.promise;
+    await release.promise;
+    try {
+      await store.processed.record({ id: 'late-effect', type: 'orders.Effect', processedAtMs: clock.now() });
+      lateWrite.resolve('committed');
+    } catch (error) {
+      lateWrite.resolve(error);
+      throw error;
+    }
   });
   await queue.record([entry('a', 0)]);
   await app.start();
@@ -738,11 +858,70 @@ relayTest('shutdown abandons a hung ordinary notice delivery and keeps its marke
     release.resolve();
     await app.stop();
   }
+  assert.ok((await lateWrite.promise) instanceof Error, 'abandoned ambient write was refused');
   await setImmediate();
   const notice = await queue.claimDueNotice(100_000, 200_000);
   assert.equal(notice.noticeAttempts, 0);
   assert.equal(await store.processed.exists('processor:default:failed:a:0'), false);
+  assert.equal(await store.processed.exists('late-effect'), false);
 });
+
+relayTest(
+  'another relay can reclaim an expired notice, dedupe committed effects, and keep its newer retry',
+  async (t) => {
+    const clock = fakeClock(0);
+    const store = new MemoryStore();
+    const staleHandler = Promise.withResolvers();
+    const resumeStale = Promise.withResolvers();
+    const old = appHarness(t, { clock, store, settings: { sagaRelayLeaseMs: 60 } });
+    const peer = appHarness(t, { clock, store, settings: { sagaRelayLeaseMs: 60 } });
+    const effects = [];
+    for (const { app } of [old, peer]) {
+      app.eventHandler(SagaCommandFailed, async () => {
+        effects.push('default');
+        await store.processed.record({ id: 'notice-effect', type: 'orders.Effect', processedAtMs: clock.now() });
+      });
+    }
+    old.app.eventHandler(
+      SagaCommandFailed,
+      async () => {
+        staleHandler.resolve();
+        await resumeStale.promise;
+      },
+      { processor: 'reports' },
+    );
+    peer.app.eventHandler(
+      SagaCommandFailed,
+      () => {
+        throw new Error('peer delivery failed');
+      },
+      { processor: 'audit' },
+    );
+    await old.queue.record([entry('a', 0)]);
+    await old.app.start();
+    await staleHandler.promise;
+    try {
+      clock.jump(61);
+      const retry = Promise.withResolvers();
+      const schedule = old.queue.scheduleNoticeRetry.bind(old.queue);
+      old.queue.scheduleNoticeRetry = async (...args) => {
+        await schedule(...args);
+        retry.resolve(args);
+      };
+      await peer.app.start();
+      assert.deepEqual(await retry.promise, ['a:0', 1, 1061]);
+    } finally {
+      resumeStale.resolve();
+      await old.app.stop();
+    }
+    assert.deepEqual(effects, ['default']);
+    assert.equal(await store.processed.exists('notice-effect'), true);
+    assert.equal(await store.processed.exists('processor:reports:failed:a:0'), true);
+    assert.equal(await store.processed.exists('processor:audit:failed:a:0'), false);
+    assert.equal((await old.queue.claimDueNotice(1061, 1121))?.noticeAttempts, 1);
+    assert.deepEqual(old.counts, []);
+  },
+);
 
 relayTest('the relay waits beyond the hub guard even when the derived wait exceeds Node’s timer limit', async (t) => {
   const hub = scriptedHub({ maxTimeoutMs: nodeTimerMax });

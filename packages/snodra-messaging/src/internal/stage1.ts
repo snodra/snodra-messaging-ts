@@ -15,6 +15,7 @@ import type { MessageStore, Tx } from '../store.js';
 import { untilAborted } from './abort.js';
 import type { RegisteredEvent } from './event-registry.js';
 import { runInEventHandler } from './scope.js';
+import { withRevocableTransaction } from './transaction.js';
 
 /** Raised inside the marker's transaction so a duplicate rolls it back (the port's contract). */
 export class Duplicate {}
@@ -62,8 +63,10 @@ export async function runStageOne(input: StageOneInput): Promise<boolean> {
           runInEventHandler(input.context, input.userId, () =>
             handler.handler(input.payloads[input.handlers.indexOf(handler)], input.context),
           );
-        if (input.abortHandlers) await untilAborted(input.context.signal, run);
-        else await run();
+        if (input.abortHandlers) {
+          const signal = input.context.signal;
+          await untilAborted(signal, () => withRevocableTransaction(signal, run));
+        } else await run();
       }
       if (input.abortHandlers) input.context.signal.throwIfAborted();
       if (input.inTransaction !== undefined) {
