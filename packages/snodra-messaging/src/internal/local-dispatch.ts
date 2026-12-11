@@ -34,6 +34,7 @@ export class LocalDispatcher {
     payload: Uint8Array,
     headers: Readonly<Record<string, string>> = {},
     signal: AbortSignal = this.signal,
+    checkDeadline?: () => void,
   ): Promise<LocalDispatchOutcome> {
     const version = headerVersion(headers);
     if (version === undefined) throw new InvalidRequestError(`the local event '${id}': ${malformed(headers)}`);
@@ -75,6 +76,7 @@ export class LocalDispatcher {
             userId: '',
             skipping: false,
             abortHandlers: true,
+            checkDeadline,
           }),
         );
         handled ||= !duplicate;
@@ -85,7 +87,7 @@ export class LocalDispatcher {
     let applied = false;
     if (sagaStage !== undefined && sagaVersion === version) {
       try {
-        const sagaContext = { ...context, eventId: id };
+        const sagaContext = { ...context, eventId: id, checkDeadline };
         applied = isNotice
           ? await sagaStage.applyNotice(payload, sagaContext)
           : await sagaStage.apply(type, payload, sagaContext);

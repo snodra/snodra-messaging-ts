@@ -37,6 +37,7 @@ export interface StageOneInput {
   readonly skipping: boolean;
   /** Local delivery can abandon a hung handler and roll back its independent transaction. */
   readonly abortHandlers?: boolean;
+  readonly checkDeadline?: (() => void) | undefined;
   /** Runs last inside the marker's transaction: a retry's letter deletion. */
   readonly inTransaction?: (tx: Tx) => Promise<void>;
 }
@@ -48,8 +49,13 @@ export interface StageOneInput {
 export async function runStageOne(input: StageOneInput): Promise<boolean> {
   const store = input.store;
   const marker = input.marker;
+  const check = () => {
+    input.checkDeadline?.();
+    if (input.abortHandlers) input.context.signal.throwIfAborted();
+  };
   try {
     await store.transaction(async (tx) => {
+      check();
       if (!(await store.processed.record(marker, tx))) {
         throw new Duplicate();
       }
@@ -59,19 +65,26 @@ export async function runStageOne(input: StageOneInput): Promise<boolean> {
         );
       }
       for (const handler of input.running) {
+        check();
         const run = () =>
           runInEventHandler(input.context, input.userId, () =>
             handler.handler(input.payloads[input.handlers.indexOf(handler)], input.context),
           );
         if (input.abortHandlers) {
           const signal = input.context.signal;
-          await untilAborted(signal, () => withRevocableTransaction(signal, run));
+          await untilAborted(signal, () =>
+            withRevocableTransaction(check, () => {
+              check();
+              return run();
+            }),
+          );
         } else await run();
       }
-      if (input.abortHandlers) input.context.signal.throwIfAborted();
+      check();
       if (input.inTransaction !== undefined) {
         await input.inTransaction(tx);
       }
+      check();
     });
   } catch (error) {
     // The add-ons must rethrow the body's error unchanged: a SQL or MongoDB transaction wrapper

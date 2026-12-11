@@ -37,8 +37,9 @@ and deadlines. As in Kotlin, a normal start is eligible only when none of that s
 instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The dispatch
 relay sends committed commands and appends committed events to the outbox. A command given up produces a local
 `SagaCommandFailed` notice for ordinary event handlers and the originating live saga. A notice retries independently
-of the command. The handler wait is bounded by the first half of the effective reservation; a timeout counts as a
-failed delivery. If a stall carries delivery past expiry, the relay leaves it pending for a later poll or another
+of the command. The handler wait is bounded by the first half of the effective reservation. Ordinary and saga
+notice transactions check this absolute deadline before returning for commit. A timeout counts as a failed
+delivery. If a stall carries delivery past expiry, the relay leaves it pending for a later poll or another
 relay without counting the stale attempt. Deliveries may overlap after expiry; transactional markers deduplicate
 committed effects, and the store cannot fence bookkeeping writes already issued. During shutdown, five seconds
 bounds handler waits; outstanding store operations are

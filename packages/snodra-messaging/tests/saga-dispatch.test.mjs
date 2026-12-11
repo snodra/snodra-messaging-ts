@@ -916,7 +916,7 @@ relayTest(
     }
     assert.deepEqual(effects, ['default']);
     assert.equal(await store.processed.exists('notice-effect'), true);
-    assert.equal(await store.processed.exists('processor:reports:failed:a:0'), true);
+    assert.equal(await store.processed.exists('processor:reports:failed:a:0'), false);
     assert.equal(await store.processed.exists('processor:audit:failed:a:0'), false);
     assert.equal((await old.queue.claimDueNotice(1061, 1121))?.noticeAttempts, 1);
     assert.deepEqual(old.counts, []);
@@ -1009,6 +1009,113 @@ relayTest('a stalled clock does not redeliver the same expired notice within one
   assert.equal(recovered?.noticeAttempts, 0);
   assert.equal(clock.pendingTimers(), 0);
 });
+
+for (const [path, lateAt] of [
+  ['ordinary', 20],
+  ['ordinary', 31],
+  ['saga', 20],
+  ['saga effects', 20],
+  ['saga parking', 20],
+]) {
+  relayTest(`an overdue notice timer cannot let ${path} commit at ${lateAt} ms`, async (testContext) => {
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const settlements = [];
+    let pauseOnce = true;
+    const pause = async () => {
+      if (!pauseOnce) return;
+      pauseOnce = false;
+      entered.resolve();
+      await resume.promise;
+    };
+    const def = saga('orders.Payment', { state: t.object({ count: t.integer() }) })
+      .initial(() => ({ count: 0 }))
+      .start(Order, { association: 'id' }, () => {})
+      .commandFailed({}, async (state, _notice, context) => {
+        if (path === 'saga parking') throw new Error('park this notice');
+        if (path === 'saga') await pause();
+        state.count += 1;
+        context.send(Charge({}));
+      });
+    const ordinary = path === 'ordinary';
+    const { app, store, queue, clock, counts } = appHarness(testContext, {
+      sagaDefinition: ordinary ? payment() : def,
+      settings: { sagaRelayLeaseMs: 1, sagaMaxAttempts: 1 },
+    });
+    const claim = queue.claimDueNotice.bind(queue);
+    queue.claimDueNotice = async (...args) => {
+      const result = await claim(...args);
+      if (result !== undefined) clock.jump(10);
+      return result;
+    };
+    await queue.record([entry('a', 0)]);
+    await queue.markFailed('a:0', { reason: 'FAILED', message: '', failedAtMs: 0, noticeAtMs: 0 });
+    for (const method of ['clearNotice', 'scheduleNoticeRetry']) {
+      const original = queue[method].bind(queue);
+      queue[method] = async (...args) => {
+        await original(...args);
+        settlements.push(method);
+      };
+    }
+    if (ordinary) {
+      app.eventHandler(SagaCommandFailed, () =>
+        store.processed.record({ id: 'early-effect', type: Charge.type, processedAtMs: 10 }),
+      );
+      app.eventHandler(
+        SagaCommandFailed,
+        async () => {
+          await pause();
+          await store.processed.record({ id: 'late-effect', type: Charge.type, processedAtMs: lateAt });
+        },
+        { processor: 'reports' },
+      );
+    } else {
+      await store.sagas.sagas.insert({
+        id: 'a',
+        type: def.name,
+        version: 0,
+        state: '{"count":0}',
+        ended: false,
+        associations: [],
+        createdAtMs: 0,
+        updatedAtMs: 0,
+      });
+      const target = path === 'saga parking' ? store.sagas.failures : queue;
+      const method = path === 'saga parking' ? 'save' : 'record';
+      if (path !== 'saga') {
+        const original = target[method].bind(target);
+        target[method] = async (...args) => {
+          await original(...args);
+          await pause();
+        };
+      }
+    }
+    // Seed a due failure so the claim can consume 10 ms of the original 30 ms reservation.
+    await app.start();
+    try {
+      await entered.promise;
+      clock.jump(lateAt - clock.now());
+    } finally {
+      resume.resolve();
+    }
+    if (lateAt < 30) assert.equal(await until(() => settlements[0], 'notice settled'), 'scheduleNoticeRetry');
+    await app.stop();
+    assert.deepEqual(counts, []);
+    if (ordinary) {
+      assert.equal(await store.processed.exists('early-effect'), true);
+      assert.equal(await store.processed.exists('processor:default:failed:a:0'), true);
+      assert.equal(await store.processed.exists('late-effect'), false);
+      assert.equal(await store.processed.exists('processor:reports:failed:a:0'), false);
+    } else {
+      assert.equal((await store.sagas.sagas.findById('a')).state, '{"count":0}');
+      assert.equal(await store.sagas.markers.exists(`saga:${def.name}:failed:a:0`), false);
+      assert.equal(await queue.pending(), 0);
+      assert.deepEqual(await store.sagas.failures.list(), []);
+    }
+    assert.equal((await claim(100_000, 200_000))?.noticeAttempts, lateAt < 30 ? 1 : 0);
+    assert.equal(clock.pendingTimers(), 0);
+  });
+}
 
 relayTest('the relay waits beyond the hub guard even when the derived wait exceeds Node’s timer limit', async (t) => {
   const hub = scriptedHub({ maxTimeoutMs: nodeTimerMax });

@@ -39,6 +39,7 @@ import { checkOutboxPayload } from './outbox-payload.js';
 import type { RegisteredSaga, SagaRegistry } from './saga-registry.js';
 import { runInSagaHandler } from './saga-scope.js';
 import { validTraceparent } from './trace.js';
+import { withRevocableTransaction } from './transaction.js';
 import { headerVersion, PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEADER } from './versions.js';
 
 const encoder = new TextEncoder();
@@ -50,6 +51,7 @@ const SEQ_STRIDE = 1000;
 const DISPATCH_CORRELATION = 'correlation-id';
 
 export interface SagaEventContext {
+  readonly checkDeadline?: (() => void) | undefined;
   readonly eventId: string;
   readonly correlationId: string;
   readonly headers: Readonly<Record<string, string>>;
@@ -127,9 +129,11 @@ export class SagaStage {
   }
 
   async applyNotice(payload: Uint8Array, context: SagaEventContext): Promise<boolean> {
+    context.checkDeadline?.();
     if (!this.interestedInNotice() || headerVersion(context.headers) !== SagaCommandFailed.version) return false;
     const notice = decodeMessageValue(SagaCommandFailed, payload) as SagaCommandFailedValue;
     const owner = await this.ports.sagas.findById(notice.sagaId, NO_TRANSACTION);
+    context.checkDeadline?.();
     const saga = owner === undefined ? undefined : this.deps.registry.get(owner.type);
     if (saga === undefined || saga.data.failure === undefined) return false;
     return this.deliver({ saga, type: SAGA_COMMAND_FAILED_TYPE, payload, context });
@@ -229,7 +233,8 @@ export class SagaStage {
             }
             if (type === SAGA_COMMAND_FAILED_TYPE) return this.notice(event, now, tx);
             return this.event(event, now, tx);
-          }),
+          }, context.checkDeadline),
+        context.checkDeadline,
       );
       if (result === undefined) return false;
       const { handled, started, ended } = result;
@@ -238,6 +243,7 @@ export class SagaStage {
       telemetry.sagaEvent?.(saga.name, handled ? 'handled' : 'no_match');
       return handled || failure !== undefined;
     } catch (error) {
+      context.checkDeadline?.();
       if (error instanceof Duplicate) return true;
       if (error instanceof UnclaimedNotice) {
         telemetry.sagaEvent?.(saga.name, 'no_match');
@@ -247,7 +253,10 @@ export class SagaStage {
       const reason = describe(error.error);
       const now = this.deps.clock.now();
       if (failure !== undefined) {
-        await this.transaction((tx) => this.ports.failures.failedAgain(failure.id, reason, error.attempts, now, tx));
+        await this.transaction(
+          (tx) => this.ports.failures.failedAgain(failure.id, reason, error.attempts, now, tx),
+          context.checkDeadline,
+        );
         return false;
       }
       try {
@@ -269,7 +278,7 @@ export class SagaStage {
             },
             tx,
           );
-        });
+        }, context.checkDeadline);
       } catch (parkingError) {
         if (parkingError instanceof Duplicate) return true;
         // A concurrent delivery may have won the marker between our read and the insert/commit.
@@ -290,6 +299,7 @@ export class SagaStage {
     const { saga, context } = event;
     const value = decodeMessageValue(SagaCommandFailed, event.payload) as SagaCommandFailedValue;
     const owner = await this.ports.sagas.findById(value.sagaId, tx);
+    context.checkDeadline?.();
     const handler = saga.data.failure;
     if (owner === undefined || owner.ended || owner.type !== saga.name || handler === undefined) {
       // Do not turn a redelivery of an unclaimed notice into an apparent successful delivery.
@@ -372,11 +382,22 @@ export class SagaStage {
       doc === undefined ? saga.data.initial() : decodeShapeValue(saga.data.shape, encoder.encode(doc.state));
     for (const invocation of handlers) {
       const run = () => runInSagaHandler(() => invocation.run(state, recording.context));
-      if (abortHandler) await untilAborted(context.signal, run);
-      else await run();
+      if (abortHandler) {
+        const check = () => {
+          context.checkDeadline?.();
+          context.signal.throwIfAborted();
+        };
+        await untilAborted(context.signal, () =>
+          withRevocableTransaction(check, () => {
+            check();
+            return run();
+          }),
+        );
+      } else await run();
       if (invocation.end) recording.context.end();
       if (recording.ended) break;
     }
+    context.checkDeadline?.();
     context.signal.throwIfAborted();
     const encoded = encodeShapeValue(saga.data.shape, state);
     // Validate the actual stored bytes, including values the encoder accepts but the decoder cannot read.
@@ -411,14 +432,17 @@ export class SagaStage {
     signal: AbortSignal,
     conflict: () => void,
     attempt: () => Promise<Result>,
+    checkDeadline?: () => void,
   ): Promise<Result> {
     let wait = CONFLICT_INITIAL_MS;
     let handlerFailures = 0;
     for (let made = 1; ; made += 1) {
+      checkDeadline?.();
       signal.throwIfAborted();
       try {
         return await attempt();
       } catch (error) {
+        checkDeadline?.();
         if (error instanceof Duplicate || error instanceof UnclaimedNotice) throw error;
         signal.throwIfAborted();
         if (error instanceof MessageStoreConflictError) {
@@ -436,8 +460,19 @@ export class SagaStage {
   }
 
   /** Stage 2 never joins an ambient transaction, including one surrounding local dispatch. */
-  private transaction<Result>(body: (tx: Tx) => Promise<Result>): Promise<Result> {
-    return runInTransaction(NO_TRANSACTION, () => this.deps.store.transaction(body));
+  private transaction<Result>(body: (tx: Tx) => Promise<Result>, checkDeadline?: () => void): Promise<Result> {
+    return runInTransaction(NO_TRANSACTION, () =>
+      this.deps.store.transaction(
+        checkDeadline === undefined
+          ? body
+          : async (tx) => {
+              checkDeadline();
+              const result = await body(tx);
+              checkDeadline();
+              return result;
+            },
+      ),
+    );
   }
 }
 

@@ -506,12 +506,16 @@ export class SagaDispatchRelay {
     const timeout = new AbortController();
     const signal = AbortSignal.any([this.drain.signal, timeout.signal]);
     const error = new Error('failure notice delivery timed out');
+    const checkDeadline = () => {
+      if (this.clock.now() >= deadline) timeout.abort(error);
+      signal.throwIfAborted();
+    };
     const remaining = deadline - this.clock.now();
     if (remaining <= 0) throw error;
     const cancel = scheduleDelay(this.clock, remaining, () => timeout.abort(error));
     try {
-      const outcome = await this.deps.local.dispatch(id, type, payload, headers, signal);
-      signal.throwIfAborted();
+      const outcome = await this.deps.local.dispatch(id, type, payload, headers, signal, checkDeadline);
+      checkDeadline();
       return outcome;
     } finally {
       cancel();

@@ -11,12 +11,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Tx } from '../store.js';
 
 const storage = new AsyncLocalStorage<Tx>();
-const revocation = new AsyncLocalStorage<AbortSignal>();
+const revocation = new AsyncLocalStorage<() => void>();
 
 /** An abandoned handler must not fall through from its rolled-back ambient transaction to plain writes. */
-export function withRevocableTransaction<Result>(signal: AbortSignal, run: () => Result): Result {
+export function withRevocableTransaction<Result>(check: () => void, run: () => Result): Result {
   const outer = revocation.getStore();
-  return revocation.run(outer === undefined ? signal : AbortSignal.any([outer, signal]), run);
+  return revocation.run(() => {
+    outer?.();
+    check();
+  }, run);
 }
 
 /**
@@ -24,7 +27,7 @@ export function withRevocableTransaction<Result>(signal: AbortSignal, run: () =>
  * that takes an optional `tx` uses the one it was given, else this one.
  */
 export function currentTransaction<Inner = unknown>(): Tx<Inner> | undefined {
-  revocation.getStore()?.throwIfAborted();
+  revocation.getStore()?.();
   return storage.getStore() as Tx<Inner> | undefined;
 }
 

@@ -859,7 +859,8 @@ A command given up produces `SagaCommandFailed` (`failed:<sagaId>:<seq>`). Regis
 The notice goes to both when present, stays inside the service, and is never published to the event store. If no
 one takes it or delivery runs out of retries, the relay logs and counts it. Notice delivery retries independently
 of the failed command. The handler wait is limited to the first half of the effective reservation (15 ms at the
-30 ms minimum), leaving the second half for rollback and bookkeeping. A timeout counts as a failed delivery.
+30 ms minimum), leaving the second half for rollback and bookkeeping. Local transactions recheck that deadline
+before returning for commit, even if the timer callback has not run. A timeout counts as a failed delivery.
 If a stall carries delivery past expiry, the relay leaves it pending without counting an attempt or reclaiming
 it in the same poll. A later poll or another relay can recover it, even while the old delivery is still running.
 Processor and saga markers deduplicate committed transactional effects. The store cannot fence a bookkeeping
