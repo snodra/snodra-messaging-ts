@@ -52,11 +52,28 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 ## What it guarantees
 
 - **The transaction is the service's.** `store.transaction(body)` opens a session, runs `body` in a multi-document
-  transaction with the store bound to the current context and commits it, letting the driver retry a transient
-  conflict; `body` receives a `Tx` whose `inner` is the MongoDB `ClientSession`, so the service's own writes run in the
-  same transaction as the outbox entry and the marker. A nested call joins the bound transaction. `begin`, `commit` and
-  `rollback` map onto the session's `startTransaction`, `commitTransaction` and `abortTransaction`, and `plain()` is no
-  transaction.
+  transaction with the store bound to the current context and commits it; `body` receives a `Tx` whose `inner` is the
+  MongoDB `ClientSession`, so the service's own writes run in the same transaction as the outbox entry and the marker.
+  A nested call joins the bound transaction. `begin`, `commit` and `rollback` map onto the session's
+  `startTransaction`, `commitTransaction` and `abortTransaction`, and `plain()` is no transaction.
+- **A transaction's body runs once** (*changed on `main`*; the published 0.3.x release runs `body` through the
+  driver's `withTransaction`, which quietly runs it again on an error labelled `TransientTransactionError`, so an
+  event handler inside it could run twice). A write conflict (code 112) or any other transient error, in `body` or at
+  commit, now rolls the transaction back and surfaces at once as `MessageStoreConflictError` instead of rerunning
+  `body`. What follows depends on the caller:
+  - a service that calls `store.transaction` (or `begin`/`commit`) directly must catch it and retry the whole
+    transaction itself;
+  - `app.acceptExternal` rejects to its caller with it;
+  - a dead-letter retry returns `Failed` and keeps the letter;
+  - the event consumer counts it as one failed attempt of the record (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5 by default,
+    1 s apart) and dead-letters the record when the attempts run out;
+  - the saga stage retries it with its own conflict backoff.
+
+  Only a commit whose outcome is unknown (`UnknownTransactionCommitResult`) is tried again — the commit alone, never
+  `body` — so a commit that actually landed is applied once. No new commit attempt starts after 120 s (the bound of
+  the driver's own `withTransaction`), but one attempt can add the server selection timeout (30 s) and the commit's
+  `wtimeoutMS` (10 s), so a commit can take about 160 s to fail. This matches the Kotlin, Python and Go MongoDB
+  add-ons and the TypeScript SQL add-on, none of which reruns a transaction's body.
 - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt, seq, attempts,
   sentAt, failedAt}`, with `owner` and `leaseUntil` added by a claim: camelCase names, `_id` a string (never an
   ObjectId), `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the application's clock, and the payload a
@@ -128,12 +145,13 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
 always-written fields, the indexes created once and idempotently, and `checkSchema` — and the config and the unsupported
 ports need no database. `tests/mongo-kit.test.mjs` starts
-`mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) through
-`tests/support/containers.mjs`, initiates its single-node replica set through the driver (the container helper has no
+`mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) with
+`enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its single-node replica set through the driver (the container helper has no
 `exec`), creates a fresh database per check, runs the message-store conformance kit at level 3 (the nine level-2
 checks and the eight level-3 ones — seventeen in all), and pins the store's own rules: one `findOneAndUpdate` per
 claimed entry, a transaction rolling back its entry and marker together, a duplicate marker recording `false`, the
-append wake, the application's clock and the SG-1 read path. Both tests skip without Docker locally and fail instead
+append wake, the application's clock, the SG-1 read path, and a transaction body run once under an injected transient
+or unknown-outcome error. Both tests skip without Docker locally and fail instead
 in CI.
 
 From the workspace root:

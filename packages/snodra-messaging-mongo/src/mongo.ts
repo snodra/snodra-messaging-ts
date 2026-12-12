@@ -5,10 +5,15 @@
  *
  * - **A replica set.** The store's transactions are MongoDB multi-document transactions on a
  *   client session, which MongoDB runs only on a replica set (a single-node one is enough).
- *   `store.transaction(body)` opens a session, runs `body` in a transaction with the store bound to
- *   the current context and commits it, letting the driver retry a transient conflict; `begin`,
- *   `commit` and `rollback` map onto the session's `startTransaction`, `commitTransaction` and
- *   `abortTransaction`. `plain()` is no transaction.
+ *   `store.transaction(body)` opens a session, runs `body` once in a transaction with the store
+ *   bound to the current context and commits it; `begin`, `commit` and `rollback` map onto the
+ *   session's `startTransaction`, `commitTransaction` and `abortTransaction`. `plain()` is no
+ *   transaction.
+ * - **A body runs once.** The store never uses the driver's `withTransaction`, which runs its
+ *   callback again on a `TransientTransactionError`: a handler inside it would run twice below the
+ *   caller's attempts. A write conflict or a transient error, in the body or at commit, rolls back
+ *   and is `MessageStoreConflictError`, the caller's to retry; a commit whose outcome is unknown is
+ *   committed again (the commit only, never the body; see `COMMIT_RETRY_MS` for the bound).
  * - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt,
  *   seq, attempts, sentAt, failedAt}` with `owner` and `leaseUntil` added by a claim: camelCase
  *   names, `_id` a string, `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the
@@ -121,6 +126,15 @@ const OUTBOX_RETENTION_SECONDS = 7 * 86_400;
 /** The idempotency TTL: the layout's default retention of 30 days. */
 // TODO(spec-gap): SG-24
 const IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400;
+
+/**
+ * How long a commit whose outcome is unknown is tried again: no new commit attempt starts once
+ * 120 s (the bound of the driver's own `withTransaction`) have passed since the first. The deadline
+ * is checked only before a new attempt, and one attempt can take up to the server selection timeout
+ * (30 s) plus the commit's `wtimeoutMS` (10 s), so a commit can take about 160 s before it fails.
+ * Only the commit is tried again, never the transaction's body.
+ */
+const COMMIT_RETRY_MS = 120_000;
 
 /** The smallest and largest `Int32` MongoDB stores. */
 const INT32_MIN = -(2 ** 31);
@@ -326,9 +340,12 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   }
 
   /**
-   * Runs `body` in a transaction: joins the bound one, or opens a session and runs it in a
-   * transaction of its own, which commits when `body` resolves and rolls back when it throws. A
-   * transient conflict is the driver's to retry, as the layout's retryable conflict.
+   * Runs `body` in a transaction: joins the bound one, or opens a session and runs `body` once in a
+   * transaction of its own, which commits when `body` resolves and rolls back when it throws. The
+   * body is never run again below the caller: a transient conflict (a write conflict, or an error
+   * labelled `TransientTransactionError`, in `body` or at commit) rolls back and is
+   * `MessageStoreConflictError`, the caller's to retry; only a commit whose outcome is unknown is
+   * committed again, which never runs `body` again.
    */
   async transaction<Result>(body: (tx: Tx<ClientSession>) => Promise<Result>): Promise<Result> {
     this.#ensureOpen();
@@ -341,21 +358,13 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     const state: TransactionState = { session, ended: false, appended: false };
     this.#transactions.set(tx, state);
     try {
-      const result = await session.withTransaction(async () => {
-        // A retried attempt starts clean: what it appended is gone with the attempt it aborted.
-        state.appended = false;
-        return runInTransaction(tx, () => body(tx));
-      });
-      state.ended = true;
+      const result = await runOnce(state, () => runInTransaction(tx, () => body(tx)));
       if (state.appended) {
         this.#wake();
       }
       return result;
-    } catch (error) {
-      state.ended = true;
-      throw translate(error);
     } finally {
-      await session.endSession();
+      await session.endSession().catch(() => undefined);
     }
   }
 
@@ -396,9 +405,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     }
     state.ended = true;
     try {
-      await state.session.commitTransaction();
-    } catch (error) {
-      throw translate(error);
+      await commitSession(state.session);
     } finally {
       await state.session.endSession().catch(() => undefined);
     }
@@ -1309,6 +1316,65 @@ function claimableBy(owner: string, nowMs: number): Document {
 function sessionOptions(state: TransactionState | undefined): { session?: ClientSession } {
   return state === undefined ? {} : { session: state.session };
 }
+
+/**
+ * Runs `body` once in a transaction on `state`'s session and commits it. Not the driver's
+ * `withTransaction`, which runs its callback again on a `TransientTransactionError` (in the callback
+ * or at commit): a saga handler or a stage-1 handler inside it would run twice below the caller's
+ * attempt loop. A transient conflict here rolls back and is `MessageStoreConflictError`, once.
+ *
+ * The transaction reads one storage snapshot: a document it read and then writes fails at once with
+ * a write conflict when another writer changed, deleted or replaced it since.
+ */
+async function runOnce<Result>(state: TransactionState, body: () => Promise<Result>): Promise<Result> {
+  const session = state.session;
+  try {
+    session.startTransaction();
+  } catch (error) {
+    state.ended = true;
+    throw translate(error);
+  }
+  let result: Result;
+  try {
+    result = await body();
+  } catch (error) {
+    state.ended = true;
+    await session.abortTransaction().catch(() => undefined);
+    throw translate(error);
+  }
+  state.ended = true;
+  await commitSession(session);
+  return result;
+}
+
+/**
+ * Commits the session's transaction. A commit whose outcome is unknown (the driver labels it
+ * `UnknownTransactionCommitResult`) is committed again, for as long as the driver's own
+ * `withTransaction` would; committing again never runs the transaction's body again. Any other
+ * failure is the store's error: a transient one is `MessageStoreConflictError`.
+ */
+async function commitSession(session: ClientSession): Promise<void> {
+  const deadline = performance.now() + COMMIT_RETRY_MS;
+  for (;;) {
+    try {
+      await session.commitTransaction();
+      return;
+    } catch (error) {
+      if (
+        error instanceof MongoError &&
+        error.hasErrorLabel('UnknownTransactionCommitResult') &&
+        codeOf(error) !== MAX_TIME_MS_EXPIRED &&
+        performance.now() < deadline
+      ) {
+        continue;
+      }
+      throw translate(error);
+    }
+  }
+}
+
+/** The server's code of an operation that ran out of its `maxTimeMS`: never committed again. */
+const MAX_TIME_MS_EXPIRED = 50;
 
 /** Whether `value` is a plain object or a BSON document, not a wrapper or an array. */
 function isDocument(value: unknown): value is Document {

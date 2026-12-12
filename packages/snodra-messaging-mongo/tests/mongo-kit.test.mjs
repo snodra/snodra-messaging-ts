@@ -4,8 +4,10 @@
  * cannot see — a claim is one conditional `findOneAndUpdate` per entry in `(createdAt, seq)` order,
  * a transaction rolls back its entry and its marker together, a duplicate marker records `false`
  * rather than throwing, a committed append wakes the relay and a rolled-back one does not, the
- * times the store stamps itself are the application's clock, and the SG-1 read path (a `Long` above
- * 2^53 written by another library comes back exact and is refused on decode, never rounded).
+ * times the store stamps itself are the application's clock, the SG-1 read path (a `Long` above
+ * 2^53 written by another library comes back exact and is refused on decode, never rounded), and a
+ * transaction's body run once under an injected transient or unknown-outcome error (the
+ * `failCommand` fail point), only an unknown commit committed again.
  *
  * https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-conformance-kit
  */
@@ -14,7 +16,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
-import { checkOutboxPayload, MessageStoreInvalidMessageError } from 'snodra-messaging';
+import { checkOutboxPayload, MessageStoreConflictError, MessageStoreInvalidMessageError } from 'snodra-messaging';
 import { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } from 'snodra-messaging/testing';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { mongo } from '../dist/index.js';
@@ -252,6 +254,87 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
       }
     });
 
+    await t.test('a transaction runs its body once: the driver never retries it', async () => {
+      const database = server.database();
+      const store = await open(database);
+      const client = await server.client();
+      try {
+        const marker = (label) => ({
+          id: `processor:kit:${label}:${randomUUID()}`,
+          type: 'kit.Once',
+          processedAtMs: 1,
+        });
+        // A transient conflict at commit: the driver's withTransaction would run the body again.
+        const atCommit = marker('commit');
+        let runs = 0;
+        let fired = await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 112, errorLabels: ['TransientTransactionError'] },
+          () =>
+            assert.rejects(
+              store.transaction(async (tx) => {
+                runs += 1;
+                await store.processed.record(atCommit, tx);
+              }),
+              MessageStoreConflictError,
+              'a transient commit failure is the conflict, once',
+            ),
+        );
+        assert.equal(fired, 1, 'the commit failed once');
+        assert.equal(runs, 1, 'the body ran once');
+        assert.equal(await store.processed.exists(atCommit.id), false, 'and rolled back');
+
+        // A transient error inside the body: again the conflict, the body never run again.
+        const inBody = marker('body');
+        runs = 0;
+        fired = await withFailPoint(
+          client,
+          { failCommands: ['insert'], errorCode: 112, errorLabels: ['TransientTransactionError'] },
+          () =>
+            assert.rejects(
+              store.transaction(async (tx) => {
+                runs += 1;
+                await store.processed.record(inBody, tx);
+              }),
+              MessageStoreConflictError,
+            ),
+        );
+        assert.equal(fired, 1, 'the insert failed once');
+        assert.equal(runs, 1, 'the body ran once');
+        assert.equal(await store.processed.exists(inBody.id), false, 'and rolled back');
+
+        // A commit whose outcome is unknown is committed again — the commit, never the body.
+        const unknown = marker('unknown');
+        runs = 0;
+        fired = await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 91, errorLabels: ['UnknownTransactionCommitResult'] },
+          () =>
+            store.transaction(async (tx) => {
+              runs += 1;
+              await store.processed.record(unknown, tx);
+            }),
+        );
+        assert.equal(fired, 1, 'the commit failed once with an unknown outcome');
+        assert.equal(runs, 1, 'the body ran once');
+        assert.equal(await store.processed.exists(unknown.id), true, 'the second commit committed it');
+
+        // The explicit begin/commit pair commits again too, and reports a transient commit as the conflict.
+        const explicit = await store.begin();
+        const explicitMarker = marker('explicit');
+        await store.processed.record(explicitMarker, explicit);
+        fired = await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 112, errorLabels: ['TransientTransactionError'] },
+          () => assert.rejects(store.commit(explicit), MessageStoreConflictError),
+        );
+        assert.equal(fired, 1, 'the explicit commit failed once');
+        assert.equal(await store.processed.exists(explicitMarker.id), false, 'and nothing committed');
+      } finally {
+        await client.close();
+      }
+    });
+
     await t.test('the store runs nothing in the background and closes on shutdown', async () => {
       const store = await open(server.database());
       const controller = new AbortController();
@@ -290,6 +373,27 @@ function entry(type, createdAtMs, seq) {
 /** A marker that carries no position. */
 function processedMarker() {
   return { id: `processor:kit:${randomUUID()}`, type: 'kit.Happened', processedAtMs: Date.now() };
+}
+
+/**
+ * Runs `body` with the `failCommand` fail point on, once, for the store's client only (its
+ * `appName`), and returns how many times the fail point fired: the `count` the server reports when
+ * the fail point is turned off.
+ */
+async function withFailPoint(client, data, body) {
+  const admin = client.db('admin');
+  const before = await admin.command({
+    configureFailPoint: 'failCommand',
+    mode: { times: 1 },
+    data: { ...data, appName: 'snodra-messaging' },
+  });
+  let after;
+  try {
+    await body();
+  } finally {
+    after = await admin.command({ configureFailPoint: 'failCommand', mode: 'off' });
+  }
+  return Number(after.count) - Number(before.count);
 }
 
 /** Waits until `accept()` holds, at most `timeoutMs`; fails naming `what` otherwise. */

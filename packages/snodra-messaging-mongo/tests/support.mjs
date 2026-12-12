@@ -8,7 +8,8 @@
  * primary (Docker Desktop's host cannot reach the address a container advertises).
  *
  * The image is pinned by digest, every database name carries a fresh random suffix, and a run only
- * ever stops the container it started.
+ * ever stops the container it started. The server runs with `enableTestCommands`, for the
+ * `failCommand` fail point; nothing else in the tests depends on it.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -30,7 +31,8 @@ export async function startMongo() {
   const container = await startContainer({
     image: MONGO_IMAGE,
     ports: { mongo: 27017 },
-    command: ['mongod', '--replSet', REPLICA_SET, '--bind_ip_all'],
+    // Test commands enable the `failCommand` fail point the transaction tests inject commit errors with.
+    command: ['mongod', '--replSet', REPLICA_SET, '--bind_ip_all', '--setParameter', 'enableTestCommands=1'],
     waitFor: { log: /Waiting for connections/ },
   });
   const uri = `mongodb://${container.host}:${container.port('mongo')}/?directConnection=true`;
