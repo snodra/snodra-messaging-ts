@@ -114,8 +114,10 @@ A request a handler serves gets a server span named after the message type, a ch
 - The telemetry interface, the outcome names and the instrument names are not specified by the library-author
   specification yet; the library follows the released libraries and records the gap as `SPEC-GAPS.md` SG-17.
 - One `Observability` serves one app: the gauges it observes are that app's. Nothing unregisters them when the app is
-  shut down; from then on the hub-client gauges read zeros, and the outbox and saga gauges have no series (a stopped
-  app has counted nothing, so it never reports its last count as current).
+  shut down; from then on the callback observes the hub-client gauges at zero and no outbox or saga series. With a
+  cumulative metric reader (the usual OTLP and Prometheus setup) the SDK may keep exporting a gauge's last observed
+  value after its callback stops observing it, so a dashboard should rely on the service's liveness, not on the gauge
+  alone, to tell a stopped service from one with that count.
 - An in-process call gets its own handling span, a child of the request being handled (the released libraries do not
   open one); it is recorded as a call outcome nowhere, as they do.
 - No metric export is started, no provider and no propagator is installed globally, and no span is created for the

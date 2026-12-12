@@ -915,7 +915,9 @@ saga type is included from the first successful sample, even at zero. The schedu
 `deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
 snapshots; shutdown waits for any outstanding sample, then drops the snapshots, so a stopped app reports
 `sagasSampled: false` and no saga or deadline counts. `snodra-messaging-observability` sets `countsSagas` and records
-the saga hooks and gauges as nine instruments (below). Feature level 4 is not claimed.
+the saga hooks and gauges as nine instruments (below); after shutdown its callback observes no saga series, though a
+cumulative metric reader may keep exporting the last observed value, so rely on the service's liveness, not the
+gauge alone. Feature level 4 is not claimed.
 
 `sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,
 timers or background loops, over the production saga stage and deadline firing on a `MemoryStore` with one attempt
