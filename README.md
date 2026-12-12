@@ -86,10 +86,11 @@ checks are proved by the add-ons:
   checks (`runStoreConformance`), each against a real database; at `{ level: 3 }` they add the eight level-3 checks
   (the nine plus eight).
 - **The stores interop run:** the `store-interop` example is the TypeScript probe of the cross-language stores profile
-  at level 2 and level 3, so events a TypeScript service publishes are read by the other languages' probes through one
-  Kafka consumer group, one RabbitMQ Streams consumer name and one set of shared databases, and theirs are read here.
+  at every level, so events a TypeScript service publishes are read by the other languages' probes through one Kafka
+  consumer group, one RabbitMQ Streams consumer name and one set of shared databases, and theirs are read here.
   The profile passes with Go, Python and TypeScript on Kafka, RabbitMQ Streams, PostgreSQL, MySQL and MongoDB: 21
-  scenarios at level 3.
+  scenarios at level 3, and 39 at level 4, where the probe also takes every cross-language saga role. CI runs the
+  level-4 profile; the probe running there is not a level-4 claim.
 
 What level 2 gives here:
 
