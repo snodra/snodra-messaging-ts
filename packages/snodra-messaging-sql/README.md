@@ -96,18 +96,24 @@ should use TLS instead.
   (sagas, recorded commands and events, deadlines, parked events, markers) run in the caller's transaction. The
   dispatch relay's bookkeeping, its per-saga leases, the failure-notice claims and the deadline claims commit on their
   own. An `EVENT` the outbox would refuse is refused when it is recorded, for the whole batch.
-- **Two transactions writing one saga never wait long** (on `main`): the loser fails with `MessageStoreConflictError`,
-  which the saga runtime retries. A start with a live start key takes, on PostgreSQL,
+- **Two transactions writing one saga rarely wait** (on `main`): the loser usually fails at once, or after a bounded
+  wait, with `MessageStoreConflictError`, which the saga runtime retries. A start with a live start key takes, on PostgreSQL,
   `pg_try_advisory_xact_lock(1397638226, hashtext(start_key_hash))` and fails at once when another transaction holds
   it; on MySQL the insert waits at most 1 s (`innodb_lock_wait_timeout`, set for that statement and put back) for the
   other transaction's row in the unique index on `live_start_key_hash`. An update reads the row `FOR UPDATE NOWAIT`.
   The due deadline and the due failure notice are each claimed with `FOR UPDATE SKIP LOCKED`, one at a time; a lease
-  claim that meets another claim's lock or row loses (`false`).
+  claim that meets another claim's lock or row loses (`false`). Two short waits remain, as in Kotlin: on MySQL, an
+  update that ends a saga can wait on the index lock a losing start left behind until that start's transaction ends;
+  on PostgreSQL, a new start can wait behind an uncommitted update that ends the saga holding the same start key.
 - **A parked saga event read in a transaction stays the one read** (on `main`). The failure port's `find` in a
   transaction reads the row `FOR UPDATE`, so the retry's delete or its `failedAgain` writes the failure it validated:
   a concurrent update, delete or replacement waits for that transaction, and one that committed first is seen by the
   read. A replacement with the same immutable fields committed before the read cannot be told from the original (the
-  frozen layout has no version column). A read outside a transaction locks nothing.
+  frozen layout has no version column). A read outside a transaction locks nothing. A retry deletes the failure in
+  its transaction before it runs the handler, so the row stays locked for the whole handler: `sagaFailures.discard`,
+  or a second instance retrying the same parked event, waits for it — on PostgreSQL with no bound, on MySQL until
+  `innodb_lock_wait_timeout` (50 s by default) ends it with `MessageStoreConflictError` — and `app.stop()` waits with
+  it. This is Kotlin's and Python's behaviour; `MemoryStore` does not wait.
 
 ## Limits
 

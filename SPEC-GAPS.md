@@ -357,7 +357,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
   every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.
 
-### SG-24: the MongoDB add-on's TTL retentions have no setting
+### SG-24: the message-store add-ons' retentions have no setting (MongoDB TTLs, SQL purges)
 
 - **Specification:** [mongodb-layout.md, Retentions](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/)
   gives the outbox and idempotency retentions as settings of the Kotlin and Rust add-ons (`snodra.messaging.outbox.retention`,
