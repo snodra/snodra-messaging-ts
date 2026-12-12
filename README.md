@@ -58,8 +58,8 @@ This library claims **level 3 (processors)** of the [Snodra library specificatio
 The [conformance runner](https://github.com/snodra/snodra-conformance) `v0.6.0`, against `snodra/snodra-server:0.8.1`,
 reports **39 passed, 0 failed, 0 skipped: level 1 reached**, and the CI `conformance` job runs that check on every push
 and fails on any failure or skip. Level 2 is proved by the four add-on kits, the cross-language `stores` interop run
-and the library's own tests; the runner does not check level 2 yet. **Level 3 (processors) is claimed:** the add-ons' level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check
-level 3 either.
+and the library's own tests; the runner does not check level 2 yet. **Level 3 (processors) is claimed:** the add-ons'
+level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check level 3 either.
 
 What level 1 covers here:
 
@@ -113,7 +113,8 @@ What level 2 gives here:
 - **The telemetry:** `outboxPublished`, `eventConsumed` and `eventHandled`, plus the outbox gauges, which
   `snodra-messaging-observability` records as the five level-2 instruments.
 
-**Level 3 (processors) is claimed.** The proof combines the add-on kits, strict stores interop and the library tests. What level 3 adds here:
+**Level 3 (processors) is claimed.** The proof combines the add-on kits, strict stores interop and the library tests.
+What level 3 adds here:
 
 - **The kits' level-3 checks and the in-memory stores' level-3 ports:**
   `runEventStoreConformance(kit, { level: 3 })` and `runStoreConformance(open, { level: 3 })`, the in-memory event
@@ -140,12 +141,16 @@ What level 2 gives here:
 - **The stores interop run:** the TypeScript probe serves the profile's level-3 processor-control commands, and the
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
-**Level-4 implementation in progress.** `MemoryStore` and, on `main`, the SQL and MongoDB message stores implement the
-saga, deadline and idempotent external-call storage contracts (all 28 store checks, on PostgreSQL 17.7 and MySQL 8.4.7
-for SQL and on MongoDB 8.0.15); the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
-and the app supports [idempotent adapters](#idempotent-adapters), [webhook ingress](#webhook-ingress) and
-[partner sources](#partner-sources).
-Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
+**Level 4 (sagas) is implemented on `main`, not claimed.** On `main`, `MemoryStore` and the SQL and MongoDB message
+stores implement the saga, deadline and idempotent external-call storage contracts (all 28 store checks, on PostgreSQL
+17.7 and MySQL 8.4.7 for SQL and on MongoDB 8.0.15); the [saga runtime](#sagas) runs the event stage, the dispatch
+relay, the deadline scheduler, failure administration and opt-in gauge snapshots; the app supports
+[idempotent adapters](#idempotent-adapters), [webhook ingress](#webhook-ingress) and
+[partner sources](#partner-sources); `snodra-messaging/testing` ships the saga fixture; the observability add-on
+records the nine saga instruments; and the `store-interop` probe takes every saga role in the level-4 `stores` profile
+(39 scenarios with Go and Python). None of it is in a published release: the packages on npm claim level 3, and
+feature level 4 is claimed only with the release that publishes it. The six packages are published on npm; `latest`
+is the newest release.
 
 ## What is in this repository
 
@@ -193,11 +198,10 @@ Feature level 4 is not claimed. The six packages are published on npm; `latest` 
   from code, a reset handler and a poisoned event's dead-letter retry — and runs without a hub, its tests driving it
   over the scripted hub.
 - The cross-language stores probe (`examples/store-interop`): the service the snodra-conformance `stores` profile
-  drives at level 2 and level 3. One `App` per store family on the in-memory message store, the SQL and MongoDB
-  add-ons, the Kafka event store and the RabbitMQ Streams event store; it serves the profile's shared
-  `orders.interop.*` commands
-  and consumes `orders.OrderPlaced` in the processor the other probes share, so the languages read one Kafka consumer
-  group, one RabbitMQ consumer name and one set of shared databases.
+  drives at every level (2, 3 and, on `main`, 4 with its saga commands). One `App` per store family on the in-memory
+  message store, the SQL and MongoDB add-ons, the Kafka event store and the RabbitMQ Streams event store; it serves the
+  profile's shared `orders.interop.*` commands and consumes `orders.OrderPlaced` in the processor the other probes
+  share, so the languages read one Kafka consumer group, one RabbitMQ consumer name and one set of shared databases.
 - A public shape builder (`packages/snodra-messaging/src/shape.ts`) with exactly the field table of the library-author
   specification: string, integer, number, boolean, timestamp, UUID, bytes, array, set, string-keyed map, string enum,
   nested object, any-JSON, nullable and optional. Shapes are values, frozen when built; `t.Infer<typeof M>` is the
@@ -511,7 +515,9 @@ while the connection keeps retrying it), and fails `NEVER_SENT` after the timeou
 ### Telemetry
 
 `new App(settings, { telemetry })` takes a `Telemetry`; without one the app reports nothing (`NoTelemetry`). The
-interface covers what levels 1, 2 and 3 emit, with the released libraries' names and outcomes:
+interface covers what levels 1, 2 and 3 emit, with the released libraries' names and outcomes, and on `main` the
+level-4 hooks too (`sagaStarted`, `sagaEnded`, `sagaEvent`, `sagaCommandFailure`, `deadlineFired`, `externalCall`,
+`countsSagas` and the saga fields of the gauges' read; see [Sagas](#sagas)):
 
 - `requestDone(kind, type, outcome, seconds)`: one call through the hubs, from the call to its result with every hop,
   every retry and the wait for a live hub included. `kind` is `command` or `query`; `outcome` is `ok`, `no_handler`,
@@ -967,7 +973,7 @@ adapter timers running.
 
 ## Webhook ingress
 
-In this checkout, an HTTP endpoint can call `verifyWebhook(secret, previousSecret, headers, rawBody)` before
+On `main`, an HTTP endpoint can call `verifyWebhook(secret, previousSecret, headers, rawBody)` before
 parsing the body. It accepts a matching `X-Snodra-Webhook-Secret` or `X-Snodra-Signature` (HMAC-SHA256 hex,
 optionally prefixed with `sha256=`). The previous secret is optional for rotation. `webhookHmacHex` creates
 the signature from the same raw bytes.
@@ -1005,23 +1011,26 @@ bookkeeping until app shutdown closes settlement admission.
 
 ## Partner sources
 
-`app.externalSource(name, provider, translator)` registers a partner's event stream, read from `start()` to `stop()`
-by one reader per source whatever `consumerEnabled` says. The provider is an add-on's subscription over the partner's
+`app.externalSource(name, provider, translator)` registers a partner's event stream, read from `start()` to `stop()` by
+one reader per source whatever `consumerEnabled` says. The provider is an add-on's subscription over the partner's
 source (`kafkaExternalSource` in `snodra-messaging-kafka`); the translator turns each `ExternalRecord` (source, key,
 headers, payload, segment, position) into `{ event, dedupeKey? }`, or `undefined` to ignore it. The event is dispatched
 locally as `acceptExternal` dispatches it (the ordinary handlers of every processor, then the sagas; no caller, no user)
 under the id `<name>:<dedupeKey>`, else `<name>:<segment>:<position>`, and the record is acknowledged once applied,
 ignored or given up. A translator or handler error retries the record up to `consumerMaxAttempts` invocations, one
-second apart, then logs it (never the payload) and skips it; an `InvalidRequestError` or
-`MessageStoreInvalidMessageError` skips it at once. An event of another version than its handlers and sagas consume is
-acknowledged without running anything. Nothing is dead-lettered. A failed subscription is closed and joined again after
-a backoff (1 s doubling to 30 s); a reader ended by an error outside the translator and the handlers stays stopped and
-is listed by `app.stoppedSources()`. `stop()` aborts the record in hand (it is not acknowledged and comes again), leaves
-the subscriptions and closes the providers.
+second apart, then logs it and skips it. The warning names the source and the position and carries the error's message,
+never the record's payload as such, though an error's own message (a JSON `SyntaxError`, say) can quote part of it, as
+in the other libraries. An `InvalidRequestError` or `MessageStoreInvalidMessageError` skips it at once. An event of
+another version than its handlers and sagas consume is acknowledged without running anything. Nothing is dead-lettered.
+A failed subscription is closed and joined again after a backoff (1 s doubling to 30 s); a reader ended by an error
+outside the translator and the handlers stays stopped and is listed by `app.stoppedSources()`. `stop()` aborts the
+record in hand (it is not acknowledged and comes again), leaves the subscriptions and closes the providers.
 
 The name is stable: it prefixes the dedupe ids. A blank name, surrounding spaces, `processor`, `saga`, `ingress`,
-`failed`, a name registered twice, a provider whose `name` differs and an app without a message store are refused with
-`ConfigurationError`. This implements partner sources; feature level 4 is not claimed.
+`failed`, a name whose first `:`-separated part is one of those four (`failed:x`; stricter than the other libraries,
+`SPEC-GAPS.md` SG-41), a name registered twice, a provider whose `name` differs and an app without a message store are
+refused with `ConfigurationError`. `app.acceptExternal` refuses such a source the same way, with `InvalidRequestError`.
+This implements partner sources; feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 
@@ -1238,8 +1247,9 @@ add-ons implement the ports against real brokers and databases and are published
 dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
 `pauseProcessor`/`resumeProcessor`/`resetHandler` surface, the SQL and MongoDB stores' dead letters and processor
 control, the Kafka reset side, the RabbitMQ Streams add-on's level-3 kit run with no `replay`, and the level-3 interop
-profile. The in-memory, SQL and MongoDB message stores pass all 28 level-4 store checks; the corresponding application
-runtime is still in progress.
+profile. On `main`, level 4 is implemented but not claimed: the in-memory, SQL and MongoDB message stores pass all 28
+store checks, and the saga runtime, the idempotent adapters, webhook ingress, partner sources, the saga fixture and the
+saga instruments are in place; the published release is level 3.
 `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

@@ -45,6 +45,7 @@ export function validateIngressKey(source: string, dedupeKey: string): void {
     throw new InvalidRequestError('acceptExternal: the source must not be blank');
   }
   // The source's first component becomes the marker prefix, even if the source contains a colon.
+  // TODO(spec-gap): SG-41
   if (RESERVED_SOURCES.has(source.split(':', 1)[0] ?? '')) {
     throw new InvalidRequestError(`acceptExternal: the source '${source}' is reserved for library markers`);
   }

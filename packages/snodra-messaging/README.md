@@ -1,10 +1,10 @@
 # snodra-messaging
 
-> Published on npm as `snodra-messaging`. It is pre-1.0, so its public API is not fixed. It claims feature
-> level 3 (processors) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/),
-> proved by the add-on kits, the stores interop run and the library's own tests; the conformance runner proves level 1
-> and does not check level 2 yet. Level 3 (processors) is claimed and proved by the add-ons' level-3 kits and the
-> level-3 stores interop run. The library does not claim level 4.
+> Published on npm as `snodra-messaging`. It is pre-1.0, so its public API is not fixed. It claims feature level 3
+> (processors) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/):
+> the conformance runner proves level 1 (it does not check level 2 yet), and levels 2 and 3 are proved by the add-on
+> kits, the stores interop run and the library's own tests. Level 4 (sagas) is implemented on `main` and not claimed:
+> the published release does not have it.
 
 The Snodra messaging library for services that talk to a Snodra hub, for TypeScript on Node.js: commands, queries
 (point, scatter-gather, streaming and subscriptions), handlers with guards and a verified caller, several hubs with
@@ -31,7 +31,7 @@ checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually
 
 ## Sagas
 
-In this checkout, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
+On `main`, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
 event processor. Stage 2 opens its own transaction to apply an event to a saga type and record dispatch entries
 and deadlines. As in Kotlin, a normal start is eligible only when none of that saga type's routes matched a live
 instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The dispatch
@@ -75,8 +75,8 @@ await fixture.expectSagaEnded();
 ```
 
 Every step returns a promise and must be awaited. A step called before the previous one settled is refused, so a
-missing `await` fails the next step. A missing `await` on the last step is therefore not detected. The steps are `givenEvents`, `givenCurrentTime`, `whenEvent`,
-`whenCommandFailed`, `whenTimeElapses` and the `expect…` checks:
+missing `await` fails the next step. A missing `await` on the last step is therefore not detected. The steps are
+`givenEvents`, `givenCurrentTime`, `whenEvent`, `whenCommandFailed`, `whenTimeElapses` and the `expect…` checks:
 
 - A step fails with an `Error` naming the saga and the event when a handler throws or the state does not round-trip
   through its shape. The step's saga state, dispatch entries and deadlines are rolled back and the parked event is
@@ -113,7 +113,8 @@ An active delivery cannot reenter with the same key or stop its own app. Saga ha
 On cancellation, issued work on the handler's transaction settles before it rolls back; handles the handler began
 roll back at once, and independent store work is joined afterwards, so a row lock between them cannot hold
 shutdown open. The SQL add-on releases revoked pool checkouts without running the queued work, including those
-made inside a custom idempotency port, and refuses statements on a session whose transaction has ended. Completed idempotent effects can still settle within the adapter's bounds while it admits work.
+made inside a custom idempotency port, and refuses statements on a session whose transaction has ended. Completed
+idempotent effects can still settle within the adapter's bounds while it admits work.
 See the [workspace README](../../README.md#webhook-ingress) for the header, retry and version rules.
 
 ## Partner sources
@@ -121,16 +122,17 @@ See the [workspace README](../../README.md#webhook-ingress) for the header, retr
 `app.externalSource(name, provider, translator)` reads a partner's event stream from `start()` to `stop()`, whatever
 `consumerEnabled` says, and dispatches each translated record locally as ingress does, under the dedupe id
 `<name>:<dedupeKey>` or `<name>:<segment>:<position>`. Failures retry up to `consumerMaxAttempts`, then the record is
-skipped; nothing is dead-lettered. `app.stoppedSources()` lists the readers an error outside the translator and the
-handlers ended. The Kafka add-on provides `kafkaExternalSource`. See the
-[workspace README](../../README.md#partner-sources) for the full rules.
+skipped (the warning carries the error's message, never the payload itself, though that message can quote part of it);
+nothing is dead-lettered. `app.stoppedSources()` lists the readers an error outside the translator and the handlers
+ended. The Kafka add-on provides `kafkaExternalSource`. See the [workspace README](../../README.md#partner-sources) for
+the full rules.
 
 ## Level 4 settings
 
-These settings are parsed and validated; feature level 4 is not claimed. The saga event stage uses `sagasEnabled`
-and `sagaMaxAttempts`; the relay uses `sagaRelay*`, and the deadline scheduler uses `deadlinePollIntervalMs` and
-`deadlineLeaseMs`. The idempotent adapters use `externalCallLeaseMs`. A configured relay lease under 30 ms uses an
-effective lease of 30 ms, allowing renewals before expiry on Node's millisecond clock.
+These settings are parsed and validated, and used by the level-4 runtime on `main`; feature level 4 is not claimed. The
+saga event stage uses `sagasEnabled` and `sagaMaxAttempts`; the relay uses `sagaRelay*`, and the deadline scheduler uses
+`deadlinePollIntervalMs` and `deadlineLeaseMs`. The idempotent adapters use `externalCallLeaseMs`. A configured relay
+lease under 30 ms uses an effective lease of 30 ms, allowing renewals before expiry on Node's millisecond clock.
 
 | `AppSettings` field | Environment variable | Default | Minimum |
 | --- | --- | --- | --- |

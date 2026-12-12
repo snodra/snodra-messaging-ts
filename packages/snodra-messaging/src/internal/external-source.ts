@@ -50,6 +50,7 @@ export function validateExternalSource(
   }
   // The dedupe id `<name>:...` must not look like a failed notice's (`failed:<id>`) or one of the
   // library's own marker families.
+  // TODO(spec-gap): SG-41
   if (RESERVED_SOURCES.has(name.split(':', 1)[0] ?? '')) {
     throw new ConfigurationError(
       `external source '${name}': the name is reserved (its dedupe ids would collide with the library's marker families ${[...RESERVED_SOURCES].sort().join(', ')}): choose another name`,

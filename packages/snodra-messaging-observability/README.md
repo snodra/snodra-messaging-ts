@@ -70,8 +70,8 @@ and the three level-3 processor ones:
 | `snodra.processor.lag` | gauge | `processor`, `segment` |
 | `snodra.dead.letters` | gauge | `processor` |
 
-and the nine saga, deadline and external-call ones, which the published level does not include yet (they record
-only what an app's sagas and idempotent handlers do):
+and, on `main`, the nine saga, deadline and external-call ones (level 4 is implemented there and not claimed; the
+published release has none of them). They record only what an app's sagas and idempotent handlers do:
 
 | Instrument | Type | Attributes |
 |---|---|---|
@@ -114,7 +114,8 @@ A request a handler serves gets a server span named after the message type, a ch
 - The telemetry interface, the outcome names and the instrument names are not specified by the library-author
   specification yet; the library follows the released libraries and records the gap as `SPEC-GAPS.md` SG-17.
 - One `Observability` serves one app: the gauges it observes are that app's. Nothing unregisters them when the app is
-  shut down; from then on the callback observes the hub-client gauges at zero and no outbox or saga series. With a
+  shut down; from then on the callback observes the hub-client gauges at zero and no outbox, processor or saga series
+  (each segment `snodra.processor.lag` reported reads 0 once, as a departed segment does, then its series ends). With a
   cumulative metric reader (the usual OTLP and Prometheus setup) the SDK may keep exporting a gauge's last observed
   value after its callback stops observing it, so a dashboard should rely on the service's liveness, not on the gauge
   alone, to tell a stopped service from one with that count.

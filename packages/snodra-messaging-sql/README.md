@@ -118,9 +118,10 @@ should use TLS instead.
 
 ## Limits
 
-- **Level 3 is claimed; level 4 is not yet.** The outbox, the processed-event markers, the dead letters and the
-  processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28 checks on both engines,
-  but the library does not claim feature level 4 until its runtime is complete.
+- **Level 3 is claimed; level 4 is implemented on `main`, not claimed.** The outbox, the processed-event markers, the
+  dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
+  checks on both engines and carry the library's level-4 runtime, but the library claims feature level 4 only with the
+  release that publishes it.
 - **No level-4 retention** (on `main`). The store reads none of `SNODRA_SAGAS_ENDED_RETENTION_MS`,
   `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS` or
   `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, and purges nothing from the level-4 tables: ended sagas, dispatched or failed

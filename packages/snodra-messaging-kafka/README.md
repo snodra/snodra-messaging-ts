@@ -69,7 +69,9 @@ position, and the group commits an offset only after the core applied, ignored o
 the retries (`SNODRA_CONSUMER_MAX_ATTEMPTS`, one second apart), the dedupe id (`<name>:<partition>:<offset>` unless the
 translator gives a `dedupeKey`, then `<name>:<dedupeKey>`) and the local dispatch (the ordinary handlers of every
 processor, then the sagas; never the event store) are the core's. A record is never dead-lettered. The source's
-consumer runs with `allow.auto.create.topics=false`; a topic that does not exist yet is read once it exists. A blank
+consumer runs with `allow.auto.create.topics=false`, so subscribing to a topic that does not exist yet creates none;
+the client picks such a topic up only after it is created and its metadata is refreshed (librdkafka's
+`topic.metadata.refresh.interval.ms`, five minutes by default), which the tests do not exercise. A blank
 name, topic, group id or bootstrap list, a topic name Kafka cannot have, no service without a group id and an unknown
 `startAt` are refused with `EventStoreInvalidError`. The app closes the source's clients when it stops.
 

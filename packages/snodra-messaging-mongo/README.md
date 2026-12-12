@@ -163,9 +163,10 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ## Limits
 
-- **Level 3 is claimed; level 4 is not yet.** The outbox, the processed-event markers, the dead letters and the
-  processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28 checks on MongoDB
-  8.0.15, but the library does not claim feature level 4 until its runtime is complete.
+- **Level 3 is claimed; level 4 is implemented on `main`, not claimed.** The outbox, the processed-event markers, the
+  dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
+  checks on MongoDB 8.0.15 and carry the library's level-4 runtime, but the library claims feature level 4 only with
+  the release that publishes it.
 - **The retentions are the layout's defaults and cannot be configured.** `sentAt_ttl` keeps sent entries 7 days,
   `processedAt_ttl` keeps markers 30 days, and a dead letter keeps its own `expireAtMs` (the caller's). On `main` the
   level-4 TTL indexes carry the layout's defaults too: `external_calls` `updatedAt_ttl` 30 days, `sagas` `endedAt_ttl`

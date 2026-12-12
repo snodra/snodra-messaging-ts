@@ -268,7 +268,12 @@ is settled; where an entry is settled its behaviour is the specification. The co
   libraries: the outbox counter and its two gauges exist from the relay's first count (none before it, so an uncounted
   outbox never reads as empty), and a record whose payload its handler's message cannot hold gets one
   `event.handler.duration` sample for the decode attempt, as Kotlin, Go and Python each time the attempt that failed to
-  decode.
+  decode. The level-3 processor instruments and, on `main`, the nine level-4 saga, deadline and external-call
+  instruments use the released names too. Two level-4 series rules follow the API note and Go rather than Kotlin:
+  no saga gauge series exists before the app's first successful sample (Kotlin registers `snodra.sagas.active` and
+  `snodra.saga.dispatch.pending` at 0 from construction), and `snodra.deadlines.due` is observed only when the app
+  counts sagas (`countsSagas`). `snodra.external.calls`' `handler` is the handled message type, as in Go; Kotlin and
+  Python name the handler function.
 - **Question:** open: should the specification fix the interface, the label sets, the span shape and the level-2
   instrument semantics, so that every library's telemetry is substitutable rather than merely similar?
 - **Wire change:** no.
@@ -506,7 +511,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-33: dead-letter expiry at expireAtMs inclusive
 
-- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+- **Specification:** [message-store-add-ons.md, The stores](https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-stores)
   says a letter is removed once its retention has elapsed, which also unblocks its key. It is silent on whether the
   expiry instant is inclusive or exclusive.
 - **The released libraries:** Kotlin and the Go SQL store treat `expireAtMs` as inclusive (`expire_at > ?` keeps only
@@ -518,7 +523,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-34: dead-letter earlier comparison within position kind
 
-- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+- **Specification:** [message-store-add-ons.md, The stores](https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-stores)
   defines `earlier(processor, key, position)` as returning the earliest letter before `position`.
 - **The released libraries:** Kotlin (`MemoryStores.kt:207`) compares only positions of the same kind
   (`sameKind(it.position, position)`), so a decimal position is not ordered against a hash or opaque string.
@@ -529,7 +534,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-35: reset target naming a segment twice is refused
 
-- **Specification:** [event-store-add-ons.md, Event store admin](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#event-store-admin)
+- **Specification:** [event-store-add-ons.md, The operations](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#the-operations)
   defines `plan(target)` for a `positions` target. It is silent on a target listing the same segment multiple times.
 - **The released libraries:** the Go control plane and the hub's parser refuse duplicate segments as invalid; the
   reference stores map permissively.
@@ -540,7 +545,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-36: the Kafka client crashes describing a group a fresh broker has never known
 
-- **Specification:** [event-store-add-ons.md, Event store admin](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#event-store-admin)
+- **Specification:** [event-store-add-ons.md, The operations](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#the-operations)
   says `members()` returns the subscription's members, empty when none reads it; it fixes no wire shape for the
   discovery, so an add-on may use any client call that answers.
 - **The released libraries:** the Go (`kadm.DescribeGroups`) and Kotlin (`describeConsumerGroups`) admins answer a
@@ -578,7 +583,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-38: MongoDB dead-letter reads filter `expireAt > now`, not `>= now`
 
-- **Specification:** [store.md, Dead letters](https://snodra.damoreira.com/docs/library-authors/store/#dead-letters)
+- **Specification:** [message-store-add-ons.md, The stores](https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-stores)
   says a letter is removed once its retention has elapsed (SG-33 settled `expireAtMs` as inclusive: at `expireAtMs`
   the letter is gone). The MongoDB layout says `dead_letters_expire` (TTL, `expireAfterSeconds: 0`) deletes the
   expired; it is silent on whether reads also filter the expiry.
@@ -594,7 +599,7 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 ### SG-39: saga dispatch leases shorter than the heartbeat floor
 
-- **Specification:** [writing a library, Sagas](https://snodra.damoreira.com/docs/library-authors/writing-a-library/#sagas)
+- **Specification:** [writing a library, Level 4: Sagas](https://snodra.damoreira.com/docs/library-authors/writing-a-library/#level-4-sagas)
   requires a relay to dispatch each saga under a lease, but does not give a minimum lease or heartbeat interval.
 - **The released Kotlin library:** `SagaDispatchRelay.kt` accepts a positive 1 ms lease and schedules its first
   heartbeat after `max(lease / 3, 10 ms)`. A second relay can take a literal 1 ms lease at 2 ms, before the first
@@ -611,8 +616,9 @@ is settled; where an entry is settled its behaviour is the specification. The co
 
 - **Specification:** [mongodb-layout.md, external_calls](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/)
   says the writes on a record read earlier (take over, give up) match `{_id, status: "IN_PROGRESS", owner: <as read>,
-  leaseUntil: <as read>}`; the SQL layout's text matches the owner and the lease in the same way. The Kotlin and
-  Python add-ons match exactly those fields.
+  leaseUntil: <as read>}`. The published SQL layout (`V1__snodra.sql`) defines only the tables, not the writes; the
+  Kotlin (`JdbcExternalCallStore.kt`) and Python (`snodra_sql/sql.py`) SQL stores match the owner and the lease in the
+  same way. The Kotlin and Python add-ons, MongoDB and SQL, match exactly those fields.
 - **This library:** `takeOver` and `expire` in `packages/snodra-messaging-sql/src/external-calls.ts` and
   `packages/snodra-messaging-mongo/src/external-calls.ts` also require the stored `attempts` and `updated_at` /
   `updatedAt` to be the ones read, following `MemoryStore`'s `#asRead` in `packages/snodra-messaging/src/store-memory.ts`
@@ -621,4 +627,41 @@ is settled; where an entry is settled its behaviour is the specification. The co
   this rule also matches under the layout's, so a legitimate take-over is never refused; documents and fields are
   unchanged.
 - **Question:** open: should the layouts require the stricter match, or say the owner and the lease are enough?
+- **Wire change:** no.
+
+### SG-41: a reserved source name is refused by its first `:`-component
+
+- **Specification:** [feature-levels.md, `L4-INGRESS`](https://snodra.damoreira.com/docs/library-authors/feature-levels/#level-4-sagas)
+  says a blank source or key, "and the reserved names `processor`, `saga`, `ingress` and `failed`", are refused before
+  anything runs. It does not say whether a source such as `failed:x`, whose dedupe id `failed:x:<key>` starts with a
+  reserved marker family, is reserved too.
+- **The released libraries:** Kotlin (`ExternalEventIngress.kt`, `ExternalSources.kt`), Rust
+  (`src/external/mod.rs`, `is_reserved_source_name`), Go (`ingress.go`) and Python (`snodra/_ingress.py`) refuse only
+  the exact names.
+- **This library:** `packages/snodra-messaging/src/internal/ingress.ts` (`acceptExternal`) and
+  `packages/snodra-messaging/src/internal/external-source.ts` (`app.externalSource`) refuse a source whose first
+  `:`-separated component is reserved, so an ingress or partner-source id can never take the form of a failure
+  notice's `failed:<sagaId>:<seq>` or another marker family's id. Every name the released libraries refuse is refused
+  here too; `failed:x` is refused here and accepted there.
+- **Question:** open: should the specification reserve the families by prefix, or keep the exact names?
+- **Wire change:** no (a registration and call refusal; no marker changes form).
+
+### SG-42: a MongoDB commit whose outcome is unknown is committed again
+
+- **Specification:** [mongodb-layout.md, sagas](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/#sagas)
+  makes a write conflict (code 112) or an error labelled `TransientTransactionError` the store's retryable conflict,
+  which the runtime retries as a whole attempt. It does not say what a store does with a commit the driver labels
+  `UnknownTransactionCommitResult`, which may have landed.
+- **The released libraries:** Kotlin does not commit again; Rust (`crates/snodra-messaging-mongo/src/lib.rs:177-179`,
+  `commit`, through `store_error` at `:223-235`) does not commit again either and reports the error as
+  `StoreError::Failed` unless it also carries the `TransientTransactionError` label or a conflict code; Python maps the
+  label to its conflict, so the runtime retries an attempt that may already have committed (a saga marker then makes it
+  a duplicate); Go returns the driver's error.
+- **This library:** `packages/snodra-messaging-mongo/src/mongo.ts` (`commitSession`) commits again, never running the
+  transaction's body again, until `COMMIT_RETRY_MS` (120 s, the bound of the driver's own `withTransaction`) has
+  passed since the first attempt; a commit that ran out of its `maxTimeMS` is not retried. Any other transient error,
+  in the body or at commit, is `MessageStoreConflictError`. The store never uses `withTransaction`, which would run the
+  body again below the caller's attempts.
+- **Question:** open: should the MongoDB layout say how an unknown commit outcome is handled, so every add-on counts
+  attempts and conflicts alike?
 - **Wire change:** no.

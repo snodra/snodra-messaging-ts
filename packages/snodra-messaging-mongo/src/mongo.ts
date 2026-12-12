@@ -1585,6 +1585,7 @@ async function runOnce<Result>(state: TransactionState, body: () => Promise<Resu
  * `withTransaction` would; committing again never runs the transaction's body again. Any other
  * failure is the store's error: a transient one is `MessageStoreConflictError`.
  */
+// TODO(spec-gap): SG-42
 async function commitSession(session: ClientSession): Promise<void> {
   const deadline = performance.now() + COMMIT_RETRY_MS;
   for (;;) {
