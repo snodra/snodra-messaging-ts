@@ -43,7 +43,7 @@ depend on `snodra-messaging`.
 | `snodra-messaging-kafka` | event store; partner source (`kafkaExternalSource`) | `lag`, `native-dead-letter`, `replay`; no `browse` |
 | `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
 | `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events, dead letters, processor control; external calls and sagas on `main` (level 4 not claimed) |
-| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control; level 4 absent |
+| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control; external calls and sagas on `main` (level 4 not claimed) |
 
 The RabbitMQ Streams add-on declares no `replay`: its pinned client cannot obtain a chunk's timestamp or a stream's
 first record, so `admin()` throws `EventStoreUnsupportedError('replay')` (`SPEC-GAPS.md`, SG-32). The Kafka add-on
@@ -139,9 +139,9 @@ What level 2 gives here:
 - **The stores interop run:** the TypeScript probe serves the profile's level-3 processor-control commands, and the
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
-**Level-4 implementation in progress.** `MemoryStore` and, on `main`, the SQL message store implement the saga,
-deadline and idempotent external-call storage contracts (all 28 store checks, on PostgreSQL 17.7 and MySQL 8.4.7 for
-SQL); the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
+**Level-4 implementation in progress.** `MemoryStore` and, on `main`, the SQL and MongoDB message stores implement the
+saga, deadline and idempotent external-call storage contracts (all 28 store checks, on PostgreSQL 17.7 and MySQL 8.4.7
+for SQL and on MongoDB 8.0.15); the [saga runtime](#sagas) includes failure administration and opt-in gauge snapshots,
 and the app supports [idempotent adapters](#idempotent-adapters), [webhook ingress](#webhook-ingress) and
 [partner sources](#partner-sources).
 Feature level 4 is not claimed. The six packages are published on npm; `latest` is the newest release.
@@ -1222,8 +1222,8 @@ add-ons implement the ports against real brokers and databases and are published
 dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
 `pauseProcessor`/`resumeProcessor`/`resetHandler` surface, the SQL and MongoDB stores' dead letters and processor
 control, the Kafka reset side, the RabbitMQ Streams add-on's level-3 kit run with no `replay`, and the level-3 interop
-profile. The in-memory and SQL message stores pass all 28 level-4 store checks; the corresponding application runtime
-and the MongoDB store's level-4 ports are still in progress.
+profile. The in-memory, SQL and MongoDB message stores pass all 28 level-4 store checks; the corresponding application
+runtime is still in progress.
 `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

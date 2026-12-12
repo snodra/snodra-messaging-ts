@@ -154,6 +154,7 @@ export class SqlExternalCalls implements ExternalCallStore {
  * one as null). Stricter than the owner and lease alone, so a record taken over and lapsed again
  * by the same owner token is never mistaken for the one read.
  */
+// TODO(spec-gap): SG-40
 function asRead(seen: ExternalCall): { sql: string; values: unknown[] } {
   const values: unknown[] = [hash(seen.key), seen.attempts, new Date(seen.updatedAtMs)];
   let sql = "id_hash = ? AND status = 'IN_PROGRESS' AND attempts = ? AND updated_at = ?";

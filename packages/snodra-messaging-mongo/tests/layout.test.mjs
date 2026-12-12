@@ -12,12 +12,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
-import {
-  ConfigurationError,
-  checkOutboxPayload,
-  MessageStoreInvalidMessageError,
-  MessageStoreUnsupportedError,
-} from 'snodra-messaging';
+import { ConfigurationError, checkOutboxPayload, MessageStoreInvalidMessageError } from 'snodra-messaging';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { COLLECTIONS, LEVEL2_COLLECTIONS, mongo, mongoConfigFromEnv } from '../dist/index.js';
 import { startMongo } from './support.mjs';
@@ -83,24 +78,21 @@ test('the config is read from the environment and refused when it cannot be used
   }
 });
 
-test('the dead letters and the control are level 3’s, the rest is refused until level 4', async () => {
+test('every port of the four levels is there, and a closed store refuses them all', async () => {
   const store = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
   assert.equal(store.name, 'mongo');
-  for (const port of ['external', 'sagas']) {
-    assert.throws(
-      () => store[port],
-      (error) => {
-        assert.ok(error instanceof MessageStoreUnsupportedError, `${port}: a refusal, got ${error?.constructor?.name}`);
-        assert.equal(error.feature, port);
-        return true;
-      },
-      `${port} is unsupported at level 3`,
-    );
+  assert.equal(typeof store.external.insert, 'function', 'the external calls are level 4’s');
+  for (const port of ['sagas', 'dispatch', 'deadlines', 'failures', 'markers']) {
+    assert.equal(typeof store.sagas[port], 'object', `the saga port ${port} is level 4’s`);
   }
-  // A closed store refuses the level-3 ports too, as it refuses the level-2 ones.
+  // A closed store refuses the level-3 and level-4 ports too, as it refuses the level-2 ones.
   await store.close();
   await assert.rejects(store.deadLetters.count(), /closed/, 'a closed store refuses the dead letters');
   await assert.rejects(store.control.get('orders'), /closed/, 'a closed store refuses the control state');
+  await assert.rejects(store.external.find('orders-1'), /closed/, 'a closed store refuses the external calls');
+  await assert.rejects(store.sagas.sagas.findById('saga-1'), /closed/, 'a closed store refuses the sagas');
+  await assert.rejects(store.sagas.dispatch.pending(), /closed/, 'a closed store refuses the saga dispatch');
+  await assert.rejects(store.sagas.failures.list(), /closed/, 'a closed store refuses the parked saga events');
   const closed = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
   // A claim's lease is refused before any connection: a zero or negative one would let the next relay
   // take the entry at once, which is a double publish.
@@ -777,6 +769,236 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
       }
     });
 
+    await t.test('the level-4 documents are the layout’s, their optional fields left out', async () => {
+      const database = server.database();
+      const store = await open(database);
+      const client = await server.client();
+      try {
+        const db = client.db(database);
+        const now = Date.UTC(2026, 10, 3, 10, 0, 0);
+        const sagaId = randomUUID();
+        const types = (collection, id, fields) =>
+          typesOf(db.collection(collection), id, Object.fromEntries(fields.map((field) => [field, `$${field}`])));
+
+        // An external call in progress, then settled: `reply`, `error`, `leaseUntil` and `owner` only with a value.
+        await store.external.insert({
+          key: 'orders-1',
+          status: 'IN_PROGRESS',
+          reply: undefined,
+          error: undefined,
+          attempts: 1,
+          updatedAtMs: now,
+          leaseUntilMs: now + 60_000,
+          owner: 'owner-1',
+        });
+        assert.deepEqual(
+          await types('external_calls', 'orders-1', [
+            'status',
+            'reply',
+            'error',
+            'attempts',
+            'updatedAt',
+            'leaseUntil',
+            'owner',
+          ]),
+          {
+            status: 'string',
+            reply: 'missing',
+            error: 'missing',
+            attempts: 'int',
+            updatedAt: 'date',
+            leaseUntil: 'date',
+            owner: 'string',
+          },
+        );
+        assert.equal(await store.external.succeed('orders-1', 'owner-1', '{"ok":true}', now + 1), true);
+        assert.deepEqual(await db.collection('external_calls').findOne({ _id: 'orders-1' }), {
+          _id: 'orders-1',
+          status: 'SUCCEEDED',
+          attempts: 1,
+          updatedAt: new Date(now + 1),
+          reply: '{"ok":true}',
+        });
+
+        // A saga started with forceNew: no `startKey`, no `endedAt`; `version` a long.
+        const saga = {
+          id: sagaId,
+          type: 'orders.Payment',
+          state: '{"orderId":"order-1","amount":12.30}',
+          associations: [{ key: 'orderId', value: 'order-1' }],
+          startKey: undefined,
+          ended: false,
+          endedAtMs: undefined,
+          version: 0,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+        await store.transaction(() => store.sagas.sagas.insert(saga));
+        assert.deepEqual(await db.collection('sagas').findOne({ _id: sagaId }), {
+          _id: sagaId,
+          type: 'orders.Payment',
+          state: '{"orderId":"order-1","amount":12.30}',
+          associations: [{ k: 'orderId', v: 'order-1' }],
+          ended: false,
+          version: 0,
+          createdAt: new Date(now),
+          updatedAt: new Date(now),
+        });
+        assert.deepEqual(await types('sagas', sagaId, ['version', 'startKey', 'endedAt', 'ended']), {
+          version: 'long',
+          startKey: 'missing',
+          endedAt: 'missing',
+          ended: 'bool',
+        });
+
+        // A dispatch entry: `seq` a long, `attempts` an int, the optional fields left out.
+        const entry = {
+          id: `${sagaId}:1000`,
+          sagaId,
+          seq: 1000,
+          kind: 'COMMAND',
+          type: 'orders.Charge',
+          payload: '{"amount":42}',
+          headers: { 'correlation-id': 'c-1' },
+          routingKey: undefined,
+          createdAtMs: now,
+          dispatchedAtMs: undefined,
+          attempts: 0,
+          nextAttemptAtMs: undefined,
+          failedAtMs: undefined,
+          failureReason: undefined,
+          failureMessage: undefined,
+          noticePending: undefined,
+          noticeAttempts: undefined,
+          noticeNextAtMs: undefined,
+        };
+        await store.transaction(() => store.sagas.dispatch.record([entry]));
+        assert.deepEqual(await db.collection('saga_dispatch').findOne({ _id: entry.id }), {
+          _id: entry.id,
+          sagaId,
+          seq: 1000,
+          kind: 'COMMAND',
+          type: 'orders.Charge',
+          payload: '{"amount":42}',
+          headers: { 'correlation-id': 'c-1' },
+          createdAt: new Date(now),
+          attempts: 0,
+        });
+        assert.deepEqual(await types('saga_dispatch', entry.id, ['seq', 'attempts']), { seq: 'long', attempts: 'int' });
+        // A failed command carries its notice; an event failed without one has no notice fields.
+        await store.sagas.dispatch.markFailed(entry.id, {
+          attempts: 3,
+          reason: 'EXHAUSTED',
+          message: 'gave up',
+          failedAtMs: now + 5,
+          noticeAtMs: now + 6,
+        });
+        assert.deepEqual(
+          await types('saga_dispatch', entry.id, [
+            'attempts',
+            'failedAt',
+            'failureReason',
+            'noticePending',
+            'noticeAttempts',
+            'noticeNextAt',
+          ]),
+          {
+            attempts: 'int',
+            failedAt: 'date',
+            failureReason: 'string',
+            noticePending: 'bool',
+            noticeAttempts: 'int',
+            noticeNextAt: 'date',
+          },
+        );
+        await store.sagas.dispatch.markFailed(entry.id, {
+          attempts: undefined,
+          reason: 'INVALID',
+          message: 'not a JSON object',
+          failedAtMs: now + 7,
+          noticeAtMs: undefined,
+        });
+        assert.deepEqual(
+          await types('saga_dispatch', entry.id, ['attempts', 'noticePending', 'noticeAttempts', 'noticeNextAt']),
+          {
+            attempts: 'int',
+            noticePending: 'missing',
+            noticeAttempts: 'missing',
+            noticeNextAt: 'missing',
+          },
+        );
+
+        // A deadline without a payload and with an empty correlation id: neither field is written.
+        const deadlineId = randomUUID();
+        await store.transaction(() =>
+          store.sagas.deadlines.insert({
+            id: deadlineId,
+            sagaType: 'orders.Payment',
+            sagaId,
+            name: 'payment-timeout',
+            payload: undefined,
+            payloadType: undefined,
+            dueAtMs: now + 60_000,
+            status: 'SCHEDULED',
+            claimedBy: undefined,
+            claimedUntilMs: undefined,
+            finishedAtMs: undefined,
+            correlationId: '',
+          }),
+        );
+        assert.deepEqual(await db.collection('deadlines').findOne({ _id: deadlineId }), {
+          _id: deadlineId,
+          sagaType: 'orders.Payment',
+          sagaId,
+          name: 'payment-timeout',
+          dueAt: new Date(now + 60_000),
+          status: 'SCHEDULED',
+        });
+
+        // A parked saga event and its marker.
+        const failureId = `orders.Payment:${randomUUID()}`;
+        await store.transaction(async () => {
+          await store.sagas.markers.insert(`saga:${failureId}`, 'orders.OrderPlaced', now);
+          await store.sagas.failures.save({
+            id: failureId,
+            sagaType: 'orders.Payment',
+            eventId: failureId.slice('orders.Payment:'.length),
+            eventType: 'orders.OrderPlaced',
+            payload: '{"id":"o-1"}',
+            headers: { correlationId: 'c-1', userId: '' },
+            error: 'boom',
+            attempts: 2,
+            firstFailedAtMs: now,
+            lastFailedAtMs: now,
+          });
+        });
+        assert.deepEqual(
+          await types('saga_failures', failureId, ['attempts', 'firstFailedAt', 'lastFailedAt', 'headers']),
+          {
+            attempts: 'int',
+            firstFailedAt: 'date',
+            lastFailedAt: 'date',
+            headers: 'object',
+          },
+        );
+        assert.deepEqual(await db.collection('processed_events').findOne({ _id: `saga:${failureId}` }), {
+          _id: `saga:${failureId}`,
+          type: 'orders.OrderPlaced',
+          processedAt: new Date(now),
+        });
+
+        // A lease: `{_id, owner, until}`.
+        assert.equal(await store.sagas.dispatch.claimLease(sagaId, 'relay-a', now, now + 30_000), true);
+        assert.deepEqual(await db.collection('saga_dispatch_leases').findOne({ _id: sagaId }), {
+          _id: sagaId,
+          owner: 'relay-a',
+          until: new Date(now + 30_000),
+        });
+      } finally {
+        await client.close();
+      }
+    });
+
     await t.test('the indexes are created once and are idempotent', async () => {
       const database = server.database();
       const store = await open(database);
@@ -786,8 +1008,18 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         const names = (await db.listCollections().toArray()).map((collection) => collection.name).sort();
         assert.deepEqual(
           names,
-          ['dead_letters', 'outbox', 'processed_events'],
-          'initSchema creates the two level-2 collections and the dead letters',
+          [
+            'dead_letters',
+            'deadlines',
+            'external_calls',
+            'outbox',
+            'processed_events',
+            'saga_dispatch',
+            'saga_dispatch_leases',
+            'saga_failures',
+            'sagas',
+          ],
+          'initSchema creates every collection with an index: all but processor_control',
         );
         const before = await indexes(db);
         assert.deepEqual(before, {
@@ -823,6 +1055,85 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
               key: [
                 ['processor', 1],
                 ['parkedAt', 1],
+              ],
+            },
+          ],
+          // The layout's level-4 indexes and its default retentions (SG-24: no setting changes them).
+          external_calls: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'updatedAt_ttl', key: [['updatedAt', 1]], ttl: 30 * 86_400 },
+          ],
+          sagas: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'endedAt_ttl', key: [['endedAt', 1]], ttl: 30 * 86_400 },
+            {
+              name: 'startKey_live_unique',
+              key: [['startKey', 1]],
+              unique: true,
+              partial: { ended: false, startKey: { $exists: true } },
+            },
+            {
+              name: 'type_associations_live',
+              key: [
+                ['type', 1],
+                ['associations.k', 1],
+                ['associations.v', 1],
+              ],
+              partial: { ended: false },
+            },
+          ],
+          saga_dispatch: [
+            { name: '_id_', key: [['_id', 1]] },
+            {
+              name: 'dispatchedAt_1_failedAt_1_sagaId_1_seq_1',
+              key: [
+                ['dispatchedAt', 1],
+                ['failedAt', 1],
+                ['sagaId', 1],
+                ['seq', 1],
+              ],
+            },
+            { name: 'dispatchedAt_ttl', key: [['dispatchedAt', 1]], ttl: 7 * 86_400 },
+            { name: 'failedAt_ttl', key: [['failedAt', 1]], ttl: 30 * 86_400 },
+            { name: 'noticePending_noticeNextAt', key: [['noticeNextAt', 1]], partial: { noticePending: true } },
+            {
+              name: 'sagaId_1_seq_1',
+              key: [
+                ['sagaId', 1],
+                ['seq', 1],
+              ],
+            },
+          ],
+          saga_dispatch_leases: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'until_ttl', key: [['until', 1]], ttl: 0 },
+          ],
+          deadlines: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'finishedAt_ttl', key: [['finishedAt', 1]], ttl: 7 * 86_400 },
+            {
+              name: 'sagaId_1_status_1',
+              key: [
+                ['sagaId', 1],
+                ['status', 1],
+              ],
+            },
+            {
+              name: 'status_1_dueAt_1',
+              key: [
+                ['status', 1],
+                ['dueAt', 1],
+              ],
+            },
+          ],
+          saga_failures: [
+            { name: '_id_', key: [['_id', 1]] },
+            { name: 'lastFailedAt_ttl', key: [['lastFailedAt', 1]], ttl: 30 * 86_400 },
+            {
+              name: 'sagaType_1_lastFailedAt_1',
+              key: [
+                ['sagaType', 1],
+                ['lastFailedAt', 1],
               ],
             },
           ],
@@ -934,13 +1245,29 @@ async function indexes(db) {
         if (index.expireAfterSeconds !== undefined) {
           described.ttl = index.expireAfterSeconds;
         }
+        if (index.unique !== undefined) {
+          described.unique = index.unique;
+        }
+        if (index.partialFilterExpression !== undefined) {
+          described.partial = index.partialFilterExpression;
+        }
         return described;
       })
       .sort((left, right) => left.name.localeCompare(right.name));
   };
-  return {
-    outbox: await of('outbox'),
-    processed_events: await of('processed_events'),
-    dead_letters: await of('dead_letters'),
-  };
+  const all = {};
+  for (const name of [
+    'outbox',
+    'processed_events',
+    'dead_letters',
+    'external_calls',
+    'sagas',
+    'saga_dispatch',
+    'saga_dispatch_leases',
+    'deadlines',
+    'saga_failures',
+  ]) {
+    all[name] = await of(name);
+  }
+  return all;
 }

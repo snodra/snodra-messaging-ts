@@ -90,8 +90,9 @@ should use TLS instead.
   the instant it was written.
 - **External calls outlive the handler** (on `main`). Every external-call write commits on its own connection, so a
   handler that rolls back never forgets a call that happened; every write after the insert is conditional on the
-  record the caller owns or the one it read (status, owner, lease, attempts and update time), so a call whose lease
-  ran out never overwrites the call that took it over. The row is keyed by the key's SHA-256 (`id_hash`).
+  record the caller owns or the one it read (status, owner, lease, attempts and update time; stricter than the
+  layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never overwrites the call that took it
+  over. The row is keyed by the key's SHA-256 (`id_hash`).
 - **Sagas join the service's transaction; the relays' work does not** (on `main`). The saga runtime's reads and writes
   (sagas, recorded commands and events, deadlines, parked events, markers) run in the caller's transaction. The
   dispatch relay's bookkeeping, its per-saga leases, the failure-notice claims and the deadline claims commit on their

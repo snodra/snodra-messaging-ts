@@ -11,8 +11,10 @@ The driver is pure JavaScript, and the package runs on Node 24 and Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead
-letters and the processors' control state are implemented too, in the same layout; the external calls and the sagas
-are declared by the port and throw `MessageStoreUnsupportedError` until the level that gives them behaviour.
+letters and the processors' control state (level 3) are implemented too, in the same layout. On `main`, the idempotent
+external calls and the five saga ports (the sagas, the saga-side outbox and its leases, the deadlines, the parked saga
+events and the saga markers) live in the layout's level-4 collections too; the published release does not have them
+yet.
 
 ## Use
 
@@ -101,9 +103,15 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **The schema is the indexes.** `initSchema()` creates the outbox's `sentAt_1_createdAt_1_seq_1` and `sentAt_ttl`
   indexes, the markers' `processedAt_ttl`, and the dead letters' `dead_letters_processor_key_offset`,
   `dead_letters_processor_parked` and `dead_letters_expire` (a TTL of 0: each letter carries its own `expireAt`),
-  idempotently; creating them also creates the three collections, so no transaction is a collection's first write.
-  `checkSchema()` verifies the collections, the keys and the TTLs and creates nothing; `processor_control`, which the
-  first control write creates, has no index besides `_id`.
+  idempotently; creating them also creates the collections, so no transaction is a collection's first write. On
+  `main` it creates the layout's level-4 indexes too, under the layout's names: `external_calls` `updatedAt_ttl`;
+  `sagas` `type_associations_live` (partial on `{ended: false}`), `startKey_live_unique` (unique, partial on
+  `{ended: false, startKey: {$exists: true}}`) and `endedAt_ttl`; `saga_dispatch` `sagaId_1_seq_1`,
+  `dispatchedAt_1_failedAt_1_sagaId_1_seq_1`, `dispatchedAt_ttl`, `failedAt_ttl` and `noticePending_noticeNextAt`
+  (partial on `{noticePending: true}`); `saga_dispatch_leases` `until_ttl` (a TTL of 0); `deadlines`
+  `status_1_dueAt_1`, `sagaId_1_status_1` and `finishedAt_ttl`; `saga_failures` `sagaType_1_lastFailedAt_1` and
+  `lastFailedAt_ttl`. `checkSchema()` verifies the collections, the keys, the TTLs, the uniqueness and the partial
+  filters and creates nothing; `processor_control`, which the first control write creates, has no index besides `_id`.
 - **The dead letters.** Every operation is a write of its own, outside any transaction, but a retry's `deleteIn`, which
   joins the caller's transaction so the letter goes only when the retry commits. A letter is the layout's
   `dead_letters` document — `partition` an `Int32`, `offset` a `Long`, `attempts` an `Int32`, times BSON dates — with
@@ -117,6 +125,37 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   the `replay` ranges as the layout's array of `{topic, partition, from, until}`. Every write commits on its own,
   outside any transaction. A reset lock is a renewal after one conditional upsert, so two operations racing for a
   processor see exactly one the winner; a refusal names the holder.
+- **External calls outlive the handler** (on `main`). Every `external_calls` write is a single-document write of its
+  own, outside any session, so a handler that rolls back never forgets a call that happened; every write after the
+  insert is conditional on the record the caller owns or the one it read (status, owner, lease, attempts and update
+  time; stricter than the layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never
+  overwrites the call that took it over. `reply`, `error`, `leaseUntil` and
+  `owner` are written only when they have a value, and a settled record has no lease and no owner.
+- **Sagas join the service's transaction; the relays' work does not** (on `main`). The saga runtime's reads and writes
+  (sagas, recorded commands and events, deadlines, parked events, the `saga:` markers in `processed_events`) run in the
+  caller's session; with no transaction they are single-document writes of their own, and a batch of recorded entries
+  is inserted in a short transaction of the store's own. The dispatch relay's bookkeeping, its per-saga leases, the
+  failure-notice claims and the deadline claims commit on their own, outside any session. An `EVENT` the outbox would
+  refuse is refused when it is recorded, for the whole batch. Every document's optional field without a value is left
+  out, never `null` (the partial unique index on a live `startKey` depends on it), `seq` and a saga's `version` are
+  `Long`s, and the counters are `Int32`s.
+- **Two transactions writing one document never wait for each other** (on `main`): the second write fails at once with
+  MongoDB's write conflict, reported as `MessageStoreConflictError`, which the saga runtime retries. A start whose live
+  start key another open transaction is inserting meets that transaction's key in `startKey_live_unique` the same way;
+  a start whose key a live saga holds is a duplicate key, also `MessageStoreConflictError`, whose message names the
+  saga's type and never the start key. A due deadline and a due failure notice are each claimed with one
+  `findOneAndUpdate`, so exactly one claimer gets it; a dispatch lease is an upsert on `{_id, until < now}` that fails
+  with a duplicate key — the claim lost — while another relay holds it.
+- **A parked saga event read in a transaction stays the one read** (on `main`). The failure port's `find`, `delete` and
+  `failedAgain` run on the transaction's session, which reads one storage snapshot: when another writer updated,
+  deleted or replaced the failure after the read, the transaction's write to it fails at once with the write conflict
+  (`MessageStoreConflictError`), even for a replacement identical to the original. A write outside a transaction to a
+  failure a running retry has deleted waits for that retry's transaction to end and then finds it gone: a retry
+  deletes the failure before it runs the handler, so `sagaFailures.discard`, or a failed retry's bookkeeping on
+  another instance, waits for the whole handler, and `app.stop()` waits with it. `MemoryStore` does not wait. A
+  `sagaFailures.discard` of the very failure being retried, called from inside that retry's own handler, waits for
+  the transaction it is running in: it blocks until the server's transaction lifetime limit
+  (`transactionLifetimeLimitSeconds`, 60 s by default) aborts the retry, and then the retry fails with that abort.
 - **Times** the store stamps itself (an entry's sending, its failure, a claim's lease) come from the application's
   clock (`useClock`), never the database's.
 - **The append wake.** A committed append of this instance — on its own or with its transaction — calls every
@@ -124,14 +163,20 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ## Limits
 
-- **Level 3 of the message-store ports.** The outbox, the processed-event markers, the dead letters and the processor
-  control are implemented. `external` and `sagas` throw `MessageStoreUnsupportedError`, and the other seven
-  collections of the layout arrive at level 4.
-- **The retentions are the layout's defaults.** `sentAt_ttl` keeps sent entries 7 days, `processedAt_ttl` keeps
-  markers 30 days, and a dead letter keeps its own `expireAtMs` (the caller's). The level-3 surface has no setting for
-  any of them, and every instance sharing a database needs the same values. MongoDB's TTL monitor deletes about once
-  a minute, so an expired letter can still sit in the collection until it does — but no read returns it, and a
-  letter whose expiry passed never blocks its key.
+- **Level 3 is claimed; level 4 is not yet.** The outbox, the processed-event markers, the dead letters and the
+  processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28 checks on MongoDB
+  8.0.15, but the library does not claim feature level 4 until its runtime is complete.
+- **The retentions are the layout's defaults and cannot be configured.** `sentAt_ttl` keeps sent entries 7 days,
+  `processedAt_ttl` keeps markers 30 days, and a dead letter keeps its own `expireAtMs` (the caller's). On `main` the
+  level-4 TTL indexes carry the layout's defaults too: `external_calls` `updatedAt_ttl` 30 days, `sagas` `endedAt_ttl`
+  30 days, `saga_dispatch` `dispatchedAt_ttl` 7 days, `saga_dispatch` `failedAt_ttl` and `saga_failures`
+  `lastFailedAt_ttl` 30 days, `deadlines` `finishedAt_ttl` 7 days. The store reads none of
+  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, `SNODRA_SAGAS_ENDED_RETENTION_MS`, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`,
+  `SNODRA_SAGAS_FAILED_RETENTION_MS` or `SNODRA_DEADLINES_RETENTION_MS`, and has no setting for any retention
+  (`SPEC-GAPS.md`, SG-24); every instance sharing a database needs the same values, and MongoDB refuses to recreate an
+  index under its name with another TTL. MongoDB's TTL monitor deletes about once a minute, so an expired letter can
+  still sit in the collection until it does — but no read returns it, and a letter whose expiry passed never blocks
+  its key.
 - **The wake is in-process.** The store has no change feed, so an append committed by another instance is picked up at
   the relay's next poll; only this instance's appends wake it at once.
 - **A replica set.** MongoDB refuses a multi-document transaction on a standalone server. A deployment that runs the
@@ -143,16 +188,19 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 `tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's, the markers' and the dead
 letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
-always-written fields, the indexes created once and idempotently, and `checkSchema` — and the config and the unsupported
-ports need no database. `tests/mongo-kit.test.mjs` starts
+always-written fields, the level-4 documents with their optional fields left out, every index's name, keys, TTL,
+uniqueness and partial filter created once and idempotently, and `checkSchema` — and the config and a closed store's
+refusals need no database. `tests/mongo-kit.test.mjs` starts
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) with
-`enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its single-node replica set through the driver (the container helper has no
-`exec`), creates a fresh database per check, runs the message-store conformance kit at level 3 (the nine level-2
-checks and the eight level-3 ones — seventeen in all), and pins the store's own rules: one `findOneAndUpdate` per
-claimed entry, a transaction rolling back its entry and marker together, a duplicate marker recording `false`, the
-append wake, the application's clock, the SG-1 read path, and a transaction body run once under an injected transient
-or unknown-outcome error. Both tests skip without Docker locally and fail instead
-in CI.
+`enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its
+single-node replica set through the driver (the container helper has no `exec`), creates a fresh database per check,
+runs the message-store conformance kit at level 4 (the nine level-2 checks, the eight level-3 ones and the eleven
+level-4 ones — twenty-eight in all), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a
+transaction rolling back its entry and marker together, a duplicate marker recording `false`, the append wake, the
+application's clock, the SG-1 read path, a transaction body (and a saga handler) run once under an injected transient
+or unknown-outcome commit, a parked failure changed, deleted or replaced after a transactional read conflicting at
+once, a racing start conflicting at once without naming its start key, and an external call outliving a rollback.
+Both tests skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 

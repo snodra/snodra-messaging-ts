@@ -1,13 +1,16 @@
 /**
  * The MongoDB message store against a real single-node replica set: the message-store conformance
- * kit's nine checks, and the rules the published layout and the store's ports pin that the kit
+ * kit's twenty-eight checks (levels 2 to 4), and the rules the published layout and the store's ports pin that the kit
  * cannot see — a claim is one conditional `findOneAndUpdate` per entry in `(createdAt, seq)` order,
  * a transaction rolls back its entry and its marker together, a duplicate marker records `false`
  * rather than throwing, a committed append wakes the relay and a rolled-back one does not, the
  * times the store stamps itself are the application's clock, the SG-1 read path (a `Long` above
  * 2^53 written by another library comes back exact and is refused on decode, never rounded), and a
  * transaction's body run once under an injected transient or unknown-outcome error (the
- * `failCommand` fail point), only an unknown commit committed again.
+ * `failCommand` fail point), only an unknown commit committed again;
+ * and at level 4, a saga handler run once per stage attempt, a parked failure changed after a
+ * transactional read conflicting at once, a racing start conflicting at once, and an external call
+ * outliving a rollback.
  *
  * https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/#the-conformance-kit
  */
@@ -16,8 +19,23 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
-import { checkOutboxPayload, MessageStoreConflictError, MessageStoreInvalidMessageError } from 'snodra-messaging';
-import { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } from 'snodra-messaging/testing';
+import {
+  App,
+  checkOutboxPayload,
+  MemoryEventStore,
+  MessageStoreConflictError,
+  MessageStoreInvalidMessageError,
+  message,
+  NoTelemetry,
+  saga,
+  t as shape,
+} from 'snodra-messaging';
+import {
+  MESSAGE_STORE_CHECKS,
+  MESSAGE_STORE_L3_CHECKS,
+  MESSAGE_STORE_L4_CHECKS,
+  runStoreConformance,
+} from 'snodra-messaging/testing';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { mongo } from '../dist/index.js';
 import { startMongo } from './support.mjs';
@@ -40,11 +58,12 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
     return store;
   };
   try {
-    await t.test('all seventeen kit checks pass', async () => {
+    await t.test('all twenty-eight kit checks pass', async () => {
       assert.equal(MESSAGE_STORE_CHECKS.length, 9, 'the kit’s nine level-2 checks');
       assert.equal(MESSAGE_STORE_L3_CHECKS.length, 8, 'the kit’s eight level-3 checks');
+      assert.equal(MESSAGE_STORE_L4_CHECKS.length, 11, 'the kit’s eleven level-4 checks');
       const store = await open(server.database());
-      await runStoreConformance(() => store, { level: 3 });
+      await runStoreConformance(() => store, { level: 4 });
     });
 
     await t.test('a claim is one conditional findOneAndUpdate per entry, in (createdAt, seq) order', async () => {
@@ -335,6 +354,197 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
       }
     });
 
+    await t.test('a saga handler runs once per attempt of the saga stage, never again below it', async () => {
+      const database = server.database();
+      const store = await open(database);
+      const client = await server.client();
+      const Placed = message('orders.OrderPlaced', { shape: shape.object({ id: shape.string() }) });
+      const runs = [];
+      let conflicts = 0;
+      const telemetry = new NoTelemetry();
+      telemetry.sagaEvent = (_type, outcome) => {
+        if (outcome === 'conflict') conflicts += 1;
+      };
+      const app = new App(
+        { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+        { store, eventStore: new MemoryEventStore(), telemetry },
+      );
+      app.saga(
+        saga('orders.Payment', { state: shape.object({ n: shape.integer() }) })
+          .initial(() => ({ n: 0 }))
+          .start(Placed, { association: 'id' }, (state) => {
+            runs.push(state.n);
+            state.n += 1;
+          }),
+      );
+      await app.start();
+      try {
+        // A transient commit failure: the stage counts a conflict and runs its next attempt.
+        await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 112, errorLabels: ['TransientTransactionError'] },
+          () => app.acceptExternal('partner', 'order-1', Placed({ id: 'order-1' })),
+        );
+        assert.deepEqual(
+          { runs: runs.length, conflicts },
+          { runs: 2, conflicts: 1 },
+          'the stage saw the conflict, and the handler ran once per stage attempt, never again inside one',
+        );
+        // An unknown commit outcome: committed again, the handler not run again, no attempt counted.
+        conflicts = 0;
+        runs.length = 0;
+        const fired = await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 91, errorLabels: ['UnknownTransactionCommitResult'] },
+          () => app.acceptExternal('partner', 'order-2', Placed({ id: 'order-2' })),
+        );
+        assert.equal(fired, 1);
+        assert.deepEqual([runs.length, conflicts], [1, 0], 'one run, no conflict');
+        const live = await store.sagas.sagas.findLive('orders.Payment', 'id', 'order-2');
+        assert.equal(live.length, 1, 'one saga, started once');
+        assert.equal(JSON.parse(live[0].state).n, 1, 'its state written once');
+      } finally {
+        await app.stop();
+        await client.close();
+      }
+    });
+
+    await t.test('a failure read in a transaction is the one its write changes, or the write conflicts', async () => {
+      const store = await open(server.database());
+      const { failures } = store.sagas;
+      const now = Date.now();
+      const parked = () => {
+        const eventId = randomUUID();
+        return {
+          id: `orders.Payment:${eventId}`,
+          sagaType: 'orders.Payment',
+          eventId,
+          eventType: 'orders.OrderPlaced',
+          payload: '{"id":"o-1"}',
+          headers: { correlationId: 'c-1' },
+          error: 'boom',
+          attempts: 2,
+          firstFailedAtMs: now,
+          lastFailedAtMs: now,
+        };
+      };
+      // Each change another writer makes after the read: the transaction's write then fails at once.
+      const changes = {
+        'updated by a failed retry': (failure) => failures.failedAgain(failure.id, 'again', 1, now + 1),
+        deleted: (failure) => failures.delete(failure.id),
+        'replaced by an identical failure': async (failure) => {
+          await failures.delete(failure.id);
+          await failures.save(failure);
+        },
+      };
+      for (const [change, apply] of Object.entries(changes)) {
+        for (const write of ['delete', 'failedAgain']) {
+          const failure = parked();
+          await failures.save(failure);
+          const tx = await store.begin();
+          try {
+            assert.deepEqual(await failures.find(failure.id, tx), failure);
+            await apply(failure);
+            const started = performance.now();
+            await assert.rejects(
+              write === 'delete'
+                ? failures.delete(failure.id, tx)
+                : failures.failedAgain(failure.id, 'x', 1, now + 2, tx),
+              MessageStoreConflictError,
+              `${write} after the failure was ${change}`,
+            );
+            assert.ok(performance.now() - started < 1_000, 'the conflict is at once');
+          } finally {
+            await store.rollback(tx);
+          }
+        }
+      }
+      // Unchanged, the read failure is deleted; a plain update meanwhile waits for the commit and
+      // then finds it gone.
+      const failure = parked();
+      await failures.save(failure);
+      const tx = await store.begin();
+      let bookkeeping;
+      try {
+        assert.deepEqual(await failures.find(failure.id, tx), failure);
+        assert.equal(await failures.delete(failure.id, tx), true);
+        bookkeeping = settledOf(failures.failedAgain(failure.id, 'again', 1, now + 1));
+        await sleep(300);
+        assert.equal(await Promise.race([bookkeeping, 'pending']), 'pending', 'the plain update waits for the commit');
+        await store.commit(tx);
+      } finally {
+        await store.rollback(tx);
+      }
+      assert.deepEqual(await bookkeeping, { status: 'fulfilled', value: false }, 'a deleted failure is never updated');
+      assert.equal(await failures.find(failure.id), undefined);
+    });
+
+    await t.test('a start races at once, names no start key, and an external call outlives a rollback', async () => {
+      const store = await open(server.database());
+      const { sagas } = store.sagas;
+      const now = Date.now();
+      const startKey = `orders.Payment|orderId=${randomUUID()}`;
+      const contender = () => ({
+        id: randomUUID(),
+        type: 'orders.Payment',
+        state: '{}',
+        associations: [],
+        startKey,
+        ended: false,
+        endedAtMs: undefined,
+        version: 0,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      const first = await store.begin();
+      const second = await store.begin();
+      try {
+        await sagas.insert(contender(), first);
+        const started = performance.now();
+        await assert.rejects(sagas.insert(contender(), second), (error) => {
+          assert.ok(error instanceof MessageStoreConflictError, `a conflict, got ${error?.constructor?.name}`);
+          return true;
+        });
+        assert.ok(performance.now() - started < 1_000, 'the losing start does not wait for the winner');
+        await store.commit(first);
+      } finally {
+        await store.rollback(second);
+        await store.rollback(first);
+      }
+      await assert.rejects(
+        store.transaction(() => sagas.insert(contender())),
+        (error) => {
+          assert.ok(error instanceof MessageStoreConflictError);
+          assert.ok(!error.message.includes(startKey), `the message names no start key: ${error.message}`);
+          return true;
+        },
+      );
+      // Two live instances started with forceNew hold no start key, so they never collide.
+      await store.transaction(async () => {
+        await sagas.insert({ ...contender(), startKey: undefined });
+        await sagas.insert({ ...contender(), startKey: undefined });
+      });
+
+      const key = `orders-${randomUUID()}`;
+      await assert.rejects(
+        store.transaction(async () => {
+          await store.external.insert({
+            key,
+            status: 'IN_PROGRESS',
+            reply: undefined,
+            error: undefined,
+            attempts: 1,
+            updatedAtMs: now,
+            leaseUntilMs: now + 60_000,
+            owner: 'owner-1',
+          });
+          throw new Error('roll the handler back');
+        }),
+        /roll the handler back/,
+      );
+      assert.equal((await store.external.find(key))?.owner, 'owner-1', 'the call outlived the rollback');
+    });
+
     await t.test('the store runs nothing in the background and closes on shutdown', async () => {
       const store = await open(server.database());
       const controller = new AbortController();
@@ -394,6 +604,14 @@ async function withFailPoint(client, data, body) {
     after = await admin.command({ configureFailPoint: 'failCommand', mode: 'off' });
   }
   return Number(after.count) - Number(before.count);
+}
+
+/** `promise`'s outcome as a value, so a test can hold it without an unhandled rejection. */
+function settledOf(promise) {
+  return promise.then(
+    (value) => ({ status: 'fulfilled', value }),
+    (reason) => ({ status: 'rejected', reason }),
+  );
 }
 
 /** Waits until `accept()` holds, at most `timeoutMs`; fails naming `what` otherwise. */

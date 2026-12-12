@@ -34,11 +34,17 @@
  *   (`./dead-letters.ts`, `./control.ts`) over a seam of the store's collections, clock,
  *   transactions and value helpers: the letters are the layout's `dead_letters` documents, expired
  *   by their own `expireAt` through the TTL index, and the control state is the layout's
- *   `processor_control` document, every field written. The external calls and the sagas are
- *   declared by the port and throw `MessageStoreUnsupportedError` until level 4.
- * - **The schema is the indexes.** `initSchema` creates the indexes of the outbox, the markers and
- *   the dead letters, idempotently, which also creates the collections before the first transaction
- *   writes to them; `checkSchema` verifies them and creates nothing.
+ *   `processor_control` document, every field written.
+ * - **The level-4 ports.** The external calls (`./external-calls.ts`, every write its own) and the
+ *   five saga ports (`./sagas.ts`, the runtime's calls in its transaction), on the layout's
+ *   `external_calls`, `sagas`, `saga_dispatch`, `saga_dispatch_leases`, `deadlines` and
+ *   `saga_failures` documents, optional fields left out, and the saga markers in
+ *   `processed_events`.
+ * - **The schema is the indexes.** `initSchema` creates the layout's indexes of every collection
+ *   but `processor_control` (which has none besides `_id`), idempotently, which also creates the
+ *   collections before the first transaction writes to them; `checkSchema` verifies them and
+ *   creates nothing. The TTL indexes carry the layout's default retentions: no setting changes them
+ *   (SG-24).
  *
  * The package's runtime dependency is `mongodb` and nothing else; the core never loads it.
  */
@@ -65,7 +71,6 @@ import {
   MessageStoreError,
   MessageStoreFailedError,
   MessageStoreInvalidMessageError,
-  MessageStoreUnsupportedError,
   NO_TRANSACTION,
   type OutboxEntry,
   type OutboxStore,
@@ -76,12 +81,15 @@ import {
   runInTransaction,
   type SagaStores,
   type StoreLifecycle,
+  selfTrackingStorePort,
   type Tx,
   trackStoreOperation,
   trackStorePort,
 } from 'snodra-messaging';
 import { MongoControl } from './control.js';
 import { MongoDeadLetters } from './dead-letters.js';
+import { MongoExternalCalls } from './external-calls.js';
+import { mongoSagaStores } from './sagas.js';
 
 /** The store's name, for logs and errors. */
 const NAME = 'mongo';
@@ -115,7 +123,7 @@ export const COLLECTIONS: readonly string[] = Object.freeze([
 /**
  * The two collections the level-2 ports write. Level 3 adds the dead letters (whose indexes create
  * their collection) and the processor control (whose collection its first write creates, as it has
- * no index besides `_id`); the other seven arrive at level 4.
+ * no index besides `_id`); level 4 adds the other six, which their indexes create too.
  */
 export const LEVEL2_COLLECTIONS: readonly string[] = Object.freeze([OUTBOX, PROCESSED_EVENTS]);
 
@@ -136,6 +144,26 @@ const IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400;
  */
 const COMMIT_RETRY_MS = 120_000;
 
+/** The external-calls TTL: the layout's default retention of 30 days. */
+// TODO(spec-gap): SG-24
+const EXTERNAL_CALLS_RETENTION_SECONDS = 30 * 86_400;
+
+/** The ended-sagas TTL: the layout's default retention of 30 days. */
+// TODO(spec-gap): SG-24
+const SAGAS_ENDED_RETENTION_SECONDS = 30 * 86_400;
+
+/** The saga-dispatch TTL of a dispatched entry: the layout's default retention of 7 days. */
+// TODO(spec-gap): SG-24
+const SAGAS_DISPATCH_RETENTION_SECONDS = 7 * 86_400;
+
+/** The TTL of a failed dispatch entry and of a parked saga event: the layout's default retention of 30 days. */
+// TODO(spec-gap): SG-24
+const SAGAS_FAILED_RETENTION_SECONDS = 30 * 86_400;
+
+/** The deadlines TTL: the layout's default retention of 7 days. */
+// TODO(spec-gap): SG-24
+const DEADLINES_RETENTION_SECONDS = 7 * 86_400;
+
 /** The smallest and largest `Int32` MongoDB stores. */
 const INT32_MIN = -(2 ** 31);
 const INT32_MAX = 2 ** 31 - 1;
@@ -153,11 +181,13 @@ export interface MongoConfig {
   readonly maxPoolSize?: number;
 }
 
-/** One index of the layout: its name, its ascending keys and its TTL when it has one. */
+/** One index of the layout: its name, its ascending keys, and its TTL, uniqueness and partial filter when it has them. */
 interface IndexSpec {
   readonly name: string;
   readonly keys: readonly (readonly [string, 1])[];
   readonly ttlSeconds?: number;
+  readonly unique?: boolean;
+  readonly partial?: Document;
 }
 
 /** The indexes `initSchema` creates and `checkSchema` verifies, by collection. */
@@ -208,6 +238,112 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
       ttlSeconds: 0,
     }),
   ]),
+  external_calls: Object.freeze([
+    Object.freeze({
+      name: 'updatedAt_ttl',
+      keys: Object.freeze([['updatedAt', 1]] as const),
+      ttlSeconds: EXTERNAL_CALLS_RETENTION_SECONDS,
+    }),
+  ]),
+  // Ended instances neither route events nor hold their start key: both partial filters leave them out.
+  sagas: Object.freeze([
+    Object.freeze({
+      name: 'type_associations_live',
+      keys: Object.freeze([
+        ['type', 1],
+        ['associations.k', 1],
+        ['associations.v', 1],
+      ] as const),
+      partial: Object.freeze({ ended: false }),
+    }),
+    Object.freeze({
+      name: 'startKey_live_unique',
+      keys: Object.freeze([['startKey', 1]] as const),
+      unique: true,
+      partial: Object.freeze({ ended: false, startKey: Object.freeze({ $exists: true }) }),
+    }),
+    Object.freeze({
+      name: 'endedAt_ttl',
+      keys: Object.freeze([['endedAt', 1]] as const),
+      ttlSeconds: SAGAS_ENDED_RETENTION_SECONDS,
+    }),
+  ]),
+  saga_dispatch: Object.freeze([
+    Object.freeze({
+      name: 'sagaId_1_seq_1',
+      keys: Object.freeze([
+        ['sagaId', 1],
+        ['seq', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'dispatchedAt_1_failedAt_1_sagaId_1_seq_1',
+      keys: Object.freeze([
+        ['dispatchedAt', 1],
+        ['failedAt', 1],
+        ['sagaId', 1],
+        ['seq', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'dispatchedAt_ttl',
+      keys: Object.freeze([['dispatchedAt', 1]] as const),
+      ttlSeconds: SAGAS_DISPATCH_RETENTION_SECONDS,
+    }),
+    Object.freeze({
+      name: 'failedAt_ttl',
+      keys: Object.freeze([['failedAt', 1]] as const),
+      ttlSeconds: SAGAS_FAILED_RETENTION_SECONDS,
+    }),
+    Object.freeze({
+      name: 'noticePending_noticeNextAt',
+      keys: Object.freeze([['noticeNextAt', 1]] as const),
+      partial: Object.freeze({ noticePending: true }),
+    }),
+  ]),
+  saga_dispatch_leases: Object.freeze([
+    // An expired lease is as good as none: the TTL index only tidies up.
+    Object.freeze({
+      name: 'until_ttl',
+      keys: Object.freeze([['until', 1]] as const),
+      ttlSeconds: 0,
+    }),
+  ]),
+  deadlines: Object.freeze([
+    Object.freeze({
+      name: 'status_1_dueAt_1',
+      keys: Object.freeze([
+        ['status', 1],
+        ['dueAt', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'sagaId_1_status_1',
+      keys: Object.freeze([
+        ['sagaId', 1],
+        ['status', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'finishedAt_ttl',
+      keys: Object.freeze([['finishedAt', 1]] as const),
+      ttlSeconds: DEADLINES_RETENTION_SECONDS,
+    }),
+  ]),
+  saga_failures: Object.freeze([
+    Object.freeze({
+      name: 'sagaType_1_lastFailedAt_1',
+      keys: Object.freeze([
+        ['sagaType', 1],
+        ['lastFailedAt', 1],
+      ] as const),
+    }),
+    Object.freeze({
+      name: 'lastFailedAt_ttl',
+      keys: Object.freeze([['lastFailedAt', 1]] as const),
+      ttlSeconds: SAGAS_FAILED_RETENTION_SECONDS,
+    }),
+  ]),
 });
 
 /** One document of the store's collections: every `_id` is a string, never an ObjectId. */
@@ -216,7 +352,7 @@ export interface Stored extends Document {
 }
 
 /**
- * What the level-3 port modules borrow from the store: its collections, so a closed store refuses
+ * What the level-3 and level-4 port modules borrow from the store: its collections, so a closed store refuses
  * them; its clock and its transactions; and the value helpers its documents are written and read
  * with, so a letter and a control document hold the same BSON types as the outbox entry does.
  *
@@ -249,6 +385,23 @@ export interface PortSeam {
   translate(error: unknown): unknown;
   /** Whether the driver error is a duplicate key (code 11000). */
   isDuplicateKey(error: unknown): boolean;
+  /** Headers as the layout stores them: an object whose values are all strings. */
+  headersDocument(headers: Readonly<Record<string, string>>): Document;
+  /** Stored headers: a missing object is empty, and a value that is not a string is read as its text. */
+  headersOf(value: unknown): Readonly<Record<string, string>>;
+  /**
+   * Runs `body` with the session of `tx` (the given one, else the bound one), or with none outside a
+   * transaction; tracked as work on that transaction, or as independent work, and its driver error
+   * translated.
+   */
+  joined<Result>(tx: Tx | undefined, body: (session: ClientSession | undefined) => Promise<Result>): Promise<Result>;
+  /** Runs `body` on its own, outside any transaction, tracked as independent work. */
+  own<Result>(body: () => Promise<Result>): Promise<Result>;
+  /**
+   * Runs `body` in `tx` (the given one, else the bound one), or in a short transaction of the
+   * store's own that runs `body` once and commits it.
+   */
+  atomic<Result>(tx: Tx | undefined, body: (session: ClientSession) => Promise<Result>): Promise<Result>;
 }
 
 /** One transaction's state, as the store's operations resolve it. */
@@ -273,6 +426,8 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   readonly #database: Db;
   readonly #outbox: Collection<Stored>;
   readonly #processed: Collection<Stored>;
+  readonly #external: ExternalCallStore;
+  readonly #sagas: SagaStores;
   readonly #transactions = new WeakMap<Tx, TransactionState>();
   readonly #listeners = new Map<number, () => void>();
   #nextListener = 1;
@@ -324,19 +479,26 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
       failed,
       translate,
       isDuplicateKey,
+      headersDocument,
+      headersOf,
+      joined: (tx, body) => this.#joined(tx, body),
+      own: (body) => this.#own(body),
+      atomic: (tx, body) => this.#atomic(tx, body),
     };
     this.deadLetters = trackStorePort(new MongoDeadLetters(seam));
     this.control = trackStorePort(new MongoControl(seam));
+    this.#external = selfTrackingStorePort(new MongoExternalCalls(seam));
+    this.#sagas = mongoSagaStores(seam, selfTrackingStorePort);
   }
 
-  /** The external-call records are level 4's. */
+  /** The idempotency records of external calls (level 4): every operation commits on its own. */
   get external(): ExternalCallStore {
-    throw new MessageStoreUnsupportedError('external');
+    return this.#external;
   }
 
-  /** The saga ports are level 4's. */
+  /** The saga ports (level 4): the runtime's calls join its transaction, the relays' and scheduler's commit on their own. */
   get sagas(): SagaStores {
-    throw new MessageStoreUnsupportedError('sagas');
+    return this.#sagas;
   }
 
   /**
@@ -454,6 +616,12 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
         if (index.ttlSeconds !== undefined) {
           model.expireAfterSeconds = index.ttlSeconds;
         }
+        if (index.unique === true) {
+          model.unique = true;
+        }
+        if (index.partial !== undefined) {
+          model.partialFilterExpression = index.partial;
+        }
         return model;
       });
       try {
@@ -464,7 +632,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     }
   }
 
-  /** Fails unless the database has the level-2 collections and their indexes; creates nothing. */
+  /** Fails unless the database has every indexed collection and the layout's indexes, keys, TTLs, uniqueness and partial filters; creates nothing. */
   async checkSchema(): Promise<void> {
     this.#ensureOpen();
     let present: ReadonlySet<string>;
@@ -501,6 +669,14 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
         if (index.ttlSeconds !== undefined && ttlOf(actual.expireAfterSeconds) !== index.ttlSeconds) {
           throw new MessageStoreFailedError(
             `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${String(actual.expireAfterSeconds)}, not ${index.ttlSeconds}: every instance sharing a database needs the same retentions`,
+          );
+        }
+        if (
+          (index.unique === true) !== (actual.unique === true) ||
+          (index.partial !== undefined) !== (actual.partialFilterExpression !== undefined)
+        ) {
+          throw new MessageStoreFailedError(
+            `the MongoDB message store’s index '${index.name}' on '${collection}' is not ${index.unique === true ? 'unique' : 'plain'}${index.partial === undefined ? '' : ' and partial'} as the layout says: drop it and call initSchema()`,
           );
         }
       }
@@ -775,6 +951,62 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   }
 
   // ---- transactions ----------------------------------------------------------------------------
+
+  /**
+   * Runs `body` with the session of `tx` (the given one, else the bound one), tracked as work on that
+   * transaction; outside a transaction, with no session, on its own.
+   */
+  async #joined<Result>(
+    tx: Tx | undefined,
+    body: (session: ClientSession | undefined) => Promise<Result>,
+  ): Promise<Result> {
+    this.#ensureOpen();
+    const candidate: Tx = tx ?? currentTransaction() ?? NO_TRANSACTION;
+    const state = this.#resolve(candidate);
+    if (state === undefined) {
+      return this.#own(() => body(undefined));
+    }
+    return trackStoreOperation(async () => {
+      try {
+        return await body(state.session);
+      } catch (error) {
+        throw translate(error);
+      }
+    }, candidate);
+  }
+
+  /** Runs `body` outside any transaction, tracked as work independent of the caller's. */
+  async #own<Result>(body: () => Promise<Result>): Promise<Result> {
+    return trackStoreOperation(async () => {
+      this.#ensureOpen();
+      try {
+        return await body();
+      } catch (error) {
+        throw translate(error);
+      }
+    }, 'independent');
+  }
+
+  /**
+   * Runs `body` in `tx` (the given one, else the bound one), or in a short transaction of the
+   * store's own that runs `body` once and commits it.
+   */
+  async #atomic<Result>(tx: Tx | undefined, body: (session: ClientSession) => Promise<Result>): Promise<Result> {
+    this.#ensureOpen();
+    const candidate: Tx = tx ?? currentTransaction() ?? NO_TRANSACTION;
+    if (this.#resolve(candidate) !== undefined) {
+      return this.#joined(candidate, (session) => body(session as ClientSession));
+    }
+    return trackStoreOperation(async () => {
+      this.#ensureOpen();
+      const session = this.#client.startSession();
+      try {
+        return await runOnce({ session, ended: false, appended: false }, () => body(session));
+      } finally {
+        await session.endSession().catch(() => undefined);
+      }
+    }, 'independent');
+  }
 
   /** The open transaction of this store in `tx`, none for no transaction, or a failure for another store's. */
   #resolve(tx: Tx | undefined): TransactionState | undefined {

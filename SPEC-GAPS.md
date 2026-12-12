@@ -365,11 +365,14 @@ is settled; where an entry is settled its behaviour is the specification. The co
   days by default. It does not say what an add-on without such a setting should do.
 - **This library:** the level-2 `MongoConfig` fixed by the API proposal has `uri`, `database` and `maxPoolSize` only.
   `packages/snodra-messaging-mongo/src/mongo.ts` creates the two TTL indexes with the layout's defaults (7 days and 30
-  days) and marks the constants `// TODO(spec-gap): SG-24`; the later collections' retentions arrive with their levels.
+  days) and marks the constants `// TODO(spec-gap): SG-24`.
   The level-4 API note extends the gap to the five level-4 retentions (`SNODRA_SAGAS_ENDED_RETENTION_MS`,
   `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS`,
   `SNODRA_EXTERNAL_CALLS_RETENTION_MS`): no add-on reads them; the SQL add-on (`packages/snodra-messaging-sql`) purges
-  nothing from its level-4 tables, as it purges neither the outbox nor the markers on its own.
+  nothing from its level-4 tables, as it purges neither the outbox nor the markers on its own. The MongoDB add-on
+  creates the layout's level-4 TTL indexes at the layout's defaults, each constant marked `// TODO(spec-gap): SG-24`:
+  `external_calls` `updatedAt_ttl` 30 days, `sagas` `endedAt_ttl` 30 days, `saga_dispatch` `dispatchedAt_ttl` 7 days,
+  `saga_dispatch` `failedAt_ttl` and `saga_failures` `lastFailedAt_ttl` 30 days, `deadlines` `finishedAt_ttl` 7 days.
 - **Question:** open: should the add-on read the released `SNODRA_*_RETENTION_MS` variables (or gain config fields),
   which widens the fixed surface and lets one instance change a shared database's TTLs?
 - **Wire change:** no.
@@ -603,3 +606,19 @@ is settled; where an entry is settled its behaviour is the specification. The co
   cannot authorize settlement, and the store ports cannot atomically fence a write already issued.
 - **Question:** open: should the specification require a lease a minimum number of heartbeat intervals long?
 - **Wire change:** no (local scheduling and stored lease timing only).
+
+### SG-40: an external call's "as read" match also compares attempts and update time
+
+- **Specification:** [mongodb-layout.md, external_calls](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/)
+  says the writes on a record read earlier (take over, give up) match `{_id, status: "IN_PROGRESS", owner: <as read>,
+  leaseUntil: <as read>}`; the SQL layout's text matches the owner and the lease in the same way. The Kotlin and
+  Python add-ons match exactly those fields.
+- **This library:** `takeOver` and `expire` in `packages/snodra-messaging-sql/src/external-calls.ts` and
+  `packages/snodra-messaging-mongo/src/external-calls.ts` also require the stored `attempts` and `updated_at` /
+  `updatedAt` to be the ones read, following `MemoryStore`'s `#asRead` in `packages/snodra-messaging/src/store-memory.ts`
+  (which compares the reply and error too; both are absent while a call is in progress). A record taken over and lapsed
+  again with the same owner token and lease is then not mistaken for the one read. Every write that matches under
+  this rule also matches under the layout's, so a legitimate take-over is never refused; documents and fields are
+  unchanged.
+- **Question:** open: should the layouts require the stricter match, or say the owner and the lease are enough?
+- **Wire change:** no.
