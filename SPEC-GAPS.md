@@ -366,6 +366,10 @@ is settled; where an entry is settled its behaviour is the specification. The co
 - **This library:** the level-2 `MongoConfig` fixed by the API proposal has `uri`, `database` and `maxPoolSize` only.
   `packages/snodra-messaging-mongo/src/mongo.ts` creates the two TTL indexes with the layout's defaults (7 days and 30
   days) and marks the constants `// TODO(spec-gap): SG-24`; the later collections' retentions arrive with their levels.
+  The level-4 API note extends the gap to the five level-4 retentions (`SNODRA_SAGAS_ENDED_RETENTION_MS`,
+  `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS`,
+  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`): no add-on reads them; the SQL add-on (`packages/snodra-messaging-sql`) purges
+  nothing from its level-4 tables, as it purges neither the outbox nor the markers on its own.
 - **Question:** open: should the add-on read the released `SNODRA_*_RETENTION_MS` variables (or gain config fields),
   which widens the fixed surface and lets one instance change a shared database's TTLs?
 - **Wire change:** no.

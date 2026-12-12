@@ -9,6 +9,7 @@ import {
   currentTransaction,
   MemoryEventStore,
   MemoryStore,
+  MessageStoreConflictError,
   MessageStoreInvalidMessageError,
   message,
   t as shape,
@@ -18,7 +19,7 @@ import { skipOrFail, startContainer } from '../../../tests/support/containers.mj
 import { sql } from '../dist/index.js';
 
 // The SQL message store against both real engines: the message-store conformance kit's nine
-// level-2 and eight level-3 checks, and the rules the published SQL layout pins that the kit cannot
+// level-2, eight level-3 and eleven level-4 checks, and the rules the published SQL layout pins that the kit cannot
 // see — the service's own statement in the store's transaction, a claim that skips a row another
 // transaction holds (`FOR UPDATE SKIP LOCKED`) in `(created_at, seq)` order, READ COMMITTED, the
 // PostgreSQL NOTIFY wake-up and MySQL's poll, the bounds and U+0000, the SG-1 read path (JSON as
@@ -381,18 +382,18 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         assert.equal(runs, 0);
       });
     }
-    await t.test('PostgreSQL passes all seventeen kit checks', async () => {
+    await t.test('PostgreSQL passes all twenty-eight kit checks', async () => {
       const database = await postgres.createDatabase();
       const store = open(postgres.url(database), 'postgres');
       await store.initSchema();
-      await runStoreConformance(() => store, { level: 3 });
+      await runStoreConformance(() => store, { level: 4 });
     });
 
-    await t.test('MySQL passes all seventeen kit checks', async () => {
+    await t.test('MySQL passes all twenty-eight kit checks', async () => {
       const database = await mysqlServer.createDatabase();
       const store = open(mysqlServer.url(database), 'mysql');
       await store.initSchema();
-      await runStoreConformance(() => store, { level: 3 });
+      await runStoreConformance(() => store, { level: 4 });
     });
 
     await t.test('PostgreSQL: the layout’s rules', async () => {
@@ -408,6 +409,18 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       await store.initSchema();
       await exerciseRules({ driver: 'mysql', store, url: mysqlServer.url(database), open });
     });
+
+    for (const [driver, server] of [
+      ['postgres', postgres],
+      ['mysql', mysqlServer],
+    ]) {
+      await t.test(`${driver}: the level-4 layout’s rules`, async () => {
+        const database = await server.createDatabase();
+        const store = open(server.url(database), driver);
+        await store.initSchema();
+        await exerciseLevel4Rules({ driver, store, url: server.url(database) });
+      });
+    }
 
     await t.test('MySQL: a cold connection’s first transaction is READ COMMITTED', async () => {
       const database = await mysqlServer.createDatabase();
@@ -897,6 +910,147 @@ async function exerciseRules({ driver, store, url, open }) {
     'the replay ranges as the layout’s JSON, `from` the range’s start',
   );
   assert.equal(Number(controlRow.updated_at), pausedAt, 'the update time in the column');
+}
+
+/** The level-4 rules the kit cannot see, on one store whose schema is ready. */
+async function exerciseLevel4Rules({ driver, store, url }) {
+  const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+  const now = Date.now();
+  const type = `orders.Payment${randomUUID()}`;
+
+  // The layout's hashes, which another library's add-on reads: the start key's SHA-256 (and the
+  // generated live copy), each association's SHA-256 of key, a zero byte and value, in order.
+  const startKey = `${type}|orderId=o-1`;
+  const saga = {
+    id: randomUUID(),
+    type,
+    state: '{"step":1}',
+    associations: [
+      { key: 'orderId', value: 'o-1' },
+      { key: 'paymentRef', value: 'p-é' },
+    ],
+    startKey,
+    ended: false,
+    endedAtMs: undefined,
+    version: 0,
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+  await store.transaction(() => store.sagas.sagas.insert(saga));
+  const [row] = await rawQuery(
+    driver,
+    url,
+    `SELECT start_key_hash, live_start_key_hash FROM snodra_sagas WHERE id = '${saga.id}'`,
+  );
+  assert.equal(row.start_key_hash, sha256(startKey));
+  assert.equal(row.live_start_key_hash, sha256(startKey));
+  const associations = await rawQuery(
+    driver,
+    url,
+    `SELECT idx, assoc_key, assoc_hash FROM snodra_saga_associations WHERE saga_id = '${saga.id}' ORDER BY idx`,
+  );
+  assert.deepEqual(
+    associations.map((association) => [Number(association.idx), association.assoc_key, association.assoc_hash]),
+    [
+      [0, 'orderId', sha256('orderId\u0000o-1')],
+      [1, 'paymentRef', sha256('paymentRef\u0000p-é')],
+    ],
+  );
+
+  // A start while another open transaction starts the same key fails at once on PostgreSQL (the
+  // advisory lock) and after at most about a second on MySQL (the bounded lock wait), retryably;
+  // MySQL's session lock-wait timeout is put back afterwards.
+  const raceKey = `${type}|orderId=o-2`;
+  const contender = () => ({ ...saga, id: randomUUID(), startKey: raceKey, associations: [] });
+  const first = await store.begin();
+  const second = await store.begin();
+  try {
+    await store.sagas.sagas.insert(contender(), first);
+    const started = performance.now();
+    await assert.rejects(store.sagas.sagas.insert(contender(), second), MessageStoreConflictError);
+    const waited = performance.now() - started;
+    assert.ok(waited < (driver === 'postgres' ? 500 : 3_000), `the losing start waited ${Math.round(waited)} ms`);
+    if (driver === 'mysql') {
+      const [timeout] = await second.inner.query('SELECT @@SESSION.innodb_lock_wait_timeout AS t');
+      assert.equal(Number(timeout.t), 50, 'the session’s lock-wait timeout is put back');
+    }
+  } finally {
+    await store.rollback(second);
+    await store.rollback(first);
+  }
+
+  // An external call is a write of its own: the caller's rollback never forgets it.
+  const key = `orders-${randomUUID()}`;
+  await assert.rejects(
+    store.transaction(async () => {
+      await store.external.insert({
+        key,
+        status: 'IN_PROGRESS',
+        reply: undefined,
+        error: undefined,
+        attempts: 1,
+        updatedAtMs: now,
+        leaseUntilMs: now + 60_000,
+        owner: 'owner-1',
+      });
+      throw new Error('roll the handler back');
+    }),
+    /roll the handler back/,
+  );
+  assert.equal((await store.external.find(key))?.owner, 'owner-1', 'the call outlived the rollback');
+  const [call] = await rawQuery(driver, url, `SELECT id_hash FROM snodra_external_calls WHERE id = '${key}'`);
+  assert.equal(call.id_hash, sha256(key));
+
+  // A parked failure read in a transaction stays the one read until that transaction ends: a plain
+  // update waits for it, then finds the failure the transaction deleted gone, and a replacement
+  // lands only after the transaction's own update.
+  const { failures } = store.sagas;
+  const eventId = randomUUID();
+  const failure = {
+    id: `${type}:${eventId}`,
+    sagaType: type,
+    eventId,
+    eventType: 'orders.Placed',
+    payload: '{"orderId":"o-1"}',
+    headers: { correlationId: 'c-1' },
+    error: 'boom',
+    attempts: 3,
+    firstFailedAtMs: now,
+    lastFailedAtMs: now,
+  };
+  await failures.save(failure);
+  const [parked] = await rawQuery(driver, url, `SELECT id_hash FROM snodra_saga_failures WHERE id = '${failure.id}'`);
+  assert.equal(parked.id_hash, sha256(failure.id));
+  const retry = await store.begin();
+  let bookkeeping;
+  try {
+    assert.deepEqual(await failures.find(failure.id, retry), failure);
+    bookkeeping = settledOf(failures.failedAgain(failure.id, 'again', 1, now + 1));
+    await waitForLockWait(driver, url);
+    assert.equal(await failures.delete(failure.id, retry), true);
+    await store.commit(retry);
+  } finally {
+    await store.rollback(retry);
+  }
+  assert.deepEqual(await bookkeeping, { status: 'fulfilled', value: false }, 'a deleted failure is never updated');
+  assert.equal(await failures.find(failure.id), undefined);
+
+  await failures.save(failure);
+  const replacement = { ...failure, error: 'replaced', attempts: 1, lastFailedAtMs: now + 5 };
+  const again = await store.begin();
+  let replacing;
+  try {
+    assert.deepEqual(await failures.find(failure.id, again), failure);
+    replacing = settledOf(failures.save(replacement));
+    await waitForLockWait(driver, url);
+    assert.equal(await failures.failedAgain(failure.id, 'again', 2, now + 2, again), true);
+    await store.commit(again);
+  } finally {
+    await store.rollback(again);
+  }
+  assert.equal((await replacing).status, 'fulfilled');
+  assert.deepEqual(await failures.find(failure.id), replacement, 'the replacement waited for the read');
+  assert.equal(await failures.delete(failure.id), true);
 }
 
 /** A started-later app delivering ingress locally on `store`, with no hub, consumers or relay. */

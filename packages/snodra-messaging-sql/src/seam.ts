@@ -28,7 +28,7 @@ export type Dialect = 'postgres' | 'mysql';
  * What a port module may ask of its store: the dialect (for the one statement each engine spells
  * differently), the application's clock, the column type a JSON value is cast to, and the two
  * transaction starters — `own` for a write (or read) of the store's own, `with` for one that joins
- * the caller's transaction when it has one.
+ * the caller's transaction when it has one (`joined` tells `body` which it got).
  */
 export interface PortSeam {
   readonly driver: Dialect;
@@ -37,5 +37,5 @@ export interface PortSeam {
   /** The application's clock, in epoch milliseconds. */
   now(): number;
   own<Result>(body: (session: PortSession) => Promise<Result>): Promise<Result>;
-  with<Result>(tx: Tx | undefined, body: (session: PortSession) => Promise<Result>): Promise<Result>;
+  with<Result>(tx: Tx | undefined, body: (session: PortSession, joined: boolean) => Promise<Result>): Promise<Result>;
 }

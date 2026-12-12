@@ -13,8 +13,9 @@ Node 26.
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
 processors' control state (level 3) live in the same tables, sequenced per `(processor, key)` and paused, locked and
-replayed per processor; the external calls and the sagas are declared by the port and throw
-`MessageStoreUnsupportedError` until the level that gives them behaviour.
+replayed per processor. On `main`, the idempotent external calls and the five saga ports (the sagas and their
+associations, the saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers) live in
+the layout's level-4 tables too; the published release does not have them yet.
 
 ## Use
 
@@ -87,11 +88,37 @@ should use TLS instead.
 - **Times** the store stamps itself (an entry's sending, a claim's lease) come from the application's clock
   (`useClock`), never the database's. MySQL's session runs at UTC (`timezone: 'Z'`), so a `DATETIME(3)` reads back
   the instant it was written.
+- **External calls outlive the handler** (on `main`). Every external-call write commits on its own connection, so a
+  handler that rolls back never forgets a call that happened; every write after the insert is conditional on the
+  record the caller owns or the one it read (status, owner, lease, attempts and update time), so a call whose lease
+  ran out never overwrites the call that took it over. The row is keyed by the key's SHA-256 (`id_hash`).
+- **Sagas join the service's transaction; the relays' work does not** (on `main`). The saga runtime's reads and writes
+  (sagas, recorded commands and events, deadlines, parked events, markers) run in the caller's transaction. The
+  dispatch relay's bookkeeping, its per-saga leases, the failure-notice claims and the deadline claims commit on their
+  own. An `EVENT` the outbox would refuse is refused when it is recorded, for the whole batch.
+- **Two transactions writing one saga never wait long** (on `main`): the loser fails with `MessageStoreConflictError`,
+  which the saga runtime retries. A start with a live start key takes, on PostgreSQL,
+  `pg_try_advisory_xact_lock(1397638226, hashtext(start_key_hash))` and fails at once when another transaction holds
+  it; on MySQL the insert waits at most 1 s (`innodb_lock_wait_timeout`, set for that statement and put back) for the
+  other transaction's row in the unique index on `live_start_key_hash`. An update reads the row `FOR UPDATE NOWAIT`.
+  The due deadline and the due failure notice are each claimed with `FOR UPDATE SKIP LOCKED`, one at a time; a lease
+  claim that meets another claim's lock or row loses (`false`).
+- **A parked saga event read in a transaction stays the one read** (on `main`). The failure port's `find` in a
+  transaction reads the row `FOR UPDATE`, so the retry's delete or its `failedAgain` writes the failure it validated:
+  a concurrent update, delete or replacement waits for that transaction, and one that committed first is seen by the
+  read. A replacement with the same immutable fields committed before the read cannot be told from the original (the
+  frozen layout has no version column). A read outside a transaction locks nothing.
 
 ## Limits
 
-- **Levels 2 and 3.** The outbox, the processed-event markers, the dead letters and the processors' control state are
-  implemented. `external` and `sagas` (level 4) still throw `MessageStoreUnsupportedError`.
+- **Level 3 is claimed; level 4 is not yet.** The outbox, the processed-event markers, the dead letters and the
+  processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28 checks on both engines,
+  but the library does not claim feature level 4 until its runtime is complete.
+- **No level-4 retention** (on `main`). The store reads none of `SNODRA_SAGAS_ENDED_RETENTION_MS`,
+  `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS` or
+  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, and purges nothing from the level-4 tables: ended sagas, dispatched or failed
+  entries, finished deadlines and settled external calls stay until the service deletes them (`SPEC-GAPS.md`,
+  SG-24).
 - **Retention is the service's own, but the dead letters' expiry is not.** `outbox.purge(sentBeforeMs)` and
   `processed.purge(beforeMs)` are the ports' own calls: the library does not schedule them, so a service that wants
   retention calls them (or its own scheduler does). The dead letters carry each its own `expireAtMs`, so the store
@@ -112,9 +139,11 @@ lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs
 `postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
 `mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
 `tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
-kit at level 3 (the nine level-2 checks and the eight level-3 ones — seventeen in all) on both, and pins the layout's
-own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as text or binary, the key index
-in use) and the control row's upsert and its replay JSON. Both skip without Docker locally and fail instead in CI.
+kit at level 4 (the nine level-2 checks, the eight level-3 ones and the eleven level-4 ones — twenty-eight in all) on
+both, and pins the layout's own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as
+text or binary, the key index in use), the control row's upsert and its replay JSON, the start-key and association
+hashes, a racing start's bounded wait (and MySQL's lock-wait timeout put back), an external call outliving the
+caller's rollback, and the parked event's locking read. Both skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 

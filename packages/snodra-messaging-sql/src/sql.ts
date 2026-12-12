@@ -18,8 +18,12 @@
  * - **The level-3 ports.** The dead letters (park once per id, sequenced per key by position, the
  *   expiry swept in the background and filtered on every read) and the processors' control state
  *   (the pause, the reset lock, the replay ranges), in `dead-letters.ts` and `control.ts` on the
- *   same seam. The external calls and the sagas are declared by the port and throw
- *   `MessageStoreUnsupportedError` until their levels.
+ *   same seam.
+ * - **The level-4 ports.** The external calls (`external-calls.ts`, every write committed on its
+ *   own and conditional on the record owned or read) and the five saga ports (`sagas.ts`: the
+ *   runtime's calls in its transaction, a start serialised per start key, an update under
+ *   `FOR UPDATE NOWAIT`, the claims under `FOR UPDATE SKIP LOCKED`), on the same seam. No level-4
+ *   retention is read or purged.
  * - **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and round an integer
  *   above 2^53 (SG-1); the store reads every JSON column as text through a per-pool type override
  *   (PostgreSQL) or `jsonStrings` (MySQL), so a payload another library wrote is returned exactly
@@ -52,7 +56,6 @@ import {
   type ExternalCallStore,
   type MessageStore,
   MessageStoreFailedError,
-  MessageStoreUnsupportedError,
   NO_TRANSACTION,
   type OutboxEntry,
   type OutboxStore,
@@ -71,6 +74,8 @@ import {
 } from 'snodra-messaging';
 import { SqlControl } from './control.js';
 import { SqlDeadLetters } from './dead-letters.js';
+import { SqlExternalCalls } from './external-calls.js';
+import { sqlSagaStores } from './sagas.js';
 import type { PortSeam, PortSession, StatementResult } from './seam.js';
 import {
   checkOptionalText,
@@ -261,6 +266,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   readonly #notify: boolean;
   readonly #postgres: PgPool | undefined;
   readonly #mysql: MySqlPool | undefined;
+  readonly #external: ExternalCallStore;
+  readonly #sagas: SagaStores;
   readonly #transactions = new WeakMap<Tx, TransactionState>();
   /** The MySQL connections whose session settings are made: one entry per physical connection. */
   readonly #prepared = new WeakSet<object>();
@@ -338,16 +345,18 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     };
     this.deadLetters = selfTrackingStorePort(new SqlDeadLetters(seam));
     this.control = selfTrackingStorePort(new SqlControl(seam));
+    this.#external = selfTrackingStorePort(new SqlExternalCalls(seam));
+    this.#sagas = sqlSagaStores(seam, selfTrackingStorePort);
   }
 
-  /** The external-call records are level 4's. */
+  /** The idempotency records of external calls (level 4): every operation commits on its own. */
   get external(): ExternalCallStore {
-    throw new MessageStoreUnsupportedError('external');
+    return this.#external;
   }
 
-  /** The saga ports are level 4's. */
+  /** The saga ports (level 4): the runtime's calls join its transaction, the relays' and scheduler's commit on their own. */
   get sagas(): SagaStores {
-    throw new MessageStoreUnsupportedError('sagas');
+    return this.#sagas;
   }
 
   async transaction<Result>(body: (tx: Tx<SqlSession>) => Promise<Result>): Promise<Result> {
@@ -778,18 +787,24 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     return state.ended ? undefined : state.handle.session;
   }
 
-  /** Runs `body` in `tx` (the given one, else the bound one), or in a short transaction of its own. */
-  async #with<Result>(tx: Tx | undefined, body: (session: Session) => Promise<Result>): Promise<Result> {
+  /**
+   * Runs `body` in `tx` (the given one, else the bound one), or in a short transaction of its own;
+   * `joined` tells `body` which.
+   */
+  async #with<Result>(
+    tx: Tx | undefined,
+    body: (session: Session, joined: boolean) => Promise<Result>,
+  ): Promise<Result> {
     this.#ensureOpen();
     const session = this.#resolve(tx);
     if (session !== undefined) {
       try {
-        return await trackStoreOperation(() => body(session), session.owner);
+        return await trackStoreOperation(() => body(session, true), session.owner);
       } catch (error) {
         throw storeError(error);
       }
     }
-    return this.#own(body);
+    return this.#own((own) => body(own, false));
   }
 
   /** Runs `body` in a short READ COMMITTED transaction of the store's own, and commits it. */
