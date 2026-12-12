@@ -143,7 +143,7 @@ fixtureTest('every step is awaited: a forgotten await is caught and the step had
   await fixture.expectActiveSagas(1);
 });
 
-fixtureTest('a handler error fails the step naming the saga and the event, and leaves nothing behind', async () => {
+fixtureTest('a handler error fails the step naming the saga and event, and rolls back its effects', async () => {
   const failing = saga('orders.Failing', { state: t.object({ n: t.integer() }) })
     .initial(() => ({ n: 0 }))
     .start(OrderPlaced, { association: 'orderId' }, (_state, event, ctx) => {

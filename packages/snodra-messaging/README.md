@@ -75,15 +75,20 @@ await fixture.expectSagaEnded();
 ```
 
 Every step returns a promise and must be awaited. A step called before the previous one settled is refused, so a
-missing `await` fails the next step. The steps are `givenEvents`, `givenCurrentTime`, `whenEvent`,
+missing `await` fails the next step. A missing `await` on the last step is therefore not detected. The steps are `givenEvents`, `givenCurrentTime`, `whenEvent`,
 `whenCommandFailed`, `whenTimeElapses` and the `expect…` checks:
 
 - A step fails with an `Error` naming the saga and the event when a handler throws or the state does not round-trip
-  through its shape; the failed step leaves nothing behind.
+  through its shape. The step's saga state, dispatch entries and deadlines are rolled back and the parked event is
+  removed, but the processed-event marker that parking wrote stays. Each `whenEvent` uses a fresh event id, so this
+  does not affect it. A `whenCommandFailed` notice always has the id `failed:<entryId>`, so calling it again for the
+  same command (after fixing the handler, say) is a duplicate: it resolves without running the handler. Kotlin's
+  fixture behaves the same.
 - `whenCommandFailed(command, reason, message?)` delivers the `snodra.SagaCommandFailed` notice `failed:<entryId>` for
   the last recorded command of that type and payload. It refuses a command no saga sent.
-- `whenTimeElapses(ms)` fires each due deadline at its own due time, in due order. Deadlines due together fire in the
-  order they were scheduled. It fails after 10 000 deadlines in one step.
+- `whenTimeElapses(ms)` fires each due deadline at its own due time, in due order. In the fixture, deadlines due at the
+  same instant fire in the order they were scheduled, as in the Kotlin and Go fixtures; production promises no order
+  for them (the in-memory store claims ties by deadline id, which is random). It fails after 10 000 deadlines in one step.
 - `expectDispatchedCommands` and `expectPublishedEvents` compare type and canonical JSON, in order, with what the
   `when…` steps recorded since the last `given…` step. Expectations fail with an `AssertionError` saying what was
   expected and found.

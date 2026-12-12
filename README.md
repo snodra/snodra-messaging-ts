@@ -908,8 +908,9 @@ snapshots; shutdown waits for any outstanding sample. Feature level 4 is not cla
 
 `sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,
 timers or background loops, over the production saga stage and deadline firing on a `MemoryStore` with one attempt
-per step. Every step is awaited; a step called before the previous one settled is refused. A handler error or a state
-that does not round-trip fails the step naming the saga. `whenCommandFailed` delivers the notice `failed:<entryId>`
+per step. Every step is awaited; a step called before the previous one settled is refused, so a missing `await` is
+caught by the next step (one on the last step is not detected). A handler error or a state that does not round-trip
+fails the step naming the saga. `whenCommandFailed` delivers the notice `failed:<entryId>`
 of the last matching recorded command and refuses a command never sent. `whenTimeElapses` fires each due deadline at
 its own due time, in due order, at most 10 000 per step. The dispatch expectations compare type and canonical JSON
 with what the `when…` steps recorded since the last `given…` step. See the
