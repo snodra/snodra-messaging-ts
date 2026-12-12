@@ -605,6 +605,9 @@ that must all allow. The handler receives the decoded payload and a `HandlerCont
 A handler throw becomes the protocol's failure: `HandlerError(msg, { code })` answers that code (`HANDLER_ERROR` by
 default, with its JSON `details`; `UNAUTHENTICATED`, `PERMISSION_DENIED` or `INVALID_REQUEST` when it names one), and
 any other error — a received error that escaped the handler included — is `HANDLER_ERROR` with its message on one line.
+So a handler refuses a request as invalid with `throw new HandlerError(message, { code: 'INVALID_REQUEST' })`: throwing
+`InvalidRequestError`, the error a caller receives, answers `HANDLER_ERROR`, and for a command a saga sent that makes
+the saga's failure notice `FAILED` instead of `INVALID`.
 A request for a type the instance does not handle answers `NO_HANDLER`. The request's kind and mode are checked too: a
 query sent to a command handler (or a command sent to a query handler) answers `NO_HANDLER`; a streaming or subscription
 request sent to a unary query handler answers `INVALID_REQUEST`; a subscription request for a type the instance does not

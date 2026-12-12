@@ -433,6 +433,22 @@ probeTest('a command of another family or run is refused', async () => {
   }
 });
 
+probeTest('a refusal answers INVALID_REQUEST, as the Go and Python probes do', async () => {
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka');
+  await probe.start();
+  try {
+    await assert.rejects(
+      probe.app.send(
+        Publish({ family: 'mongo', publisher: 'typescript', run: 'run1', count: 1, keys: ['a'] }),
+        PublishReply,
+      ),
+      (error) => error.code === 'INVALID_REQUEST' && /not mongo/.test(error.message),
+    );
+  } finally {
+    await probe.stop();
+  }
+});
+
 probeTest('the database family reports the run database and the add-on names', async () => {
   const settings = settingsFromEnvironment(
     env({
