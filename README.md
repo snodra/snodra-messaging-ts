@@ -298,7 +298,10 @@ Feature level 4 is not claimed. The six packages are published on npm; `latest` 
   `@opentelemetry/api` alone (the SDK is a dev dependency of its tests), with the six `snodra.hub.client.*` instruments,
   the five level-2 instruments (`snodra.outbox.published`, `snodra.events.consumed`,
   `snodra.event.handler.duration`, `snodra.outbox.pending`, `snodra.outbox.oldest.age`) and the three level-3 processor
-  instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`) of the released libraries on
+  instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`) of the released libraries, and
+  the nine saga, deadline and external-call instruments (`snodra.sagas.started`, `snodra.sagas.ended`,
+  `snodra.saga.events`, `snodra.saga.command.failures`, `snodra.deadlines.fired`, `snodra.external.calls`,
+  `snodra.sagas.active`, `snodra.saga.dispatch.pending`, `snodra.deadlines.due`; level 4 not claimed), on
   the meter scope `snodra`, a server span per handled request named after the message type and parented from its valid
   `traceparent`, and `inject` writing `traceparent`/`tracestate` with the W3C trace context the API itself provides.
   `observability()` uses the global providers, or the ones passed to it.
@@ -549,13 +552,18 @@ const app = new App(settingsFromEnv(), { telemetry: observability() });
 W3C trace context itself (on the API alone) when none is installed; pass `meterProvider`, `tracerProvider` or
 `propagator` to choose them. The SDK, its exporters and its `AsyncLocalStorageContextManager` are the application's to
 install before the app is built (the API's own context manager is a no-op, so without it a handler's span is not
-current across its awaits). It records fourteen instruments on the meter scope `snodra`: the six `snodra.hub.client.*`
+current across its awaits). It records twenty-three instruments on the meter scope `snodra`: the six `snodra.hub.client.*`
 ones, plus `snodra.outbox.published` (counter, `outcome`), `snodra.events.consumed` (counter, `processor`, `type`,
 `outcome`), `snodra.event.handler.duration` (histogram, seconds, `processor`, `type`), the `snodra.outbox.pending`
 and `snodra.outbox.oldest.age` gauges, which exist from the relay's first count — a service that never counted its
 outbox has no series, so an uncounted outbox never reads as an empty one — and the three processor gauges
 (`snodra.processor.state` with `processor`/`state`, `snodra.processor.lag` with `processor`/`segment`,
-`snodra.dead.letters` with `processor`), which exist once a processor starts. The interface's and the instruments' names
+`snodra.dead.letters` with `processor`), which exist once a processor starts, and nine saga instruments, which record
+what an app's sagas and idempotent handlers do (level 4 is not claimed): the counters `snodra.sagas.started` and
+`snodra.sagas.ended` (`type`), `snodra.saga.events` (`type`, `outcome`), `snodra.saga.command.failures` (`type`,
+`reason`), `snodra.deadlines.fired` (`name`) and `snodra.external.calls` (`handler`, `outcome`), each from its first
+count, and the gauges `snodra.sagas.active` (`type`) and `snodra.saga.dispatch.pending`, from the app's first
+successful sample, and `snodra.deadlines.due` (`name`), from the scheduler's first count. The interface's and the instruments' names
 are not in the library-author specification yet (`SPEC-GAPS.md`, SG-17).
 
 ### An app, its handlers and its calls
@@ -905,7 +913,8 @@ With enabled saga registrations and telemetry that sets `countsSagas` at startup
 instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered
 saga type is included from the first successful sample, even at zero. The scheduler separately refreshes
 `deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
-snapshots; shutdown waits for any outstanding sample. Feature level 4 is not claimed.
+snapshots; shutdown waits for any outstanding sample. `snodra-messaging-observability` sets `countsSagas` and records
+the saga hooks and gauges as nine instruments (below). Feature level 4 is not claimed.
 
 `sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,
 timers or background loops, over the production saga stage and deadline firing on a `MemoryStore` with one attempt
@@ -1214,7 +1223,7 @@ the forwarded caller's token and the reserved-header refusal, the JWKS verifier 
 the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, the opt-in send retry policy,
 and the telemetry interface (level 1's calls, credentials and handling, plus level 2's consumed-event, handled-event
 and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instruments, level 2's five and level 3's
-three processor instruments; the saga instruments arrive with level 4. A request the hub routes before its
+three processor instruments, plus the nine saga instruments on `main` (level 4 not claimed). A request the hub routes before its
 `RegisterAck` is served at
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store

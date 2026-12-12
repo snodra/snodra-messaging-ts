@@ -40,7 +40,7 @@ current global).
 
 ## What it records
 
-Fourteen instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
+Twenty-three instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
 services. The six hub-client ones:
 
 | Instrument | Type | Attributes |
@@ -70,6 +70,21 @@ and the three level-3 processor ones:
 | `snodra.processor.lag` | gauge | `processor`, `segment` |
 | `snodra.dead.letters` | gauge | `processor` |
 
+and the nine saga, deadline and external-call ones, which the published level does not include yet (they record
+only what an app's sagas and idempotent handlers do):
+
+| Instrument | Type | Attributes |
+|---|---|---|
+| `snodra.sagas.started` | counter | `type` |
+| `snodra.sagas.ended` | counter | `type` |
+| `snodra.saga.events` | counter | `type`, `outcome` (`handled`, `no_match`, `conflict`, `parked`) |
+| `snodra.saga.command.failures` | counter | `type`, `reason` (`NO_HANDLER`, `DENIED`, `INVALID`, `FAILED`, `UNKNOWN_OUTCOME`, `EXHAUSTED`) |
+| `snodra.deadlines.fired` | counter | `name` |
+| `snodra.external.calls` | counter | `handler`, `outcome` (`succeeded`, `replayed`, `failed`, `retryable`, `unknown`) |
+| `snodra.sagas.active` | gauge | `type` |
+| `snodra.saga.dispatch.pending` | gauge | — |
+| `snodra.deadlines.due` | gauge | `name` |
+
 Every hub-client counter series exists at 0 from the start. `snodra.outbox.published` and the two outbox gauges exist
 from the relay's first count, and every send outcome is there at 0 then: a service that never counted its outbox has
 no series, so an uncounted outbox never reads as an empty one. `snodra.events.consumed` and
@@ -79,8 +94,16 @@ attempt that fails, which is counted `failed` and not retried). The three proces
 starts: `snodra.processor.state` reports every state at 0 or 1 per processor, `snodra.processor.lag` one series per
 assigned segment (a segment whose lag is unknown has none, and one this instance stopped holding reports 0 once, then
 its series ends), and `snodra.dead.letters` the sampled letter count — 0 outside the dead-letter mode `collection`.
-The gauges are read at each collection from what the
-app samples in memory, so an export never waits for a connection. The saga instruments arrive with level 4.
+The six saga counters exist from their first count: `conflict` once per lost attempt, `parked` once per parked event,
+nothing for a duplicate; `snodra.saga.command.failures` also counts an event a saga handler published that the outbox
+refused (`INVALID`, under the event's type), and `snodra.external.calls`' `handler` is the handled message type. The
+package asks the app for the saga gauges (`countsSagas`): an app with enabled sagas then counts its live instances
+and pending dispatch entries in the store every 15 s, and its overdue deadlines after each deadline scheduler poll.
+`snodra.sagas.active` (every registered type, 0 when none is live) and `snodra.saga.dispatch.pending` exist from the
+app's first successful sample, and `snodra.deadlines.due` per name from its first count (a name once counted stays,
+at 0); an app that never sampled has no saga gauge series. The package starts no timer of its own. A saga hook that
+fails inside the meter is dropped, never thrown into the app. The gauges are read at each collection from what the
+app samples in memory, so an export never waits for a connection.
 
 A request a handler serves gets a server span named after the message type, a child of the request's valid
 `traceparent` header (with its `tracestate`). The requests the handler sends carry the span's trace context as their

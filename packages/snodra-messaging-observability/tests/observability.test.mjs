@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
-import { InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { App, MemoryEventStore, MemoryStore, MessageStoreConflictError, message, saga, t } from 'snodra-messaging';
+import { fakeClock } from '../../snodra-messaging/tests/fake-clock.mjs';
 import { Observability, observability, SCOPE_NAME } from '../dist/index.js';
 
 // The application installs the SDK; its context manager is what makes a span current across the
@@ -15,8 +23,8 @@ const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
 const PARENT_ID = '00f067aa0ba902b7';
 const INCOMING = `00-${TRACE_ID}-${PARENT_ID}-01`;
 
-function metricsOf() {
-  const exporter = new InMemoryMetricExporter();
+function metricsOf(temporality = AggregationTemporality.DELTA) {
+  const exporter = new InMemoryMetricExporter(temporality);
   const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 3_600_000 });
   const provider = new MeterProvider({ readers: [reader] });
   return { exporter, reader, provider };
@@ -554,4 +562,334 @@ test('the dead-letter gauge reads 0 outside mode collection and for an app with 
     '0 outside mode collection',
   );
   assert.equal(metricsByName.get('snodra.processor.state').dataPoints[0].attributes.state, 'starting');
+});
+
+// Level 4: the saga, deadline and external-call instruments, through a real App on the in-memory
+// stores, so the app's telemetry guard is on the path.
+
+const level4Test = (name, body) => test(name, { timeout: 10_000 }, body);
+
+const Placed = message('orders.OrderPlaced', { shape: t.object({ id: t.string() }) });
+const Paid = message('orders.OrderPaid', { shape: t.object({ id: t.string() }) });
+const Refund = message('billing.Refund', { shape: t.object({}) });
+const Charge = message('billing.Charge', { shape: t.object({ id: t.string() }) });
+const Receipt = message('billing.Receipt', { shape: t.object({ number: t.integer() }) });
+const PAYMENT = 'orders.Payment';
+
+function paymentSaga() {
+  return saga(PAYMENT, { state: t.object({ id: t.string() }) })
+    .initial(() => ({ id: '' }))
+    .start(Placed, { association: 'id' }, (state, event, ctx) => {
+      state.id = event.id;
+      if (event.id === 'one') ctx.send(Refund({}));
+      if (event.id === 'late') ctx.schedule('expire', { afterMs: 1000 });
+    })
+    .on(Paid, { association: 'id', end: true }, () => {})
+    .deadline('expire', { end: true }, () => {});
+}
+
+function sagaApp(context, telemetry, { store = new MemoryStore(), settings = {}, defs = [paymentSaga()] } = {}) {
+  const clock = fakeClock(0);
+  const eventStore = new MemoryEventStore();
+  const app = new App(
+    {
+      service: 'orders-service',
+      instance: 'orders-1',
+      hubEnabled: false,
+      outboxEnabled: false,
+      consumerEnabled: true,
+      sagaMaxAttempts: 1,
+      ...settings,
+    },
+    { clock, store, eventStore, telemetry, random: () => 0.5 },
+  );
+  for (const def of defs) app.saga(def);
+  context.after(async () => {
+    const stopping = app.stop();
+    await setImmediate();
+    clock.advance(5000);
+    await stopping;
+    assert.equal(clock.pendingTimers(), 0, 'the app left no timer behind');
+  });
+  return { app, clock, store, eventStore };
+}
+
+let eventSeq = 0;
+function publish(eventStore, definition, value) {
+  eventSeq += 1;
+  const id = `event-${eventSeq}`;
+  return eventStore.publish({
+    source: 'snodra.events',
+    id,
+    type: definition.type,
+    headers: { type: definition.type, id, correlationId: id },
+    payload: new TextEncoder().encode(JSON.stringify(value)),
+  });
+}
+
+async function until(read, label) {
+  for (let tries = 0; tries < 200; tries += 1) {
+    if (await read()) return;
+    await setImmediate();
+  }
+  assert.fail(label);
+}
+
+const valuesOf = (metric, ...keys) =>
+  metric === undefined
+    ? {}
+    : Object.fromEntries(
+        metric.dataPoints.map((point) => [keys.map((key) => point.attributes[key]).join('/'), point.value]),
+      );
+
+level4Test('the saga, deadline and external-call counters record through a real App', async (context) => {
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  const obs = new Observability({ meterProvider: sink.provider });
+  const { app, clock, store, eventStore } = sagaApp(context, obs);
+  const insert = store.sagas.sagas.insert.bind(store.sagas.sagas);
+  context.mock.method(store.sagas.sagas, 'insert', (document, tx) => {
+    if (JSON.parse(document.state).id === 'contested') {
+      throw new MessageStoreConflictError('another instance started it');
+    }
+    return insert(document, tx);
+  });
+  let runs = 0;
+  app.idempotentCommandHandler(Charge, Receipt, () => ({ number: ++runs }));
+  await app.start();
+
+  await publish(eventStore, Placed, { id: 'one' });
+  await publish(eventStore, Paid, { id: 'nobody' });
+  await publish(eventStore, Placed, { id: 'late' });
+  await publish(eventStore, Placed, { id: 'contested' });
+  await until(async () => (await store.sagas.sagas.countLiveByType())[PAYMENT] === 2, 'the starts committed');
+  await publish(eventStore, Paid, { id: 'one' });
+  let byName;
+  await until(async () => {
+    clock.advance(500);
+    byName = await collect(sink);
+    return (
+      valuesOf(byName.get('snodra.saga.command.failures'), 'type', 'reason')['billing.Refund/NO_HANDLER'] === 1 &&
+      valuesOf(byName.get('snodra.deadlines.fired'), 'name').expire === 1 &&
+      valuesOf(byName.get('snodra.sagas.ended'), 'type')[PAYMENT] === 2 &&
+      valuesOf(byName.get('snodra.saga.events'), 'type', 'outcome')[`${PAYMENT}/parked`] === 1
+    );
+  }, 'every saga instrument recorded');
+
+  assert.deepEqual(await app.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
+    number: 1,
+  });
+  assert.deepEqual(await app.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
+    number: 1,
+  });
+  byName = await collect(sink);
+
+  assert.deepEqual(valuesOf(byName.get('snodra.sagas.started'), 'type'), { [PAYMENT]: 2 });
+  assert.deepEqual(valuesOf(byName.get('snodra.sagas.ended'), 'type'), { [PAYMENT]: 2 });
+  assert.deepEqual(valuesOf(byName.get('snodra.saga.events'), 'type', 'outcome'), {
+    [`${PAYMENT}/handled`]: 3,
+    [`${PAYMENT}/no_match`]: 1,
+    [`${PAYMENT}/conflict`]: 1,
+    [`${PAYMENT}/parked`]: 1,
+  });
+  assert.deepEqual(valuesOf(byName.get('snodra.saga.command.failures'), 'type', 'reason'), {
+    'billing.Refund/NO_HANDLER': 1,
+  });
+  assert.deepEqual(valuesOf(byName.get('snodra.deadlines.fired'), 'name'), { expire: 1 });
+  assert.deepEqual(valuesOf(byName.get('snodra.external.calls'), 'handler', 'outcome'), {
+    'billing.Charge/succeeded': 1,
+    'billing.Charge/replayed': 1,
+  });
+  for (const name of [
+    'snodra.sagas.started',
+    'snodra.sagas.ended',
+    'snodra.saga.events',
+    'snodra.saga.command.failures',
+    'snodra.deadlines.fired',
+    'snodra.external.calls',
+  ]) {
+    const metric = byName.get(name);
+    assert.equal(metric.descriptor.type, 'COUNTER', name);
+    assert.equal(metric.descriptor.unit, '', name);
+    assert.equal(metric.isMonotonic, true, name);
+  }
+});
+
+level4Test('the saga gauges exist from the app’s first successful sample, never before', async (context) => {
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  const obs = new Observability({ meterProvider: sink.provider });
+  assert.equal(obs.countsSagas, true, 'the package asks the app for the saga gauges');
+  const store = new MemoryStore();
+  const ready = Promise.withResolvers();
+  const count = store.sagas.sagas.countLiveByType.bind(store.sagas.sagas);
+  let samples = 0;
+  context.mock.method(store.sagas.sagas, 'countLiveByType', async () => {
+    samples += 1;
+    if (samples === 1) {
+      await ready.promise;
+      throw new Error('the store is not reachable yet');
+    }
+    return count();
+  });
+  const overdue = Promise.withResolvers();
+  const countOverdue = store.sagas.deadlines.countOverdueByName.bind(store.sagas.deadlines);
+  let overdueCounts = 0;
+  context.mock.method(store.sagas.deadlines, 'countOverdueByName', async (now) => {
+    overdueCounts += 1;
+    if (overdueCounts === 1) await overdue.promise;
+    return countOverdue(now);
+  });
+  const shipping = saga('orders.Shipping', { state: t.object({}) })
+    .initial(() => ({}))
+    .start(Paid, { association: 'id' }, () => {});
+  const { app, clock } = sagaApp(context, obs, { store, defs: [paymentSaga(), shipping] });
+  await store.sagas.deadlines.insert({
+    id: 'due',
+    sagaId: 'elsewhere',
+    sagaType: PAYMENT,
+    name: 'expire',
+    status: 'SCHEDULED',
+    dueAtMs: 0,
+    claimedBy: 'peer',
+    claimedUntilMs: 1_000_000,
+  });
+  await app.start();
+  await setImmediate();
+
+  const sagaSeries = (byName) =>
+    ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due'].filter((name) => byName.has(name));
+  assert.deepEqual(sagaSeries(await collect(sink)), [], 'no saga series before the first count');
+
+  ready.resolve();
+  overdue.resolve();
+  await until(() => overdueCounts === 1 && samples === 1, 'the first counts ran');
+  await setImmediate();
+  let byName = await collect(sink);
+  assert.deepEqual(sagaSeries(byName), ['snodra.deadlines.due'], 'a failed sample is no sample');
+  assert.deepEqual(valuesOf(byName.get('snodra.deadlines.due'), 'name'), { expire: 1 });
+
+  clock.advance(15_000);
+  await until(() => samples === 2, 'the second sample ran');
+  await setImmediate();
+  byName = await collect(sink);
+  const active = byName.get('snodra.sagas.active');
+  assert.equal(active.descriptor.description, 'Live (not ended) saga instances');
+  assert.deepEqual(valuesOf(active, 'type'), { [PAYMENT]: 0, 'orders.Shipping': 0 });
+  const pending = byName.get('snodra.saga.dispatch.pending');
+  assert.equal(
+    pending.descriptor.description,
+    'Commands and events saga handlers recorded that the relay has not dispatched yet (and not given up on)',
+  );
+  assert.deepEqual(
+    pending.dataPoints.map((point) => [point.attributes, point.value]),
+    [[{}, 0]],
+  );
+  assert.equal(byName.get('snodra.deadlines.due').descriptor.description, 'Scheduled deadlines past their due time');
+  for (const name of ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due']) {
+    assert.equal(byName.get(name).descriptor.type, 'OBSERVABLE_GAUGE', name);
+    assert.equal(byName.get(name).descriptor.unit, '', name);
+  }
+});
+
+level4Test('without countsSagas no saga gauge series exists', async (context) => {
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  class Uncounted extends Observability {
+    countsSagas = false;
+  }
+  const obs = new Uncounted({ meterProvider: sink.provider });
+  const store = new MemoryStore();
+  const live = context.mock.method(store.sagas.sagas, 'countLiveByType');
+  const { app, clock } = sagaApp(context, obs, { store });
+  await app.start();
+  await setImmediate();
+  clock.advance(15_000);
+  await setImmediate();
+  const byName = await collect(sink);
+  assert.equal(live.mock.callCount(), 0, 'the app did not count');
+  for (const name of ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due']) {
+    assert.equal(byName.has(name), false, name);
+  }
+  assert.ok(byName.has('snodra.hub.client.handlers.in.flight'), 'the other gauges are observed');
+});
+
+level4Test('a saga gauge read that lies about being sampled is not observed when the package did not ask', async () => {
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  class Uncounted extends Observability {
+    countsSagas = false;
+  }
+  const obs = new Uncounted({ meterProvider: sink.provider });
+  obs.observeGauges(() => ({
+    handlersInFlight: 0,
+    connectedHubs: 0,
+    outboxCounted: false,
+    outboxPending: 0,
+    outboxOldestAgeSeconds: 0,
+    sagasSampled: true,
+    sagasActive: new Map([[PAYMENT, 3]]),
+    sagaDispatchPending: 2,
+    deadlinesDue: new Map([['expire', 1]]),
+    processors: [],
+  }));
+  const byName = await collect(sink);
+  for (const name of ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due']) {
+    assert.equal(byName.has(name), false, name);
+  }
+});
+
+level4Test('a level-4 hook never throws into the app, whatever the meter or the attribute does', async (context) => {
+  const failing = () => {
+    throw new Error('the meter is broken');
+  };
+  const instrument = { add: failing, record: failing };
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  const real = sink.provider.getMeter(SCOPE_NAME);
+  const level4 = /^snodra\.(sagas?|deadlines|external)\./;
+  const meter = new Proxy(real, {
+    get(target, key) {
+      if (key === 'createCounter') {
+        return (name, options) => (level4.test(name) ? instrument : target.createCounter(name, options));
+      }
+      const value = target[key];
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const obs = new Observability({ meterProvider: { getMeter: () => meter } });
+  const hooks = [
+    ['sagaStarted', PAYMENT],
+    ['sagaEnded', PAYMENT],
+    ['sagaEvent', PAYMENT, 'handled'],
+    ['deadlineFired', 'expire'],
+    ['externalCall', 'billing.Charge', 'succeeded'],
+    ['sagaCommandFailure', 'billing.Refund', 'NO_HANDLER'],
+  ];
+  for (const [hook, ...args] of hooks) {
+    assert.doesNotThrow(() => obs[hook](...args), hook);
+  }
+  const hostile = {
+    toString: failing,
+    [Symbol.toPrimitive]: failing,
+  };
+  const healthy = new Observability({ meterProvider: sink.provider });
+  for (const [hook, ...args] of hooks) {
+    assert.doesNotThrow(() => healthy[hook](...args.map(() => hostile)), `${hook} with a hostile attribute`);
+  }
+
+  const warnings = [];
+  const emit = process.emitWarning;
+  process.emitWarning = (warning, options) => warnings.push([String(warning), options?.code]);
+  context.after(() => {
+    process.emitWarning = emit;
+  });
+  const { app, clock, store, eventStore } = sagaApp(context, obs);
+  await app.start();
+  await publish(eventStore, Placed, { id: 'late' });
+  await until(async () => (await store.sagas.sagas.countLiveByType())[PAYMENT] === 1, 'the saga started');
+  await until(async () => {
+    clock.advance(500);
+    return (await store.sagas.sagas.countLiveByType())[PAYMENT] === undefined;
+  }, 'the deadline ended the saga');
+  assert.deepEqual(
+    warnings.filter(([, code]) => code === 'SNODRA_TELEMETRY'),
+    [],
+    'the package caught its own failures',
+  );
 });

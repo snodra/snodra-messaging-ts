@@ -1,7 +1,8 @@
 /**
  * OpenTelemetry instrumentation for Snodra Messaging for TypeScript: the six `snodra.hub.client.*`
- * instruments, the five outbox and event instruments, and a server span for every request a
- * handler serves, on the OpenTelemetry API only. The application installs the SDK and its
+ * instruments, the five outbox and event instruments, the three processor instruments, the nine
+ * saga, deadline and external-call instruments, and a server span for every request a handler
+ * serves, on the OpenTelemetry API only. The application installs the SDK and its
  * exporters; this package creates no provider, reads no configuration and opens no socket.
  *
  * One `Observability` serves one app: the gauges it observes are that app's, and it stops reading
@@ -12,6 +13,14 @@
  * the `snodra.outbox.pending` and `snodra.outbox.oldest.age` gauges. It asks the relay for the
  * outbox gauges (`countsOutbox`): both send outcomes exist at 0 from the relay's first count, and
  * the outbox gauges do not exist before it, so an uncounted outbox never reads as an empty one.
+ *
+ * The saga instruments are the released libraries' too: six counters moved by the app's hooks
+ * (`snodra.sagas.started`, `snodra.sagas.ended`, `snodra.saga.events`,
+ * `snodra.saga.command.failures`, `snodra.deadlines.fired`, `snodra.external.calls`), each series
+ * from its first count, and three gauges the app samples when asked (`countsSagas`):
+ * `snodra.sagas.active` and `snodra.saga.dispatch.pending` from the app's first successful sample,
+ * `snodra.deadlines.due` per name from its scheduler's first count. The package starts no timer:
+ * the app's own sampler counts in the store, and a collection reads its last sample from memory.
  *
  * A request a handler serves gets a server span named after the message type, a child of the
  * request's valid `traceparent` header (with its `tracestate`). The requests the handler sends
@@ -45,10 +54,13 @@ import {
   type CallKind,
   type CallOutcome,
   type EventConsumeOutcome,
+  type ExternalCallOutcome,
   type Gauges,
   type Handling,
   NoTelemetry,
   type ProcessorGauges,
+  type SagaCommandFailedReason,
+  type SagaEventOutcome,
   type Telemetry,
   type TokenResult,
 } from 'snodra-messaging';
@@ -71,6 +83,15 @@ const EVENT_HANDLER_DURATION = 'snodra.event.handler.duration';
 const PROCESSOR_STATE = 'snodra.processor.state';
 const PROCESSOR_LAG = 'snodra.processor.lag';
 const DEAD_LETTERS = 'snodra.dead.letters';
+const SAGAS_STARTED = 'snodra.sagas.started';
+const SAGAS_ENDED = 'snodra.sagas.ended';
+const SAGA_EVENTS = 'snodra.saga.events';
+const SAGA_COMMAND_FAILURES = 'snodra.saga.command.failures';
+const DEADLINES_FIRED = 'snodra.deadlines.fired';
+const EXTERNAL_CALLS = 'snodra.external.calls';
+const SAGAS_ACTIVE = 'snodra.sagas.active';
+const SAGA_DISPATCH_PENDING = 'snodra.saga.dispatch.pending';
+const DEADLINES_DUE = 'snodra.deadlines.due';
 
 /** The five states of `snodra.processor.state`: one value each, at 0 or 1, per processor. */
 const PROCESSOR_STATES = ['starting', 'running', 'paused', 'failing', 'stopped'] as const;
@@ -98,18 +119,25 @@ export interface ObservabilityOptions {
 
 /**
  * The `Telemetry` of the core on OpenTelemetry: the six `snodra.hub.client.*` instruments, the
- * five outbox and event instruments, and a server span per handled request, on the API only. The
- * SDK and its exporters are the application's to install, before the app is built.
+ * five outbox and event instruments, the three processor instruments, the nine saga instruments,
+ * and a server span per handled request, on the API only. The SDK and its exporters are the
+ * application's to install, before the app is built.
  *
  * Every counter series of the hub client exists at 0 from the start, so a rate or an increase sees
  * the first event. Both send outcomes of the outbox exist at 0 from the relay's first count, and
  * the outbox gauges exist from it too: until then the outbox is unknown, not empty. The gauges are
  * read at each collection from what the app samples in memory, so an export never waits for a
- * connection.
+ * connection. The saga gauges exist once the app has sampled them; a saga hook that fails is
+ * dropped, never thrown into the app.
  */
 export class Observability extends NoTelemetry {
   /** The outbox gauges are wanted: the relay counts the outbox for them. */
   override readonly countsOutbox = true;
+  /**
+   * The saga gauges are wanted: an app with enabled sagas counts its live instances and pending
+   * dispatch entries every 15 s, and its overdue deadlines after each scheduler poll, for them.
+   */
+  override readonly countsSagas: boolean = true;
   private readonly meter: Meter;
   private readonly tracer: Tracer;
   private readonly given: TextMapPropagator | undefined;
@@ -121,6 +149,12 @@ export class Observability extends NoTelemetry {
   private readonly published: Counter;
   private readonly consumed: Counter;
   private readonly handled: Histogram;
+  private readonly sagasStarted: Counter;
+  private readonly sagasEnded: Counter;
+  private readonly sagaEvents: Counter;
+  private readonly commandFailures: Counter;
+  private readonly deadlinesFired: Counter;
+  private readonly externalCalls: Counter;
   private read: (() => Gauges) | undefined;
   private registered = false;
   private outboxZeroed = false;
@@ -159,6 +193,14 @@ export class Observability extends NoTelemetry {
       description: 'Stage-1 handling time of a consumed record',
       advice: { explicitBucketBoundaries: DURATION_BOUNDARIES },
     });
+    // The saga counters have no description, as in the released libraries; each series starts with
+    // its first count.
+    this.sagasStarted = this.meter.createCounter(SAGAS_STARTED);
+    this.sagasEnded = this.meter.createCounter(SAGAS_ENDED);
+    this.sagaEvents = this.meter.createCounter(SAGA_EVENTS);
+    this.commandFailures = this.meter.createCounter(SAGA_COMMAND_FAILURES);
+    this.deadlinesFired = this.meter.createCounter(DEADLINES_FIRED);
+    this.externalCalls = this.meter.createCounter(EXTERNAL_CALLS);
 
     for (const result of TOKEN_RESULTS) {
       this.tokens.add(0, { result });
@@ -195,6 +237,30 @@ export class Observability extends NoTelemetry {
     this.handled.record(seconds, { processor, type });
   }
 
+  override sagaStarted(sagaType: string): void {
+    count(this.sagasStarted, () => ({ type: sagaType }));
+  }
+
+  override sagaEnded(sagaType: string): void {
+    count(this.sagasEnded, () => ({ type: sagaType }));
+  }
+
+  override sagaEvent(sagaType: string, outcome: SagaEventOutcome): void {
+    count(this.sagaEvents, () => ({ type: sagaType, outcome }));
+  }
+
+  override sagaCommandFailure(commandType: string, reason: SagaCommandFailedReason): void {
+    count(this.commandFailures, () => ({ type: commandType, reason }));
+  }
+
+  override deadlineFired(name: string): void {
+    count(this.deadlinesFired, () => ({ name }));
+  }
+
+  override externalCall(handler: string, outcome: ExternalCallOutcome): void {
+    count(this.externalCalls, () => ({ handler, outcome }));
+  }
+
   override observeGauges(read: () => Gauges): void {
     this.read = read;
     if (this.registered) {
@@ -223,6 +289,16 @@ export class Observability extends NoTelemetry {
     const letters = this.meter.createObservableGauge(DEAD_LETTERS, {
       description: 'Dead letters of the processor (mode collection)',
     });
+    const active = this.meter.createObservableGauge(SAGAS_ACTIVE, {
+      description: 'Live (not ended) saga instances',
+    });
+    const dispatch = this.meter.createObservableGauge(SAGA_DISPATCH_PENDING, {
+      description:
+        'Commands and events saga handlers recorded that the relay has not dispatched yet (and not given up on)',
+    });
+    const due = this.meter.createObservableGauge(DEADLINES_DUE, {
+      description: 'Scheduled deadlines past their due time',
+    });
     this.meter.addBatchObservableCallback(
       (observer) => {
         const gauges = this.gauges();
@@ -241,8 +317,11 @@ export class Observability extends NoTelemetry {
           }
         }
         this.observeProcessors(observer, state, lag, letters, gauges.processors ?? []);
+        if (this.countsSagas === true) {
+          observeSagas(observer, active, dispatch, due, gauges);
+        }
       },
-      [handlers, hubs, pending, oldest, state, lag, letters],
+      [handlers, hubs, pending, oldest, state, lag, letters, active, dispatch, due],
     );
   }
 
@@ -409,6 +488,42 @@ function spanContextOf(traceparent: string, tracestate: string | undefined): Spa
 /** The OpenTelemetry telemetry of an app: `new Observability(options)`, as the API's example reads. */
 export function observability(options: ObservabilityOptions = {}): Telemetry {
   return new Observability(options);
+}
+
+/**
+ * One count of a saga counter. The attributes are built inside the guard, and a failing meter or a
+ * value the SDK cannot take is dropped: a saga hook runs inside the app's saga, relay and handler
+ * paths and must never throw into them.
+ */
+function count(counter: Counter, attributes: () => Record<string, string>): void {
+  try {
+    counter.add(1, attributes());
+  } catch {
+    // Dropped: a measurement is never worth failing the app's work.
+  }
+}
+
+/**
+ * The three saga gauges of one collection: the live instances per type and the pending dispatch
+ * entries once the app's sampler has succeeded once (an unsampled store never reads as an empty
+ * one), and the overdue deadlines per name the scheduler counted (a name once counted stays, at 0).
+ */
+function observeSagas(
+  observer: BatchObservableResult,
+  active: ObservableGauge,
+  dispatch: ObservableGauge,
+  due: ObservableGauge,
+  gauges: Gauges,
+): void {
+  if (gauges.sagasSampled === true) {
+    observer.observe(dispatch, Math.max(0, gauges.sagaDispatchPending));
+    for (const [type, value] of gauges.sagasActive ?? []) {
+      observer.observe(active, Math.max(0, value), { type });
+    }
+  }
+  for (const [name, value] of gauges.deadlinesDue ?? []) {
+    observer.observe(due, Math.max(0, value), { name });
+  }
 }
 
 /** One `(processor, segment)` lag series, as a map key. */
