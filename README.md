@@ -913,7 +913,8 @@ With enabled saga registrations and telemetry that sets `countsSagas` at startup
 instances and pending dispatch entries immediately and every 15 seconds after each sample settles. Each registered
 saga type is included from the first successful sample, even at zero. The scheduler separately refreshes
 `deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
-snapshots; shutdown waits for any outstanding sample. `snodra-messaging-observability` sets `countsSagas` and records
+snapshots; shutdown waits for any outstanding sample, then drops the snapshots, so a stopped app reports
+`sagasSampled: false` and no saga or deadline counts. `snodra-messaging-observability` sets `countsSagas` and records
 the saga hooks and gauges as nine instruments (below). Feature level 4 is not claimed.
 
 `sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,

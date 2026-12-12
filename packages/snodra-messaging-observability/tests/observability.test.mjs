@@ -731,6 +731,12 @@ level4Test('the saga gauges exist from the app’s first successful sample, neve
     return count();
   });
   const overdue = Promise.withResolvers();
+  // Registered before sagaApp's hook (after hooks run in order): release the held store calls
+  // whatever assertion failed, or the app's stop would wait on them forever.
+  context.after(() => {
+    ready.resolve();
+    overdue.resolve();
+  });
   const countOverdue = store.sagas.deadlines.countOverdueByName.bind(store.sagas.deadlines);
   let overdueCounts = 0;
   context.mock.method(store.sagas.deadlines, 'countOverdueByName', async (now) => {
@@ -864,6 +870,8 @@ level4Test('a level-4 hook never throws into the app, whatever the meter or the 
   for (const [hook, ...args] of hooks) {
     assert.doesNotThrow(() => obs[hook](...args), hook);
   }
+  // Defensive only: the SDK stringifies nothing here today. The throwing meter above is what
+  // protects the hooks' try/catch.
   const hostile = {
     toString: failing,
     [Symbol.toPrimitive]: failing,
@@ -892,4 +900,43 @@ level4Test('a level-4 hook never throws into the app, whatever the meter or the 
     [],
     'the package caught its own failures',
   );
+});
+
+level4Test('a stopped app reports no saga gauge series', async (context) => {
+  // Delta: a cumulative reader keeps reporting a gauge series it has seen once, whatever the
+  // callback observes since.
+  const sink = metricsOf();
+  const obs = new Observability({ meterProvider: sink.provider });
+  const { app, store, clock, eventStore } = sagaApp(context, obs);
+  await store.sagas.deadlines.insert({
+    id: 'due',
+    sagaId: 'elsewhere',
+    sagaType: PAYMENT,
+    name: 'expire',
+    status: 'SCHEDULED',
+    dueAtMs: 0,
+    claimedBy: 'peer',
+    claimedUntilMs: 1_000_000,
+  });
+  await app.start();
+  await publish(eventStore, Placed, { id: 'two' });
+  await until(async () => (await store.sagas.sagas.countLiveByType())[PAYMENT] === 1, 'the saga started');
+  clock.advance(15_000);
+  let byName;
+  await until(async () => {
+    byName = await collect(sink);
+    return valuesOf(byName.get('snodra.sagas.active'), 'type')[PAYMENT] === 1;
+  }, 'the sample counted the live saga');
+  assert.deepEqual(valuesOf(byName.get('snodra.deadlines.due'), 'name'), { expire: 1 });
+  assert.equal(byName.has('snodra.saga.dispatch.pending'), true);
+
+  const stopping = app.stop();
+  await setImmediate();
+  clock.advance(5000);
+  await stopping;
+  byName = await collect(sink);
+  for (const name of ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due']) {
+    assert.equal(byName.has(name), false, `${name} after stop`);
+  }
+  assert.equal(byName.get('snodra.hub.client.handlers.in.flight').dataPoints[0].value, 0);
 });

@@ -4227,6 +4227,9 @@ export class App {
       this.sagaDeadlines?.stop(),
       this.sagaGauges?.stop(),
     ]);
+    // A stopped app reports no saga gauges, as it reports no outbox gauges: a restart samples anew.
+    this.sagaDeadlines = undefined;
+    this.sagaGauges = undefined;
     const ingressDrain = this.ingress?.stop();
     let failure: unknown;
     try {

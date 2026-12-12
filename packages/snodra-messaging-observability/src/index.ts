@@ -6,7 +6,8 @@
  * exporters; this package creates no provider, reads no configuration and opens no socket.
  *
  * One `Observability` serves one app: the gauges it observes are that app's, and it stops reading
- * them when the app is shut down (the callback reads zeros from then on).
+ * them when the app is shut down: from then on the hub-client gauges read zeros, and the outbox and
+ * saga gauges have no series (a stopped app has counted nothing).
  *
  * The outbox and event instruments are the released libraries': `snodra.outbox.published` per send
  * attempt, `snodra.events.consumed` and `snodra.event.handler.duration` per consumed record, and

@@ -664,3 +664,24 @@ deadlineTest('app stop awaits an issued claim but starts neither a firing nor a 
   assert.equal(count.mock.callCount(), 0);
   assert.equal(clock.pendingTimers(), 0);
 });
+
+deadlineTest('a stopped app reads no saga gauges', async (t) => {
+  const { app, store, deadlines, clock, gauges } = appHarness(
+    t,
+    payment().deadline('timeout', {}, () => {}),
+  );
+  await seed(store);
+  await deadlines.insert(deadline('due', { claimedUntilMs: 1_000_000, claimedBy: 'other-scheduler' }));
+  await app.start();
+  await setImmediate();
+  const live = gauges();
+  assert.equal(live.sagasSampled, true);
+  assert.deepEqual([...live.deadlinesDue], [['timeout', 1]]);
+  await app.stop();
+  const stopped = gauges();
+  assert.deepEqual(
+    [stopped.sagasSampled, [...stopped.sagasActive], stopped.sagaDispatchPending, [...stopped.deadlinesDue]],
+    [false, [], 0, []],
+  );
+  assert.equal(clock.pendingTimers(), 0);
+});

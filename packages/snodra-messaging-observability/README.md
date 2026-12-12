@@ -114,7 +114,8 @@ A request a handler serves gets a server span named after the message type, a ch
 - The telemetry interface, the outcome names and the instrument names are not specified by the library-author
   specification yet; the library follows the released libraries and records the gap as `SPEC-GAPS.md` SG-17.
 - One `Observability` serves one app: the gauges it observes are that app's. Nothing unregisters them when the app is
-  shut down; the callback reads zeros from then on.
+  shut down; from then on the hub-client gauges read zeros, and the outbox and saga gauges have no series (a stopped
+  app has counted nothing, so it never reports its last count as current).
 - An in-process call gets its own handling span, a child of the request being handled (the released libraries do not
   open one); it is recorded as a call outcome nowhere, as they do.
 - No metric export is started, no provider and no propagator is installed globally, and no span is created for the
