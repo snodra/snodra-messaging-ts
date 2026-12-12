@@ -1,7 +1,8 @@
 /**
  * The probe: one `App` per store family on this library's public API, the four commands the
- * `stores` interop profile drives at level 2 and the three of its level-3 processor-control
- * surface, and the names a run shares with the driver.
+ * `stores` interop profile drives at level 2, the three of its level-3 processor-control surface,
+ * the shared saga and the eight commands of its level-4 saga surface, and the names a run shares
+ * with the driver.
  *
  * `kafka` and `rabbitmq` run the in-memory message store, and `postgres`, `mysql` and `mongo` run
  * the matching database add-on (each with Kafka as its event store). Every App registers the
@@ -12,6 +13,11 @@
  * The families' dead-letter mode is the profile's: the RabbitMQ processor publishes what no
  * handler can take to `<source>.dlt` (and the probe watches that source), every other family parks
  * letters in its message store.
+ *
+ * Every App registers the saga `interop-saga` (in the `default` processor) with the state fields
+ * and the association the Go and Python probes register, so an instance one language starts on a
+ * shared store is continued by another. A raw subscription to the family source counts any
+ * `snodra.SagaCommandFailed` record: the failure notice is local, so it must stay at zero.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -24,11 +30,17 @@ import {
   EVENT_HEADERS,
   type EventStore,
   type EventStoreSubscription,
-  InvalidRequestError,
+  HandlerError,
   MemoryStore,
   type MessageStore,
   type OutgoingEvent,
   type ResetContext,
+  SAGA_COMMAND_FAILED_TYPE,
+  SagaCommandFailed,
+  type SagaCommandFailedValue,
+  type SagaContext,
+  type SagaDefinition,
+  saga,
   type t,
 } from 'snodra-messaging';
 import { kafka } from 'snodra-messaging-kafka';
@@ -42,6 +54,9 @@ import {
   ControlSet,
   ControlSetReply,
   EVENT_TYPE,
+  InteropSagaState,
+  type InteropSagaStateValue,
+  initialSagaState,
   OrderPlaced,
   Poison,
   PoisonReply,
@@ -49,6 +64,34 @@ import {
   PublishRaw,
   PublishRawReply,
   PublishReply,
+  SAGA_ADVANCED_TYPE,
+  SAGA_ASSOCIATION_KEY,
+  SAGA_DEADLINE_DEFAULT_MS,
+  SAGA_DEADLINE_NAME,
+  SAGA_FAIL_TYPE,
+  SAGA_STARTED_TYPE,
+  SAGA_TYPE,
+  SagaAdvanced,
+  SagaDeadlinePayload,
+  SagaDispatch,
+  SagaDispatchReply,
+  SagaFail,
+  SagaFailReply,
+  SagaLease,
+  SagaLeaseReply,
+  SagaNotice,
+  SagaNoticeReply,
+  SagaPublish,
+  SagaPublishReply,
+  SagaRelease,
+  SagaReleaseReply,
+  SagaSlow,
+  SagaSlowReply,
+  SagaSlowStarted,
+  SagaSlowStartedReply,
+  SagaStarted,
+  SagaState,
+  SagaStateReply,
   SERVICE,
   State,
   StateReply,
@@ -123,6 +166,22 @@ export interface DltEvent {
   readonly position: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly payload: t.JsonValue;
+}
+
+/** The raw subscription that counts a published `snodra.SagaCommandFailed` on the family source. */
+export function noticeWatchName(family: string, language: string): string {
+  return `${SERVICE}.${processorName(family)}-notice-${language}`;
+}
+
+/** How long a witness claim of `SagaRelease` holds the lease before it is released again. */
+const WITNESS_LEASE_MS = 5000;
+
+/**
+ * A refusal answered with `INVALID_REQUEST`, as the Go and Python probes' refusals are: a handler
+ * declares its code through `HandlerError` (any other thrown error answers `HANDLER_ERROR`).
+ */
+function invalid(message: string): HandlerError {
+  return new HandlerError(message, { code: 'INVALID_REQUEST' });
 }
 
 /** The stage-1 processed-event marker the library records for an event. */
@@ -311,6 +370,13 @@ export interface ProbeOptions {
   readonly stores?: (settings: ProbeSettings, family: Family) => Stores;
   /** Whether the app dials the hub; true by default, false for a hubless test. */
   readonly hubEnabled?: boolean;
+  /** Saga timing overrides (poll intervals, leases); the library's defaults otherwise. A test shortens them. */
+  readonly sagaSettings?: Pick<AppSettings, 'sagaRelayPollIntervalMs' | 'deadlinePollIntervalMs'>;
+  /**
+   * Registers more handlers on the app before it starts: a hubless test answers the slow command's
+   * `store.runner.SlowStarted` send here, which the driver answers in a run.
+   */
+  readonly register?: (app: App) => void;
 }
 
 /** One family's app in this process, its stores and the ledger of what its consumer did. */
@@ -333,6 +399,11 @@ export class Probe {
   /** What the family's dead-letter subscription received (mode `event-store` only). */
   readonly #dlt: DltEvent[] = [];
   #dltSubscription: EventStoreSubscription | undefined;
+  /** How many times the ordinary `SagaCommandFailed` handler ran, per saga id. */
+  readonly #notices = new Map<string, number>();
+  /** How many `snodra.SagaCommandFailed` records the raw family-source subscription saw, per saga id. */
+  readonly #noticeWatch = new Map<string, number>();
+  #noticeSubscription: EventStoreSubscription | undefined;
   #seq = 0;
 
   constructor(settings: ProbeSettings, family: Family, options: ProbeOptions = {}) {
@@ -354,9 +425,11 @@ export class Probe {
       deadLetterMode: deadLetterModeOf(family.name),
       outboxPollIntervalMs: settings.outboxPollIntervalMs,
       statusIntervalMs: settings.statusIntervalMs,
+      ...options.sagaSettings,
     };
     this.app = new App(appSettings, { store: this.store, eventStore: this.eventStore });
     this.#register(settings);
+    options.register?.(this.app);
   }
 
   #register(settings: ProbeSettings): void {
@@ -367,13 +440,13 @@ export class Probe {
     this.app.commandHandler(Publish, PublishReply, async (command) => {
       this.#check(settings, command.family, command.run);
       if (command.publisher === '') {
-        throw new InvalidRequestError('publisher is required');
+        throw invalid('publisher is required');
       }
       if (command.count < 1) {
-        throw new InvalidRequestError('count must be positive');
+        throw invalid('count must be positive');
       }
       if (command.keys.length === 0) {
-        throw new InvalidRequestError('at least one key is required');
+        throw invalid('at least one key is required');
       }
       const ids: string[] = [];
       for (let index = 0; index < command.count; index += 1) {
@@ -412,16 +485,16 @@ export class Probe {
     this.app.commandHandler(PublishRaw, PublishRawReply, async (command) => {
       this.#check(settings, command.family, command.run);
       if (command.ids.length === 0) {
-        throw new InvalidRequestError('at least one id is required');
+        throw invalid('at least one id is required');
       }
       if (command.keys.length === 0) {
-        throw new InvalidRequestError('at least one key is required');
+        throw invalid('at least one key is required');
       }
       const published: string[] = [];
       for (let index = 0; index < command.ids.length; index += 1) {
         const id = command.ids[index] as string;
         if (id === '') {
-          throw new InvalidRequestError('an event id must not be empty');
+          throw invalid('an event id must not be empty');
         }
         const key = command.keys[index % command.keys.length] as string;
         const event: OutgoingEvent = {
@@ -461,10 +534,10 @@ export class Probe {
     this.app.commandHandler(Poison, PoisonReply, async (command) => {
       this.#check(settings, command.family, command.run);
       if (command.id === '') {
-        throw new InvalidRequestError('id is required');
+        throw invalid('id is required');
       }
       if (command.key === '') {
-        throw new InvalidRequestError('key is required');
+        throw invalid('key is required');
       }
       await this.eventStore.publish({
         source: this.source,
@@ -509,7 +582,7 @@ export class Probe {
     this.app.commandHandler(ControlSet, ControlSetReply, async (command) => {
       this.#check(settings, command.family, command.run);
       if (command.by === '') {
-        throw new InvalidRequestError('by is required');
+        throw invalid('by is required');
       }
       const processor = processorName(this.family.name);
       await this.store.control.setPaused(processor, command.paused, command.by, Date.now());
@@ -612,14 +685,218 @@ export class Probe {
       },
       { processor: processorName(this.family.name) },
     );
+
+    this.#registerSagas(settings);
+  }
+
+  #registerSagas(settings: ProbeSettings): void {
+    this.app.saga(interopSaga(settings.language));
+
+    // The ordinary handler of the local failure notice: the relay's instance dispatches it, never
+    // the event store.
+    this.app.eventHandler(SagaCommandFailed, (notice) => {
+      this.#notices.set(notice.sagaId, (this.#notices.get(notice.sagaId) ?? 0) + 1);
+      console.log(
+        `the ${this.family.name} probe's ordinary notice handler ran (saga ${notice.sagaId}, reason ${notice.reason}, language ${this.language})`,
+      );
+    });
+
+    this.app.commandHandler(SagaFail, SagaFailReply, () => {
+      throw invalid('the saga fail command fails on purpose');
+    });
+
+    this.app.commandHandler(SagaSlow, SagaSlowReply, async (command) => {
+      // The driver answers this send only after it probed the lease from the other language: the
+      // command stays in flight, and the relay holds the saga's lease, until then.
+      await this.app.send(
+        SagaSlowStarted({ sagaId: command.sagaId, orderId: command.orderId, language: this.language }),
+        SagaSlowStartedReply,
+      );
+      return SagaSlowReply({});
+    });
+
+    this.app.commandHandler(SagaPublish, SagaPublishReply, async (command) => {
+      this.#check(settings, command.family, command.run);
+      if (command.id === '' || command.key === '' || command.orderId === '') {
+        throw invalid('id, key and orderId are required');
+      }
+      let type: string;
+      let payload: unknown;
+      if (command.kind === 'started') {
+        type = SAGA_STARTED_TYPE;
+        const delay = command.deadlineDelayMs ?? 0;
+        payload = SagaStarted({
+          orderId: command.orderId,
+          run: settings.run,
+          family: this.family.name,
+          mode: command.mode,
+          ...(delay !== 0 ? { deadlineDelayMs: delay } : {}),
+        });
+      } else if (command.kind === 'advanced') {
+        type = SAGA_ADVANCED_TYPE;
+        payload = SagaAdvanced({
+          orderId: command.orderId,
+          run: settings.run,
+          family: this.family.name,
+          mode: command.mode,
+        });
+      } else {
+        throw invalid('kind is started or advanced');
+      }
+      await this.eventStore.publish({
+        source: this.source,
+        id: command.id,
+        type,
+        key: command.key,
+        headers: {
+          [EVENT_HEADERS.type]: type,
+          [EVENT_HEADERS.id]: command.id,
+          [EVENT_HEADERS.correlationId]: command.id,
+          [EVENT_HEADERS.timestamp]: new Date().toISOString(),
+          [EVENT_HEADERS.source]: SERVICE,
+          [EVENT_HEADERS.userId]: '',
+        },
+        payload: Buffer.from(JSON.stringify(payload), 'utf8'),
+      });
+      return SagaPublishReply({ instance: this.instance, published: command.id });
+    });
+
+    this.app.commandHandler(SagaState, SagaStateReply, async (request) => {
+      this.#check(settings, request.family, request.run);
+      if (request.type === '') {
+        throw invalid('type is required');
+      }
+      const sagas = this.store.sagas.sagas;
+      let found: Awaited<ReturnType<typeof sagas.findById>>;
+      let live = 0;
+      if ((request.sagaId ?? '') !== '') {
+        found = await sagas.findById(request.sagaId as string);
+        if (found !== undefined) {
+          const first = found.associations[0];
+          if (first !== undefined) {
+            live = (await sagas.findLive(found.type, first.key, first.value)).length;
+          } else if (!found.ended) {
+            live = 1;
+          }
+        }
+      } else {
+        const instances = await sagas.findLive(request.type, request.key ?? '', request.value ?? '');
+        live = instances.length;
+        found = instances[0];
+      }
+      if (found === undefined) {
+        return SagaStateReply({
+          instance: this.instance,
+          found: false,
+          sagaId: null,
+          type: null,
+          state: null,
+          version: 0,
+          live,
+          ended: false,
+          associations: [],
+        });
+      }
+      return SagaStateReply({
+        instance: this.instance,
+        found: true,
+        sagaId: found.id,
+        type: found.type,
+        state: JSON.parse(found.state) as t.JsonValue,
+        version: found.version,
+        live,
+        ended: found.ended,
+        associations: found.associations.map((association) => ({ key: association.key, value: association.value })),
+      });
+    });
+
+    this.app.commandHandler(SagaDispatch, SagaDispatchReply, async (request) => {
+      this.#check(settings, request.family, request.run);
+      if (request.sagaId === '') {
+        throw invalid('sagaId is required');
+      }
+      const dispatch = this.store.sagas.dispatch;
+      const entry = await dispatch.nextPending(request.sagaId);
+      const pendingCount = await dispatch.pending();
+      if (entry === undefined) {
+        return SagaDispatchReply({
+          instance: this.instance,
+          pending: false,
+          pendingCount,
+          entryId: null,
+          seq: 0,
+          kind: null,
+          type: null,
+          attempts: 0,
+        });
+      }
+      return SagaDispatchReply({
+        instance: this.instance,
+        pending: true,
+        pendingCount,
+        entryId: entry.id,
+        seq: entry.seq,
+        kind: entry.kind,
+        type: entry.type,
+        attempts: entry.attempts,
+      });
+    });
+
+    this.app.commandHandler(SagaLease, SagaLeaseReply, async (request) => {
+      this.#check(settings, request.family, request.run);
+      if (request.sagaId === '' || request.owner === '' || request.untilMs <= 0) {
+        throw invalid('sagaId, owner and untilMs are required');
+      }
+      const taken = await this.store.sagas.dispatch.claimLease(
+        request.sagaId,
+        request.owner,
+        Date.now(),
+        request.untilMs,
+      );
+      return SagaLeaseReply({ instance: this.instance, taken });
+    });
+
+    this.app.commandHandler(SagaRelease, SagaReleaseReply, async (request) => {
+      this.#check(settings, request.family, request.run);
+      if (request.sagaId === '' || request.owner === '') {
+        throw invalid('sagaId and owner are required');
+      }
+      const dispatch = this.store.sagas.dispatch;
+      await dispatch.releaseLease(request.sagaId, request.owner);
+      // releaseLease has no result: claim with a witness, which succeeds only when the release
+      // actually freed the lease, release the witness, and prove that release with a fresh claim.
+      const witness = `${request.owner}-witness`;
+      let now = Date.now();
+      let released = await dispatch.claimLease(request.sagaId, witness, now, now + WITNESS_LEASE_MS);
+      if (released) {
+        await dispatch.releaseLease(request.sagaId, witness);
+        const check = `${witness}-check`;
+        now = Date.now();
+        released = await dispatch.claimLease(request.sagaId, check, now, now + WITNESS_LEASE_MS);
+        if (released) {
+          await dispatch.releaseLease(request.sagaId, check);
+        }
+      }
+      return SagaReleaseReply({ instance: this.instance, released });
+    });
+
+    this.app.commandHandler(SagaNotice, SagaNoticeReply, (request) => {
+      this.#check(settings, request.family, request.run);
+      return SagaNoticeReply({
+        instance: this.instance,
+        language: this.language,
+        ordinary: this.#notices.get(request.sagaId) ?? 0,
+        published: this.#noticeWatch.get(request.sagaId) ?? 0,
+      });
+    });
   }
 
   #check(settings: ProbeSettings, family: string, run: string): void {
     if (family !== '' && family !== this.family.name) {
-      throw new InvalidRequestError(`this instance is the ${this.family.name} family, not ${family}`);
+      throw invalid(`this instance is the ${this.family.name} family, not ${family}`);
     }
     if (run !== '' && run !== settings.run) {
-      throw new InvalidRequestError(`this instance belongs to run ${settings.run}, not ${run}`);
+      throw invalid(`this instance belongs to run ${settings.run}, not ${run}`);
     }
   }
 
@@ -627,10 +904,62 @@ export class Probe {
     return `${settings.run}-${publisher}-${this.family.name}-${randomUUID().replaceAll('-', '')}`;
   }
 
-  /** Starts the app: the hub stream, the relay and the consumer. */
+  /** Starts the app (the hub stream, the relays, the consumer and the saga scheduler) and the watches. */
   async start(): Promise<void> {
     await this.app.start();
     await this.#startDlt();
+    await this.#startNoticeWatch();
+  }
+
+  /**
+   * Reads the family source as a raw subscription of its own and counts each
+   * `snodra.SagaCommandFailed` record per saga id: the failure notice is local, so the count stays 0.
+   */
+  async #startNoticeWatch(): Promise<void> {
+    const subscription = await this.eventStore.subscribe({
+      name: noticeWatchName(this.family.name, this.language),
+      source: this.source,
+    });
+    this.#noticeSubscription = subscription;
+    void this.#watchNotices(subscription);
+  }
+
+  async #watchNotices(subscription: EventStoreSubscription): Promise<void> {
+    for (;;) {
+      let next: Awaited<ReturnType<EventStoreSubscription['next']>>;
+      try {
+        next = await subscription.next();
+      } catch {
+        return;
+      }
+      if (next.kind !== 'delivery') {
+        continue;
+      }
+      if (next.headers[EVENT_HEADERS.type] === SAGA_COMMAND_FAILED_TYPE) {
+        const notice = jsonValue(next.payload);
+        const sagaId =
+          notice !== null && typeof notice === 'object' && !Array.isArray(notice) ? notice.sagaId : undefined;
+        if (typeof sagaId === 'string' && sagaId !== '') {
+          this.#noticeWatch.set(sagaId, (this.#noticeWatch.get(sagaId) ?? 0) + 1);
+        }
+      }
+      try {
+        await subscription.ack(next.segment, next.position);
+      } catch {
+        // The subscription is closing; what was not acknowledged comes again.
+        return;
+      }
+    }
+  }
+
+  /** Ends the notice subscription before the event store closes. */
+  async #stopNoticeWatch(): Promise<void> {
+    const subscription = this.#noticeSubscription;
+    if (subscription === undefined) {
+      return;
+    }
+    this.#noticeSubscription = undefined;
+    await subscription.close().catch(() => undefined);
   }
 
   /**
@@ -692,6 +1021,7 @@ export class Probe {
   /** Stops the app, then releases the add-ons' own clients. */
   async stop(): Promise<void> {
     await this.#stopDlt();
+    await this.#stopNoticeWatch();
     try {
       await this.app.stop();
     } finally {
@@ -699,6 +1029,68 @@ export class Probe {
       await closeOwned(this.store.inner);
     }
   }
+}
+
+/**
+ * The shared saga `interop-saga`: the type, the `orderId` association, the `saga-timeout` deadline
+ * and the state fields the Go and Python probes register, each handler naming `language` in the
+ * state so the driver can tell which language ran it.
+ */
+export function interopSaga(language: string): SagaDefinition<InteropSagaStateValue> {
+  return saga(SAGA_TYPE, { state: InteropSagaState })
+    .initial(initialSagaState)
+    .start(SagaStarted, { association: 'orderId', key: SAGA_ASSOCIATION_KEY }, (state, event, context) => {
+      state.orderId = event.orderId;
+      state.run = event.run;
+      state.family = event.family;
+      state.mode = event.mode;
+      state.startedBy = language;
+      state.deadlineScheduledBy = language;
+      context.associate(SAGA_ASSOCIATION_KEY, event.orderId);
+      if (event.mode === 'deadline') {
+        const delay = event.deadlineDelayMs ?? 0;
+        context.schedule(
+          SAGA_DEADLINE_NAME,
+          { afterMs: delay > 0 ? delay : SAGA_DEADLINE_DEFAULT_MS },
+          SagaDeadlinePayload({ orderId: event.orderId, run: event.run, family: event.family }),
+        );
+      }
+      console.log(
+        `the probe started a saga ${context.sagaId} (order ${event.orderId}, mode ${event.mode}, language ${language})`,
+      );
+    })
+    .on(SagaAdvanced, { association: 'orderId', key: SAGA_ASSOCIATION_KEY }, (state, event, context) => {
+      state.advancedBy = language;
+      state.advances += 1;
+      console.log(
+        `the probe continued a saga ${context.sagaId} (order ${event.orderId}, mode ${event.mode}, language ${language})`,
+      );
+      if (event.mode === 'lease') {
+        state.slowRecordedBy = language;
+        context.send(SagaSlow({ sagaId: context.sagaId, orderId: event.orderId }));
+      } else if (event.mode === 'notice') {
+        state.noticeCommandType = SAGA_FAIL_TYPE;
+        context.send(SagaFail({ sagaId: context.sagaId, orderId: event.orderId }));
+      }
+    })
+    .deadline(SAGA_DEADLINE_NAME, { payload: SagaDeadlinePayload }, (state, payload, context) => {
+      state.deadlineFired = true;
+      state.deadlineFiredBy = language;
+      console.log(
+        `the probe fired a saga deadline ${context.sagaId} (order ${payload?.orderId ?? ''}, language ${language})`,
+      );
+    })
+    .commandFailed({}, (state, notice: SagaCommandFailedValue, context: SagaContext) => {
+      state.noticeBy = language;
+      state.noticeReason = notice.reason;
+      state.noticeCommandType = notice.commandType;
+      state.noticeKey = notice.idempotencyKey;
+      state.noticeMessage = notice.message;
+      state.notices += 1;
+      console.log(
+        `the probe's saga received a command failure ${context.sagaId} (${notice.reason}, language ${language})`,
+      );
+    });
 }
 
 /** The JSON value of a record's payload, or null when it is not JSON. */

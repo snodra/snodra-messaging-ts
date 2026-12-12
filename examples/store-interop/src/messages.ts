@@ -1,6 +1,7 @@
 /**
  * The probe's wire messages: the four commands the stores profile drives at level 2, the three of
- * its level-3 processor-control surface, their replies and the event the probe publishes.
+ * its level-3 processor-control surface, the eight of its level-4 saga surface, their replies, the
+ * event the probe publishes and the saga's events and state.
  *
  * The commands are the shared `orders.interop.*` types of the profile: their JSON Schema documents
  * are the files of `schemas/`, copied byte for byte from `interop/stores/schemas/` of
@@ -139,6 +140,244 @@ export const ControlSetReply = message('orders.interop.ControlSet.Reply', {
     paused: t.boolean(),
     pausedBy: t.optional(t.nullable(t.string())),
   }),
+});
+
+// --- the level-4 saga surface ---
+
+/** The registered saga name both languages share (`sagas.type` and the `saga:<type>:` markers). */
+export const SAGA_TYPE = 'interop-saga';
+
+/** The association both languages route the saga events by; its value is the order id. */
+export const SAGA_ASSOCIATION_KEY = 'orderId';
+
+/** The deadline the start handler schedules in mode `deadline`. */
+export const SAGA_DEADLINE_NAME = 'saga-timeout';
+
+/** The deadline's delay when the start event names none. */
+export const SAGA_DEADLINE_DEFAULT_MS = 2000;
+
+export const SAGA_STARTED_TYPE = 'orders.interop.SagaStarted';
+export const SAGA_ADVANCED_TYPE = 'orders.interop.SagaAdvanced';
+export const SAGA_FAIL_TYPE = 'orders.interop.SagaFail';
+export const SAGA_SLOW_TYPE = 'orders.interop.SagaSlow';
+/** The command the slow handler sends to the driver's own probe service. */
+export const SAGA_SLOW_STARTED_TYPE = 'store.runner.SlowStarted';
+
+/**
+ * Starts a saga; `mode` selects what the later advanced event makes it do (`continue`, `lease`,
+ * `notice` or `deadline`). It has no shared file: its generated document is the one the Go and
+ * Python probes generate.
+ */
+export const SagaStarted = message(SAGA_STARTED_TYPE, {
+  shape: t.object({
+    orderId: t.string(),
+    run: t.string(),
+    family: t.string(),
+    mode: t.string(),
+    /** Shifts the deadline's due time; absent or 0 means 2 s. */
+    deadlineDelayMs: t.optional(t.integer()),
+  }),
+});
+
+/** Continues a live saga; the driver publishes it on the other language's partition. */
+export const SagaAdvanced = message(SAGA_ADVANCED_TYPE, {
+  shape: t.object({ orderId: t.string(), run: t.string(), family: t.string(), mode: t.string() }),
+});
+
+/**
+ * What the start handler schedules and the deadline handler receives. The handler decodes the
+ * stored text by this definition whatever type name the scheduling language wrote.
+ */
+export const SagaDeadlinePayload = message('orders.interop.SagaDeadlinePayload', {
+  shape: t.object({ orderId: t.string(), run: t.string(), family: t.string() }),
+});
+
+/** The command whose handler answers `INVALID_REQUEST`, so the saga receives a local notice. */
+export const SagaFail = message(SAGA_FAIL_TYPE, {
+  shape: t.object({ sagaId: t.string(), orderId: t.string() }),
+  schema: schema('orders.interop.SagaFail.v1'),
+  responseSchema: schema('orders.interop.SagaFail.Response.v1'),
+});
+
+/** The fail command's answer; its handler never returns one. */
+export const SagaFailReply = message('orders.interop.SagaFail.Reply', { shape: t.object({}) });
+
+/** The command whose handler holds the saga's dispatch lease while it works. */
+export const SagaSlow = message(SAGA_SLOW_TYPE, {
+  shape: t.object({ sagaId: t.string(), orderId: t.string() }),
+  schema: schema('orders.interop.SagaSlow.v1'),
+  responseSchema: schema('orders.interop.SagaSlow.Response.v1'),
+});
+
+export const SagaSlowReply = message('orders.interop.SagaSlow.Reply', { shape: t.object({}) });
+
+/** What the slow command sends to the driver: which language's instance runs it. */
+export const SagaSlowStarted = message(SAGA_SLOW_STARTED_TYPE, {
+  shape: t.object({ sagaId: t.string(), orderId: t.string(), language: t.string() }),
+});
+
+/** The driver's answer to `SlowStarted`; what it carries is not read. */
+export const SagaSlowStartedReply = message('store.runner.SlowStarted.Reply', { shape: t.object({}) });
+
+/**
+ * The shared saga state: the Go and Python probes store exactly these fields under these names, so
+ * any language continues an instance another created.
+ */
+export const InteropSagaState = t.object({
+  orderId: t.string(),
+  run: t.string(),
+  family: t.string(),
+  mode: t.string(),
+  startedBy: t.string(),
+  advancedBy: t.string(),
+  advances: t.integer(),
+  deadlineScheduledBy: t.string(),
+  deadlineFired: t.boolean(),
+  deadlineFiredBy: t.string(),
+  slowRecordedBy: t.string(),
+  noticeBy: t.string(),
+  noticeReason: t.string(),
+  noticeCommandType: t.string(),
+  noticeKey: t.string(),
+  noticeMessage: t.string(),
+  notices: t.integer(),
+});
+
+export type InteropSagaStateValue = t.InferShape<typeof InteropSagaState>;
+
+/** The state of a new instance. */
+export function initialSagaState(): InteropSagaStateValue {
+  return {
+    orderId: '',
+    run: '',
+    family: '',
+    mode: '',
+    startedBy: '',
+    advancedBy: '',
+    advances: 0,
+    deadlineScheduledBy: '',
+    deadlineFired: false,
+    deadlineFiredBy: '',
+    slowRecordedBy: '',
+    noticeBy: '',
+    noticeReason: '',
+    noticeCommandType: '',
+    noticeKey: '',
+    noticeMessage: '',
+    notices: 0,
+  };
+}
+
+/** Publish one saga event through this instance's event store, on the key the driver chose. */
+export const SagaPublish = message('orders.interop.SagaPublish', {
+  shape: t.object({
+    family: t.string(),
+    run: t.string(),
+    id: t.string(),
+    key: t.string(),
+    /** `started` or `advanced`. */
+    kind: t.string(),
+    orderId: t.string(),
+    mode: t.string(),
+    deadlineDelayMs: t.optional(t.integer()),
+  }),
+  schema: schema('orders.interop.SagaPublish.v1'),
+  responseSchema: schema('orders.interop.SagaPublish.Response.v1'),
+});
+
+/** The id the event store accepted. */
+export const SagaPublishReply = message('orders.interop.SagaPublish.Reply', {
+  shape: t.object({ instance: t.string(), published: t.string() }),
+});
+
+/** Read a saga by id, or the live instance associated with `key = value`. */
+export const SagaState = message('orders.interop.SagaState', {
+  shape: t.object({
+    family: t.string(),
+    run: t.string(),
+    type: t.string(),
+    key: t.optional(t.string()),
+    value: t.optional(t.string()),
+    sagaId: t.optional(t.string()),
+  }),
+  schema: schema('orders.interop.SagaState.v1'),
+  responseSchema: schema('orders.interop.SagaState.Response.v1'),
+});
+
+/** One saga instance as the shared store holds it; `state` is its decoded JSON. */
+export const SagaStateReply = message('orders.interop.SagaState.Reply', {
+  shape: t.object({
+    instance: t.string(),
+    found: t.boolean(),
+    sagaId: t.nullable(t.string()),
+    type: t.nullable(t.string()),
+    state: t.anyJson(),
+    version: t.integer(),
+    live: t.integer(),
+    ended: t.boolean(),
+    associations: t.array(t.object({ key: t.string(), value: t.string() })),
+  }),
+});
+
+/** Read the first pending dispatch entry of a saga and the store's pending count. */
+export const SagaDispatch = message('orders.interop.SagaDispatch', {
+  shape: t.object({ family: t.string(), run: t.string(), sagaId: t.string() }),
+  schema: schema('orders.interop.SagaDispatch.v1'),
+  responseSchema: schema('orders.interop.SagaDispatch.Response.v1'),
+});
+
+/** The first pending entry (`pending` false when there is none) and the pending count. */
+export const SagaDispatchReply = message('orders.interop.SagaDispatch.Reply', {
+  shape: t.object({
+    instance: t.string(),
+    pending: t.boolean(),
+    pendingCount: t.integer(),
+    entryId: t.nullable(t.string()),
+    seq: t.integer(),
+    kind: t.nullable(t.string()),
+    type: t.nullable(t.string()),
+    attempts: t.integer(),
+  }),
+});
+
+/** Try to take a saga's dispatch lease as another relay would. */
+export const SagaLease = message('orders.interop.SagaLease', {
+  shape: t.object({ family: t.string(), run: t.string(), sagaId: t.string(), owner: t.string(), untilMs: t.integer() }),
+  schema: schema('orders.interop.SagaLease.v1'),
+  responseSchema: schema('orders.interop.SagaLease.Response.v1'),
+});
+
+/** Whether the probe owner took the lease. */
+export const SagaLeaseReply = message('orders.interop.SagaLease.Reply', {
+  shape: t.object({ instance: t.string(), taken: t.boolean() }),
+});
+
+/** Release a probe owner's dispatch lease. */
+export const SagaRelease = message('orders.interop.SagaRelease', {
+  shape: t.object({ family: t.string(), run: t.string(), sagaId: t.string(), owner: t.string() }),
+  schema: schema('orders.interop.SagaRelease.v1'),
+  responseSchema: schema('orders.interop.SagaRelease.Response.v1'),
+});
+
+/** Whether the release freed the lease (proved by a witness claim). */
+export const SagaReleaseReply = message('orders.interop.SagaRelease.Reply', {
+  shape: t.object({ instance: t.string(), released: t.boolean() }),
+});
+
+/** Read this instance's local view of one saga's failure notice. */
+export const SagaNotice = message('orders.interop.SagaNotice', {
+  shape: t.object({ family: t.string(), run: t.string(), sagaId: t.string() }),
+  schema: schema('orders.interop.SagaNotice.v1'),
+  responseSchema: schema('orders.interop.SagaNotice.Response.v1'),
+});
+
+/**
+ * How many times this instance's ordinary `SagaCommandFailed` handler ran for the saga, and how many
+ * `snodra.SagaCommandFailed` records for it its raw subscription to the family source saw: the
+ * notice is local, so the latter stays 0.
+ */
+export const SagaNoticeReply = message('orders.interop.SagaNotice.Reply', {
+  shape: t.object({ instance: t.string(), language: t.string(), ordinary: t.integer(), published: t.integer() }),
 });
 
 /** Ask what this instance delivered, and about the processed markers of `markers`. */

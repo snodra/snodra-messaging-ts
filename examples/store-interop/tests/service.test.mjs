@@ -1,10 +1,11 @@
 /**
- * The probe's settings, the App it registers per family, the four level-2 commands and the level-3
- * processor-control surface, on the in-memory stores: no Docker, no broker, no hub.
+ * The probe's settings, the App it registers per family, the four level-2 commands, the level-3
+ * processor-control surface and the level-4 saga surface, on the in-memory stores: no Docker, no
+ * broker, no hub.
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { MemoryEventStore, MemoryStore } from 'snodra-messaging';
@@ -20,6 +21,22 @@ import {
   PublishRaw,
   PublishRawReply,
   PublishReply,
+  SagaDispatch,
+  SagaDispatchReply,
+  SagaFail,
+  SagaFailReply,
+  SagaLease,
+  SagaLeaseReply,
+  SagaNotice,
+  SagaNoticeReply,
+  SagaPublish,
+  SagaPublishReply,
+  SagaRelease,
+  SagaReleaseReply,
+  SagaSlowStarted,
+  SagaSlowStartedReply,
+  SagaState,
+  SagaStateReply,
   State,
   StateReply,
   Who,
@@ -29,6 +46,7 @@ import {
   buildProbes,
   deadLetterModeOf,
   instanceName,
+  noticeWatchName,
   processorName,
   settingsFromEnvironment,
   subscriptionName,
@@ -100,7 +118,7 @@ function recordingMessageStore(name) {
 }
 
 /** One probe on the in-memory pair, hubless, with the event store it runs on. */
-function probeOnMemory(family, storeName, eventStoreName) {
+function probeOnMemory(family, storeName, eventStoreName, options = {}) {
   const settings = settingsFromEnvironment(env());
   const eventStore = recordingEventStore(eventStoreName);
   const [probe] = buildProbes(settings, {
@@ -110,6 +128,7 @@ function probeOnMemory(family, storeName, eventStoreName) {
       eventStore: eventStore.store,
       database: null,
     }),
+    ...options,
   });
   assert.equal(probe.family.name, family);
   return { probe, state: eventStore.state, settings };
@@ -224,23 +243,79 @@ test("the commands declare the profile's shared schema documents byte for byte",
       'orders.interop.Poison',
       'orders.interop.Publish',
       'orders.interop.PublishRaw',
+      'orders.interop.SagaDispatch',
+      'orders.interop.SagaFail',
+      'orders.interop.SagaLease',
+      'orders.interop.SagaNotice',
+      'orders.interop.SagaPublish',
+      'orders.interop.SagaRelease',
+      'orders.interop.SagaSlow',
+      'orders.interop.SagaState',
       'orders.interop.State',
       'orders.interop.Who',
     ],
   );
+  const files = readdirSync(new URL('../schemas/', import.meta.url)).filter((name) => name.endsWith('.schema.json'));
+  assert.equal(files.length, 30, 'the 30 shared files of interop/stores/schemas');
+  const used = new Set();
   for (const contract of contracts.messages) {
     assert.equal(contract.schemaOverride, true, `${contract.type} declares an override`);
     assert.equal(contract.payloadVersion, 1);
     assert.equal(contract.responseVersion, 1);
     const name = contract.type;
-    const file = new URL(`../schemas/${name}.v1.schema.json`, import.meta.url);
+    const payloadFile = `${name}.v1.schema.json`;
+    const responseFile = `${name}.Response.v1.schema.json`;
+    const file = new URL(`../schemas/${payloadFile}`, import.meta.url);
     assert.deepEqual(Buffer.from(contract.payloadSchema), readFileSync(file), `${contract.type}'s payload document`);
-    const response = new URL(`../schemas/${name}.Response.v1.schema.json`, import.meta.url);
+    const response = new URL(`../schemas/${responseFile}`, import.meta.url);
     assert.deepEqual(
       Buffer.from(contract.responseSchema),
       readFileSync(response),
       `${contract.type}'s response document`,
     );
+    used.add(payloadFile);
+    used.add(responseFile);
+  }
+  assert.deepEqual([...used].sort(), [...files].sort(), 'every shared file is declared by a contract');
+});
+
+// The generated event documents of the Go probe, as its Register declares them (the saga events
+// have no shared file). Captured on 2026-12-12 from snodra-messaging-go commit c229368
+// (examples/store-interop), by a throwaway test in a copy of that directory whose go.mod replaces
+// the five snodra modules with the local checkout: `newProbe(settings, familyKafka, ...)` then
+// `p.app.Contracts()` printing each `Events[i].Schema`, run with
+// `GOWORK=off GOFLAGS=-mod=mod go test -run TestCaptureEventContracts -count=1 -v .` (Go 1.27).
+// snodra-messaging-python d656cf8 generates the same documents (`Probe(...).app.contracts().events`,
+// serialized with sorted keys and no whitespace): the two agree, so the TypeScript probe must too.
+const GO_EVENT_DOCUMENTS = {
+  'orders.OrderPlaced':
+    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"family":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"poison":{"type":"boolean"},"publisher":{"type":"string"},"run":{"type":"string"},"seq":{"type":"integer"}},"required":["family","id","key","publisher","run","seq"],"title":"orders.OrderPlaced","type":"object"}',
+  'orders.interop.SagaAdvanced':
+    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"family":{"type":"string"},"mode":{"type":"string"},"orderId":{"type":"string"},"run":{"type":"string"}},"required":["family","mode","orderId","run"],"title":"orders.interop.SagaAdvanced","type":"object"}',
+  'orders.interop.SagaStarted':
+    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"deadlineDelayMs":{"type":"integer"},"family":{"type":"string"},"mode":{"type":"string"},"orderId":{"type":"string"},"run":{"type":"string"}},"required":["family","mode","orderId","run"],"title":"orders.interop.SagaStarted","type":"object"}',
+};
+
+test("the consumed events' generated documents are the Go and Python probes'", () => {
+  const settings = settingsFromEnvironment(env());
+  const [probe] = buildProbes(settings, {
+    hubEnabled: false,
+    stores: () => ({
+      store: recordingMessageStore('memory'),
+      eventStore: recordingEventStore('kafka').store,
+      database: null,
+    }),
+  });
+  const events = probe.app.contracts().events;
+  assert.deepEqual(
+    events.map((contract) => contract.type),
+    Object.keys(GO_EVENT_DOCUMENTS),
+    'the saga events and OrderPlaced; the local SagaCommandFailed notice has no contract',
+  );
+  for (const contract of events) {
+    assert.equal(contract.version, 1, contract.type);
+    assert.equal(contract.schemaOverride, false, `${contract.type} is generated, not overridden`);
+    assert.equal(Buffer.from(contract.schema).toString('utf8'), GO_EVENT_DOCUMENTS[contract.type], contract.type);
   }
 });
 
@@ -253,10 +328,15 @@ probeTest('the probe registers its instance and subscription and answers Who', a
       language: 'typescript',
       family: 'kafka',
     });
-    assert.deepEqual(
-      state.subscriptions.map((spec) => spec.name),
-      [subscriptionName('kafka')],
-    );
+    assert.deepEqual(state.subscriptions.map((spec) => spec.name).sort(), [
+      'store-interop.default',
+      subscriptionName('kafka'),
+      noticeWatchName('kafka', 'typescript'),
+    ]);
+    assert.equal(noticeWatchName('kafka', 'typescript'), 'store-interop.interop-kafka-notice-typescript');
+    for (const spec of state.subscriptions) {
+      assert.equal(spec.source, 'snodra.interop.run1.kafka', `${spec.name} reads the family source`);
+    }
     assert.equal(instanceName('typescript', 'kafka'), 'typescript-kafka');
     assert.equal(subscriptionName('kafka'), 'store-interop.interop-kafka');
     const reply = await probe.app.send(State({ markers: [] }), StateReply);
@@ -561,11 +641,14 @@ probeTest('the rabbitmq family dead-letters to the event store and the probe rec
   });
   await probe.start();
   try {
-    assert.deepEqual(
-      eventStore.state.subscriptions.map((spec) => spec.name),
-      [subscriptionName('rabbitmq'), 'store-interop.interop-rabbitmq-dlt-typescript'],
-    );
-    assert.equal(eventStore.state.subscriptions[1].source, 'snodra.interop.run1.rabbitmq.dlt');
+    assert.deepEqual(eventStore.state.subscriptions.map((spec) => spec.name).sort(), [
+      'store-interop.default',
+      subscriptionName('rabbitmq'),
+      'store-interop.interop-rabbitmq-dlt-typescript',
+      'store-interop.interop-rabbitmq-notice-typescript',
+    ]);
+    const dltSpec = eventStore.state.subscriptions.find((spec) => spec.name.endsWith('-dlt-typescript'));
+    assert.equal(dltSpec.source, 'snodra.interop.run1.rabbitmq.dlt');
 
     const published = await probe.app.send(
       Poison({ family: 'rabbitmq', publisher: 'typescript', run: 'run1', id: 'poison-dlt', key: 'a' }),
@@ -592,6 +675,376 @@ probeTest('the rabbitmq family dead-letters to the event store and the probe rec
     assert.equal(event.headers['snodra-dlt-original-topic'], 'snodra.interop.run1.rabbitmq');
     assert.equal(event.payload.id, 'poison-dlt');
     assert.equal(event.payload.poison, true);
+  } finally {
+    await probe.stop();
+  }
+});
+
+// --- the level-4 saga surface ---
+
+/** Short saga timings, so the relay and the deadline scheduler run within a test. */
+const FAST_SAGAS = { sagaSettings: { sagaRelayPollIntervalMs: 20, deadlinePollIntervalMs: 20 } };
+
+/** The 17 fields of the shared saga state, as the Go probe's `InteropSagaState` names them. */
+const STATE_FIELDS = [
+  'advancedBy',
+  'advances',
+  'deadlineFired',
+  'deadlineFiredBy',
+  'deadlineScheduledBy',
+  'family',
+  'mode',
+  'noticeBy',
+  'noticeCommandType',
+  'noticeKey',
+  'noticeMessage',
+  'noticeReason',
+  'notices',
+  'orderId',
+  'run',
+  'slowRecordedBy',
+  'startedBy',
+];
+
+/** Publishes one saga event through the probe's `SagaPublish`. */
+async function sagaPublish(probe, fields) {
+  return probe.app.send(SagaPublish({ family: 'kafka', run: 'run1', mode: 'continue', ...fields }), SagaPublishReply);
+}
+
+/** The live saga of `order`, read by its association as the driver reads it. */
+function sagaByOrder(probe, order) {
+  return probe.app.send(
+    SagaState({ family: 'kafka', run: 'run1', type: 'interop-saga', key: 'orderId', value: order, sagaId: '' }),
+    SagaStateReply,
+  );
+}
+
+/** Waits until the saga of `order` exists and `ok(state)` holds; returns the reply. */
+async function waitSaga(probe, order, ok, what) {
+  let reply;
+  await waitUntil(async () => {
+    reply = await sagaByOrder(probe, order);
+    return reply.found && ok(reply.state);
+  }, what);
+  return reply;
+}
+
+probeTest('a saga started and advanced through SagaPublish keeps the shared state shape', async () => {
+  const { probe, state: recorded } = probeOnMemory('kafka', 'memory', 'kafka', FAST_SAGAS);
+  await probe.start();
+  try {
+    const published = await sagaPublish(probe, { id: 'start-1', key: 'k-1', kind: 'started', orderId: 'order-1' });
+    assert.deepEqual(published, { instance: 'typescript-kafka', published: 'start-1' });
+    const event = recorded.publishes.find((sent) => sent.id === 'start-1');
+    assert.equal(event.type, 'orders.interop.SagaStarted');
+    assert.equal(event.key, 'k-1');
+    assert.equal(event.source, 'snodra.interop.run1.kafka');
+    assert.equal(event.headers.type, 'orders.interop.SagaStarted');
+    assert.equal(event.headers.id, 'start-1');
+    assert.equal(event.headers.correlationId, 'start-1');
+    assert.equal(event.headers.source, 'store-interop');
+    assert.equal(event.headers.userId, '');
+    assert.deepEqual(JSON.parse(Buffer.from(event.payload).toString('utf8')), {
+      orderId: 'order-1',
+      run: 'run1',
+      family: 'kafka',
+      mode: 'continue',
+    });
+
+    const started = await waitSaga(probe, 'order-1', (state) => state.startedBy === 'typescript', 'the start');
+    assert.equal(started.instance, 'typescript-kafka');
+    assert.equal(started.type, 'interop-saga');
+    assert.equal(started.version, 0);
+    assert.equal(started.live, 1);
+    assert.equal(started.ended, false);
+    assert.deepEqual(started.associations, [{ key: 'orderId', value: 'order-1' }]);
+    assert.deepEqual(Object.keys(started.state).sort(), STATE_FIELDS);
+    assert.deepEqual(started.state, {
+      orderId: 'order-1',
+      run: 'run1',
+      family: 'kafka',
+      mode: 'continue',
+      startedBy: 'typescript',
+      advancedBy: '',
+      advances: 0,
+      deadlineScheduledBy: 'typescript',
+      deadlineFired: false,
+      deadlineFiredBy: '',
+      slowRecordedBy: '',
+      noticeBy: '',
+      noticeReason: '',
+      noticeCommandType: '',
+      noticeKey: '',
+      noticeMessage: '',
+      notices: 0,
+    });
+
+    await sagaPublish(probe, { id: 'advance-1', key: 'k-2', kind: 'advanced', orderId: 'order-1' });
+    const advanced = await waitSaga(probe, 'order-1', (state) => state.advances >= 1, 'the advance');
+    assert.equal(advanced.state.advancedBy, 'typescript');
+    assert.equal(advanced.state.advances, 1);
+    assert.equal(advanced.version, 1);
+    assert.equal(advanced.live, 1);
+    assert.equal(advanced.sagaId, started.sagaId);
+
+    // By id: the same instance, and the live count of its first association.
+    const byId = await probe.app.send(
+      SagaState({ family: 'kafka', run: 'run1', type: 'interop-saga', sagaId: started.sagaId }),
+      SagaStateReply,
+    );
+    assert.deepEqual(byId, advanced);
+
+    // An advance for an order with no live saga starts nothing.
+    await sagaPublish(probe, { id: 'advance-2', key: 'k-3', kind: 'advanced', orderId: 'order-none' });
+    await sagaPublish(probe, { id: 'start-2', key: 'k-3', kind: 'started', orderId: 'order-2' });
+    await waitSaga(probe, 'order-2', () => true, 'the second start, after the orphan advance');
+    const missing = await sagaByOrder(probe, 'order-none');
+    assert.deepEqual(missing, {
+      instance: 'typescript-kafka',
+      found: false,
+      sagaId: null,
+      type: null,
+      state: null,
+      version: 0,
+      live: 0,
+      ended: false,
+      associations: [],
+    });
+
+    // A start that carries a delay sends it; one that does not leaves the field out, as Go does.
+    await sagaPublish(probe, {
+      id: 'start-3',
+      key: 'k-4',
+      kind: 'started',
+      orderId: 'order-3',
+      deadlineDelayMs: 60_000,
+    });
+    const delayed = recorded.publishes.find((sent) => sent.id === 'start-3');
+    assert.equal(JSON.parse(Buffer.from(delayed.payload).toString('utf8')).deadlineDelayMs, 60_000);
+  } finally {
+    await probe.stop();
+  }
+});
+
+probeTest('the saga commands refuse what Go and Python refuse', async () => {
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka', FAST_SAGAS);
+  await probe.start();
+  try {
+    await assert.rejects(
+      sagaPublish(probe, { id: 'x', key: 'k', kind: 'other', orderId: 'o' }),
+      /kind is started or advanced/,
+    );
+    await assert.rejects(
+      sagaPublish(probe, { id: '', key: 'k', kind: 'started', orderId: 'o' }),
+      /id, key and orderId are required/,
+    );
+    await assert.rejects(
+      sagaPublish(probe, { id: 'x', key: 'k', kind: 'started', orderId: 'o', family: 'mongo' }),
+      /this instance is the kafka family, not mongo/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaState({ family: 'kafka', run: 'run1', type: '' }), SagaStateReply),
+      /type is required/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId: '' }), SagaDispatchReply),
+      /sagaId is required/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaLease({ family: 'kafka', run: 'run1', sagaId: 's', owner: 'o', untilMs: 0 }), SagaLeaseReply),
+      /sagaId, owner and untilMs are required/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId: 's', owner: '' }), SagaReleaseReply),
+      /sagaId and owner are required/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaNotice({ family: 'kafka', run: 'run2', sagaId: 's' }), SagaNoticeReply),
+      /belongs to run run1, not run2/,
+    );
+    await assert.rejects(
+      probe.app.send(SagaFail({ sagaId: 's', orderId: 'o' }), SagaFailReply),
+      (error) => error.code === 'INVALID_REQUEST' && /fails on purpose/.test(error.message),
+    );
+  } finally {
+    await probe.stop();
+  }
+});
+
+probeTest('a notice-mode advance records SagaFail, whose INVALID notice stays local', async () => {
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka', FAST_SAGAS);
+  await probe.start();
+  try {
+    await sagaPublish(probe, { id: 'n-start', key: 'k-1', kind: 'started', orderId: 'order-n', mode: 'notice' });
+    const started = await waitSaga(probe, 'order-n', () => true, 'the start');
+    await sagaPublish(probe, { id: 'n-advance', key: 'k-2', kind: 'advanced', orderId: 'order-n', mode: 'notice' });
+    const noticed = await waitSaga(probe, 'order-n', (state) => state.notices >= 1, 'the failure notice');
+    const sagaId = started.sagaId;
+    assert.equal(noticed.state.notices, 1);
+    assert.equal(noticed.state.noticeBy, 'typescript');
+    assert.equal(noticed.state.noticeReason, 'INVALID');
+    assert.equal(noticed.state.noticeCommandType, 'orders.interop.SagaFail');
+    assert.ok(noticed.state.noticeKey.startsWith(`${sagaId}:`), noticed.state.noticeKey);
+    assert.match(noticed.state.noticeMessage, /fails on purpose/);
+    assert.equal(noticed.state.advancedBy, 'typescript');
+
+    const dispatch = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    assert.deepEqual(dispatch, {
+      instance: 'typescript-kafka',
+      pending: false,
+      pendingCount: 0,
+      entryId: null,
+      seq: 0,
+      kind: null,
+      type: null,
+      attempts: 0,
+    });
+
+    await waitUntil(async () => {
+      const notice = await probe.app.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
+      return notice.ordinary === 1;
+    }, 'the ordinary notice handler');
+    const notice = await probe.app.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
+    assert.deepEqual(notice, { instance: 'typescript-kafka', language: 'typescript', ordinary: 1, published: 0 });
+    const other = await probe.app.send(
+      SagaNotice({ family: 'kafka', run: 'run1', sagaId: 'another-saga' }),
+      SagaNoticeReply,
+    );
+    assert.deepEqual(other, { instance: 'typescript-kafka', language: 'typescript', ordinary: 0, published: 0 });
+  } finally {
+    await probe.stop();
+  }
+});
+
+probeTest('the notice watch counts a snodra.SagaCommandFailed record published on the family source', async () => {
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka', FAST_SAGAS);
+  await probe.start();
+  try {
+    await probe.eventStore.publish({
+      source: 'snodra.interop.run1.kafka',
+      id: 'failed:saga-x:1000',
+      type: 'snodra.SagaCommandFailed',
+      key: 'saga-x',
+      headers: { type: 'snodra.SagaCommandFailed', id: 'failed:saga-x:1000', correlationId: 'c' },
+      payload: Buffer.from(
+        JSON.stringify({
+          sagaId: 'saga-x',
+          commandType: 'orders.interop.SagaFail',
+          idempotencyKey: 'saga-x:1000',
+          reason: 'INVALID',
+          message: 'published by mistake',
+        }),
+        'utf8',
+      ),
+    });
+    await waitUntil(async () => {
+      const notice = await probe.app.send(
+        SagaNotice({ family: 'kafka', run: 'run1', sagaId: 'saga-x' }),
+        SagaNoticeReply,
+      );
+      return notice.published === 1;
+    }, 'the watch to count the published notice');
+  } finally {
+    await probe.stop();
+  }
+});
+
+probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is answered', async () => {
+  let answer;
+  const answered = new Promise((resolve) => {
+    answer = resolve;
+  });
+  const slowStarted = [];
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka', {
+    ...FAST_SAGAS,
+    register: (app) => {
+      // The driver's side: it answers SlowStarted only after probing the lease.
+      app.commandHandler(SagaSlowStarted, SagaSlowStartedReply, async (command) => {
+        slowStarted.push(command);
+        await answered;
+        return SagaSlowStartedReply({});
+      });
+    },
+  });
+  await probe.start();
+  try {
+    await sagaPublish(probe, { id: 'l-start', key: 'k-1', kind: 'started', orderId: 'order-l', mode: 'lease' });
+    const started = await waitSaga(probe, 'order-l', () => true, 'the start');
+    const sagaId = started.sagaId;
+    await sagaPublish(probe, { id: 'l-advance', key: 'k-2', kind: 'advanced', orderId: 'order-l', mode: 'lease' });
+    const recorded = await waitSaga(probe, 'order-l', (state) => state.advances >= 1, 'the advance');
+    assert.equal(recorded.state.slowRecordedBy, 'typescript');
+    await waitFor(() => slowStarted.length === 1, 'the slow handler to tell the driver');
+    assert.deepEqual(slowStarted[0], { sagaId, orderId: 'order-l', language: 'typescript' });
+
+    const dispatch = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    assert.equal(dispatch.instance, 'typescript-kafka');
+    assert.equal(dispatch.pending, true);
+    assert.equal(dispatch.pendingCount, 1);
+    assert.equal(dispatch.entryId, `${sagaId}:${dispatch.seq}`);
+    assert.equal(dispatch.seq, 1000);
+    assert.equal(dispatch.kind, 'COMMAND');
+    assert.equal(dispatch.type, 'orders.interop.SagaSlow');
+    assert.equal(dispatch.attempts, 0);
+
+    const owner = `interop-probe-run1-${sagaId}`;
+    const lease = await probe.app.send(
+      SagaLease({ family: 'kafka', run: 'run1', sagaId, owner, untilMs: Date.now() + 10_000 }),
+      SagaLeaseReply,
+    );
+    assert.deepEqual(lease, { instance: 'typescript-kafka', taken: false });
+
+    answer();
+    await waitUntil(async () => {
+      const now = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+      return !now.pending;
+    }, 'the slow entry to be sent');
+    let released;
+    await waitUntil(async () => {
+      released = await probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+      return released.released;
+    }, 'the relay to let go of the lease');
+    assert.deepEqual(released, { instance: 'typescript-kafka', released: true });
+
+    // The probe's own claim and release, as the driver's lease probe does after the entry was sent.
+    const taken = await probe.app.send(
+      SagaLease({ family: 'kafka', run: 'run1', sagaId, owner, untilMs: Date.now() + 10_000 }),
+      SagaLeaseReply,
+    );
+    assert.equal(taken.taken, true);
+    const freed = await probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+    assert.equal(freed.released, true);
+    assert.equal(slowStarted.length, 1, 'the slow handler ran once');
+  } finally {
+    answer();
+    await probe.stop();
+  }
+});
+
+probeTest('a deadline-mode start schedules saga-timeout and the scheduler fires it', async () => {
+  const { probe } = probeOnMemory('kafka', 'memory', 'kafka', FAST_SAGAS);
+  await probe.start();
+  try {
+    await sagaPublish(probe, {
+      id: 'd-start',
+      key: 'k-1',
+      kind: 'started',
+      orderId: 'order-d',
+      mode: 'deadline',
+      deadlineDelayMs: 100,
+    });
+    const started = await waitSaga(probe, 'order-d', () => true, 'the start');
+    assert.equal(started.state.deadlineScheduledBy, 'typescript');
+    const fired = await waitSaga(probe, 'order-d', (state) => state.deadlineFired, 'the deadline to fire');
+    assert.equal(fired.state.deadlineFiredBy, 'typescript');
+    assert.equal(fired.state.startedBy, 'typescript');
+    assert.equal(fired.live, 1, 'the deadline does not end the saga');
+
+    // The other modes schedule nothing.
+    await sagaPublish(probe, { id: 'c-start', key: 'k-2', kind: 'started', orderId: 'order-c' });
+    await waitSaga(probe, 'order-c', () => true, 'the continue start');
+    const deadlines = await probe.store.sagas.deadlines.countOverdueByName(Date.now() + 3_600_000);
+    assert.deepEqual(deadlines, {});
   } finally {
     await probe.stop();
   }
