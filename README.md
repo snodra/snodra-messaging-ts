@@ -178,7 +178,9 @@ Feature level 4 is not claimed. The six packages are published on npm; `latest` 
   one; each also runs `level: 3`, the event store's nine plus the capability checks its declarations pick (the six
   of `EVENT_STORE_L3_CHECKS`) and the message store's nine plus the eight of `MESSAGE_STORE_L3_CHECKS`. The message
   store kit also supports opt-in `level: 4`, adding the eleven checks in `MESSAGE_STORE_L4_CHECKS`. A kit
-  imports Node's standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else.
+  imports Node's standard library (`node:assert/strict` and `node:crypto`) and the core, nothing else. The same subpath
+  ships the saga fixture (`sagaFixture`, `SagaFixture`, `SAGA_FIXTURE_DEFAULT_TIME`,
+  `packages/snodra-messaging/src/testing/saga-fixture.ts`; see [Sagas](#sagas)).
 - Four store add-ons, each a workspace package with its client as its only new dependency: `snodra-messaging-kafka`
   (`@confluentinc/kafka-javascript`), `snodra-messaging-rabbitmq` (`rabbitmq-stream-js-client`),
   `snodra-messaging-sql` (`pg` and `mysql2`) and `snodra-messaging-mongo` (`mongodb`). Each is published on npm; each
@@ -303,7 +305,7 @@ Feature level 4 is not claimed. The six packages are published on npm; `latest` 
   `settingsFromEnv`, `authenticated`, `role`, `callerMatches`, `messageMatches`, the event-store and message-store ports
   with their errors and `MemoryEventStore`/`MemoryStore`, `checkOutboxPayload`, the contracts and auth-status types,
   the stable errors and the types their signatures need; `package.json` maps the package's `exports` to the built ESM
-  with its declarations, and the `./testing` subpath to the two kits.
+  with its declarations, and the `./testing` subpath to the two kits and the saga fixture.
 - An internal codec (`packages/snodra-messaging/src/internal/payload.ts`) that reads and writes a JSON object as UTF-8
   bytes and treats named top-level fields as integers without losing precision.
 - An internal stream wrapper (`packages/snodra-messaging/src/internal/transport.ts`) that opens one `Hub.Connect`
@@ -418,7 +420,7 @@ the `Gathered`/`GatherPart` and
 `TokenResult` and `EventConsumeOutcome` types, the event and message store ports with their entries, deliveries,
 subscription specs and errors, `MemoryEventStore` and `MemoryStore`, `checkOutboxPayload`, `EventHandlerOptions` and
 `PublishOptions`, the contracts and auth-status types, the stable errors and the types their signatures need. The
-`snodra-messaging/testing` subpath exposes the two kits. The codec, the stream wrapper,
+`snodra-messaging/testing` subpath exposes the two kits and the saga fixture. The codec, the stream wrapper,
 the heartbeat loop, the stream reader, the connect handshake, the reconnect loop, the credential, the TLS transport,
 the identity resolver, the JWKS verifier, the trace floor, the handler context storage, the outbound stream queue, the
 credit ledger, the served-subscription registry, the event registry, the outbox, the consumer and the test fixtures are
@@ -903,6 +905,15 @@ instances and pending dispatch entries immediately and every 15 seconds after ea
 saga type is included from the first successful sample, even at zero. The scheduler separately refreshes
 `deadlinesDue` each poll; a counted name remains at zero when no longer overdue. `observeGauges` reads the cached
 snapshots; shutdown waits for any outstanding sample. Feature level 4 is not claimed.
+
+`sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,
+timers or background loops, over the production saga stage and deadline firing on a `MemoryStore` with one attempt
+per step. Every step is awaited; a step called before the previous one settled is refused. A handler error or a state
+that does not round-trip fails the step naming the saga. `whenCommandFailed` delivers the notice `failed:<entryId>`
+of the last matching recorded command and refuses a command never sent. `whenTimeElapses` fires each due deadline at
+its own due time, in due order, at most 10 000 per step. The dispatch expectations compare type and canonical JSON
+with what the `when…` steps recorded since the last `given…` step. See the
+[package README](packages/snodra-messaging/README.md#testing-sagas).
 
 ## Idempotent adapters
 

@@ -153,7 +153,22 @@ import {
   type EventStoreCheck,
   type EventStoreKit,
   runEventStoreConformance,
+  SAGA_FIXTURE_DEFAULT_TIME,
+  type SagaFixture,
+  sagaFixture,
 } from '../src/testing/index.js';
+
+const paymentFixture: SagaFixture<{ step: 'charging' | 'charged' }> = sagaFixture(
+  Payment.start(SagaPlaced, { association: 'orderId' }, () => {}),
+  { now: SAGA_FIXTURE_DEFAULT_TIME },
+);
+const fixtureStep: Promise<void> = paymentFixture.whenCommandFailed(
+  SagaPlaced({ orderId: 'o', quantity: 1 }),
+  'DENIED',
+);
+// @ts-expect-error a reason outside the failure reasons does not type-check
+void paymentFixture.whenCommandFailed(SagaPlaced({ orderId: 'o', quantity: 1 }), 'BROKEN');
+void fixtureStep;
 
 const PlaceOrder = message('orders.PlaceOrder', {
   version: 2,

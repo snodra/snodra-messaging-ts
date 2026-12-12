@@ -1173,6 +1173,29 @@ export interface ProcessorPauseOptions {
   readonly timeoutMs?: number;
 }
 
+let prepareFixtureStage: (app: App) => SagaStage;
+
+/**
+ * @internal The saga fixture's seam (`snodra-messaging/testing`): a hubless app that registers
+ * `definition` as `app.saga` does and returns the production saga stage it would run, over `store`
+ * and `clock`, with one attempt per step. The app is never started: no hub, no consumer, no relay,
+ * no scheduler and no timer. The package's entry point does not export it.
+ */
+export function sagaFixtureStage(
+  definition: SagaDefinition<unknown>,
+  stores: { readonly store: MessageStore; readonly eventStore: EventStore },
+  clock: Clock,
+): SagaStage {
+  const app = new App(
+    { service: 'saga-fixture', address: '', sagasEnabled: true, sagaMaxAttempts: 1 },
+    { store: stores.store, eventStore: stores.eventStore, clock },
+  );
+  app.saga(definition);
+  // What `start()` would hand the store before anything reads or writes it.
+  if (isStoreLifecycle(stores.store)) stores.store.useClock(() => clock.now());
+  return prepareFixtureStage(app);
+}
+
 /**
  * One service instance on one hub: it registers the command and query types it handles, serves
  * the requests the hub forwards, and sends commands and queries through the same stream.
@@ -1186,6 +1209,14 @@ export interface ProcessorPauseOptions {
  * still waiting fail.
  */
 export class App {
+  static {
+    prepareFixtureStage = (app) => {
+      app.prepareSagaStage();
+      if (app.sagaStage === undefined) throw new SagaError('the saga fixture could not build the saga stage');
+      return app.sagaStage;
+    };
+  }
+
   private readonly settings: ResolvedSettings;
   private readonly clock: Clock;
   private readonly telemetry: ReturnType<typeof guardedTelemetry>;

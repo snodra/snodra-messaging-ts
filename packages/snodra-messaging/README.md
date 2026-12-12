@@ -57,6 +57,37 @@ saga and pending dispatch counts sampled at startup and every 15 seconds, plus t
 
 See the [workspace README](../../README.md#sagas).
 
+## Testing sagas
+
+`sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step, in memory, with no
+hub, timer or background loop. It runs the production saga stage and deadline firing over a `MemoryStore`, with one
+attempt per step. The clock starts at `SAGA_FIXTURE_DEFAULT_TIME` (2026-01-01T00:00:00.000Z) unless `now` is given.
+
+```ts
+import { sagaFixture } from 'snodra-messaging/testing';
+
+const fixture = sagaFixture(orderPayment, { now: new Date('2026-11-03T10:00:00Z') });
+await fixture.whenEvent(OrderPlaced({ orderId: 'o-1', amount: 42 }));
+await fixture.expectDispatchedCommands(ChargeCard({ orderId: 'o-1', paymentRef: 'pay-o-1', amount: 42 }));
+await fixture.expectScheduledDeadline('charge-timeout', new Date('2026-11-03T10:15:00Z'));
+await fixture.whenTimeElapses(15 * 60_000);
+await fixture.expectSagaEnded();
+```
+
+Every step returns a promise and must be awaited. A step called before the previous one settled is refused, so a
+missing `await` fails the next step. The steps are `givenEvents`, `givenCurrentTime`, `whenEvent`,
+`whenCommandFailed`, `whenTimeElapses` and the `expect…` checks:
+
+- A step fails with an `Error` naming the saga and the event when a handler throws or the state does not round-trip
+  through its shape; the failed step leaves nothing behind.
+- `whenCommandFailed(command, reason, message?)` delivers the `snodra.SagaCommandFailed` notice `failed:<entryId>` for
+  the last recorded command of that type and payload. It refuses a command no saga sent.
+- `whenTimeElapses(ms)` fires each due deadline at its own due time, in due order. Deadlines due together fire in the
+  order they were scheduled. It fails after 10 000 deadlines in one step.
+- `expectDispatchedCommands` and `expectPublishedEvents` compare type and canonical JSON, in order, with what the
+  `when…` steps recorded since the last `given…` step. Expectations fail with an `AssertionError` saying what was
+  expected and found.
+
 ## Idempotent adapters
 
 Use `app.idempotentCommandHandler` or `app.idempotentEventHandler` with a message store that implements

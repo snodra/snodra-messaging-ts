@@ -1481,8 +1481,36 @@ class MemorySagaMarkers implements SagaMarkerStore {
   }
 }
 
+/** @internal Copies of the committed saga records of a `MemoryStore`, each in insertion order. */
+export interface MemorySagaRecords {
+  sagas(): SagaDocument[];
+  dispatch(): SagaDispatchDocument[];
+  scheduledDeadlines(): DeadlineDocument[];
+}
+
+let readSagaRecords: (store: MemoryStore<unknown>) => MemorySagaRecords;
+
+/** @internal What the saga fixture reads; the package root does not export it. */
+export function memorySagaRecords(store: MemoryStore<unknown>): MemorySagaRecords {
+  return readSagaRecords(store);
+}
+
 /** The in-memory message store: see the module comment. */
 export class MemoryStore<Inner = never> implements MessageStore<Inner>, StoreLifecycle {
+  static {
+    readSagaRecords = (store) => {
+      const data = store.#memory.data;
+      return {
+        sagas: () => [...data.sagas.values()].map(copySaga),
+        dispatch: () => [...data.dispatch.values()].map(copyDispatch),
+        scheduledDeadlines: () =>
+          [...data.deadlines.values()]
+            .filter((deadline) => deadline.status === 'SCHEDULED')
+            .map((deadline) => ({ ...deadline })),
+      };
+    };
+  }
+
   readonly name = NAME;
   readonly outbox: OutboxStore;
   readonly processed: ProcessedStore;
