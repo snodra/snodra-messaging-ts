@@ -9,8 +9,8 @@ import {
   MessageStoreConflictError,
   message,
   NoTelemetry,
-  saga,
   SagaError,
+  saga,
   t,
 } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
