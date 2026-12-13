@@ -67,7 +67,9 @@ Explicit plain writes and external side effects are outside that protection. The
 100 due deadlines per poll. It fires each in its own saga transaction or cancels it if its saga is missing or ended,
 or has no handler for that name. Failed firings can be retried after the claim expires. The scheduler skips known
 stale claims; a commit already in progress is still awaited. Shutdown awaits an already issued claim or firing,
-and starts no further deadline work.
+and starts no further deadline work. A deadline or retry handler that ignores its signal gets five seconds, then is
+abandoned and rolls back; an abandoned deadline fires again once its claim expires. Neither handler can stop its own
+app: `stop()` rejects with `SagaError`.
 
 Use `app.sagaFailures` on a started app to list, retry or discard parked saga events. A compatible retry deletes
 the parked row in the same transaction that applies the event; an incompatible row stays available to inspect or
