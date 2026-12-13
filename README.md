@@ -926,7 +926,9 @@ transaction leaves the claim to expire so it can be claimed again. The scheduler
 or changed owners; the store cannot fence a commit already in progress. Deadline handling is at least once.
 Deadlines whose saga is missing or ended, or whose handler was removed, are cancelled.
 Shutdown aborts the handler's signal and awaits an in-flight firing or issued claim before stopping the consumers;
-a claim that returns during shutdown is left to expire.
+a claim that returns during shutdown is left to expire. A handler that ignores its signal gets five seconds, then is
+abandoned: its firing rolls back and its claim expires, so the deadline fires again later. A deadline handler cannot
+stop its own app: `stop()` rejects with `SagaError`.
 
 While the app is started, `app.sagaFailures.list(sagaType?)` lists parked events oldest last failure first.
 `retry(id)` and `retryAll(sagaType)` reapply compatible events to the original saga type and remove each parked
@@ -936,6 +938,7 @@ attempts while preserving newer failure details. `discard(id)` removes a row wit
 and discard both preserve the event marker that prevents an ordinary redelivery from applying it. A retry leaves
 a replacement with different event data or first-failure time alone. Shutdown refuses new administration calls,
 signals running retries to stop, and waits for admitted operations and any already-issued store work to settle.
+A retry handler that ignores its signal gets five seconds, then is abandoned and its retry rolls back.
 A retry handler cannot stop its own app: `stop()` rejects with `SagaError`, and shutdown must be requested
 outside that handler. Concurrent retries of one row through a shared local store are ordered through failure
 bookkeeping. Exhausted store conflicts surface to the caller if the same parked row still exists.

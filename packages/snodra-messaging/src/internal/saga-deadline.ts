@@ -3,6 +3,8 @@ import type { ResolvedSettings } from '../settings.js';
 import { type DeadlineStore, NO_TRANSACTION, runInTransaction } from '../store.js';
 import type { Telemetry } from '../telemetry.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
+import { DRAIN_MS } from './saga-dispatch.js';
+import { inSagaDeadlineHandler } from './saga-scope.js';
 import type { SagaStage } from './saga-stage.js';
 
 const BATCH_SIZE = 100;
@@ -19,6 +21,7 @@ interface SchedulerDeps {
 export class SagaDeadlineScheduler {
   private readonly owner = randomUUID();
   private readonly shutdown = new AbortController();
+  private readonly drain = new AbortController();
   private readonly counts: boolean;
   private sample: ReadonlyMap<string, number> = new Map();
   private running = false;
@@ -39,11 +42,23 @@ export class SagaDeadlineScheduler {
     this.tick();
   }
 
+  /** Whether the caller runs inside a deadline handler this scheduler fired. */
+  inHandler(): boolean {
+    return inSagaDeadlineHandler(this.shutdown.signal);
+  }
+
   async stop(): Promise<void> {
     this.cancelDelay?.();
     this.cancelDelay = undefined;
     this.shutdown.abort();
-    await this.poll;
+    if (this.poll === undefined) return;
+    // Bound the wait on a handler, not on store operations: the abandoned firing rolls back.
+    const cancelDrain = scheduleDelay(this.deps.clock, DRAIN_MS, () => this.drain.abort());
+    try {
+      await this.poll;
+    } finally {
+      cancelDrain();
+    }
   }
 
   runOnce(): Promise<void> {
@@ -85,7 +100,7 @@ export class SagaDeadlineScheduler {
         // A claim is still held at equality, as in the repositories' strict expiry comparison.
         if (deadline.claimedBy !== this.owner || (deadline.claimedUntilMs ?? until) < clock.now()) break;
         try {
-          await stage.applyDeadline(deadline, signal, this.owner);
+          await stage.applyDeadline(deadline, signal, this.owner, this.drain.signal);
         } catch (error) {
           warn(`deadline ${deadline.id} (${deadline.name}) failed; its claim will expire`, error);
         }

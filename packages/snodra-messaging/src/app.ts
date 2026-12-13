@@ -1260,6 +1260,8 @@ export class App {
   private sagaStage: SagaStage | undefined;
   private sagaRelay: SagaDispatchRelay | undefined;
   private sagaDeadlines: SagaDeadlineScheduler | undefined;
+  /** Kept after stop, so a deadline handler still running then cannot stop its own app. */
+  private readonly deadlineSchedulers: SagaDeadlineScheduler[] = [];
   private sagaGauges: SagaGaugeSampler | undefined;
   private readonly sagaStop = new AbortController();
   private ingress: ExternalIngress | undefined;
@@ -1273,13 +1275,14 @@ export class App {
       this.requireStartedForSagaFailures();
       return failures;
     },
-    async (failure, signal) => {
+    async (failure, signal, abandon) => {
       if (this.sagaStage === undefined) {
         throw new InvalidRequestError(`saga type '${failure.sagaType}' does not run in this app`);
       }
-      return this.sagaStage.reapply(failure, signal);
+      return this.sagaStage.reapply(failure, signal, abandon);
     },
     () => this.requireStartedForSagaFailures(),
+    () => this.clock,
   );
 
   /** The administration of parked saga events. Its operations require a started app. */
@@ -1695,6 +1698,9 @@ export class App {
     }
     if (this.sagaAdmin.inRetryHandler()) {
       return Promise.reject(new SagaError('stop the app outside its saga failure retry handler'));
+    }
+    if (this.deadlineSchedulers.some((scheduler) => scheduler.inHandler())) {
+      return Promise.reject(new SagaError('stop the app outside its saga deadline handler'));
     }
     switch (this.state) {
       case 'stopped':
@@ -2769,6 +2775,7 @@ export class App {
       telemetry: { countsSagas },
       settings: this.settings,
     });
+    this.deadlineSchedulers.push(this.sagaDeadlines);
     if (countsSagas) this.sagaGauges = new SagaGaugeSampler(ports, this.sagas.types(), this.clock);
     if (this.state !== 'started') return;
     this.sagaRelay.start();

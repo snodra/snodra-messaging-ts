@@ -8,6 +8,7 @@ import {
   MemoryStore,
   message,
   NoTelemetry,
+  SagaError,
   saga,
   t,
 } from '../dist/index.js';
@@ -588,7 +589,21 @@ deadlineTest('the app does not poll without an enabled saga', async (t) => {
   }
 });
 
-deadlineTest('app stop waits for a firing already inside its transaction and never starts another', async (t) => {
+async function settled(promise, turns = 20) {
+  let done = false;
+  void promise.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  for (let turn = 0; turn < turns && !done; turn += 1) await setImmediate();
+  return done;
+}
+
+deadlineTest('app stop gives a firing that ignores its signal five seconds, then abandons it', async (t) => {
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const def = payment().deadline('timeout', {}, async (state, _payload, ctx) => {
@@ -606,15 +621,14 @@ deadlineTest('app stop waits for a firing already inside its transaction and nev
     await setImmediate();
     assert.equal((await deadlines.findScheduled('first')).claimedUntilMs, 30_000);
     const signal = await entered.promise;
-    let stopped = false;
-    stopping = app.stop().then(() => {
-      stopped = true;
-    });
-    clock.advance(60_000);
-    await setImmediate();
-    assert.equal(stopped, false);
+    stopping = app.stop();
+    clock.advance(4_999);
+    assert.equal(await settled(stopping), false);
     assert.equal(signal.aborted, true);
     assert.equal((await deadlines.findScheduled('second')).claimedBy, undefined);
+    clock.advance(1);
+    assert.equal(await settled(stopping), true, 'stop finishes once the drain bound passes');
+    await stopping;
   } finally {
     release.resolve();
     await (stopping ?? app.stop());
@@ -622,6 +636,31 @@ deadlineTest('app stop waits for a firing already inside its transaction and nev
   assert.equal((await store.sagas.sagas.findById('payment')).version, 0);
   assert.equal((await deadlines.findScheduled('first')).claimedUntilMs, 30_000);
   assert.equal((await deadlines.findScheduled('second')).claimedBy, undefined);
+  assert.equal(clock.pendingTimers(), 0);
+});
+
+deadlineTest('a deadline handler cannot stop its own app', async (t) => {
+  const refused = Promise.withResolvers();
+  let selfStop;
+  const def = payment().deadline('timeout', {}, async (state) => {
+    selfStop = app.stop();
+    selfStop.catch(() => {});
+    refused.resolve();
+    await selfStop.catch(() => {});
+    state.count += 1;
+  });
+  const { app, store, deadlines, clock } = appHarness(t, def);
+  await seed(store);
+  await deadlines.insert(deadline('due'));
+  await app.start();
+  await refused.promise;
+  await assert.rejects(selfStop, (error) => error instanceof SagaError && /outside/i.test(error.message));
+  await setImmediate();
+  assert.equal(await deadlines.findScheduled('due'), undefined);
+  assert.equal((await store.sagas.sagas.findById('payment')).version, 1);
+  const stopping = app.stop();
+  assert.equal(await settled(stopping), true);
+  await stopping;
   assert.equal(clock.pendingTimers(), 0);
 });
 

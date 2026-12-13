@@ -1,7 +1,9 @@
 import { SagaError } from '../saga.js';
 import { type FailureStore, NO_TRANSACTION, type SagaFailureDocument } from '../store.js';
+import { type Clock, scheduleDelay } from './clock.js';
+import { DRAIN_MS } from './saga-dispatch.js';
 import { inSagaRetryHandler } from './saga-scope.js';
-import { trackStoreOperation } from './transaction.js';
+import { runIndependentDelivery, trackStoreOperation } from './transaction.js';
 
 /** Administration of parked saga events, available while the app is started. */
 export interface SagaFailures {
@@ -17,17 +19,22 @@ export interface SagaFailures {
 
 export function sagaFailureAdministration(
   failures: () => FailureStore,
-  reapply: (failure: SagaFailureDocument, signal: AbortSignal) => Promise<boolean>,
+  reapply: (failure: SagaFailureDocument, signal: AbortSignal, abandon: AbortSignal) => Promise<boolean>,
   requireStarted: () => void,
+  clock: () => Clock,
 ) {
   const shutdown = new AbortController();
+  const drain = new AbortController();
   const inflight = new Set<Promise<unknown>>();
   const run = async <Result>(body: () => Promise<Result>): Promise<Result> => {
     requireStarted();
-    const work = Promise.resolve().then(() => {
-      requireStarted();
-      return body();
-    });
+    // A retry is a delivery of its own, even when work a handler left behind starts it.
+    const work = Promise.resolve().then(() =>
+      runIndependentDelivery(() => {
+        requireStarted();
+        return body();
+      }),
+    );
     inflight.add(work);
     try {
       return await work;
@@ -37,7 +44,7 @@ export function sagaFailureAdministration(
   };
   const retry = (failure: SagaFailureDocument) => {
     requireStarted();
-    return reapply(failure, shutdown.signal);
+    return reapply(failure, shutdown.signal, drain.signal);
   };
   const list = (sagaType?: string) => trackStoreOperation(() => failures().list(sagaType, NO_TRANSACTION));
   const runRetry = async <Result>(body: () => Promise<Result>): Promise<Result> => {
@@ -67,7 +74,14 @@ export function sagaFailureAdministration(
     inRetryHandler: () => inSagaRetryHandler(shutdown.signal),
     async stop() {
       shutdown.abort();
-      await Promise.allSettled(inflight);
+      if (inflight.size === 0) return;
+      // Bound the wait on a retry handler, not on store operations: the abandoned retry rolls back.
+      const cancelDrain = scheduleDelay(clock(), DRAIN_MS, () => drain.abort());
+      try {
+        await Promise.allSettled(inflight);
+      } finally {
+        cancelDrain();
+      }
     },
   };
 }

@@ -446,6 +446,44 @@ for (const boundary of ['list', 'find', 'delete', 'handler', 'failedAgain']) {
   });
 }
 
+sagaTest('app stop gives a retry handler that ignores its signal five seconds, then abandons it', async (context) => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  context.after(release.resolve);
+  const { app, store, failures, clock } = harness(context, {
+    defs: [
+      definition(payment, async (state, _event, ctx) => {
+        entered.resolve(ctx.signal);
+        await release.promise;
+        state.count += 1;
+      }),
+    ],
+  });
+  const row = await park(store, 'ignores-signal');
+  await app.start();
+  const retry = app.sagaFailures.retry(row.id);
+  retry.catch(() => {});
+  const signal = await entered.promise;
+  const stopping = app.stop();
+  const done = { value: false };
+  void stopping.then(
+    () => (done.value = true),
+    () => (done.value = true),
+  );
+  clock.advance(4_999);
+  for (let turn = 0; turn < 20; turn += 1) await setImmediate();
+  assert.equal(signal.aborted, true);
+  assert.equal(done.value, false);
+  clock.advance(1);
+  for (let turn = 0; turn < 20 && !done.value; turn += 1) await setImmediate();
+  assert.equal(done.value, true, 'stop finishes once the drain bound passes');
+  await stopping;
+  await assert.rejects(retry);
+  assert.deepEqual(await failures.find(row.id), row);
+  assert.deepEqual(await store.sagas.sagas.countLiveByType(), {});
+  assert.equal(clock.pendingTimers(), 0);
+});
+
 sagaTest('app stop drains an issued applying commit without changing its result', async (context) => {
   const { app, store, failures } = harness(context);
   const row = await park(store, 'committing');

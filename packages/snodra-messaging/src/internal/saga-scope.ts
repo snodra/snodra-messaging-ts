@@ -1,10 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { types } from 'node:util';
 
-const storage = new AsyncLocalStorage<{ retry?: AbortSignal; active: boolean }>();
+const storage = new AsyncLocalStorage<{ retry?: AbortSignal; deadline?: AbortSignal; active: boolean }>();
 
-export async function runInSagaHandler<Result>(run: () => Result, retry?: AbortSignal): Promise<Awaited<Result>> {
-  const scope = retry === undefined ? { active: true } : { retry, active: true };
+export async function runInSagaHandler<Result>(
+  run: () => Result,
+  retry?: AbortSignal,
+  deadline?: AbortSignal,
+): Promise<Awaited<Result>> {
+  const scope = {
+    active: true,
+    ...(retry === undefined ? {} : { retry }),
+    ...(deadline === undefined ? {} : { deadline }),
+  };
   try {
     const result = storage.run(scope, run);
     if (types.isPromise(result)) return await result;
@@ -31,4 +39,9 @@ export function inSagaHandler(): boolean {
 export function inSagaRetryHandler(signal?: AbortSignal): boolean {
   const scope = storage.getStore();
   return scope?.retry !== undefined && scope.active && (signal === undefined || scope.retry === signal);
+}
+
+export function inSagaDeadlineHandler(signal: AbortSignal): boolean {
+  const scope = storage.getStore();
+  return scope?.deadline === signal && scope.active;
 }

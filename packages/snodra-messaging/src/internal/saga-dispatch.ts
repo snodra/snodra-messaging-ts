@@ -24,7 +24,8 @@ import { headerVersion, malformed, PAYLOAD_VERSION_HEADER, RESPONSE_VERSION_HEAD
 
 const BATCH_SIZE = 100;
 const PARALLEL_SAGAS = 4;
-const DRAIN_MS = 5000;
+/** How long shutdown waits for saga handlers before abandoning them. */
+export const DRAIN_MS = 5000;
 const MIN_HEARTBEAT_MS = 10;
 const encoder = new TextEncoder();
 

@@ -52,7 +52,10 @@ const DISPATCH_CORRELATION = 'correlation-id';
 
 export interface SagaEventContext {
   readonly abortHandler?: boolean;
+  /** Abandons a handler that ignores `signal`; `signal` itself when absent. */
+  readonly abandonSignal?: AbortSignal;
   readonly retrySignal?: AbortSignal;
+  readonly deadlineSignal?: AbortSignal;
   readonly checkDeadline?: (() => void) | undefined;
   readonly eventId: string;
   readonly correlationId: string;
@@ -168,6 +171,7 @@ export class SagaStage {
     claimed: DeadlineDocument,
     signal: AbortSignal = this.signal,
     owner?: string,
+    abandon: AbortSignal = signal,
   ): Promise<'fired' | 'cancelled' | 'gone'> {
     this.requireSaga(claimed.sagaType);
     const check = (deadline: DeadlineDocument) => {
@@ -214,6 +218,9 @@ export class SagaStage {
               correlationId: deadline.correlationId || deadline.id,
               headers: {},
               signal,
+              abandonSignal: abandon,
+              deadlineSignal: signal,
+              abortHandler: true,
               checkDeadline,
             };
             // Mark before running end's cancellation so the firing itself remains FIRED.
@@ -222,7 +229,16 @@ export class SagaStage {
               throw new MessageStoreConflictError(`deadline ${deadline.id} changed while firing`);
             }
             checkDeadline();
-            const ended = await this.invoke(tx, saga, context, now, [invocationOf(handler, value)], doc);
+            const ended = await this.invoke(
+              tx,
+              saga,
+              context,
+              now,
+              [invocationOf(handler, value)],
+              doc,
+              undefined,
+              true,
+            );
             checkDeadline();
             return { outcome: 'fired', ended } as const;
           }),
@@ -242,7 +258,11 @@ export class SagaStage {
     }
   }
 
-  async reapply(failure: SagaFailureDocument, signal: AbortSignal = this.signal): Promise<boolean> {
+  async reapply(
+    failure: SagaFailureDocument,
+    signal: AbortSignal = this.signal,
+    abandon: AbortSignal = signal,
+  ): Promise<boolean> {
     const saga = this.requireSaga(failure.sagaType);
     if (!this.compatible(saga, failure)) return false;
     const context = {
@@ -250,6 +270,8 @@ export class SagaStage {
       correlationId: failure.headers[EVENT_HEADERS.correlationId] || failure.eventId,
       headers: failure.headers,
       signal,
+      abandonSignal: abandon,
+      abortHandler: true,
       retrySignal: signal,
       checkDeadline: () => signal.throwIfAborted(),
     };
@@ -548,13 +570,14 @@ export class SagaStage {
       doc === undefined ? saga.data.initial() : decodeShapeValue(saga.data.shape, encoder.encode(doc.state));
     for (const invocation of handlers) {
       context.checkDeadline?.();
-      const run = () => runInSagaHandler(() => invocation.run(state, recording.context), context.retrySignal);
+      const run = () =>
+        runInSagaHandler(() => invocation.run(state, recording.context), context.retrySignal, context.deadlineSignal);
       if (abortHandler) {
         const check = () => {
           context.checkDeadline?.();
           context.signal.throwIfAborted();
         };
-        await runRevocableHandler(context.signal, check, run);
+        await runRevocableHandler(context.abandonSignal ?? context.signal, check, run);
       } else await run();
       if (invocation.end) recording.context.end();
       if (recording.ended) break;
