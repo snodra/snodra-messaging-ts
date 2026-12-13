@@ -40,8 +40,8 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
   if (!skipOrFail(t)) return;
   const [postgres, mysqlServer] = await Promise.all([startPostgres(), startMySQL()]);
   const stores = [];
-  const open = (url, driver) => {
-    const store = sql({ url, driver });
+  const open = (url, driver, settings = {}) => {
+    const store = sql({ url, driver, ...settings });
     stores.push(store);
     return store;
   };
@@ -420,6 +420,34 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         await store.initSchema();
         await exerciseLevel4Rules({ driver, store, url: server.url(database) });
       });
+    }
+
+    for (const [driver, server] of [
+      ['postgres', postgres],
+      ['mysql', mysqlServer],
+    ]) {
+      await t.test(`${driver}: the purge deletes what each retention let go and keeps what is in use`, async () => {
+        const url = server.url(await server.createDatabase());
+        await exercisePurge({ driver, url, open });
+      });
+      await t.test(`${driver}: the background purge runs on its interval, survives a failure, and stops`, async () => {
+        const url = server.url(await server.createDatabase());
+        await exercisePurgeLoop({ driver, url, open });
+      });
+      await t.test(`${driver}: the purge keeps a row a concurrent transaction made current again`, async () => {
+        const url = server.url(await server.createDatabase());
+        await exercisePurgeRace({ driver, url, open });
+      });
+      await t.test(
+        `${driver}: a purge batch waits for a row lock at most 5 s, and the purge goes on`,
+        {
+          timeout: 60_000,
+        },
+        async () => {
+          const url = server.url(await server.createDatabase());
+          await exercisePurgeLockTimeout({ driver, url, open });
+        },
+      );
     }
 
     await t.test('MySQL: a cold connection’s first transaction is READ COMMITTED', async () => {
@@ -1051,6 +1079,543 @@ async function exerciseLevel4Rules({ driver, store, url }) {
   assert.equal((await replacing).status, 'fulfilled');
   assert.deepEqual(await failures.find(failure.id), replacement, 'the replacement waited for the read');
   assert.equal(await failures.delete(failure.id), true);
+}
+
+const HOUR = 3_600_000;
+
+/** Distinct retentions, so each step is seen reading its own: a row at its bound is kept, one 1 ms older goes. */
+const RETENTIONS = {
+  outboxRetentionMs: 1 * HOUR,
+  idempotencyRetentionMs: 2 * HOUR,
+  externalCallsRetentionMs: 3 * HOUR,
+  sagasEndedRetentionMs: 4 * HOUR,
+  sagasDispatchRetentionMs: 5 * HOUR,
+  sagasFailedRetentionMs: 6 * HOUR,
+  deadlinesRetentionMs: 7 * HOUR,
+};
+
+/** Inserts `rows` (arrays in `columns`' order) into `table` in one statement, in a transaction of `store`. */
+async function insertRows(store, table, columns, rows) {
+  if (rows.length === 0) return;
+  const tuple = `(${columns.map(() => '?').join(', ')})`;
+  await store.transaction((tx) =>
+    tx.inner.query(
+      `INSERT INTO ${table} (${columns.join(', ')}) VALUES ${rows.map(() => tuple).join(', ')}`,
+      rows.flat(),
+    ),
+  );
+}
+
+/** The `key` column of every row of `table`, sorted. */
+async function keysOf(store, table, key = 'id') {
+  const rows = await store.transaction((tx) => tx.inner.query(`SELECT ${key} AS k FROM ${table}`));
+  return rows.map((row) => String(row.k)).sort();
+}
+
+/**
+ * Every purge step on one database: what its retention let go is deleted, a row at the bound and a
+ * row still in use are kept, and a step with exactly one batch, and one with a batch and one row
+ * more, delete them all.
+ */
+async function exercisePurge({ driver, url, open }) {
+  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  await store.initSchema();
+  const now = Date.UTC(2026, 11, 13, 12, 0, 0, 0);
+  store.useClock(() => now);
+  const at = (ms) => new Date(ms);
+  const old = at(now - 400 * 86_400_000);
+  const r = RETENTIONS;
+
+  // The outbox: 1001 rows sent 1 ms past the retention (a batch and one more), one sent at the bound,
+  // one never sent and one failed and never sent, both from long ago.
+  const outboxColumns = ['id', 'type', 'headers', 'payload', 'created_at', 'seq', 'attempts', 'sent_at', 'failed_at'];
+  const outbox = (id, sentAt, failedAt = null) => [id, 'orders.Placed', '{}', '{}', old, 1, 0, sentAt, failedAt];
+  const expiredOutbox = Array.from({ length: 1001 }, (_, index) =>
+    outbox(`sent-${index}`, at(now - r.outboxRetentionMs - 1)),
+  );
+  await insertRows(store, 'snodra_outbox', outboxColumns, expiredOutbox);
+  await insertRows(store, 'snodra_outbox', outboxColumns, [
+    outbox('sent-at-bound', at(now - r.outboxRetentionMs)),
+    outbox('unsent', null),
+    outbox('failed-unsent', null, old),
+  ]);
+
+  // The markers: exactly one batch past the retention, and one at the bound.
+  const markerColumns = ['id_hash', 'id', 'type', 'processed_at'];
+  const marker = (id, processedAt) => [createHash('sha256').update(id).digest('hex'), id, 'orders.Placed', processedAt];
+  await insertRows(
+    store,
+    'snodra_processed_events',
+    markerColumns,
+    Array.from({ length: 1000 }, (_, index) => marker(`marker-${index}`, at(now - r.idempotencyRetentionMs - 1))),
+  );
+  await insertRows(store, 'snodra_processed_events', markerColumns, [
+    marker('marker-at-bound', at(now - r.idempotencyRetentionMs)),
+  ]);
+
+  // External calls, by their last update whatever their status (an old call still in progress goes too).
+  const callColumns = ['id_hash', 'id', 'status', 'attempts', 'updated_at'];
+  const call = (id, status, updatedAt) => [createHash('sha256').update(id).digest('hex'), id, status, 1, updatedAt];
+  await insertRows(store, 'snodra_external_calls', callColumns, [
+    call('call-expired', 'SUCCEEDED', at(now - r.externalCallsRetentionMs - 1)),
+    call('call-in-progress-expired', 'IN_PROGRESS', at(now - r.externalCallsRetentionMs - 1)),
+    call('call-at-bound', 'SUCCEEDED', at(now - r.externalCallsRetentionMs)),
+  ]);
+
+  // Sagas: only an ended one whose end passed the retention; a live saga stays whatever its times say.
+  const sagaColumns = ['id', 'type', 'state', 'ended', 'ended_at', 'version', 'created_at', 'updated_at'];
+  const saga = (id, ended, endedAt) => [id, 'orders.Payment', '{}', ended, endedAt, 1, old, old];
+  await insertRows(store, 'snodra_sagas', sagaColumns, [
+    saga('saga-ended-expired', true, at(now - r.sagasEndedRetentionMs - 1)),
+    saga('saga-ended-at-bound', true, at(now - r.sagasEndedRetentionMs)),
+    saga('saga-live', false, null),
+    saga('saga-live-with-old-ended-at', false, old),
+  ]);
+  await insertRows(
+    store,
+    'snodra_saga_associations',
+    ['saga_id', 'idx', 'assoc_key', 'assoc_value', 'assoc_hash'],
+    [
+      ['saga-ended-expired', 0, 'orderId', 'o-1', 'a'.repeat(64)],
+      ['saga-live', 0, 'orderId', 'o-2', 'b'.repeat(64)],
+    ],
+  );
+
+  // The saga dispatch: dispatched by the dispatch retention, failed by the failed one, pending kept.
+  const dispatchColumns = [
+    'id',
+    'saga_id',
+    'seq',
+    'kind',
+    'type',
+    'payload',
+    'headers',
+    'created_at',
+    'attempts',
+    'dispatched_at',
+    'failed_at',
+  ];
+  const dispatch = (id, dispatchedAt, failedAt) => [
+    id,
+    'saga-live',
+    1,
+    'COMMAND',
+    'orders.Charge',
+    '{}',
+    '{}',
+    old,
+    0,
+    dispatchedAt,
+    failedAt,
+  ];
+  await insertRows(store, 'snodra_saga_dispatch', dispatchColumns, [
+    dispatch('dispatched-expired', at(now - r.sagasDispatchRetentionMs - 1), null),
+    dispatch('dispatched-at-bound', at(now - r.sagasDispatchRetentionMs), null),
+    dispatch('failed-expired', null, at(now - r.sagasFailedRetentionMs - 1)),
+    dispatch('failed-at-bound', null, at(now - r.sagasFailedRetentionMs)),
+    dispatch('pending', null, null),
+  ]);
+
+  // The dispatch leases: an expired one goes, one ending now or later stays.
+  await insertRows(
+    store,
+    'snodra_saga_dispatch_leases',
+    ['saga_id', 'owner', 'lease_until'],
+    [
+      ['lease-expired', 'relay-a', at(now - 1)],
+      ['lease-ending-now', 'relay-a', at(now)],
+      ['lease-live', 'relay-a', at(now + 60_000)],
+    ],
+  );
+
+  // Deadlines: a finished one past the retention goes; a scheduled one, long due, stays.
+  const deadlineColumns = ['id', 'saga_type', 'saga_id', 'name', 'due_at', 'correlation_id', 'status', 'finished_at'];
+  const deadline = (id, status, finishedAt) => [
+    id,
+    'orders.Payment',
+    'saga-live',
+    'timeout',
+    old,
+    'c-1',
+    status,
+    finishedAt,
+  ];
+  await insertRows(store, 'snodra_deadlines', deadlineColumns, [
+    deadline('deadline-expired', 'FIRED', at(now - r.deadlinesRetentionMs - 1)),
+    deadline('deadline-at-bound', 'CANCELLED', at(now - r.deadlinesRetentionMs)),
+    deadline('deadline-scheduled', 'SCHEDULED', null),
+  ]);
+
+  // Parked saga events, by their last failure and the failed retention.
+  const failureColumns = [
+    'id_hash',
+    'id',
+    'saga_type',
+    'event_id',
+    'event_type',
+    'payload',
+    'headers',
+    'error',
+    'attempts',
+    'first_failed_at',
+    'last_failed_at',
+  ];
+  const failure = (id, lastFailedAt) => [
+    createHash('sha256').update(id).digest('hex'),
+    id,
+    'orders.Payment',
+    id,
+    'orders.Placed',
+    '{}',
+    '{}',
+    'boom',
+    3,
+    old,
+    lastFailedAt,
+  ];
+  await insertRows(store, 'snodra_saga_failures', failureColumns, [
+    failure('failure-expired', at(now - r.sagasFailedRetentionMs - 1)),
+    failure('failure-at-bound', at(now - r.sagasFailedRetentionMs)),
+  ]);
+
+  // Dead letters by their own expiry, inclusive: one expiring now goes, one a millisecond later stays.
+  const processor = `purge-${randomUUID()}`;
+  const expiring = letterOf(processor, '0', '1', undefined, now - HOUR, now);
+  const live = letterOf(processor, '0', '2', undefined, now - HOUR, now + 1);
+  assert.equal(await store.deadLetters.park(expiring), 'new');
+  assert.equal(await store.deadLetters.park(live), 'new');
+
+  const deleted = await store.purgeExpired();
+  assert.equal(deleted, 1001 + 1000 + 2 + 1 + 2 + 1 + 1 + 1 + 1, 'the rows the purge deleted');
+  assert.deepEqual(await keysOf(store, 'snodra_outbox'), ['failed-unsent', 'sent-at-bound', 'unsent']);
+  assert.deepEqual(await keysOf(store, 'snodra_processed_events'), ['marker-at-bound']);
+  assert.deepEqual(await keysOf(store, 'snodra_external_calls'), ['call-at-bound']);
+  assert.deepEqual(await keysOf(store, 'snodra_sagas'), [
+    'saga-ended-at-bound',
+    'saga-live',
+    'saga-live-with-old-ended-at',
+  ]);
+  assert.deepEqual(
+    await keysOf(store, 'snodra_saga_associations', 'saga_id'),
+    ['saga-live'],
+    'the associations go with their saga',
+  );
+  assert.deepEqual(await keysOf(store, 'snodra_saga_dispatch'), ['dispatched-at-bound', 'failed-at-bound', 'pending']);
+  assert.deepEqual(await keysOf(store, 'snodra_saga_dispatch_leases', 'saga_id'), ['lease-ending-now', 'lease-live']);
+  assert.deepEqual(await keysOf(store, 'snodra_deadlines'), ['deadline-at-bound', 'deadline-scheduled']);
+  assert.deepEqual(await keysOf(store, 'snodra_saga_failures'), ['failure-at-bound']);
+  assert.deepEqual(await keysOf(store, 'snodra_dead_letters'), [live.id]);
+  assert.equal(await store.purgeExpired(), 0, 'a second purge finds nothing more');
+
+  // The defaults are the layout's: with none set, a row a day past the outbox's 7 days goes and one
+  // a day short of it stays.
+  const defaults = open(url, driver, { purgeIntervalMs: -1 });
+  defaults.useClock(() => now);
+  await insertRows(defaults, 'snodra_outbox', outboxColumns, [
+    outbox('default-expired', at(now - 8 * 86_400_000)),
+    outbox('default-kept', at(now - 6 * 86_400_000)),
+  ]);
+  assert.equal(await defaults.purgeExpired(), 1);
+  assert.deepEqual(await keysOf(defaults, 'snodra_outbox'), [
+    'default-kept',
+    'failed-unsent',
+    'sent-at-bound',
+    'unsent',
+  ]);
+}
+
+/** The background loop: it purges on its interval, a failed purge is reported and the next one runs, it stops with the store and leaves no timer, and an interval of 0 purges nothing. */
+async function exercisePurgeLoop({ driver, url, open }) {
+  const setup = open(url, driver, { purgeIntervalMs: -1 });
+  await setup.initSchema();
+  const outboxColumns = ['id', 'type', 'headers', 'payload', 'created_at', 'seq', 'attempts', 'sent_at'];
+  const longAgo = new Date(Date.now() - 400 * 86_400_000);
+  const sentLongAgo = (id) => [id, 'orders.Placed', '{}', '{}', longAgo, 1, 0, longAgo];
+
+  // Off: a negative interval set in code waits for the stop and deletes nothing.
+  await insertRows(setup, 'snodra_outbox', outboxColumns, [sentLongAgo('kept-while-off')]);
+  const off = open(url, driver, { purgeIntervalMs: -1 });
+  const offStop = new AbortController();
+  const offTask = off.background(offStop.signal);
+  await sleep(600);
+  assert.deepEqual(await keysOf(setup, 'snodra_outbox'), ['kept-while-off'], 'a negative interval purges nothing');
+  offStop.abort();
+  await offTask;
+  await assert.rejects(off.purgeExpired(), /closed/, 'the store closes with its background');
+
+  // An interval of 0 set in code is the default (60 s), as in Go and Python: the loop purges at its start.
+  const zero = open(url, driver, { purgeIntervalMs: 0 });
+  const zeroStop = new AbortController();
+  const zeroTask = zero.background(zeroStop.signal);
+  try {
+    await eventually(
+      async () => (await keysOf(setup, 'snodra_outbox')).length === 0,
+      'an interval of 0 is the default',
+    );
+  } finally {
+    zeroStop.abort();
+    await zeroTask;
+  }
+
+  // On: every 100 ms; a purge that fails is reported, and the next one runs.
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, ...rest) => {
+    const text = String(warning?.message ?? warning);
+    if (text.includes('SQL message store')) {
+      warnings.push(text);
+      return;
+    }
+    original.call(process, warning, ...rest);
+  };
+  const looping = open(url, driver, { purgeIntervalMs: 100 });
+  const stop = new AbortController();
+  const task = looping.background(stop.signal);
+  try {
+    await eventually(async () => (await keysOf(setup, 'snodra_outbox')).length === 0, 'the first purge');
+    await insertRows(setup, 'snodra_outbox', outboxColumns, [sentLongAgo('second')]);
+    await eventually(async () => (await keysOf(setup, 'snodra_outbox')).length === 0, 'a purge on the interval');
+
+    const rename = (from, to) =>
+      rawQuery(
+        driver,
+        url,
+        driver === 'postgres' ? `ALTER TABLE ${from} RENAME TO ${to}` : `RENAME TABLE ${from} TO ${to}`,
+      );
+    await rename('snodra_processed_events', 'snodra_processed_events_away');
+    try {
+      await eventually(async () => warnings.length >= 2, 'two failed purges reported');
+    } finally {
+      await rename('snodra_processed_events_away', 'snodra_processed_events');
+    }
+    assert.match(warnings[0], /the SQL message store’s purge failed/);
+    await insertRows(setup, 'snodra_outbox', outboxColumns, [sentLongAgo('after-the-failure')]);
+    await eventually(
+      async () => (await keysOf(setup, 'snodra_outbox')).length === 0,
+      'the loop kept purging after a failure',
+    );
+  } finally {
+    stop.abort();
+    await task;
+    process.emitWarning = original;
+  }
+  await assert.rejects(looping.purgeExpired(), /closed/, 'the store closes with its background');
+
+  // Stopped: no timer of the loop is left, and the loop ends while it waits a long interval.
+  const interval = 3_600_017;
+  const created = new Set();
+  const cleared = new Set();
+  const { setTimeout: realSet, clearTimeout: realClear } = globalThis;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    const handle = realSet(callback, ms, ...args);
+    if (ms === interval) created.add(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    cleared.add(handle);
+    realClear(handle);
+  };
+  try {
+    const waiting = open(url, driver, { purgeIntervalMs: interval });
+    const waitStop = new AbortController();
+    const waitTask = waiting.background(waitStop.signal);
+    await eventually(async () => created.size === 1, 'the loop waits its interval');
+    waitStop.abort();
+    await waitTask;
+    assert.deepEqual(
+      [...created].filter((handle) => !cleared.has(handle)),
+      [],
+      'no timer of the loop is left',
+    );
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  }
+}
+
+/** A raw connection of the test's own, outside the store's pool, with `query(text, values)` and `close()`. */
+async function rawSession(driver, url) {
+  if (driver === 'postgres') {
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    let number = 0;
+    return {
+      query: async (text, values = []) =>
+        (
+          await client.query(
+            text.replace(/\?/g, () => `$${++number}`),
+            values,
+          )
+        ).rows,
+      reset: () => {
+        number = 0;
+      },
+      close: () => client.end(),
+    };
+  }
+  const connection = await mysql.createConnection({ uri: url, timezone: 'Z' });
+  await connection.query('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
+  return {
+    query: async (text, values = []) => (await connection.query(text, values))[0],
+    reset: () => undefined,
+    close: () => connection.end(),
+  };
+}
+
+/** Runs `text` on `session` with fresh placeholder numbering. */
+function rawRun(session, text, values) {
+  session.reset();
+  return session.query(text, values);
+}
+
+/**
+ * Review I1: a row the purge selected as expired, which another transaction makes current again
+ * while the purge waits on its lock, is kept once that transaction commits. A saga failure under a
+ * retry (whose repeat failure moves `last_failed_at` to now) and a dispatch lease renewed in place.
+ */
+async function exercisePurgeRace({ driver, url, open }) {
+  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  await store.initSchema();
+  const now = Date.now();
+  const old = new Date(now - 400 * 86_400_000);
+  const failureId = `orders.Payment:${randomUUID()}`;
+  const cases = [
+    {
+      table: 'snodra_saga_failures',
+      key: 'id',
+      id: failureId,
+      seed: () =>
+        insertRows(
+          store,
+          'snodra_saga_failures',
+          [
+            'id_hash',
+            'id',
+            'saga_type',
+            'event_id',
+            'event_type',
+            'payload',
+            'headers',
+            'error',
+            'attempts',
+            'first_failed_at',
+            'last_failed_at',
+          ],
+          [
+            [
+              createHash('sha256').update(failureId).digest('hex'),
+              failureId,
+              'orders.Payment',
+              'e-1',
+              'orders.Placed',
+              '{}',
+              '{}',
+              'boom',
+              3,
+              old,
+              old,
+            ],
+          ],
+        ),
+      // A retry's repeat failure moves the parked event's last failure to now.
+      renew: 'UPDATE snodra_saga_failures SET last_failed_at = ?, attempts = attempts + 1 WHERE id = ?',
+      to: new Date(now),
+    },
+    {
+      table: 'snodra_saga_dispatch_leases',
+      key: 'saga_id',
+      id: 'saga-renewed',
+      seed: () =>
+        insertRows(
+          store,
+          'snodra_saga_dispatch_leases',
+          ['saga_id', 'owner', 'lease_until'],
+          [['saga-renewed', 'relay-a', new Date(now - 60_000)]],
+        ),
+      // A relay renews (or takes over) the expired lease in place.
+      renew: 'UPDATE snodra_saga_dispatch_leases SET lease_until = ? WHERE saga_id = ?',
+      to: new Date(now + 3_600_000),
+    },
+  ];
+  // Each case seeds its row just before its own purge: an earlier case's purge would rightly delete it.
+  for (const { table, key, id, seed, renew, to } of cases) {
+    await seed();
+    const other = await rawSession(driver, url);
+    try {
+      await rawRun(other, driver === 'postgres' ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'START TRANSACTION');
+      await rawRun(other, renew, [to, id]);
+      const purge = settledOf(store.purgeExpired());
+      await waitForLockWait(driver, url);
+      await rawRun(other, 'COMMIT');
+      const outcome = await purge;
+      assert.equal(outcome.status, 'fulfilled', `the purge ran: ${outcome.reason?.message}`);
+    } finally {
+      await other.close();
+    }
+    assert.deepEqual(await keysOf(store, table, key), [id], `${table}: the row made current again is kept`);
+  }
+}
+
+/**
+ * Review minor 1: a purge batch that meets a row lock gives up after 5 s instead of waiting for the
+ * holder; the step is skipped with a warning, the other steps still run, and the next purge deletes
+ * the row once the lock is gone.
+ */
+async function exercisePurgeLockTimeout({ driver, url, open }) {
+  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  await store.initSchema();
+  const now = Date.now();
+  await insertRows(
+    store,
+    'snodra_saga_dispatch_leases',
+    ['saga_id', 'owner', 'lease_until'],
+    [['saga-locked', 'relay-a', new Date(now - 60_000)]],
+  );
+  const processor = `lock-${randomUUID()}`;
+  const expired = letterOf(processor, '0', '1', undefined, now - HOUR, now - 1_000);
+  assert.equal(await store.deadLetters.park(expired), 'new');
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, ...rest) => {
+    const text = String(warning?.message ?? warning);
+    if (text.includes('SQL message store')) {
+      warnings.push(text);
+      return;
+    }
+    original.call(process, warning, ...rest);
+  };
+  const holder = await rawSession(driver, url);
+  let released;
+  try {
+    await rawRun(holder, driver === 'postgres' ? 'BEGIN' : 'START TRANSACTION');
+    await rawRun(holder, "SELECT saga_id FROM snodra_saga_dispatch_leases WHERE saga_id = 'saga-locked' FOR UPDATE");
+    const started = performance.now();
+    const purge = settledOf(store.purgeExpired()).then((outcome) => ({ ...outcome, at: performance.now() }));
+    // The holder lets go after 15 s: a purge that waited for it, rather than for its own bound, ends after that.
+    const release = sleep(15_000).then(async () => {
+      released = performance.now();
+      await rawRun(holder, 'ROLLBACK');
+    });
+    const outcome = await purge;
+    await release;
+    assert.equal(outcome.status, 'fulfilled', `the purge went on: ${outcome.reason?.message}`);
+    assert.ok(outcome.at < released, 'the purge ended before the lock holder let go');
+    assert.ok(outcome.at - started >= 4_500, `the batch waited its bound, ${Math.round(outcome.at - started)} ms`);
+  } finally {
+    process.emitWarning = original;
+    await holder.close();
+  }
+  assert.ok(
+    warnings.some((text) => /snodra_saga_dispatch_leases/.test(text) && /lock/i.test(text)),
+    `a warning names the skipped step: ${warnings}`,
+  );
+  assert.deepEqual(
+    await keysOf(store, 'snodra_saga_dispatch_leases', 'saga_id'),
+    ['saga-locked'],
+    'the locked row waits',
+  );
+  assert.deepEqual(await keysOf(store, 'snodra_dead_letters'), [], 'the steps after it still ran');
+  assert.equal(await store.purgeExpired(), 1, 'the next purge deletes the row once the lock is gone');
 }
 
 /** A started-later app delivering ingress locally on `store`, with no hub, consumers or relay. */

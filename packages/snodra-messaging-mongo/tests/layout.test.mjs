@@ -78,6 +78,45 @@ test('the config is read from the environment and refused when it cannot be used
   }
 });
 
+const RETENTION_VARIABLES = [
+  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetentionMs'],
+  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetentionMs'],
+  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetentionMs'],
+  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetentionMs'],
+  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetentionMs'],
+  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetentionMs'],
+  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetentionMs'],
+];
+
+test('the seven retentions are read from the environment with the released rules', () => {
+  const base = { SNODRA_STORE_MONGO_URI: 'mongodb://db:27017', SNODRA_STORE_MONGO_DATABASE: 'orders' };
+  const config = { uri: 'mongodb://db:27017', database: 'orders' };
+  for (const [variable, field] of RETENTION_VARIABLES) {
+    assert.deepEqual(mongoConfigFromEnv({ ...base, [variable]: ' 3600000 ' }), { ...config, [field]: 3_600_000 });
+    assert.deepEqual(mongoConfigFromEnv({ ...base, [variable]: '  ' }), config, 'blank keeps the default');
+    for (const bad of ['0', '-5', '1.5', '1e3', 'ten', '99999999999999999999']) {
+      assert.throws(
+        () => mongoConfigFromEnv({ ...base, [variable]: bad }),
+        (error) => {
+          assert.ok(error instanceof ConfigurationError, `${variable}=${bad}: a configuration error`);
+          assert.match(error.message, new RegExp(`${variable} must be a positive number of milliseconds`));
+          return true;
+        },
+      );
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN, 2 ** 31 * 1000]) {
+      assert.throws(
+        () => mongo({ ...config, [field]: bad }),
+        (error) => {
+          assert.ok(error instanceof ConfigurationError);
+          assert.match(error.message, new RegExp(field));
+          return true;
+        },
+      );
+    }
+  }
+});
+
 test('every port of the four levels is there, and a closed store refuses them all', async () => {
   const store = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
   assert.equal(store.name, 'mongo');
@@ -1058,7 +1097,7 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
               ],
             },
           ],
-          // The layout's level-4 indexes and its default retentions (SG-24: no setting changes them).
+          // The layout's level-4 indexes, at the default retentions.
           external_calls: [
             { name: '_id_', key: [['_id', 1]] },
             { name: 'updatedAt_ttl', key: [['updatedAt', 1]], ttl: 30 * 86_400 },
@@ -1163,6 +1202,67 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         await empty.checkSchema();
         await client.db(database).collection('outbox').dropIndex('sentAt_ttl');
         await assert.rejects(empty.checkSchema(), /sentAt_ttl/, 'a missing index is refused');
+      } finally {
+        await client.close();
+      }
+    });
+
+    await t.test('each TTL is created from its retention, and another instance’s retention is refused', async () => {
+      const database = server.database();
+      const retentions = {
+        outboxRetentionMs: 90_999,
+        idempotencyRetentionMs: 999,
+        externalCallsRetentionMs: 3_000,
+        sagasEndedRetentionMs: 4_000,
+        sagasDispatchRetentionMs: 5_000,
+        sagasFailedRetentionMs: 6_000,
+        deadlinesRetentionMs: 7_000,
+      };
+      const first = mongo({ uri: server.uri, database, ...retentions });
+      stores.push(first);
+      await first.initSchema();
+      await first.checkSchema();
+      const client = await server.client();
+      try {
+        const ttls = Object.fromEntries(
+          Object.entries(await indexes(client.db(database))).flatMap(([collection, listed]) =>
+            listed
+              .filter((index) => index.ttl !== undefined)
+              .map((index) => [`${collection}.${index.name}`, index.ttl]),
+          ),
+        );
+        assert.deepEqual(
+          ttls,
+          {
+            'outbox.sentAt_ttl': 90,
+            'processed_events.processedAt_ttl': 0,
+            'dead_letters.dead_letters_expire': 0,
+            'external_calls.updatedAt_ttl': 3,
+            'sagas.endedAt_ttl': 4,
+            'saga_dispatch.dispatchedAt_ttl': 5,
+            'saga_dispatch.failedAt_ttl': 6,
+            'saga_dispatch_leases.until_ttl': 0,
+            'deadlines.finishedAt_ttl': 7,
+            'saga_failures.lastFailedAt_ttl': 6,
+          },
+          'whole seconds, rounded down: 90 999 ms is 90 s, 999 ms is 0',
+        );
+
+        // An existing index is left as it is: a second store with other retentions changes no TTL.
+        const second = mongo({ uri: server.uri, database, outboxRetentionMs: 3_600_000 });
+        stores.push(second);
+        await assert.rejects(second.checkSchema(), (error) => {
+          assert.match(error.message, /'sentAt_ttl' on 'outbox' has the TTL 90 s, not 3600 s/);
+          assert.match(error.message, /SNODRA_OUTBOX_RETENTION_MS/);
+          assert.match(error.message, /every instance sharing a database needs the same retentions/);
+          return true;
+        });
+        await assert.rejects(second.initSchema(), 'MongoDB refuses another TTL under the same name');
+        const outbox = await client.db(database).collection('outbox').indexes();
+        assert.equal(outbox.find((index) => index.name === 'sentAt_ttl').expireAfterSeconds, 90, 'no collMod');
+        const failed = mongo({ uri: server.uri, database, ...retentions, sagasFailedRetentionMs: 60_000 });
+        stores.push(failed);
+        await assert.rejects(failed.checkSchema(), /SNODRA_SAGAS_FAILED_RETENTION_MS/);
       } finally {
         await client.close();
       }

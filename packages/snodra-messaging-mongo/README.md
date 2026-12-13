@@ -28,8 +28,9 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required; pass your own
-`MongoConfig` to `mongo()` instead of the environment reader when the settings come from somewhere else. The store
+`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required, and, on `main`
+(not yet in a published release), the seven retentions below; pass your own `MongoConfig` to `mongo()` instead of the
+environment reader when the settings come from somewhere else. The store
 connects on its first call. `App.start` creates or checks the indexes (`SNODRA_STORE_INIT_SCHEMA`, true by default),
 hands the store the application's clock and starts its background work.
 
@@ -39,8 +40,25 @@ hands the store the application's clock and starts its background work.
 | `database` | `SNODRA_STORE_MONGO_DATABASE`, required | the service's own database, which holds the shared collections |
 | `maxPoolSize` | `100` (the driver's default) | the connection pool's size; TypeScript-only, no environment variable |
 
-`mongo()` refuses a blank connection string, a blank database and a `maxPoolSize` that is not a positive whole number,
-with `ConfigurationError` naming the field — never a part of the connection string, which can hold a password.
+On `main`, the retentions (each a field of `MongoConfig` in milliseconds, and the variable `mongoConfigFromEnv()` reads
+it from) and the TTL index each one sets:
+
+| Variable | `MongoConfig` field | Default | TTL index |
+|---|---|---|---|
+| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetentionMs` | `604800000` (7 days) | `outbox` `sentAt_ttl` |
+| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetentionMs` | `2592000000` (30 days) | `processed_events` `processedAt_ttl` |
+| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetentionMs` | `2592000000` (30 days) | `external_calls` `updatedAt_ttl` |
+| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetentionMs` | `2592000000` (30 days) | `sagas` `endedAt_ttl` |
+| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetentionMs` | `604800000` (7 days) | `saga_dispatch` `dispatchedAt_ttl` |
+| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetentionMs` | `2592000000` (30 days) | `saga_dispatch` `failedAt_ttl`, `saga_failures` `lastFailedAt_ttl` |
+| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetentionMs` | `604800000` (7 days) | `deadlines` `finishedAt_ttl` |
+
+Each retention is a positive whole number of milliseconds; a blank variable keeps the default, and a value
+`mongoConfigFromEnv()` cannot read is a `ConfigurationError` naming the variable. A TTL index takes whole seconds, so
+the retention is rounded down (`90999` ms is a TTL of 90 s; below 1000 ms it is 0, which MongoDB's monitor may expire
+at once), and at most `2147483647` s. `mongo()` refuses a blank connection string, a blank database, a `maxPoolSize`
+that is not a positive whole number and a retention it cannot use, with `ConfigurationError` naming the field — never a
+part of the connection string, which can hold a password.
 
 A single-node replica set for a local run is one container:
 
@@ -110,8 +128,8 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   `dispatchedAt_1_failedAt_1_sagaId_1_seq_1`, `dispatchedAt_ttl`, `failedAt_ttl` and `noticePending_noticeNextAt`
   (partial on `{noticePending: true}`); `saga_dispatch_leases` `until_ttl` (a TTL of 0); `deadlines`
   `status_1_dueAt_1`, `sagaId_1_status_1` and `finishedAt_ttl`; `saga_failures` `sagaType_1_lastFailedAt_1` and
-  `lastFailedAt_ttl`. `checkSchema()` verifies the collections, the keys, the TTLs, the uniqueness and the partial
-  filters and creates nothing; `processor_control`, which the first control write creates, has no index besides `_id`.
+  `lastFailedAt_ttl`. Each TTL is its retention's (see the table above). `checkSchema()` verifies the collections, the
+  keys, the TTLs, the uniqueness and the partial filters and creates nothing; `processor_control`, which the first control write creates, has no index besides `_id`.
 - **The dead letters.** Every operation is a write of its own, outside any transaction, but a retry's `deleteIn`, which
   joins the caller's transaction so the letter goes only when the retry commits. A letter is the layout's
   `dead_letters` document — `partition` an `Int32`, `offset` a `Long`, `attempts` an `Int32`, times BSON dates — with
@@ -167,17 +185,15 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
   checks on MongoDB 8.0.15 and carry the library's level-4 runtime, but the library claims feature level 4 only with
   the release that publishes it.
-- **The retentions are the layout's defaults and cannot be configured.** `sentAt_ttl` keeps sent entries 7 days,
-  `processedAt_ttl` keeps markers 30 days, and a dead letter keeps its own `expireAtMs` (the caller's). On `main` the
-  level-4 TTL indexes carry the layout's defaults too: `external_calls` `updatedAt_ttl` 30 days, `sagas` `endedAt_ttl`
-  30 days, `saga_dispatch` `dispatchedAt_ttl` 7 days, `saga_dispatch` `failedAt_ttl` and `saga_failures`
-  `lastFailedAt_ttl` 30 days, `deadlines` `finishedAt_ttl` 7 days. The store reads none of
-  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, `SNODRA_SAGAS_ENDED_RETENTION_MS`, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`,
-  `SNODRA_SAGAS_FAILED_RETENTION_MS` or `SNODRA_DEADLINES_RETENTION_MS`, and has no setting for any retention
-  (`SPEC-GAPS.md`, SG-24); every instance sharing a database needs the same values, and MongoDB refuses to recreate an
-  index under its name with another TTL. MongoDB's TTL monitor deletes about once a minute, so an expired letter can
-  still sit in the collection until it does — but no read returns it, and a letter whose expiry passed never blocks
-  its key.
+- **One set of retentions per database.** A dead letter keeps its own `expireAtMs` (the caller's), and the TTL indexes
+  with `expireAfterSeconds: 0` (`dead_letters_expire`, `until_ttl`) have no setting. In the published 0.3.x release
+  `sentAt_ttl` and `processedAt_ttl` are always 7 and 30 days; on `main` every TTL comes from its retention above.
+  `initSchema()` never changes an index that exists (no `collMod`): an instance whose retention differs from the one
+  the index was created with fails `checkSchema()`, which names the index, both TTLs and the variable, and MongoDB
+  refuses its `initSchema()` too. Every instance sharing a database needs the same retentions; to change one, drop the
+  index and let `initSchema()` create it again. MongoDB's TTL monitor deletes about once a minute, so an expired
+  letter can still sit in the collection until it does — but no read returns it, and a letter whose expiry passed
+  never blocks its key.
 - **The wake is in-process.** The store has no change feed, so an append committed by another instance is picked up at
   the relay's next poll; only this instance's appends wake it at once.
 - **A replica set.** MongoDB refuses a multi-document transaction on a standalone server. A deployment that runs the
@@ -190,8 +206,9 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 `tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's, the markers' and the dead
 letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
 always-written fields, the level-4 documents with their optional fields left out, every index's name, keys, TTL,
-uniqueness and partial filter created once and idempotently, and `checkSchema` — and the config and a closed store's
-refusals need no database. `tests/mongo-kit.test.mjs` starts
+uniqueness and partial filter created once and idempotently, each TTL created from its retention (rounded down to
+whole seconds), and `checkSchema` refusing a missing index and another instance's retention — and the config, the
+retention variables and a closed store's refusals need no database. `tests/mongo-kit.test.mjs` starts
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) with
 `enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its
 single-node replica set through the driver (the container helper has no `exec`), creates a fresh database per check,

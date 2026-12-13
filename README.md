@@ -1161,8 +1161,15 @@ implies TLS and cannot be combined with a token; the OAuth2 settings need their 
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
 `SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the remaining processor-control
 settings. The store add-ons read their own variables (`SNODRA_KAFKA_*`, `SNODRA_RABBITMQ_*`,
-`SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. No `SNODRA_*` variable configures the
-shutdown: the reference libraries use the protocol's own bounds, and so does `stop()`.
+`SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. On `main` (not yet in a published
+release) the SQL and MongoDB add-ons also read the seven retentions every released store add-on reads —
+`SNODRA_OUTBOX_RETENTION_MS` (7 days), `SNODRA_IDEMPOTENCY_RETENTION_MS` (30 days),
+`SNODRA_EXTERNAL_CALLS_RETENTION_MS` (30 days), `SNODRA_SAGAS_ENDED_RETENTION_MS` (30 days),
+`SNODRA_SAGAS_DISPATCH_RETENTION_MS` (7 days), `SNODRA_SAGAS_FAILED_RETENTION_MS` (30 days) and
+`SNODRA_DEADLINES_RETENTION_MS` (7 days) — and the SQL add-on `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` (60 000 ms; 0 or
+negative turns its purge off): the SQL store purges by them, the MongoDB store creates its TTL indexes from them. The
+core reads none of them. No `SNODRA_*` variable configures the shutdown: the reference libraries use the protocol's own
+bounds, and so does `stop()`.
 
 ### Errors
 
@@ -1250,7 +1257,8 @@ dead letters and pause, the control plane with the leased reset, the processor s
 control, the Kafka reset side, the RabbitMQ Streams add-on's level-3 kit run with no `replay`, and the level-3 interop
 profile. On `main`, level 4 is implemented but not claimed: the in-memory, SQL and MongoDB message stores pass all 28
 store checks, and the saga runtime, the idempotent adapters, webhook ingress, partner sources, the saga fixture and the
-saga instruments are in place; the published release is level 3.
+saga instruments are in place, with the SQL purge and the MongoDB TTLs driven by the seven retention settings; the
+published release is level 3.
 `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

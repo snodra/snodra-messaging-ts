@@ -43,8 +43,9 @@
  * - **The schema is the indexes.** `initSchema` creates the layout's indexes of every collection
  *   but `processor_control` (which has none besides `_id`), idempotently, which also creates the
  *   collections before the first transaction writes to them; `checkSchema` verifies them and
- *   creates nothing. The TTL indexes carry the layout's default retentions: no setting changes them
- *   (SG-24).
+ *   creates nothing. Each TTL index's `expireAfterSeconds` is its retention in whole seconds,
+ *   rounded down (`MongoConfig`'s `…RetentionMs`, the layout's defaults unless set); an existing
+ *   index is never changed, so `checkSchema` refuses one whose TTL differs, naming the setting.
  *
  * The package's runtime dependency is `mongodb` and nothing else; the core never loads it.
  */
@@ -127,14 +128,6 @@ export const COLLECTIONS: readonly string[] = Object.freeze([
  */
 export const LEVEL2_COLLECTIONS: readonly string[] = Object.freeze([OUTBOX, PROCESSED_EVENTS]);
 
-/** The outbox TTL: the layout's default retention of 7 days, in the seconds a TTL index takes. */
-// TODO(spec-gap): SG-24
-const OUTBOX_RETENTION_SECONDS = 7 * 86_400;
-
-/** The idempotency TTL: the layout's default retention of 30 days. */
-// TODO(spec-gap): SG-24
-const IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400;
-
 /**
  * How long a commit whose outcome is unknown is tried again: no new commit attempt starts once
  * 120 s (the bound of the driver's own `withTransaction`) have passed since the first. The deadline
@@ -143,26 +136,6 @@ const IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400;
  * Only the commit is tried again, never the transaction's body.
  */
 const COMMIT_RETRY_MS = 120_000;
-
-/** The external-calls TTL: the layout's default retention of 30 days. */
-// TODO(spec-gap): SG-24
-const EXTERNAL_CALLS_RETENTION_SECONDS = 30 * 86_400;
-
-/** The ended-sagas TTL: the layout's default retention of 30 days. */
-// TODO(spec-gap): SG-24
-const SAGAS_ENDED_RETENTION_SECONDS = 30 * 86_400;
-
-/** The saga-dispatch TTL of a dispatched entry: the layout's default retention of 7 days. */
-// TODO(spec-gap): SG-24
-const SAGAS_DISPATCH_RETENTION_SECONDS = 7 * 86_400;
-
-/** The TTL of a failed dispatch entry and of a parked saga event: the layout's default retention of 30 days. */
-// TODO(spec-gap): SG-24
-const SAGAS_FAILED_RETENTION_SECONDS = 30 * 86_400;
-
-/** The deadlines TTL: the layout's default retention of 7 days. */
-// TODO(spec-gap): SG-24
-const DEADLINES_RETENTION_SECONDS = 7 * 86_400;
 
 /** The smallest and largest `Int32` MongoDB stores. */
 const INT32_MIN = -(2 ** 31);
@@ -179,18 +152,68 @@ export interface MongoConfig {
   readonly database: string;
   /** The connection pool's size: 100, the official driver's default; TypeScript-only. */
   readonly maxPoolSize?: number;
+  /** How long a sent outbox entry is kept, in milliseconds: `sentAt_ttl` (default 7 days, `SNODRA_OUTBOX_RETENTION_MS`). */
+  readonly outboxRetentionMs?: number;
+  /** How long a processed-event marker is kept: `processedAt_ttl` (default 30 days, `SNODRA_IDEMPOTENCY_RETENTION_MS`). */
+  readonly idempotencyRetentionMs?: number;
+  /** How long an external call is kept after its last update: `updatedAt_ttl` (default 30 days, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`). */
+  readonly externalCallsRetentionMs?: number;
+  /** How long an ended saga is kept: `endedAt_ttl` (default 30 days, `SNODRA_SAGAS_ENDED_RETENTION_MS`). */
+  readonly sagasEndedRetentionMs?: number;
+  /** How long a dispatched saga entry is kept: `dispatchedAt_ttl` (default 7 days, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`). */
+  readonly sagasDispatchRetentionMs?: number;
+  /**
+   * How long what failed for good is kept: `saga_dispatch` `failedAt_ttl` and `saga_failures`
+   * `lastFailedAt_ttl` (default 30 days, `SNODRA_SAGAS_FAILED_RETENTION_MS`).
+   */
+  readonly sagasFailedRetentionMs?: number;
+  /** How long a fired or cancelled deadline is kept: `finishedAt_ttl` (default 7 days, `SNODRA_DEADLINES_RETENTION_MS`). */
+  readonly deadlinesRetentionMs?: number;
 }
 
-/** One index of the layout: its name, its ascending keys, and its TTL, uniqueness and partial filter when it has them. */
+/** A retention field of {@link MongoConfig}. */
+type RetentionField =
+  | 'outboxRetentionMs'
+  | 'idempotencyRetentionMs'
+  | 'externalCallsRetentionMs'
+  | 'sagasEndedRetentionMs'
+  | 'sagasDispatchRetentionMs'
+  | 'sagasFailedRetentionMs'
+  | 'deadlinesRetentionMs';
+
+const DAY_MS = 86_400_000;
+
+/**
+ * The retentions: each field, the variable `mongoConfigFromEnv` reads it from, and the layout's
+ * default ("Retentions" of the MongoDB layout).
+ */
+const RETENTIONS: readonly (readonly [RetentionField, string, number])[] = [
+  ['outboxRetentionMs', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
+  ['idempotencyRetentionMs', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
+  ['externalCallsRetentionMs', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
+  ['sagasEndedRetentionMs', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
+  ['sagasDispatchRetentionMs', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
+  ['sagasFailedRetentionMs', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
+  ['deadlinesRetentionMs', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
+];
+
+/**
+ * One index of the layout: its name, its ascending keys, and its TTL (a fixed number of seconds, or
+ * the retention it is read from), uniqueness and partial filter when it has them.
+ */
 interface IndexSpec {
   readonly name: string;
   readonly keys: readonly (readonly [string, 1])[];
   readonly ttlSeconds?: number;
+  readonly retention?: RetentionField;
   readonly unique?: boolean;
   readonly partial?: Document;
 }
 
-/** The indexes `initSchema` creates and `checkSchema` verifies, by collection. */
+/**
+ * The indexes `initSchema` creates and `checkSchema` verifies, by collection. A TTL read from a
+ * retention is resolved per store by {@link MongoStore}'s `#indexes`.
+ */
 const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
   [OUTBOX]: Object.freeze([
     Object.freeze({
@@ -204,14 +227,14 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'sentAt_ttl',
       keys: Object.freeze([['sentAt', 1]] as const),
-      ttlSeconds: OUTBOX_RETENTION_SECONDS,
+      retention: 'outboxRetentionMs',
     }),
   ]),
   [PROCESSED_EVENTS]: Object.freeze([
     Object.freeze({
       name: 'processedAt_ttl',
       keys: Object.freeze([['processedAt', 1]] as const),
-      ttlSeconds: IDEMPOTENCY_RETENTION_SECONDS,
+      retention: 'idempotencyRetentionMs',
     }),
   ]),
   [DEAD_LETTERS]: Object.freeze([
@@ -242,7 +265,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'updatedAt_ttl',
       keys: Object.freeze([['updatedAt', 1]] as const),
-      ttlSeconds: EXTERNAL_CALLS_RETENTION_SECONDS,
+      retention: 'externalCallsRetentionMs',
     }),
   ]),
   // Ended instances neither route events nor hold their start key: both partial filters leave them out.
@@ -265,7 +288,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'endedAt_ttl',
       keys: Object.freeze([['endedAt', 1]] as const),
-      ttlSeconds: SAGAS_ENDED_RETENTION_SECONDS,
+      retention: 'sagasEndedRetentionMs',
     }),
   ]),
   saga_dispatch: Object.freeze([
@@ -288,12 +311,12 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'dispatchedAt_ttl',
       keys: Object.freeze([['dispatchedAt', 1]] as const),
-      ttlSeconds: SAGAS_DISPATCH_RETENTION_SECONDS,
+      retention: 'sagasDispatchRetentionMs',
     }),
     Object.freeze({
       name: 'failedAt_ttl',
       keys: Object.freeze([['failedAt', 1]] as const),
-      ttlSeconds: SAGAS_FAILED_RETENTION_SECONDS,
+      retention: 'sagasFailedRetentionMs',
     }),
     Object.freeze({
       name: 'noticePending_noticeNextAt',
@@ -327,7 +350,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'finishedAt_ttl',
       keys: Object.freeze([['finishedAt', 1]] as const),
-      ttlSeconds: DEADLINES_RETENTION_SECONDS,
+      retention: 'deadlinesRetentionMs',
     }),
   ]),
   saga_failures: Object.freeze([
@@ -341,7 +364,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'lastFailedAt_ttl',
       keys: Object.freeze([['lastFailedAt', 1]] as const),
-      ttlSeconds: SAGAS_FAILED_RETENTION_SECONDS,
+      retention: 'sagasFailedRetentionMs',
     }),
   ]),
 });
@@ -424,6 +447,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
 
   readonly #client: MongoClient;
   readonly #database: Db;
+  readonly #retentions: Retentions;
   readonly #outbox: Collection<Stored>;
   readonly #processed: Collection<Stored>;
   readonly #external: ExternalCallStore;
@@ -442,6 +466,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     }
     this.#client = new MongoClient(settings.uri, options);
     this.#database = this.#client.db(settings.database);
+    this.#retentions = settings.retentions;
     this.#outbox = this.#database.collection(OUTBOX);
     this.#processed = this.#database.collection(PROCESSED_EVENTS);
     this.outbox = trackStorePort<OutboxStore>({
@@ -604,13 +629,16 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   }
 
   /**
-   * Creates the indexes of the outbox, the markers and the dead letters, idempotently. Creating them
-   * also creates the collections, before any transaction writes to them: a transaction must not be
-   * a collection's first write.
+   * Creates every index of the layout, idempotently, each TTL from its retention. Creating them also
+   * creates the collections, before any transaction writes to them: a transaction must not be a
+   * collection's first write. An index that exists is left as it is and its options are never
+   * changed (no `collMod`), so every instance sharing a database needs the same retentions:
+   * `checkSchema` refuses a TTL that differs, and MongoDB refuses to create an index under an
+   * existing name with another TTL.
    */
   async initSchema(): Promise<void> {
     this.#ensureOpen();
-    for (const [collection, indexes] of Object.entries(INDEXES)) {
+    for (const [collection, indexes] of this.#indexes()) {
       const models: IndexDescriptionInfo[] = indexes.map((index) => {
         const model: IndexDescriptionInfo = { key: Object.fromEntries(index.keys), name: index.name };
         if (index.ttlSeconds !== undefined) {
@@ -641,7 +669,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     } catch (error) {
       throw translate(error);
     }
-    for (const [collection, indexes] of Object.entries(INDEXES)) {
+    for (const [collection, indexes] of this.#indexes()) {
       if (!present.has(collection)) {
         throw new MessageStoreFailedError(
           `the MongoDB message store’s schema has no '${collection}' collection: call initSchema(), or prepare the layout’s indexes yourself`,
@@ -667,8 +695,12 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
           );
         }
         if (index.ttlSeconds !== undefined && ttlOf(actual.expireAfterSeconds) !== index.ttlSeconds) {
+          const setting =
+            index.retention === undefined
+              ? ''
+              : ` (${RETENTIONS.find(([field]) => field === index.retention)?.[1]}, MongoConfig.${index.retention} = ${this.#retentions[index.retention]} ms)`;
           throw new MessageStoreFailedError(
-            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${String(actual.expireAfterSeconds)}, not ${index.ttlSeconds}: every instance sharing a database needs the same retentions`,
+            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${String(actual.expireAfterSeconds)} s, not ${index.ttlSeconds} s${setting}: every instance sharing a database needs the same retentions`,
           );
         }
         if (
@@ -681,6 +713,18 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
         }
       }
     }
+  }
+
+  /** The layout's indexes by collection, each TTL read from a retention resolved in whole seconds. */
+  #indexes(): readonly (readonly [string, readonly IndexSpec[]])[] {
+    return Object.entries(INDEXES).map(([collection, indexes]) => [
+      collection,
+      indexes.map((index) =>
+        index.retention === undefined
+          ? index
+          : { ...index, ttlSeconds: ttlSecondsOf(this.#retentions[index.retention]) },
+      ),
+    ]);
   }
 
   /** Waits until the application stops, then closes the client. */
@@ -1036,22 +1080,45 @@ export function mongo(config: MongoConfig): MongoStore {
 /**
  * The config from the environment: `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both
  * required (a blank value is refused by `mongo()`, naming the field, never the connection string,
- * which can hold a password). The pool keeps the driver's default.
+ * which can hold a password), and the retentions, each a positive whole number of milliseconds:
+ * `SNODRA_OUTBOX_RETENTION_MS`, `SNODRA_IDEMPOTENCY_RETENTION_MS`,
+ * `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, `SNODRA_SAGAS_ENDED_RETENTION_MS`,
+ * `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS` and
+ * `SNODRA_DEADLINES_RETENTION_MS`. A blank retention keeps its default; a value it cannot read is a
+ * `ConfigurationError` naming the variable. The pool keeps the driver's default.
  */
 export function mongoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MongoConfig {
-  return {
+  const config: { -readonly [Field in keyof MongoConfig]: MongoConfig[Field] } = {
     uri: (env.SNODRA_STORE_MONGO_URI ?? '').trim(),
     database: (env.SNODRA_STORE_MONGO_DATABASE ?? '').trim(),
   };
+  for (const [field, variable] of RETENTIONS) {
+    const text = (env[variable] ?? '').trim();
+    if (text === '') {
+      continue;
+    }
+    const milliseconds = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
+    if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
+      throw new ConfigurationError(
+        `${variable} must be a positive number of milliseconds, got ${JSON.stringify(text)}`,
+      );
+    }
+    config[field] = milliseconds;
+  }
+  return config;
 }
 
 // ---- config ------------------------------------------------------------------------------------
+
+/** The retentions, in milliseconds. */
+type Retentions = { readonly [Field in RetentionField]: number };
 
 /** The store's normalized settings. */
 interface Settings {
   readonly uri: string;
   readonly database: string;
   readonly maxPoolSize: number | undefined;
+  readonly retentions: Retentions;
 }
 
 /** Reads and refuses `config`, naming the field and never a part of the connection string. */
@@ -1068,7 +1135,35 @@ function resolveConfig(config: MongoConfig): Settings {
   if (maxPoolSize !== undefined && (!Number.isInteger(maxPoolSize) || maxPoolSize < 1)) {
     throw configuration(`needs a positive whole maxPoolSize, got ${maxPoolSize}`);
   }
-  return { uri, database, maxPoolSize };
+  const retentions: { -readonly [Field in RetentionField]: number } = {
+    outboxRetentionMs: 0,
+    idempotencyRetentionMs: 0,
+    externalCallsRetentionMs: 0,
+    sagasEndedRetentionMs: 0,
+    sagasDispatchRetentionMs: 0,
+    sagasFailedRetentionMs: 0,
+    deadlinesRetentionMs: 0,
+  };
+  for (const [field, , fallback] of RETENTIONS) {
+    const value = config[field] ?? fallback;
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw configuration(`needs a positive whole ${field} in milliseconds, has ${value}`);
+    }
+    if (Math.floor(value / 1000) > INT32_MAX) {
+      throw configuration(`needs a ${field} of at most ${INT32_MAX} s (a TTL index's largest), has ${value} ms`);
+    }
+    retentions[field] = value;
+  }
+  return { uri, database, maxPoolSize, retentions };
+}
+
+/**
+ * A retention as a TTL index's `expireAfterSeconds`: its whole seconds, rounded down as the Python
+ * and Go add-ons do (Python `math.floor`, Go integer division of a `time.Duration`), so 90 999 ms is
+ * 90 s and a retention below one second is a TTL of 0, which MongoDB's monitor may expire at once.
+ */
+function ttlSecondsOf(retentionMs: number): number {
+  return Math.floor(retentionMs / 1000);
 }
 
 /** A bad setting: the same class the core's own settings reader raises. */

@@ -362,24 +362,30 @@ is settled; where an entry is settled its behaviour is the specification. The co
   every language? A `SNODRA_EVENTS_DEAD_LETTER_MODE` is deliberately not read at level 2.
 - **Wire change:** no.
 
-### SG-24: the message-store add-ons' retentions have no setting (MongoDB TTLs, SQL purges)
+### SG-24: the message-store add-ons' retentions (MongoDB TTLs, SQL purges)
 
 - **Specification:** [mongodb-layout.md, Retentions](https://snodra.damoreira.com/docs/library-authors/mongodb-layout/)
-  gives the outbox and idempotency retentions as settings of the Kotlin and Rust add-ons (`snodra.messaging.outbox.retention`,
-  `SNODRA_OUTBOX_RETENTION_MS`; `snodra.messaging.idempotency.retention`, `SNODRA_IDEMPOTENCY_RETENTION_MS`), 7 and 30
-  days by default. It does not say what an add-on without such a setting should do.
-- **This library:** the level-2 `MongoConfig` fixed by the API proposal has `uri`, `database` and `maxPoolSize` only.
-  `packages/snodra-messaging-mongo/src/mongo.ts` creates the two TTL indexes with the layout's defaults (7 days and 30
-  days) and marks the constants `// TODO(spec-gap): SG-24`.
-  The level-4 API note extends the gap to the five level-4 retentions (`SNODRA_SAGAS_ENDED_RETENTION_MS`,
-  `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS`,
-  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`): no add-on reads them; the SQL add-on (`packages/snodra-messaging-sql`) purges
-  nothing from its level-4 tables, as it purges neither the outbox nor the markers on its own. The MongoDB add-on
-  creates the layout's level-4 TTL indexes at the layout's defaults, each constant marked `// TODO(spec-gap): SG-24`:
-  `external_calls` `updatedAt_ttl` 30 days, `sagas` `endedAt_ttl` 30 days, `saga_dispatch` `dispatchedAt_ttl` 7 days,
-  `saga_dispatch` `failedAt_ttl` and `saga_failures` `lastFailedAt_ttl` 30 days, `deadlines` `finishedAt_ttl` 7 days.
-- **Question:** open: should the add-on read the released `SNODRA_*_RETENTION_MS` variables (or gain config fields),
-  which widens the fixed surface and lets one instance change a shared database's TTLs?
+  gives the seven retentions, the TTL index each drives and their defaults (outbox 7 days, idempotency 30 days,
+  external calls 30 days, ended sagas 30 days, saga dispatch 7 days, failed 30 days, deadlines 7 days), as settings of
+  the Kotlin and Rust add-ons. The Go and Python SQL and MongoDB add-ons read them as `SNODRA_OUTBOX_RETENTION_MS`,
+  `SNODRA_IDEMPOTENCY_RETENTION_MS`, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, `SNODRA_SAGAS_ENDED_RETENTION_MS`,
+  `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS` and `SNODRA_DEADLINES_RETENTION_MS`, and
+  their SQL add-ons purge on `SNODRA_STORE_SQL_PURGE_INTERVAL_MS`.
+- **This library:** settled by the owner before 0.4.0 (task 18b): both add-ons read the seven variables with Python's
+  rules (a positive whole number of milliseconds; blank keeps the default; an unreadable value is a
+  `ConfigurationError` naming the variable) into `SqlConfig` and `MongoConfig` fields of the same names
+  (`outboxRetentionMs`, `idempotencyRetentionMs`, `externalCallsRetentionMs`, `sagasEndedRetentionMs`,
+  `sagasDispatchRetentionMs`, `sagasFailedRetentionMs`, `deadlinesRetentionMs`).
+  `packages/snodra-messaging-sql/src/sql.ts` reads `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` (`purgeIntervalMs`, 60 000;
+  0 or negative turns it off; in code, as in Go and Python, 0 is the default and a negative value turns it off) and
+  its one background loop runs `purgeExpired()`: the released add-ons' ten batched steps with their predicates, each
+  purge bounded at 30 s and each batch's lock wait at 5 s, a failure reported with `process.emitWarning`. On
+  PostgreSQL the condition is repeated outside the batch's key subquery, so a row another transaction made current
+  again while the purge waited for it is kept (the released PostgreSQL purges re-check only the key list).
+  `packages/snodra-messaging-mongo/src/mongo.ts` creates each TTL index from its retention in whole seconds, rounded
+  down as Python and Go do; `initSchema` leaves an existing index as it is, and `checkSchema` refuses one whose TTL
+  differs, naming the index and the variable.
+- **Question:** settled; the behaviour is the Go and Python add-ons'.
 - **Wire change:** no.
 
 ### SG-25: the MongoDB outbox's optional fields without a value

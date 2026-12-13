@@ -22,8 +22,11 @@
  * - **The level-4 ports.** The external calls (`external-calls.ts`, every write committed on its
  *   own and conditional on the record owned or read) and the five saga ports (`sagas.ts`: the
  *   runtime's calls in its transaction, a start serialised per start key, an update under
- *   `FOR UPDATE NOWAIT`, the claims under `FOR UPDATE SKIP LOCKED`), on the same seam. No level-4
- *   retention is read or purged.
+ *   `FOR UPDATE NOWAIT`, the claims under `FOR UPDATE SKIP LOCKED`), on the same seam.
+ * - **The retentions.** `background` purges what the seven retentions let go, the expired saga
+ *   dispatch leases and the expired dead letters, every `purgeIntervalMs`, in batches; a row still
+ *   in use (an unsent outbox entry, a live saga, a pending dispatch entry, a scheduled deadline)
+ *   is never deleted. `purgeExpired()` is the same purge as a public call.
  * - **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and round an integer
  *   above 2^53 (SG-1); the store reads every JSON column as text through a per-pool type override
  *   (PostgreSQL) or `jsonStrings` (MySQL), so a payload another library wrote is returned exactly
@@ -55,6 +58,7 @@ import {
   type DeadLetterStore,
   type ExternalCallStore,
   type MessageStore,
+  MessageStoreConflictError,
   MessageStoreFailedError,
   NO_TRANSACTION,
   type OutboxEntry,
@@ -98,10 +102,12 @@ import {
   MAX_SEGMENT,
   MAX_SOURCE,
   messageOf,
+  mysqlErrno,
   optional,
   placeholders,
   positionBound,
   positionNumber,
+  postgresCode,
   type Row,
   storeError,
   textOf,
@@ -136,7 +142,53 @@ export interface SqlConfig {
    * service's transaction takes a second connection.
    */
   readonly maxConnections?: number;
+  /**
+   * How often the background purge runs, in milliseconds (default 60 000, at most 2 147 483 647);
+   * 0 is the default, as in Go and Python, and a negative value turns it off, so the service purges
+   * by other means (`SNODRA_STORE_SQL_PURGE_INTERVAL_MS`, where 0 or negative turns it off).
+   */
+  readonly purgeIntervalMs?: number;
+  /** How long a sent outbox entry is kept, in milliseconds (default 7 days, `SNODRA_OUTBOX_RETENTION_MS`). */
+  readonly outboxRetentionMs?: number;
+  /** How long a processed-event marker is kept (default 30 days, `SNODRA_IDEMPOTENCY_RETENTION_MS`). */
+  readonly idempotencyRetentionMs?: number;
+  /** How long an external call is kept after its last update (default 30 days, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`). */
+  readonly externalCallsRetentionMs?: number;
+  /** How long an ended saga is kept (default 30 days, `SNODRA_SAGAS_ENDED_RETENTION_MS`). */
+  readonly sagasEndedRetentionMs?: number;
+  /** How long a dispatched saga entry is kept (default 7 days, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`). */
+  readonly sagasDispatchRetentionMs?: number;
+  /**
+   * How long what failed for good is kept: a saga entry given up on and a parked saga event
+   * (default 30 days, `SNODRA_SAGAS_FAILED_RETENTION_MS`).
+   */
+  readonly sagasFailedRetentionMs?: number;
+  /** How long a fired or cancelled deadline is kept (default 7 days, `SNODRA_DEADLINES_RETENTION_MS`). */
+  readonly deadlinesRetentionMs?: number;
 }
+
+/** A retention field of {@link SqlConfig}. */
+type RetentionField =
+  | 'outboxRetentionMs'
+  | 'idempotencyRetentionMs'
+  | 'externalCallsRetentionMs'
+  | 'sagasEndedRetentionMs'
+  | 'sagasDispatchRetentionMs'
+  | 'sagasFailedRetentionMs'
+  | 'deadlinesRetentionMs';
+
+const DAY_MS = 86_400_000;
+
+/** The retentions: each field, the variable `sqlConfigFromEnv` reads it from, and the layout's default. */
+const RETENTIONS: readonly (readonly [RetentionField, string, number])[] = [
+  ['outboxRetentionMs', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
+  ['idempotencyRetentionMs', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
+  ['externalCallsRetentionMs', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
+  ['sagasEndedRetentionMs', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
+  ['sagasDispatchRetentionMs', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
+  ['sagasFailedRetentionMs', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
+  ['deadlinesRetentionMs', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
+];
 
 /**
  * One connection of the store's pool, as the service's own statements see it: the normalized
@@ -153,8 +205,25 @@ const DEFAULT_MAX_CONNECTIONS = 10;
 /** How many rows one purge statement deletes: the released add-ons' batch, so a purge never holds one long transaction. */
 const PURGE_BATCH = 1000;
 
-/** How often the background loop deletes the dead letters whose expiry passed. */
-const SWEEP_INTERVAL_MS = 60_000;
+/** How often the background purge runs unless `purgeIntervalMs` says otherwise. */
+const DEFAULT_PURGE_INTERVAL_MS = 60_000;
+
+/** The longest interval a timer takes: a longer one would fire at once. */
+const MAX_PURGE_INTERVAL_MS = 2_147_483_647;
+
+/** How long one background purge may run before it stops at its next batch, as the released add-ons bound it. */
+const PURGE_TIMEOUT_MS = 30_000;
+
+/**
+ * How long one purge batch waits for a row another transaction holds, in whole seconds (MySQL's
+ * `innodb_lock_wait_timeout` takes no fraction). A row locked that long is in use (a saga failure
+ * under retry holds its row through the handler), so the batch gives up: 5 s is well past a short
+ * claim's or update's lock, and leaves the 30 s purge bound room for the other steps.
+ */
+const PURGE_LOCK_WAIT_SECONDS = 5;
+
+/** A purge batch that met a row lock for longer than {@link PURGE_LOCK_WAIT_SECONDS}: its step is skipped. */
+class PurgeLockTimeoutError extends MessageStoreConflictError {}
 
 /**
  * The schema lock that serialises applying the schema between instances of every Snodra library:
@@ -264,6 +333,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   readonly #driver: SqlDriver;
   readonly #url: string;
   readonly #notify: boolean;
+  readonly #retention: Retention;
   readonly #postgres: PgPool | undefined;
   readonly #mysql: MySqlPool | undefined;
   readonly #external: ExternalCallStore;
@@ -284,6 +354,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     this.#driver = settings.driver;
     this.#url = settings.url;
     this.#notify = settings.notify;
+    this.#retention = settings.retention;
     if (settings.driver === 'postgres') {
       // The per-pool override, never the module-global `pg.types`: `jsonb` and `json` come back as
       // the text the database stored, so an integer above 2^53 is not rounded by the driver.
@@ -474,17 +545,23 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
    * Waits until the application stops, then closes the store: the PostgreSQL listener and the
    * connection pool. A store whose schema check failed is never asked to run it.
    *
-   * While it waits it sweeps the dead letters whose expiry passed — once at the start, then every
-   * {@link SWEEP_INTERVAL_MS} — and a failed sweep is reported without ending the loop.
+   * While it waits it purges what the retentions let go ({@link SqlStore.purgeExpired}) — once at
+   * the start, then every `purgeIntervalMs` — each purge bounded at 30 s; a failed purge is reported
+   * with `process.emitWarning` and never ends the loop. With the purge off it only waits.
    */
   async background(signal: AbortSignal): Promise<void> {
     try {
+      const interval = this.#retention.purgeIntervalMs;
+      if (interval < 0) {
+        await untilAborted(signal);
+        return;
+      }
       while (!signal.aborted && !this.#closed) {
-        await this.#sweepExpired();
+        await this.#purgeOnce(signal);
         if (signal.aborted) {
           break;
         }
-        await stopped(signal, SWEEP_INTERVAL_MS);
+        await stopped(signal, interval);
       }
     } finally {
       await this.close();
@@ -492,21 +569,90 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
   }
 
   /**
-   * Deletes the dead letters whose expiry passed (`expire_at <= now`) in batches and reports how many
-   * went: the reads filter them already, so this only reclaims the rows. Public so a service (or a
-   * test) can sweep on its own schedule.
+   * Deletes what the retentions let go, the expired saga dispatch leases and the dead letters whose
+   * expiry passed, in batches of 1000 (each in a transaction of its own), and reports how many rows
+   * went. A row still in use is never deleted: an unsent outbox entry, a live saga, a pending
+   * dispatch entry and a scheduled deadline have no time the purge compares. The steps are the
+   * released add-ons':
+   *
+   * | Table | Deleted when |
+   * |---|---|
+   * | `snodra_outbox` | `sent_at < now - outboxRetentionMs` |
+   * | `snodra_processed_events` | `processed_at < now - idempotencyRetentionMs` |
+   * | `snodra_external_calls` | `updated_at < now - externalCallsRetentionMs` |
+   * | `snodra_sagas` | `ended = TRUE AND ended_at < now - sagasEndedRetentionMs` |
+   * | `snodra_saga_dispatch` | `dispatched_at < now - sagasDispatchRetentionMs` |
+   * | `snodra_saga_dispatch` | `failed_at < now - sagasFailedRetentionMs` |
+   * | `snodra_saga_dispatch_leases` | `lease_until < now` |
+   * | `snodra_deadlines` | `finished_at < now - deadlinesRetentionMs` |
+   * | `snodra_saga_failures` | `last_failed_at < now - sagasFailedRetentionMs` |
+   * | `snodra_dead_letters` | `expire_at <= now` |
+   *
+   * Each batch waits at most 5 s for a row another transaction holds; a step that meets one is
+   * skipped with a warning and the steps after it run. Public so a service (or a test) can purge on
+   * its own schedule, with the background purge off.
    */
   async purgeExpired(): Promise<number> {
-    return this.#purgeTable('snodra_dead_letters', 'id', 'expire_at <= ?', new Date(this.#clock()));
+    return this.#purgeAll(() => undefined);
   }
 
-  /** One sweep of the background loop: its failure is reported and never ends the loop. */
-  async #sweepExpired(): Promise<void> {
+  /** The purge's steps in order; `check` runs before every batch and stops the purge by throwing. */
+  async #purgeAll(check: () => void): Promise<number> {
+    const now = this.#clock();
+    const retention = this.#retention;
+    const steps: readonly (readonly [string, string, string, number])[] = [
+      ['snodra_outbox', 'id', 'sent_at < ?', now - retention.outboxRetentionMs],
+      ['snodra_processed_events', 'id_hash', 'processed_at < ?', now - retention.idempotencyRetentionMs],
+      ['snodra_external_calls', 'id_hash', 'updated_at < ?', now - retention.externalCallsRetentionMs],
+      ['snodra_sagas', 'id', 'ended = TRUE AND ended_at < ?', now - retention.sagasEndedRetentionMs],
+      ['snodra_saga_dispatch', 'id', 'dispatched_at < ?', now - retention.sagasDispatchRetentionMs],
+      ['snodra_saga_dispatch', 'id', 'failed_at < ?', now - retention.sagasFailedRetentionMs],
+      ['snodra_saga_dispatch_leases', 'saga_id', 'lease_until < ?', now],
+      ['snodra_deadlines', 'id', 'finished_at < ?', now - retention.deadlinesRetentionMs],
+      ['snodra_saga_failures', 'id_hash', 'last_failed_at < ?', now - retention.sagasFailedRetentionMs],
+      ['snodra_dead_letters', 'id', 'expire_at <= ?', now],
+    ];
+    let deleted = 0;
+    for (const [table, key, condition, bound] of steps) {
+      // A retention reaching before the epoch is held at it, so the bound is always a date both
+      // engines store; nothing the application's clock stamped is older.
+      try {
+        deleted += await this.#purgeTable(table, key, condition, new Date(Math.max(bound, 0)), check);
+      } catch (error) {
+        if (!(error instanceof PurgeLockTimeoutError)) {
+          throw error;
+        }
+        // A row of this step is locked by a transaction still using it: the step waits for the
+        // next purge, and the steps after it run now.
+        process.emitWarning(`the SQL message store’s purge skipped ${table} (${condition}): ${error.message}`);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * One purge of the background loop, stopped at its next batch once {@link PURGE_TIMEOUT_MS} passed
+   * or the application stops. Its failure is reported and never ends the loop: the rows wait for the
+   * next purge, and the reads filter the expired dead letters anyway.
+   */
+  async #purgeOnce(signal: AbortSignal): Promise<void> {
+    const deadline = performance.now() + PURGE_TIMEOUT_MS;
     try {
-      await this.purgeExpired();
+      await this.#purgeAll(() => {
+        if (signal.aborted) {
+          throw new MessageStoreFailedError('the SQL message store’s purge stopped with the store');
+        }
+        if (performance.now() >= deadline) {
+          throw new MessageStoreFailedError(
+            `the SQL message store’s purge did not finish within ${PURGE_TIMEOUT_MS / 1000} s`,
+          );
+        }
+      });
     } catch (error) {
-      // A sweep that could not run leaves the rows for the next one; the reads filter them anyway.
-      process.emitWarning(`the SQL message store’s dead-letter sweep failed: ${messageOf(error)}`);
+      if (signal.aborted || this.#closed) {
+        return;
+      }
+      process.emitWarning(`the SQL message store’s purge failed: ${messageOf(error)}`);
     }
   }
 
@@ -757,18 +903,66 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
    * one long transaction (and, on MySQL, one long lock range). The table, the key and the condition
    * are the store's own constants, never a caller's text.
    */
-  async #purgeTable(table: string, key: string, condition: string, bound: Date): Promise<number> {
-    const statement =
-      this.#driver === 'postgres'
-        ? `DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH})`
-        : `DELETE FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH}`;
+  async #purgeTable(
+    table: string,
+    key: string,
+    condition: string,
+    bound: Date,
+    check: () => void = () => undefined,
+  ): Promise<number> {
+    // PostgreSQL re-checks only the outer WHERE on a row it waited for, against the version the other
+    // transaction committed; the key list comes from the statement's older snapshot. The condition is
+    // therefore repeated outside, so a row made current again while the purge waited is kept.
+    const postgres = this.#driver === 'postgres';
+    const statement = postgres
+      ? `DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH}) AND ${condition}`
+      : `DELETE FROM ${table} WHERE ${condition} LIMIT ${PURGE_BATCH}`;
+    const values = postgres ? [bound, bound] : [bound];
     let deleted = 0;
     for (;;) {
-      const affected = await this.#own(async (session) => (await session.run(statement, [bound])).affected);
+      check();
+      const affected = await this.#own((session) => this.#purgeBatch(session, statement, values));
       deleted += affected;
       if (affected < PURGE_BATCH) {
         return deleted;
       }
+    }
+  }
+
+  /**
+   * One purge batch in the store's own transaction, waiting at most {@link PURGE_LOCK_WAIT_SECONDS}
+   * for a row another transaction holds: `SET LOCAL lock_timeout` on PostgreSQL (it ends with the
+   * transaction), the session's `innodb_lock_wait_timeout` on MySQL, put back after the statement as
+   * the saga start does. A wait that runs out is {@link PurgeLockTimeoutError}.
+   */
+  async #purgeBatch(session: Session, statement: string, values: readonly unknown[]): Promise<number> {
+    try {
+      if (this.#driver === 'postgres') {
+        await session.run(`SET LOCAL lock_timeout = '${PURGE_LOCK_WAIT_SECONDS}s'`);
+        return (await session.run(statement, values)).affected;
+      }
+      const steps = [
+        session.run('SET @snodra_lock_wait_timeout = @@SESSION.innodb_lock_wait_timeout'),
+        session.run(`SET SESSION innodb_lock_wait_timeout = ${PURGE_LOCK_WAIT_SECONDS}`),
+        session.run(statement, values),
+        session.run('SET SESSION innodb_lock_wait_timeout = @snodra_lock_wait_timeout'),
+      ];
+      const settled = await Promise.allSettled(steps);
+      // The delete's own failure first: a failure to put the timeout back never hides it.
+      for (const step of [settled[2], settled[0], settled[1], settled[3]]) {
+        if (step?.status === 'rejected') {
+          throw step.reason;
+        }
+      }
+      const done = settled[2];
+      return done?.status === 'fulfilled' ? done.value.affected : 0;
+    } catch (error) {
+      if (postgresCode(error) === '55P03' || mysqlErrno(error) === 1205) {
+        throw new PurgeLockTimeoutError(
+          `a row was locked by another transaction for more than ${PURGE_LOCK_WAIT_SECONDS} s; the next purge tries again`,
+        );
+      }
+      throw error;
     }
   }
 
@@ -1216,14 +1410,20 @@ export function sql(config: SqlConfig): SqlStore {
 
 /**
  * The config from the environment: `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`
- * (`postgres`, `postgresql` or `mysql`; empty reads the URL's scheme) and
- * `SNODRA_STORE_SQL_NOTIFY` (`true`, `1`, `yes`, `false`, `0` or `no`; default true). The pool and
- * the other fields keep their defaults; a value it cannot read is a `ConfigurationError` naming the
- * variable.
+ * (`postgres`, `postgresql` or `mysql`; empty reads the URL's scheme), `SNODRA_STORE_SQL_NOTIFY`
+ * (`true`, `1`, `yes`, `false`, `0` or `no`; default true), `SNODRA_STORE_SQL_PURGE_INTERVAL_MS`
+ * (a whole number of milliseconds, default 60000; 0 or negative turns the purge off, read as a
+ * negative `purgeIntervalMs`) and the
+ * retentions, each a positive whole number of milliseconds: `SNODRA_OUTBOX_RETENTION_MS`,
+ * `SNODRA_IDEMPOTENCY_RETENTION_MS`, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`,
+ * `SNODRA_SAGAS_ENDED_RETENTION_MS`, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`,
+ * `SNODRA_SAGAS_FAILED_RETENTION_MS` and `SNODRA_DEADLINES_RETENTION_MS`. A blank variable keeps
+ * its default and the pool keeps its own; a value it cannot read is a `ConfigurationError` naming
+ * the variable.
  */
 export function sqlConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SqlConfig {
   const read = (name: string): string => (env[name] ?? '').trim();
-  const config: { url: string; driver?: SqlDriver; notify?: boolean } = { url: read('SNODRA_STORE_SQL_URL') };
+  const config: { -readonly [Field in keyof SqlConfig]: SqlConfig[Field] } = { url: read('SNODRA_STORE_SQL_URL') };
   const driver = read('SNODRA_STORE_SQL_DRIVER').toLowerCase();
   if (driver !== '') {
     if (driver === 'postgres' || driver === 'postgresql') {
@@ -1248,10 +1448,44 @@ export function sqlConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SqlConfi
       );
     }
   }
+  const interval = read('SNODRA_STORE_SQL_PURGE_INTERVAL_MS');
+  if (interval !== '') {
+    if (!/^[+-]?[0-9]+$/.test(interval)) {
+      throw new ConfigurationError(
+        `SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be a whole number of milliseconds, got ${JSON.stringify(interval)}`,
+      );
+    }
+    const milliseconds = Number(interval);
+    if (milliseconds > MAX_PURGE_INTERVAL_MS) {
+      throw new ConfigurationError(
+        `SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be at most ${MAX_PURGE_INTERVAL_MS} milliseconds, got ${JSON.stringify(interval)}`,
+      );
+    }
+    // 0 in the variable turns the purge off, which in code is a negative interval (0 there is the default).
+    config.purgeIntervalMs = milliseconds <= 0 ? -1 : milliseconds;
+  }
+  for (const [field, variable] of RETENTIONS) {
+    const text = read(variable);
+    if (text !== '') {
+      config[field] = positiveMilliseconds(variable, text);
+    }
+  }
   return config;
 }
 
+/** A retention variable's value: a positive whole number of milliseconds, else a refusal naming it. */
+function positiveMilliseconds(variable: string, text: string): number {
+  const milliseconds = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
+    throw new ConfigurationError(`${variable} must be a positive number of milliseconds, got ${JSON.stringify(text)}`);
+  }
+  return milliseconds;
+}
+
 // ---- config ------------------------------------------------------------------------------------
+
+/** The purge's interval and the retentions, in milliseconds. */
+type Retention = { readonly purgeIntervalMs: number } & { readonly [Field in RetentionField]: number };
 
 /** The store's normalized settings. */
 interface Settings {
@@ -1259,6 +1493,7 @@ interface Settings {
   readonly driver: SqlDriver;
   readonly notify: boolean;
   readonly maxConnections: number;
+  readonly retention: Retention;
 }
 
 /** Reads and refuses `config`, naming the field and never a part of the URL (it can hold a password). */
@@ -1277,7 +1512,35 @@ function resolveConfig(config: SqlConfig): Settings {
       `needs a connection pool of at least 2 (maxConnections has ${maxConnections}): a write that commits on its own inside the service’s transaction takes a second one`,
     );
   }
-  return { url, driver, notify: config.notify ?? true, maxConnections };
+  // As in Go and Python, an interval of 0 set in code is the default; only a negative one turns the purge off.
+  const purgeIntervalMs =
+    config.purgeIntervalMs === undefined || config.purgeIntervalMs === 0
+      ? DEFAULT_PURGE_INTERVAL_MS
+      : config.purgeIntervalMs;
+  const purgeOff = purgeIntervalMs < 0;
+  if (!purgeOff && !(Number.isInteger(purgeIntervalMs) && purgeIntervalMs <= MAX_PURGE_INTERVAL_MS)) {
+    throw configuration(
+      `needs a whole purgeIntervalMs of at most ${MAX_PURGE_INTERVAL_MS} (0 is the default, a negative one turns the purge off), has ${purgeIntervalMs}`,
+    );
+  }
+  const retention: { -readonly [Field in keyof Retention]: number } = {
+    purgeIntervalMs: purgeOff ? -1 : purgeIntervalMs,
+    outboxRetentionMs: 0,
+    idempotencyRetentionMs: 0,
+    externalCallsRetentionMs: 0,
+    sagasEndedRetentionMs: 0,
+    sagasDispatchRetentionMs: 0,
+    sagasFailedRetentionMs: 0,
+    deadlinesRetentionMs: 0,
+  };
+  for (const [field, , fallback] of RETENTIONS) {
+    const value = config[field] ?? fallback;
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw configuration(`needs a positive whole ${field} in milliseconds, has ${value}`);
+    }
+    retention[field] = value;
+  }
+  return { url, driver, notify: config.notify ?? true, maxConnections, retention };
 }
 
 /** The driver a URL's scheme names. */
@@ -1366,7 +1629,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Resolves when `signal` aborts, or after `ms`, whichever comes first. */
+/** Resolves when `signal` aborts. */
+function untilAborted(signal: AbortSignal): Promise<void> {
+  return stopped(signal, Number.POSITIVE_INFINITY);
+}
+
+/** Resolves when `signal` aborts, or after `ms` (none for an infinite one), whichever comes first. */
 function stopped(signal: AbortSignal, ms: number): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -1377,10 +1645,12 @@ function stopped(signal: AbortSignal, ms: number): Promise<void> {
       clearTimeout(timer);
       resolve();
     };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
+    const timer = Number.isFinite(ms)
+      ? setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms)
+      : undefined;
     signal.addEventListener('abort', onAbort, { once: true });
   });
 }

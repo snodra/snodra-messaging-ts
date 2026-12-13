@@ -90,6 +90,67 @@ test('the config reader and the factory refuse what they cannot read', () => {
   assert.equal(sql({ url: 'mysql://db/service' }).name, 'mysql');
 });
 
+const RETENTION_VARIABLES = [
+  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetentionMs'],
+  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetentionMs'],
+  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetentionMs'],
+  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetentionMs'],
+  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetentionMs'],
+  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetentionMs'],
+  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetentionMs'],
+];
+
+test('the config reader reads the purge interval and the seven retentions with the released rules', () => {
+  const url = { SNODRA_STORE_SQL_URL: 'postgres://db/service' };
+  for (const [variable, field] of RETENTION_VARIABLES) {
+    assert.deepEqual(sqlConfigFromEnv({ ...url, [variable]: ' 90000 ' }), {
+      url: url.SNODRA_STORE_SQL_URL,
+      [field]: 90_000,
+    });
+    assert.deepEqual(
+      sqlConfigFromEnv({ ...url, [variable]: '   ' }),
+      { url: url.SNODRA_STORE_SQL_URL },
+      'blank keeps the default',
+    );
+    for (const bad of ['0', '-5', '1.5', '1e3', 'ten', '90000ms', '99999999999999999999']) {
+      assert.throws(
+        () => sqlConfigFromEnv({ ...url, [variable]: bad }),
+        (error) => {
+          assert.ok(error instanceof ConfigurationError, `${variable}=${bad}: a configuration error`);
+          assert.match(error.message, new RegExp(`${variable} must be a positive number of milliseconds`));
+          return true;
+        },
+      );
+    }
+  }
+  const interval = (value) => sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: value }).purgeIntervalMs;
+  assert.equal(interval('250'), 250);
+  assert.equal(interval('+250'), 250);
+  assert.equal(interval('0'), -1, '0 turns the purge off (a negative interval in code)');
+  assert.equal(interval('-1'), -1, 'a negative interval turns the purge off');
+  assert.equal(interval(' '), undefined, 'blank keeps the default');
+  for (const bad of ['1.5', 'soon', '2147483648']) {
+    assert.throws(() => interval(bad), /SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be/);
+  }
+  // The factory takes the same fields in code and refuses one it cannot use, naming it.
+  for (const [, field] of RETENTION_VARIABLES) {
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => sql({ url: url.SNODRA_STORE_SQL_URL, [field]: bad }),
+        (error) => {
+          assert.ok(error instanceof ConfigurationError);
+          assert.match(error.message, new RegExp(field));
+          return true;
+        },
+      );
+    }
+  }
+  for (const bad of [1.5, Number.NaN, 2 ** 31]) {
+    assert.throws(() => sql({ url: url.SNODRA_STORE_SQL_URL, purgeIntervalMs: bad }), /purgeIntervalMs/);
+  }
+  assert.equal(sql({ url: url.SNODRA_STORE_SQL_URL, purgeIntervalMs: -5 }).name, 'postgres', 'negative turns it off');
+});
+
 test('the schema files are the site’s published copies', {
   skip: !existsSync(SITE) && 'no sibling snodra-site checkout',
 }, () => {

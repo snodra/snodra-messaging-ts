@@ -29,8 +29,9 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER` and `SNODRA_STORE_SQL_NOTIFY`;
-a field passed to `sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
+`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`, `SNODRA_STORE_SQL_NOTIFY` and,
+on `main` (not yet in a published release), the purge interval and the seven retentions below; a field passed to
+`sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
 (`SNODRA_STORE_INIT_SCHEMA`, true by default) or checks it, hands the store the application's clock and starts its
 background work.
 
@@ -41,8 +42,25 @@ background work.
 | `notify` | `true` (`SNODRA_STORE_SQL_NOTIFY`) | PostgreSQL: an append's transaction sends `NOTIFY snodra_outbox` and the store listens, so the relay claims at once; turn it off behind PgBouncer in transaction mode. MySQL always polls |
 | `maxConnections` | `10`, at least 2 | the pool: a write that commits on its own inside the service's transaction takes a second connection |
 
-`sql()` refuses a blank URL, a driver that is neither `postgres` nor `mysql`, a URL whose scheme names neither, and a
-pool below two, with `ConfigurationError` naming the field — never a part of the URL, which can hold a password.
+On `main`, the purge and the retentions (each a field of `SqlConfig` in milliseconds, and the variable
+`sqlConfigFromEnv()` reads it from):
+
+| Variable | `SqlConfig` field | Default | What it keeps |
+|---|---|---|---|
+| `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` | `purgeIntervalMs` | `60000` (1 min) | how often the background purge runs; the variable at `0` or negative turns it off, and so does a negative field (a field of `0` is the default, as in Go and Python) |
+| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetentionMs` | `604800000` (7 days) | sent outbox entries |
+| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetentionMs` | `2592000000` (30 days) | processed-event markers |
+| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetentionMs` | `2592000000` (30 days) | external calls, after their last update |
+| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetentionMs` | `2592000000` (30 days) | ended sagas (and their associations) |
+| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetentionMs` | `604800000` (7 days) | dispatched saga entries |
+| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetentionMs` | `2592000000` (30 days) | saga entries given up on and parked saga events |
+| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetentionMs` | `604800000` (7 days) | fired or cancelled deadlines |
+
+Each retention is a positive whole number of milliseconds and the interval a whole number of at most `2147483647`; a
+blank variable keeps the default, and a value `sqlConfigFromEnv()` cannot read is a `ConfigurationError` naming the
+variable. `sql()` refuses a blank URL, a driver that is neither `postgres` nor `mysql`, a URL whose scheme names
+neither, a pool below two and a retention or interval it cannot use, with `ConfigurationError` naming the field —
+never a part of the URL, which can hold a password.
 
 A MySQL 8.4 server authenticates with `caching_sha2_password`; over a plaintext connection the driver then needs the
 server's public key, which `mysql2` refuses to fetch unless the URL says `?allowPublicKeyRetrieval=true` (or the
@@ -122,18 +140,26 @@ should use TLS instead.
   dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
   checks on both engines and carry the library's level-4 runtime, but the library claims feature level 4 only with the
   release that publishes it.
-- **No level-4 retention** (on `main`). The store reads none of `SNODRA_SAGAS_ENDED_RETENTION_MS`,
-  `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS`, `SNODRA_DEADLINES_RETENTION_MS` or
-  `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, and purges nothing from the level-4 tables: ended sagas, dispatched or failed
-  entries, finished deadlines and settled external calls stay until the service deletes them (`SPEC-GAPS.md`,
-  SG-24).
-- **Retention is the service's own, but the dead letters' expiry is not.** `outbox.purge(sentBeforeMs)` and
-  `processed.purge(beforeMs)` are the ports' own calls: the library does not schedule them, so a service that wants
-  retention calls them (or its own scheduler does). The dead letters carry each its own `expireAtMs`, so the store
-  sweeps them itself: `background(signal)` deletes the letters whose expiry passed, once at the start and then every
-  60 s (in batches of 1000, each batch in a transaction of its own), and `purgeExpired()` is the same sweep as a
-  public call. Every read filters the expired anyway, so a letter whose retention passed never blocks its key, sweep
-  or no sweep.
+- **Retention.** In the published 0.3.x release the library schedules no purge: `outbox.purge(sentBeforeMs)` and
+  `processed.purge(beforeMs)` are the ports' own calls, and `background(signal)` sweeps only the dead letters whose
+  expiry passed, once at the start and then every 60 s. On `main` the same single loop purges everything the
+  retentions above let go, once at the start and then every `purgeIntervalMs`, as the Go and Python add-ons do: sent
+  outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever their status
+  (`updated_at`, so a call still in progress past its retention goes too), ended sagas (`ended = TRUE AND ended_at`),
+  dispatched and failed saga entries (`dispatched_at`, `failed_at`), expired dispatch leases (`lease_until < now`),
+  finished deadlines (`finished_at`), parked saga events (`last_failed_at`) and expired dead letters
+  (`expire_at <= now`). A row still in use — an unsent outbox entry, a live saga, a pending dispatch entry, a scheduled
+  deadline — has no time the purge compares and is never deleted; a row another transaction makes current again while
+  the purge waits for its lock (a retried saga failure, a renewed lease, a taken-over call) is kept too, because the
+  PostgreSQL statement checks the condition again on the row it waited for. Each step deletes in batches of 1000, each
+  batch in a transaction of its own that waits at most 5 s for a row lock (`SET LOCAL lock_timeout` on PostgreSQL,
+  `innodb_lock_wait_timeout` on MySQL, put back afterwards): a step that meets a longer lock is skipped with a
+  `process.emitWarning`, the steps after it run, and the next purge tries it again. One purge stops at its next batch
+  after 30 s, a failed purge is reported with `process.emitWarning` and the loop goes on, and the loop stops with the
+  store and leaves no timer. `purgeExpired()` is the same purge as a public call (with the purge off, a service
+  schedules it itself). Every
+  read filters the expired dead letters anyway, so a letter whose retention passed never blocks its key, purge or no
+  purge.
 - **The schema is V1.** A later change is V2 in the same history; code at version 1 reads a database at version 1 or
   later. `initSchema()` never applies a version it does not know.
 - **One database per logical service.** The tables carry no service name: different services use separate databases or
@@ -151,7 +177,9 @@ kit at level 4 (the nine level-2 checks, the eight level-3 ones and the eleven l
 both, and pins the layout's own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as
 text or binary, the key index in use), the control row's upsert and its replay JSON, the start-key and association
 hashes, a racing start's bounded wait (and MySQL's lock-wait timeout put back), an external call outliving the
-caller's rollback, and the parked event's locking read. Both skip without Docker locally and fail instead in CI.
+caller's rollback, the parked event's locking read, and the retention purge (every step's predicate at its bound,
+a batch boundary, rows in use kept, the loop on its interval and off, a failed purge reported without ending it, no
+timer left after the stop). Both skip without Docker locally and fail instead in CI.
 
 From the workspace root:
 
