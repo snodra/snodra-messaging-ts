@@ -1,13 +1,11 @@
 # Snodra Messaging for TypeScript
 
-> Level 2 (events) claimed: level 1 is checked by the conformance runner on every push, and level 2 is proved by the
-> four add-on kits, the cross-language stores interop run and the library's own tests for the rules the runner does
-> not check yet. Level 3 (processors) is claimed and proved by the add-ons' level-3 kits and the level-3 stores
-> interop run. Published on npm:
+> Level 4 (sagas) claimed as of 0.4.0: level 1 is checked by the conformance runner on every push, and levels 2, 3
+> and 4 are proved by the add-on kits, the cross-language stores interop run and the library's own tests for the rules
+> the runner does not check yet ([Feature level](#feature-level)). Published on npm at 0.4.0:
 > [`snodra-messaging`](https://www.npmjs.com/package/snodra-messaging),
 > [`snodra-messaging-observability`](https://www.npmjs.com/package/snodra-messaging-observability) and the four
-> add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1. The library does not
-> claim level 4.
+> add-ons `snodra-messaging-{kafka,rabbitmq,sql,mongo}`; the public API is not fixed before v1.
 
 The TypeScript package for [Snodra](https://snodra.damoreira.com/), the messaging library for services that talk to a
 Snodra hub. The repository is a strict TypeScript workspace with an internal JSON payload codec and internal building
@@ -25,25 +23,26 @@ RabbitMQ Streams, SQL, MongoDB), each published on npm.
 ## Install
 
 ```sh
-npm install snodra-messaging@latest
-npm install snodra-messaging-observability@latest   # optional: the OpenTelemetry telemetry
+npm install snodra-messaging@0.4.0
+npm install snodra-messaging-observability@0.4.0   # optional: the OpenTelemetry telemetry
 
 # one event store and one message store, chosen from:
-npm install snodra-messaging-kafka@latest      # Kafka event store
-npm install snodra-messaging-rabbitmq@latest   # RabbitMQ Streams event store
-npm install snodra-messaging-sql@latest        # PostgreSQL and MySQL message store
-npm install snodra-messaging-mongo@latest      # MongoDB message store
+npm install snodra-messaging-kafka@0.4.0      # Kafka event store
+npm install snodra-messaging-rabbitmq@0.4.0   # RabbitMQ Streams event store
+npm install snodra-messaging-sql@0.4.0        # PostgreSQL and MySQL message store
+npm install snodra-messaging-mongo@0.4.0      # MongoDB message store
 ```
 
-All six packages need Node.js 24 or later. `snodra-messaging-observability` and each add-on 
-depend on `snodra-messaging`.
+All six packages need Node.js 24 or later and are released together under one version.
+`snodra-messaging-observability` and each add-on depend on `snodra-messaging` pinned to the same version: 0.4.0 of each
+depends on `snodra-messaging` 0.4.0.
 
 | Package | Kind | Capabilities |
 |---|---|---|
 | `snodra-messaging-kafka` | event store; partner source (`kafkaExternalSource`) | `lag`, `native-dead-letter`, `replay`; no `browse` |
 | `snodra-messaging-rabbitmq` | event store | `lag`, `native-dead-letter`; no `replay`, no `browse` |
-| `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events, dead letters, processor control; external calls and sagas on `main` (level 4 not claimed) |
-| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control; external calls and sagas on `main` (level 4 not claimed) |
+| `snodra-messaging-sql` | message store (PostgreSQL, MySQL) | outbox, processed events, dead letters, processor control, external calls, sagas |
+| `snodra-messaging-mongo` | message store (MongoDB) | outbox, processed events, dead letters, processor control, external calls, sagas |
 
 The RabbitMQ Streams add-on declares no `replay`: its pinned client cannot obtain a chunk's timestamp or a stream's
 first record, so `admin()` throws `EventStoreUnsupportedError('replay')` (`SPEC-GAPS.md`, SG-32). The Kafka add-on
@@ -54,12 +53,15 @@ settings, guarantees and tested platforms are on the [add-ons pages](https://sno
 
 ## Feature level
 
-This library claims **level 3 (processors)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/).
+This library claims **level 4 (sagas)** of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
+as of 0.4.0 (level 2 was first claimed in 0.2.1, level 3 in 0.3.1).
 The [conformance runner](https://github.com/snodra/snodra-conformance) `v0.6.0`, against `snodra/snodra-server:0.8.1`,
 reports **39 passed, 0 failed, 0 skipped: level 1 reached**, and the CI `conformance` job runs that check on every push
 and fails on any failure or skip. Level 2 is proved by the four add-on kits, the cross-language `stores` interop run
 and the library's own tests; the runner does not check level 2 yet. **Level 3 (processors) is claimed:** the add-ons'
-level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check level 3 either.
+level-3 kits and the level-3 `stores` interop run prove it, and the runner does not check level 3 either. **Level 4
+(sagas) is claimed:** the message-store kit's 28 checks, the level-4 `stores` interop run and the library's own tests
+prove it ([below](#level-4-sagas)); the runner does not check level 4 either.
 
 What level 1 covers here:
 
@@ -90,7 +92,7 @@ checks are proved by the add-ons:
   consumer group, one RabbitMQ Streams consumer name and one set of shared databases, and theirs are read here.
   The profile passes with Go, Python and TypeScript on Kafka, RabbitMQ Streams, PostgreSQL, MySQL and MongoDB: 21
   scenarios at level 3, and 39 at level 4, where the probe also takes every cross-language saga role. CI runs the
-  level-4 profile; the probe running there is not a level-4 claim.
+  level-4 profile on every push.
 
 What level 2 gives here:
 
@@ -141,16 +143,39 @@ What level 3 adds here:
 - **The stores interop run:** the TypeScript probe serves the profile's level-3 processor-control commands, and the
   level-3 profile passes with Go, Python and TypeScript across the five store families: 21 scenarios.
 
-**Level 4 (sagas) is implemented on `main`, not claimed.** On `main`, `MemoryStore` and the SQL and MongoDB message
-stores implement the saga, deadline and idempotent external-call storage contracts (all 28 store checks, on PostgreSQL
-17.7 and MySQL 8.4.7 for SQL and on MongoDB 8.0.15); the [saga runtime](#sagas) runs the event stage, the dispatch
+### Level 4 (sagas)
+
+**Level 4 (sagas) is claimed as of 0.4.0.** `MemoryStore` and the SQL and MongoDB message stores implement the saga,
+deadline and idempotent external-call storage contracts; the [saga runtime](#sagas) runs the event stage, the dispatch
 relay, the deadline scheduler, failure administration and opt-in gauge snapshots; the app supports
 [idempotent adapters](#idempotent-adapters), [webhook ingress](#webhook-ingress) and
-[partner sources](#partner-sources); `snodra-messaging/testing` ships the saga fixture; the observability add-on
-records the nine saga instruments; and the `store-interop` probe takes every saga role in the level-4 `stores` profile
-(39 scenarios with Go and Python). None of it is in a published release: the packages on npm claim level 3, and
-feature level 4 is claimed only with the release that publishes it. The six packages are published on npm; `latest`
-is the newest release.
+[partner sources](#partner-sources); `snodra-messaging/testing` ships the saga fixture; and the observability add-on
+records the nine saga instruments. The evidence:
+
+- **`L4-STORE-KIT`:** the message-store kit at `{ level: 4 }` runs 28 checks (the nine level-2, the eight level-3 and
+  the eleven level-4 ones) and passes them on `MemoryStore` (`packages/snodra-messaging/tests/store-kit.test.mjs`), on
+  PostgreSQL 17.7 and MySQL 8.4.7 (`packages/snodra-messaging-sql/tests/sql-kit.test.mjs`) and on MongoDB 8.0.15
+  (`packages/snodra-messaging-mongo/tests/mongo-kit.test.mjs`).
+- **The stores interop run:** the level-4 `stores` profile passes with Go, Python and TypeScript, 39 scenarios, with
+  the `store-interop` probe taking every cross-language saga role; CI runs it on every push (the `interop` job).
+- **The rules the runner does not check yet**, each proved by the library's own tests:
+
+| Rule | Proved by |
+|---|---|
+| `L4-SAGA-DISPATCH` | `packages/snodra-messaging/tests/saga-dispatch.test.mjs` (sent only after commit, in order per saga, retried; `idempotency-key` `<sagaId>:<seq>` and `saga-id`, no `authorization`), `saga-stage.test.mjs` (recorded in the saga's transaction) |
+| `L4-SAGA-ONCE` | `packages/snodra-messaging/tests/saga-stage.test.mjs` (the `saga:<type>:<eventId>` marker makes a redelivery a duplicate; a concurrent second event on one instance conflicts and is applied after the first) |
+| `L4-SAGA-RETRIES` | `packages/snodra-messaging/tests/saga-stage.test.mjs` (five conflict attempts with the jittered waits, two handler attempts 50 ms apart, then parked with its marker) |
+| `L4-COMMAND-FAILED` | `packages/snodra-messaging/tests/saga-dispatch.test.mjs` (a command given up reaches the saga as the local `SagaCommandFailed`, never published) |
+| `L4-DEADLINES` | `packages/snodra-messaging/tests/saga-deadline.test.mjs` (two schedulers fire a due deadline once; a cancelled one never fires) |
+| `L4-ADAPTER-MARKERS` | `packages/snodra-messaging/tests/idempotent.test.mjs` (the adapter writes both markers' exact bytes; the saga relay reads them locally), `saga-dispatch.test.mjs` (read across the scripted hub) |
+| `L4-INGRESS` | `packages/snodra-messaging/tests/ingress.test.mjs` (id `<source>:<dedupeKey>`, ordinary handlers then sagas, never the event store or the outbox, the `ingress:` marker after a successful dispatch, a repeat answers duplicate, blank and reserved names refused before any marker is read) |
+| `L4-WEBHOOK` | `packages/snodra-messaging/tests/webhook.test.mjs` (both headers, hex in any case with an optional `sha256=`, rotation, case-insensitive names, the timing-safe compare, an empty secret verifying nothing) |
+| `L4-SOURCES` | `packages/snodra-messaging/tests/external-source.test.mjs` (local dispatch under `<name>:<dedupeKey>` or `<name>:<segment>:<position>`, handlers then sagas, an ignored record, retries then a skip with no dead letter), `packages/snodra-messaging-kafka/tests/external-source.test.mjs` (`<name>:<partition>:<offset>` on Kafka); a source dispatches through the same local dispatcher as ingress, whose test proves it never publishes |
+| `L4-SAGA-FIXTURE` | `packages/snodra-messaging/tests/saga-fixture.test.mjs` (events, a current time, a command failure, deadlines fired by moving time, and the expectations on instances, associations, dispatches, deadlines and the end) |
+
+Where this library departs from the specification or the other libraries at level 4 is recorded in
+[`SPEC-GAPS.md`](SPEC-GAPS.md): SG-17 for the telemetry names, SG-39 to SG-42 for the saga leases, the external calls,
+the source names and the MongoDB commit; SG-24, the retention settings, is settled.
 
 ## What is in this repository
 
@@ -198,7 +223,7 @@ is the newest release.
   from code, a reset handler and a poisoned event's dead-letter retry — and runs without a hub, its tests driving it
   over the scripted hub.
 - The cross-language stores probe (`examples/store-interop`): the service the snodra-conformance `stores` profile
-  drives at every level (2, 3 and, on `main`, 4 with its saga commands). One `App` per store family on the in-memory
+  drives at every level (2, 3 and 4 with its saga commands). One `App` per store family on the in-memory
   message store, the SQL and MongoDB add-ons, the Kafka event store and the RabbitMQ Streams event store; it serves the
   profile's shared `orders.interop.*` commands and consumes `orders.OrderPlaced` in the processor the other probes
   share, so the languages read one Kafka consumer group, one RabbitMQ consumer name and one set of shared databases.
@@ -306,7 +331,7 @@ is the newest release.
   instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`) of the released libraries, and
   the nine saga, deadline and external-call instruments (`snodra.sagas.started`, `snodra.sagas.ended`,
   `snodra.saga.events`, `snodra.saga.command.failures`, `snodra.deadlines.fired`, `snodra.external.calls`,
-  `snodra.sagas.active`, `snodra.saga.dispatch.pending`, `snodra.deadlines.due`; level 4 not claimed), on
+  `snodra.sagas.active`, `snodra.saga.dispatch.pending`, `snodra.deadlines.due`), on
   the meter scope `snodra`, a server span per handled request named after the message type and parented from its valid
   `traceparent`, and `inject` writing `traceparent`/`tracestate` with the W3C trace context the API itself provides.
   `observability()` uses the global providers, or the ones passed to it.
@@ -515,8 +540,8 @@ while the connection keeps retrying it), and fails `NEVER_SENT` after the timeou
 ### Telemetry
 
 `new App(settings, { telemetry })` takes a `Telemetry`; without one the app reports nothing (`NoTelemetry`). The
-interface covers what levels 1, 2 and 3 emit, with the released libraries' names and outcomes, and on `main` the
-level-4 hooks too (`sagaStarted`, `sagaEnded`, `sagaEvent`, `sagaCommandFailure`, `deadlineFired`, `externalCall`,
+interface covers what levels 1, 2, 3 and 4 emit, with the released libraries' names and outcomes, the
+level-4 hooks included (`sagaStarted`, `sagaEnded`, `sagaEvent`, `sagaCommandFailure`, `deadlineFired`, `externalCall`,
 `countsSagas` and the saga fields of the gauges' read; see [Sagas](#sagas)):
 
 - `requestDone(kind, type, outcome, seconds)`: one call through the hubs, from the call to its result with every hop,
@@ -566,7 +591,7 @@ and `snodra.outbox.oldest.age` gauges, which exist from the relay's first count 
 outbox has no series, so an uncounted outbox never reads as an empty one — and the three processor gauges
 (`snodra.processor.state` with `processor`/`state`, `snodra.processor.lag` with `processor`/`segment`,
 `snodra.dead.letters` with `processor`), which exist once a processor starts, and nine saga instruments, which record
-what an app's sagas and idempotent handlers do (level 4 is not claimed): the counters `snodra.sagas.started` and
+what an app's sagas and idempotent handlers do: the counters `snodra.sagas.started` and
 `snodra.sagas.ended` (`type`), `snodra.saga.events` (`type`, `outcome`), `snodra.saga.command.failures` (`type`,
 `reason`), `snodra.deadlines.fired` (`name`) and `snodra.external.calls` (`handler`, `outcome`), each from its first
 count, and the gauges `snodra.sagas.active` (`type`) and `snodra.saga.dispatch.pending`, from the app's first
@@ -927,7 +952,7 @@ snapshots; shutdown waits for any outstanding sample, then drops the snapshots, 
 `sagasSampled: false` and no saga or deadline counts. `snodra-messaging-observability` sets `countsSagas` and records
 the saga hooks and gauges as nine instruments (below); after shutdown its callback observes no saga series, though a
 cumulative metric reader may keep exporting the last observed value, so rely on the service's liveness, not the
-gauge alone. Feature level 4 is not claimed.
+gauge alone.
 
 `sagaFixture(definition, { now? })` from `snodra-messaging/testing` drives one saga step by step without a hub,
 timers or background loops, over the production saga stage and deadline firing on a `MemoryStore` with one attempt
@@ -973,7 +998,7 @@ adapter timers running.
 
 ## Webhook ingress
 
-On `main`, an HTTP endpoint can call `verifyWebhook(secret, previousSecret, headers, rawBody)` before
+An HTTP endpoint can call `verifyWebhook(secret, previousSecret, headers, rawBody)` before
 parsing the body. It accepts a matching `X-Snodra-Webhook-Secret` or `X-Snodra-Signature` (HMAC-SHA256 hex,
 optionally prefixed with `sha256=`). The previous secret is optional for rotation. `webhookHmacHex` creates
 the signature from the same raw bytes.
@@ -987,7 +1012,7 @@ Both `'accepted'` and `'duplicate'` let the sender stop retrying. Unhandled or v
 without an ingress marker. A dispatch failure rejects so the sender can retry; committed processor and saga
 markers prevent repeating their transactional effects. Concurrent deliveries of the same key on one app are
 ordered; across instances the store's markers protect committed effects, and store conflicts can still require
-redelivery. This implements ingress and webhook verification; feature level 4 is not claimed.
+redelivery.
 
 An active delivery cannot reenter ingress with the same key, directly or through another delivery. Call
 `app.stop()` outside the active ingress chain. Saga handlers cannot call `app.acceptExternal`; use
@@ -1031,7 +1056,6 @@ The name is stable: it prefixes the dedupe ids. A blank name, surrounding spaces
 `failed`, a name whose first `:`-separated part is one of those four (`failed:x`; stricter than the other libraries,
 `SPEC-GAPS.md` SG-41), a name registered twice, a provider whose `name` differs and an app without a message store are
 refused with `ConfigurationError`. `app.acceptExternal` refuses such a source the same way, with `InvalidRequestError`.
-This implements partner sources; feature level 4 is not claimed.
 
 ### Stores and the in-memory implementations
 
@@ -1161,8 +1185,8 @@ implies TLS and cannot be combined with a token; the OAuth2 settings need their 
 other `SNODRA_*` names of the released libraries are deferred to the slices that use them:
 `SNODRA_SERVER_LOAD_FACTOR`, `SNODRA_SERVER_TAGS`, `SNODRA_SERVER_PRIORITIES`, and the remaining processor-control
 settings. The store add-ons read their own variables (`SNODRA_KAFKA_*`, `SNODRA_RABBITMQ_*`,
-`SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. On `main` (not yet in a published
-release) the SQL and MongoDB add-ons also read the seven retentions every released store add-on reads —
+`SNODRA_STORE_SQL_*`, `SNODRA_STORE_MONGO_*`); each add-on's README lists them. Since 0.4.0
+the SQL and MongoDB add-ons also read the seven retentions every released store add-on reads —
 `SNODRA_OUTBOX_RETENTION_MS` (7 days), `SNODRA_IDEMPOTENCY_RETENTION_MS` (30 days),
 `SNODRA_EXTERNAL_CALLS_RETENTION_MS` (30 days), `SNODRA_SAGAS_ENDED_RETENTION_MS` (30 days),
 `SNODRA_SAGAS_DISPATCH_RETENTION_MS` (7 days), `SNODRA_SAGAS_FAILED_RETENTION_MS` (30 days) and
@@ -1247,7 +1271,7 @@ the forwarded caller's token and the reserved-header refusal, the JWKS verifier 
 the trace floor, `authStatus()` and `ready()`, start/stop/run and the reconnect stack, the opt-in send retry policy,
 and the telemetry interface (level 1's calls, credentials and handling, plus level 2's consumed-event, handled-event
 and outbox reporting) with the OpenTelemetry add-on emitting level 1's six instruments, level 2's five and level 3's
-three processor instruments, plus the nine saga instruments on `main` (level 4 not claimed). A request the hub routes before its
+three processor instruments, plus the nine saga instruments. A request the hub routes before its
 `RegisterAck` is served at
 once on the stream it arrived on. Level 2 adds the event contracts of the handled event types, `publish` through the
 outbox, the relay, the consumer, the in-memory event and message stores, and the two kits for add-ons; the four store
@@ -1255,10 +1279,10 @@ add-ons implement the ports against real brokers and databases and are published
 dead letters and pause, the control plane with the leased reset, the processor status and instruments, and the App's
 `pauseProcessor`/`resumeProcessor`/`resetHandler` surface, the SQL and MongoDB stores' dead letters and processor
 control, the Kafka reset side, the RabbitMQ Streams add-on's level-3 kit run with no `replay`, and the level-3 interop
-profile. On `main`, level 4 is implemented but not claimed: the in-memory, SQL and MongoDB message stores pass all 28
-store checks, and the saga runtime, the idempotent adapters, webhook ingress, partner sources, the saga fixture and the
-saga instruments are in place, with the SQL purge and the MongoDB TTLs driven by the seven retention settings; the
-published release is level 3.
+profile. Level 4, claimed as of 0.4.0, adds the saga runtime, the idempotent adapters, webhook ingress, partner
+sources, the saga fixture and the saga instruments, with the in-memory, SQL and MongoDB message stores passing all 28
+store checks, the SQL purge and the MongoDB TTLs driven by the seven retention settings, and the Kafka add-on's client
+`options` for TLS and SASL.
 `examples/conformance-service` is the service the
 conformance runner drives, and `scripts/conformance.sh` starts the hubs, runs the runner and keeps its report;
 `examples/store-interop` is the TypeScript probe of the cross-language stores profile. Every registration

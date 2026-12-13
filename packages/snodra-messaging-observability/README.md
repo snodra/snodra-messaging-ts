@@ -1,7 +1,7 @@
 # snodra-messaging-observability
 
-> Published on npm as `snodra-messaging-observability`, beside `snodra-messaging`. It is pre-1.0, so
-> its API is not fixed.
+> Published on npm as `snodra-messaging-observability`, beside `snodra-messaging`; version 0.4.0 depends on
+> `snodra-messaging` 0.4.0, which claims feature level 4 (sagas). It is pre-1.0, so its API is not fixed.
 
 OpenTelemetry instrumentation for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the telemetry
 interface of `snodra-messaging` implemented on `@opentelemetry/api`. The application installs the SDK and its
@@ -10,7 +10,7 @@ exporters; this package creates no provider, reads no configuration and opens no
 ## Install
 
 ```sh
-npm install snodra-messaging-observability@latest
+npm install snodra-messaging@0.4.0 snodra-messaging-observability@0.4.0
 ```
 
 ## Use
@@ -70,8 +70,8 @@ and the three level-3 processor ones:
 | `snodra.processor.lag` | gauge | `processor`, `segment` |
 | `snodra.dead.letters` | gauge | `processor` |
 
-and, on `main`, the nine saga, deadline and external-call ones (level 4 is implemented there and not claimed; the
-published release has none of them). They record only what an app's sagas and idempotent handlers do:
+and, since 0.4.0, the nine level-4 saga, deadline and external-call ones. They record only what an app's sagas and
+idempotent handlers do:
 
 | Instrument | Type | Attributes |
 |---|---|---|

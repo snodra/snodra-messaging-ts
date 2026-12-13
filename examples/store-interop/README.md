@@ -4,8 +4,9 @@ The probe service of the cross-language stores interoperability profile
 ([snodra-conformance](https://github.com/snodra/snodra-conformance)'s `interop/run.sh --profile stores`,
 at every `--stores-level`). It is the TypeScript side of the profile: the same domain and the same
 level-2 and level-3 store commands the Go probe serves, and the same level-4 saga surface the Go and
-Python probes serve, which the profile's level-4 run drives with TypeScript in every role. The probe
-running there is not a level-4 claim: level 4 is implemented on `main`, and the published library claims level 3.
+Python probes serve, which the profile's level-4 run drives with TypeScript in every role. The level-4
+run (39 scenarios with Go, Python and TypeScript, in CI) is part of the evidence for the library's level-4
+claim as of 0.4.0.
 
 It runs one App per store family on the library's public API: `kafka` and `rabbitmq` on the in-memory
 message store, and `postgres`, `mysql` and `mongo` on the matching database add-on (each with Kafka as

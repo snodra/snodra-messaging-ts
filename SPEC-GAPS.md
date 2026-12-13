@@ -268,8 +268,8 @@ is settled; where an entry is settled its behaviour is the specification. The co
   libraries: the outbox counter and its two gauges exist from the relay's first count (none before it, so an uncounted
   outbox never reads as empty), and a record whose payload its handler's message cannot hold gets one
   `event.handler.duration` sample for the decode attempt, as Kotlin, Go and Python each time the attempt that failed to
-  decode. The level-3 processor instruments and, on `main`, the nine level-4 saga, deadline and external-call
-  instruments use the released names too. Two level-4 series rules follow the API note and Go rather than Kotlin:
+  decode. The level-3 processor instruments and the nine level-4 saga, deadline and external-call instruments
+  use the released names too. Two level-4 series rules follow the API note and Go rather than Kotlin:
   no saga gauge series exists before the app's first successful sample (Kotlin registers `snodra.sagas.active` and
   `snodra.saga.dispatch.pending` at 0 from construction), and `snodra.deadlines.due` is observed only when the app
   counts sagas (`countsSagas`). `snodra.external.calls`' `handler` is the handled message type, as in Go; Kotlin and

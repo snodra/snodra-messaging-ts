@@ -1,7 +1,9 @@
 # snodra-messaging-rabbitmq
 
-> Published on npm as `snodra-messaging-rabbitmq`; it depends on `snodra-messaging`, and its API is not
-> fixed before v1. The RabbitMQ Streams event store for Snodra Messaging for TypeScript.
+> Published on npm as `snodra-messaging-rabbitmq`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is
+> not fixed before v1. The RabbitMQ Streams event store for Snodra Messaging for TypeScript, which claims feature
+> level 4 (sagas) as of 0.4.0; level 4 adds nothing to an event store, and this one stays at its level-3 capabilities
+> (no `replay`, SG-32).
 
 The RabbitMQ Streams event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `EventStore` on RabbitMQ 3.13 or later with the stream plugin, on
@@ -10,6 +12,10 @@ runtime dependency of this package besides `snodra-messaging`, and the core neve
 runs on Node 24 and Node 26.
 
 ## Use
+
+```sh
+npm install snodra-messaging@0.4.0 snodra-messaging-rabbitmq@0.4.0
+```
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';

@@ -1,7 +1,8 @@
 # snodra-messaging-kafka
 
-> Published on npm as `snodra-messaging-kafka`; it depends on `snodra-messaging`, and its API is not fixed
-> before v1. The Kafka event store for Snodra Messaging for TypeScript.
+> Published on npm as `snodra-messaging-kafka`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is not
+> fixed before v1. The Kafka event store for Snodra Messaging for TypeScript, which claims feature level 4 (sagas) as
+> of 0.4.0; this add-on's level-4 part is the partner source `kafkaExternalSource`.
 
 The Apache Kafka event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `EventStore` on Kafka, on [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript)
@@ -13,6 +14,10 @@ macOS and Windows), and its `install` script fetches the one for the running ABI
 `--ignore-scripts` leaves the module unloadable; install it with scripts enabled (the default).
 
 ## Use
+
+```sh
+npm install snodra-messaging@0.4.0 snodra-messaging-kafka@0.4.0
+```
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';
@@ -43,7 +48,7 @@ session timeout, a non-positive bound and a refused option, with `EventStoreInva
 
 ### Client options: TLS and SASL
 
-On `main`, not yet in a published release. `options` are librdkafka's own settings ([its configuration list](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md)),
+Since 0.4.0. `options` are librdkafka's own settings ([its configuration list](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md)),
 given to the producer, the subscriptions' consumers, the admin client and the reset's one-off consumer alike: the place
 for `security.protocol`, `sasl.*` and `ssl.*`. A cluster that takes SCRAM over TLS:
 

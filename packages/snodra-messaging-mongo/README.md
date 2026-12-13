@@ -1,7 +1,8 @@
 # snodra-messaging-mongo
 
-> Published on npm as `snodra-messaging-mongo`; it depends on `snodra-messaging`, and its API is not
-> fixed before v1. The MongoDB message store for Snodra Messaging for TypeScript.
+> Published on npm as `snodra-messaging-mongo`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is
+> not fixed before v1. The MongoDB message store for Snodra Messaging for TypeScript, which claims feature level 4
+> (sagas) as of 0.4.0.
 
 The MongoDB message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `MessageStore` in the service's own MongoDB database, on a **replica set** (a single-node one is enough: MongoDB runs a
@@ -11,10 +12,13 @@ The driver is pure JavaScript, and the package runs on Node 24 and Node 26.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead
-letters and the processors' control state (level 3) are implemented too, in the same layout. On `main`, the idempotent
-external calls and the five saga ports (the sagas, the saga-side outbox and its leases, the deadlines, the parked saga
-events and the saga markers) live in the layout's level-4 collections too; the published release does not have them
-yet.
+letters and the processors' control state (level 3) are implemented too, in the same layout. The idempotent external
+calls and the five saga ports (the sagas, the saga-side outbox and its leases, the deadlines, the parked saga events
+and the saga markers, level 4) live in the layout's level-4 collections too.
+
+```sh
+npm install snodra-messaging@0.4.0 snodra-messaging-mongo@0.4.0
+```
 
 ## Use
 
@@ -28,8 +32,8 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required, and, on `main`
-(not yet in a published release), the seven retentions below; pass your own `MongoConfig` to `mongo()` instead of the
+`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required, and
+the seven retentions below (since 0.4.0); pass your own `MongoConfig` to `mongo()` instead of the
 environment reader when the settings come from somewhere else. The store
 connects on its first call. `App.start` creates or checks the indexes (`SNODRA_STORE_INIT_SCHEMA`, true by default),
 hands the store the application's clock and starts its background work.
@@ -40,7 +44,7 @@ hands the store the application's clock and starts its background work.
 | `database` | `SNODRA_STORE_MONGO_DATABASE`, required | the service's own database, which holds the shared collections |
 | `maxPoolSize` | `100` (the driver's default) | the connection pool's size; TypeScript-only, no environment variable |
 
-On `main`, the retentions (each a field of `MongoConfig` in milliseconds, and the variable `mongoConfigFromEnv()` reads
+The retentions (each a field of `MongoConfig` in milliseconds, and the variable `mongoConfigFromEnv()` reads
 it from) and the TTL index each one sets:
 
 | Variable | `MongoConfig` field | Default | TTL index |
@@ -76,9 +80,9 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   MongoDB `ClientSession`, so the service's own writes run in the same transaction as the outbox entry and the marker.
   A nested call joins the bound transaction. `begin`, `commit` and `rollback` map onto the session's
   `startTransaction`, `commitTransaction` and `abortTransaction`, and `plain()` is no transaction.
-- **A transaction's body runs once** (*changed on `main`*; the published 0.3.x release runs `body` through the
-  driver's `withTransaction`, which quietly runs it again on an error labelled `TransientTransactionError`, so an
-  event handler inside it could run twice). A write conflict (code 112) or any other transient error, in `body` or at
+- **A transaction's body runs once** (*changed in 0.4.0*; the 0.3.x releases run `body` through the driver's
+  `withTransaction`, which quietly runs it again on an error labelled `TransientTransactionError`, so an event
+  handler inside it could run twice). A write conflict (code 112) or any other transient error, in `body` or at
   commit, now rolls the transaction back and surfaces at once as `MessageStoreConflictError` instead of rerunning
   `body`. What follows depends on the caller:
   - a service that calls `store.transaction` (or `begin`/`commit`) directly must catch it and retry the whole
@@ -121,8 +125,8 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **The schema is the indexes.** `initSchema()` creates the outbox's `sentAt_1_createdAt_1_seq_1` and `sentAt_ttl`
   indexes, the markers' `processedAt_ttl`, and the dead letters' `dead_letters_processor_key_offset`,
   `dead_letters_processor_parked` and `dead_letters_expire` (a TTL of 0: each letter carries its own `expireAt`),
-  idempotently; creating them also creates the collections, so no transaction is a collection's first write. On
-  `main` it creates the layout's level-4 indexes too, under the layout's names: `external_calls` `updatedAt_ttl`;
+  idempotently; creating them also creates the collections, so no transaction is a collection's first write. It
+  creates the layout's level-4 indexes too, under the layout's names: `external_calls` `updatedAt_ttl`;
   `sagas` `type_associations_live` (partial on `{ended: false}`), `startKey_live_unique` (unique, partial on
   `{ended: false, startKey: {$exists: true}}`) and `endedAt_ttl`; `saga_dispatch` `sagaId_1_seq_1`,
   `dispatchedAt_1_failedAt_1_sagaId_1_seq_1`, `dispatchedAt_ttl`, `failedAt_ttl` and `noticePending_noticeNextAt`
@@ -143,13 +147,13 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   the `replay` ranges as the layout's array of `{topic, partition, from, until}`. Every write commits on its own,
   outside any transaction. A reset lock is a renewal after one conditional upsert, so two operations racing for a
   processor see exactly one the winner; a refusal names the holder.
-- **External calls outlive the handler** (on `main`). Every `external_calls` write is a single-document write of its
+- **External calls outlive the handler.** Every `external_calls` write is a single-document write of its
   own, outside any session, so a handler that rolls back never forgets a call that happened; every write after the
   insert is conditional on the record the caller owns or the one it read (status, owner, lease, attempts and update
   time; stricter than the layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never
   overwrites the call that took it over. `reply`, `error`, `leaseUntil` and
   `owner` are written only when they have a value, and a settled record has no lease and no owner.
-- **Sagas join the service's transaction; the relays' work does not** (on `main`). The saga runtime's reads and writes
+- **Sagas join the service's transaction; the relays' work does not.** The saga runtime's reads and writes
   (sagas, recorded commands and events, deadlines, parked events, the `saga:` markers in `processed_events`) run in the
   caller's session; with no transaction they are single-document writes of their own, and a batch of recorded entries
   is inserted in a short transaction of the store's own. The dispatch relay's bookkeeping, its per-saga leases, the
@@ -157,14 +161,14 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   refuse is refused when it is recorded, for the whole batch. Every document's optional field without a value is left
   out, never `null` (the partial unique index on a live `startKey` depends on it), `seq` and a saga's `version` are
   `Long`s, and the counters are `Int32`s.
-- **Two transactions writing one document never wait for each other** (on `main`): the second write fails at once with
+- **Two transactions writing one document never wait for each other:** the second write fails at once with
   MongoDB's write conflict, reported as `MessageStoreConflictError`, which the saga runtime retries. A start whose live
   start key another open transaction is inserting meets that transaction's key in `startKey_live_unique` the same way;
   a start whose key a live saga holds is a duplicate key, also `MessageStoreConflictError`, whose message names the
   saga's type and never the start key. A due deadline and a due failure notice are each claimed with one
   `findOneAndUpdate`, so exactly one claimer gets it; a dispatch lease is an upsert on `{_id, until < now}` that fails
   with a duplicate key — the claim lost — while another relay holds it.
-- **A parked saga event read in a transaction stays the one read** (on `main`). The failure port's `find`, `delete` and
+- **A parked saga event read in a transaction stays the one read.** The failure port's `find`, `delete` and
   `failedAgain` run on the transaction's session, which reads one storage snapshot: when another writer updated,
   deleted or replaced the failure after the read, the transaction's write to it fails at once with the write conflict
   (`MessageStoreConflictError`), even for a replacement identical to the original. A write outside a transaction to a
@@ -181,13 +185,14 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ## Limits
 
-- **Level 3 is claimed; level 4 is implemented on `main`, not claimed.** The outbox, the processed-event markers, the
-  dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
-  checks on MongoDB 8.0.15 and carry the library's level-4 runtime, but the library claims feature level 4 only with
-  the release that publishes it.
+- **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
+  control state, `external` and `sagas` pass the kit's 28 checks on MongoDB 8.0.15 and carry the library's level-4
+  runtime. External-call writes are stricter than the layout (`SPEC-GAPS.md`, SG-40), and a commit whose outcome is
+  unknown is committed again (SG-42).
 - **One set of retentions per database.** A dead letter keeps its own `expireAtMs` (the caller's), and the TTL indexes
-  with `expireAfterSeconds: 0` (`dead_letters_expire`, `until_ttl`) have no setting. In the published 0.3.x release
-  `sentAt_ttl` and `processedAt_ttl` are always 7 and 30 days; on `main` every TTL comes from its retention above.
+  with `expireAfterSeconds: 0` (`dead_letters_expire`, `until_ttl`) have no setting. Since 0.4.0 every other TTL comes
+  from its retention above (`SPEC-GAPS.md`, SG-24, settled); in the 0.3.x releases `sentAt_ttl` and `processedAt_ttl`
+  were always 7 and 30 days.
   `initSchema()` never changes an index that exists (no `collMod`): an instance whose retention differs from the one
   the index was created with fails `checkSchema()`, which names the index, both TTLs and the variable, and MongoDB
   refuses its `initSchema()` too. Every instance sharing a database needs the same retentions; to change one, drop the

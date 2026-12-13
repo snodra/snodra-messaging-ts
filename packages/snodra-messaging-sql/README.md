@@ -1,7 +1,8 @@
 # snodra-messaging-sql
 
-> Published on npm as `snodra-messaging-sql`; it depends on `snodra-messaging`, and its API is not fixed
-> before v1. The PostgreSQL and MySQL message store for Snodra Messaging for TypeScript.
+> Published on npm as `snodra-messaging-sql`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is not
+> fixed before v1. The PostgreSQL and MySQL message store for Snodra Messaging for TypeScript, which claims feature
+> level 4 (sagas) as of 0.4.0.
 
 The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
 `MessageStore` in the service's own relational database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later**
@@ -13,9 +14,13 @@ Node 26.
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
 processors' control state (level 3) live in the same tables, sequenced per `(processor, key)` and paused, locked and
-replayed per processor. On `main`, the idempotent external calls and the five saga ports (the sagas and their
-associations, the saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers) live in
-the layout's level-4 tables too; the published release does not have them yet.
+replayed per processor. The idempotent external calls and the five saga ports (the sagas and their associations, the
+saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers, level 4) live in the
+layout's level-4 tables too.
+
+```sh
+npm install snodra-messaging@0.4.0 snodra-messaging-sql@0.4.0
+```
 
 ## Use
 
@@ -29,8 +34,8 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`, `SNODRA_STORE_SQL_NOTIFY` and,
-on `main` (not yet in a published release), the purge interval and the seven retentions below; a field passed to
+`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`, `SNODRA_STORE_SQL_NOTIFY` and
+the purge interval and the seven retentions below (both since 0.4.0); a field passed to
 `sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
 (`SNODRA_STORE_INIT_SCHEMA`, true by default) or checks it, hands the store the application's clock and starts its
 background work.
@@ -42,7 +47,7 @@ background work.
 | `notify` | `true` (`SNODRA_STORE_SQL_NOTIFY`) | PostgreSQL: an append's transaction sends `NOTIFY snodra_outbox` and the store listens, so the relay claims at once; turn it off behind PgBouncer in transaction mode. MySQL always polls |
 | `maxConnections` | `10`, at least 2 | the pool: a write that commits on its own inside the service's transaction takes a second connection |
 
-On `main`, the purge and the retentions (each a field of `SqlConfig` in milliseconds, and the variable
+The purge and the retentions (each a field of `SqlConfig` in milliseconds, and the variable
 `sqlConfigFromEnv()` reads it from):
 
 | Variable | `SqlConfig` field | Default | What it keeps |
@@ -106,16 +111,16 @@ should use TLS instead.
 - **Times** the store stamps itself (an entry's sending, a claim's lease) come from the application's clock
   (`useClock`), never the database's. MySQL's session runs at UTC (`timezone: 'Z'`), so a `DATETIME(3)` reads back
   the instant it was written.
-- **External calls outlive the handler** (on `main`). Every external-call write commits on its own connection, so a
+- **External calls outlive the handler.** Every external-call write commits on its own connection, so a
   handler that rolls back never forgets a call that happened; every write after the insert is conditional on the
   record the caller owns or the one it read (status, owner, lease, attempts and update time; stricter than the
   layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never overwrites the call that took it
   over. The row is keyed by the key's SHA-256 (`id_hash`).
-- **Sagas join the service's transaction; the relays' work does not** (on `main`). The saga runtime's reads and writes
+- **Sagas join the service's transaction; the relays' work does not.** The saga runtime's reads and writes
   (sagas, recorded commands and events, deadlines, parked events, markers) run in the caller's transaction. The
   dispatch relay's bookkeeping, its per-saga leases, the failure-notice claims and the deadline claims commit on their
   own. An `EVENT` the outbox would refuse is refused when it is recorded, for the whole batch.
-- **Two transactions writing one saga rarely wait** (on `main`): the loser usually fails at once, or after a bounded
+- **Two transactions writing one saga rarely wait:** the loser usually fails at once, or after a bounded
   wait, with `MessageStoreConflictError`, which the saga runtime retries. A start with a live start key takes, on PostgreSQL,
   `pg_try_advisory_xact_lock(1397638226, hashtext(start_key_hash))` and fails at once when another transaction holds
   it; on MySQL the insert waits at most 1 s (`innodb_lock_wait_timeout`, set for that statement and put back) for the
@@ -124,7 +129,7 @@ should use TLS instead.
   claim that meets another claim's lock or row loses (`false`). Two short waits remain, as in Kotlin: on MySQL, an
   update that ends a saga can wait on the index lock a losing start left behind until that start's transaction ends;
   on PostgreSQL, a new start can wait behind an uncommitted update that ends the saga holding the same start key.
-- **A parked saga event read in a transaction stays the one read** (on `main`). The failure port's `find` in a
+- **A parked saga event read in a transaction stays the one read.** The failure port's `find` in a
   transaction reads the row `FOR UPDATE`, so the retry's delete or its `failedAgain` writes the failure it validated:
   a concurrent update, delete or replacement waits for that transaction, and one that committed first is seen by the
   read. A replacement with the same immutable fields committed before the read cannot be told from the original (the
@@ -136,16 +141,13 @@ should use TLS instead.
 
 ## Limits
 
-- **Level 3 is claimed; level 4 is implemented on `main`, not claimed.** The outbox, the processed-event markers, the
-  dead letters and the processors' control state are released. On `main`, `external` and `sagas` pass the kit's 28
-  checks on both engines and carry the library's level-4 runtime, but the library claims feature level 4 only with the
-  release that publishes it.
-- **Retention.** In the published 0.3.x release the library schedules no purge: `outbox.purge(sentBeforeMs)` and
-  `processed.purge(beforeMs)` are the ports' own calls, and `background(signal)` sweeps only the dead letters whose
-  expiry passed, once at the start and then every 60 s. On `main` the same single loop purges everything the
-  retentions above let go, once at the start and then every `purgeIntervalMs`, as the Go and Python add-ons do: sent
-  outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever their status
-  (`updated_at`, so a call still in progress past its retention goes too), ended sagas (`ended = TRUE AND ended_at`),
+- **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
+  control state, `external` and `sagas` pass the kit's 28 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
+  library's level-4 runtime. External-call writes are stricter than the layout (`SPEC-GAPS.md`, SG-40).
+- **Retention** (`SPEC-GAPS.md`, SG-24, settled). Since 0.4.0 `background(signal)` runs one loop that purges
+  everything the retentions above let go, once at the start and then every `purgeIntervalMs`, as the Go and Python
+  add-ons do: sent outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever
+  their status (`updated_at`, so a call still in progress past its retention goes too), ended sagas (`ended = TRUE AND ended_at`),
   dispatched and failed saga entries (`dispatched_at`, `failed_at`), expired dispatch leases (`lease_until < now`),
   finished deadlines (`finished_at`), parked saga events (`last_failed_at`) and expired dead letters
   (`expire_at <= now`). A row still in use — an unsent outbox entry, a live saga, a pending dispatch entry, a scheduled

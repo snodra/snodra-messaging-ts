@@ -1,10 +1,9 @@
 # snodra-messaging
 
-> Published on npm as `snodra-messaging`. It is pre-1.0, so its public API is not fixed. It claims feature level 3
-> (processors) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/):
-> the conformance runner proves level 1 (it does not check level 2 yet), and levels 2 and 3 are proved by the add-on
-> kits, the stores interop run and the library's own tests. Level 4 (sagas) is implemented on `main` and not claimed:
-> the published release does not have it.
+> Published on npm as `snodra-messaging`. It is pre-1.0, so its public API is not fixed. As of 0.4.0 it claims feature
+> level 4 (sagas) of the [Snodra library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/)
+> (level 3 was first claimed in 0.3.1): the conformance runner proves level 1 (it does not check levels 2 to 4 yet), and
+> levels 2, 3 and 4 are proved by the add-on kits, the stores interop run and the library's own tests.
 
 The Snodra messaging library for services that talk to a Snodra hub, for TypeScript on Node.js: commands, queries
 (point, scatter-gather, streaming and subscriptions), handlers with guards and a verified caller, several hubs with
@@ -16,7 +15,27 @@ control: the consumer's dead letters (`SNODRA_EVENTS_DEAD_LETTER_MODE`: `collect
 retention `SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS`, 30 days by default and at least 1000 ms), its pause, replay ranges
 and processor status, the leased reset the hub drives, `app.pauseProcessor`, `app.resumeProcessor` and
 `app.resetHandler`, `EventHandlerOptions.replay: false` for a handler a replay must not repeat, and the three
-processor instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`).
+processor instruments (`snodra.processor.state`, `snodra.processor.lag`, `snodra.dead.letters`). Level 4 adds sagas,
+deadlines, idempotent adapters, webhook ingress, partner sources and the saga fixture.
+
+## Feature level 4
+
+The level-4 claim rests on three kinds of evidence, all in the
+[repository](https://github.com/snodra/snodra-messaging-ts):
+
+- **The kit:** `runStoreConformance(open, { level: 4 })` runs 28 checks, which pass on `MemoryStore`, PostgreSQL 17.7,
+  MySQL 8.4.7 and MongoDB 8.0.15.
+- **The interop run:** the level-4 `stores` profile passes with Go, Python and TypeScript, 39 scenarios, run in CI.
+- **The library's own tests** for the ten rules the runner does not check yet: `L4-SAGA-DISPATCH` and
+  `L4-COMMAND-FAILED` (`tests/saga-dispatch.test.mjs`), `L4-SAGA-ONCE` and `L4-SAGA-RETRIES`
+  (`tests/saga-stage.test.mjs`), `L4-DEADLINES` (`tests/saga-deadline.test.mjs`), `L4-ADAPTER-MARKERS`
+  (`tests/idempotent.test.mjs` and `tests/saga-dispatch.test.mjs`), `L4-INGRESS` (`tests/ingress.test.mjs`),
+  `L4-WEBHOOK` (`tests/webhook.test.mjs`), `L4-SOURCES` (`tests/external-source.test.mjs`, and the Kafka add-on's
+  `tests/external-source.test.mjs`) and `L4-SAGA-FIXTURE` (`tests/saga-fixture.test.mjs`).
+
+The workspace README's [feature level](https://github.com/snodra/snodra-messaging-ts#level-4-sagas) section maps each
+rule to what its test asserts, and `SPEC-GAPS.md` records the level-4 deviations: SG-17 for the telemetry names, SG-39
+to SG-42 for the saga leases, the external calls, the source names and the MongoDB commit.
 
 ## In-memory message store
 
@@ -31,7 +50,7 @@ checks. `MESSAGE_STORE_L4_CHECKS` exposes the eleven level-4 checks individually
 
 ## Sagas
 
-On `main`, `saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
+`saga(...).initial(...)` defines a saga and `app.saga(definition)` registers it in the default
 event processor. Stage 2 opens its own transaction to apply an event to a saga type and record dispatch entries
 and deadlines. As in Kotlin, a normal start is eligible only when none of that saga type's routes matched a live
 instance, and the first eligible normal route wins; eligible `forceNew` starts run independently. The dispatch
@@ -129,7 +148,7 @@ the full rules.
 
 ## Level 4 settings
 
-These settings are parsed and validated, and used by the level-4 runtime on `main`; feature level 4 is not claimed. The
+These settings are parsed and validated, and used by the level-4 runtime. The
 saga event stage uses `sagasEnabled` and `sagaMaxAttempts`; the relay uses `sagaRelay*`, and the deadline scheduler uses
 `deadlinePollIntervalMs` and `deadlineLeaseMs`. The idempotent adapters use `externalCallLeaseMs`. A configured relay
 lease under 30 ms uses an effective lease of 30 ms, allowing renewals before expiry on Node's millisecond clock.
@@ -151,11 +170,11 @@ lease under 30 ms uses an effective lease of 30 ms, allowing renewals before exp
 ## Install
 
 ```sh
-npm install snodra-messaging@latest
+npm install snodra-messaging@0.4.0
 ```
 
-The store add-ons (`snodra-messaging-kafka`, `-rabbitmq`, `-sql`, `-mongo`) are on npm and depend on this
-package.
+The store add-ons (`snodra-messaging-kafka`, `-rabbitmq`, `-sql`, `-mongo`) and `snodra-messaging-observability` are
+on npm at the same version and depend on this package pinned to it: their 0.4.0 depends on `snodra-messaging` 0.4.0.
 
 ## Links
 
