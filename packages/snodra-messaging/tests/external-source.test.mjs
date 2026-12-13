@@ -96,6 +96,20 @@ function partner(overrides = {}) {
 function fixture(tc, settings = {}, options = {}) {
   const clock = fakeClock(0);
   const store = new MemoryStore({ clock: () => clock.now() });
+  const eventStore = new MemoryEventStore();
+  // A source never republishes. A guard that throws would only fail the record, which the reader
+  // retries and skips, so every publish and outbox append is recorded for the test to assert on.
+  const republished = [];
+  const publish = eventStore.publish.bind(eventStore);
+  eventStore.publish = (event) => {
+    republished.push(['publish', event.type]);
+    return publish(event);
+  };
+  const append = store.outbox.append.bind(store.outbox);
+  store.outbox.append = (entry, tx) => {
+    republished.push(['outbox', entry.type]);
+    return append(entry, tx);
+  };
   const app = new App(
     {
       service: 'orders-service',
@@ -105,14 +119,14 @@ function fixture(tc, settings = {}, options = {}) {
       consumerMaxAttempts: 3,
       ...settings,
     },
-    { store, clock, eventStore: new MemoryEventStore(), ...options },
+    { store, clock, eventStore, ...options },
   );
   const warnings = tc.mock.method(process, 'emitWarning', () => {});
   tc.after(async () => {
     await app.stop();
     assert.equal(clock.pendingTimers(), 0, 'no timer is left after stop');
   });
-  return { app, store, clock, warnings };
+  return { app, store, clock, warnings, republished };
 }
 
 const translate = (record) => ({ event: Order(JSON.parse(decoder.decode(record.payload))) });
@@ -166,7 +180,7 @@ sourceTest('a source needs a message store', (tc) => {
 });
 
 sourceTest('records dispatch locally under <name>:<dedupeKey> or <name>:<segment>:<position>', async (tc) => {
-  const { app, store } = fixture(tc);
+  const { app, store, republished } = fixture(tc);
   const { provider, state, produce } = partner();
   const seen = [];
   const records = [];
@@ -225,6 +239,9 @@ sourceTest('records dispatch locally under <name>:<dedupeKey> or <name>:<segment
       position: '0',
     },
   );
+  // Never republished: nothing reached the event store or the outbox.
+  assert.deepEqual(republished, []);
+  assert.deepEqual(await store.outbox.claim('test', 1000, 10), []);
 });
 
 sourceTest('a source dispatches to the sagas after the ordinary handlers', async (tc) => {
