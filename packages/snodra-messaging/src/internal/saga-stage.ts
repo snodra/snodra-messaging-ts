@@ -56,6 +56,8 @@ export interface SagaEventContext {
   readonly abandonSignal?: AbortSignal;
   readonly retrySignal?: AbortSignal;
   readonly deadlineSignal?: AbortSignal;
+  /** The event types the outbox refused in the current attempt, counted once the outcome is final. */
+  readonly refusals?: Set<string>;
   readonly checkDeadline?: (() => void) | undefined;
   readonly eventId: string;
   readonly correlationId: string;
@@ -184,12 +186,14 @@ export class SagaStage {
       )
         throw new StaleDeadline();
     };
+    const refusals = new Set<string>();
     try {
       const result = await this.retry(
         signal,
         () => {},
         () =>
           this.transaction(async (tx) => {
+            refusals.clear();
             check(claimed);
             const deadline = await this.ports.deadlines.findScheduled(claimed.id, tx);
             check(claimed);
@@ -221,6 +225,7 @@ export class SagaStage {
               abandonSignal: abandon,
               deadlineSignal: signal,
               abortHandler: true,
+              refusals,
               checkDeadline,
             };
             // Mark before running end's cancellation so the firing itself remains FIRED.
@@ -245,6 +250,7 @@ export class SagaStage {
         () => check(claimed),
       );
       if (result.outcome === 'fired') {
+        this.countRefusals(refusals);
         if (result.ended) this.deps.telemetry.sagaEnded?.(claimed.sagaType);
         this.deps.telemetry.deadlineFired?.(claimed.name);
       } else if (result.outcome === 'cancelled' && result.missingHandler) {
@@ -253,7 +259,10 @@ export class SagaStage {
       return result.outcome;
     } catch (error) {
       if (error instanceof StaleDeadline) return 'gone';
-      if (error instanceof AttemptsExhausted) throw error.error;
+      if (error instanceof AttemptsExhausted) {
+        this.countRefusals(refusals);
+        throw error.error;
+      }
       throw error;
     }
   }
@@ -381,8 +390,11 @@ export class SagaStage {
     const telemetry = this.deps.telemetry;
     const execution = { attempts: 0, error: undefined as unknown, at: 0 };
     let applying = false;
+    const refusals = new Set<string>();
+    const attempt = { ...event, context: { ...context, refusals } };
     const apply = (tx: Tx, now = this.deps.clock.now()) => {
-      return type === SAGA_COMMAND_FAILED_TYPE ? this.notice(event, now, tx) : this.event(event, now, tx);
+      refusals.clear();
+      return type === SAGA_COMMAND_FAILED_TYPE ? this.notice(attempt, now, tx) : this.event(attempt, now, tx);
     };
     try {
       const result = await this.retry(
@@ -417,6 +429,7 @@ export class SagaStage {
       );
       if (result === undefined) return false;
       const { handled, started, ended } = result;
+      this.countRefusals(refusals);
       for (let index = 0; index < started; index += 1) telemetry.sagaStarted?.(saga.name);
       for (let index = 0; index < ended; index += 1) telemetry.sagaEnded?.(saga.name);
       telemetry.sagaEvent?.(saga.name, handled ? 'handled' : 'no_match');
@@ -432,6 +445,7 @@ export class SagaStage {
       if (failure !== undefined) {
         if (execution.attempts > 0) {
           await this.recordRetryFailure(failure, saga, execution, context.signal);
+          this.countRefusals(refusals);
         }
         if (error.error instanceof MessageStoreConflictError || execution.attempts === 0) {
           const current = await this.ports.failures.find(failure.id, NO_TRANSACTION);
@@ -472,10 +486,15 @@ export class SagaStage {
           return true;
         throw parkingError;
       }
+      this.countRefusals(refusals);
       telemetry.sagaEvent?.(saga.name, 'parked');
       warn(`saga ${saga.name} parked ${type} event ${context.eventId} after ${error.attempts} attempts`, reason);
       return true;
     }
+  }
+
+  private countRefusals(refusals: ReadonlySet<string>): void {
+    for (const type of refusals) this.deps.telemetry.sagaCommandFailure?.(type, 'INVALID');
   }
 
   private async notice(event: EventAttempt, now: number, tx: Tx) {
@@ -699,8 +718,7 @@ class Recording {
         try {
           checkOutboxPayload(definition.type, payload);
         } catch (error) {
-          if (error instanceof MessageStoreInvalidMessageError)
-            deps.telemetry.sagaCommandFailure?.(definition.type, 'INVALID');
+          if (error instanceof MessageStoreInvalidMessageError) event.refusals?.add(definition.type);
           throw error;
         }
       }

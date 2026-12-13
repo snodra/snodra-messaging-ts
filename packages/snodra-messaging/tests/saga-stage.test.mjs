@@ -346,6 +346,31 @@ stageTest(
   },
 );
 
+stageTest('an outbox refusal that parks the event is counted INVALID once, after parking', async () => {
+  const def = definition().start(Order, { association: 'id' }, (_state, _event, ctx) => {
+    ctx.publish(Order({ id: '\ud800' }));
+  });
+  const { SagaRegistry } = await import('../dist/internal/saga-registry.js');
+  const { SagaStage } = await import('../dist/internal/saga-stage.js');
+  const registry = new SagaRegistry();
+  registry.add(def);
+  const store = new MemoryStore();
+  const clock = fakeClock(0);
+  const counted = [];
+  const telemetry = new NoTelemetry();
+  telemetry.sagaCommandFailure = (type, reason) => counted.push(`${type}:${reason}`);
+  telemetry.sagaEvent = (_type, outcome) => counted.push(`event:${outcome}`);
+  const stage = new SagaStage({ store, registry, clock, maxAttempts: 5, telemetry, replyVersion: () => 4 });
+  const delivering = deliver(stage, 'refused');
+  for (let turn = 0; turn < 5; turn += 1) {
+    await flush();
+    clock.advance(50);
+  }
+  assert.equal(await delivering, true);
+  assert.equal((await store.sagas.failures.list()).length, 1);
+  assert.deepEqual(counted, [`${Order.type}:INVALID`, 'event:parked']);
+});
+
 stageTest('a nullable integer written as null persists and can be continued', async () => {
   const def = saga('orders.Payment', { state: t.object({ count: t.nullable(t.integer()) }) })
     .initial(() => ({ count: 1 }))
