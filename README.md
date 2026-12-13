@@ -1052,7 +1052,8 @@ never the record's payload as such, though an error's own message (a JSON `Synta
 in the other libraries. An `InvalidRequestError` or `MessageStoreInvalidMessageError` skips it at once. An event of
 another version than its handlers and sagas consume is acknowledged without running anything. Nothing is dead-lettered.
 A failed subscription is closed and joined again after a backoff (1 s doubling to 30 s); a reader ended by an error
-outside the translator and the handlers stays stopped and is listed by `app.stoppedSources()`. `stop()` aborts the
+outside the translator and the handlers, or by a provider whose `next()` resolves no event, stays stopped with a
+warning naming the source and is listed by `app.stoppedSources()`. `stop()` aborts the
 record in hand (it is not acknowledged and comes again), leaves the subscriptions and closes the providers.
 
 The name is stable: it prefixes the dedupe ids. A blank name, surrounding spaces, `processor`, `saga`, `ingress`,

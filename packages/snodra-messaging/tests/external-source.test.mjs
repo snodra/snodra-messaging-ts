@@ -38,6 +38,7 @@ function partner(overrides = {}) {
     failSubscribe: 0,
     failNext: 0,
     takeErrorThrows: false,
+    nextResolves: false,
   };
   const provider = {
     source: PARTNER_TOPIC,
@@ -55,6 +56,7 @@ function partner(overrides = {}) {
             state.failNext -= 1;
             return Promise.reject(new Error('the partner subscription broke'));
           }
+          if (state.nextResolves !== false) return Promise.resolve(state.nextResolves.value);
           return inner.next();
         },
         async ack(segment, position) {
@@ -426,6 +428,45 @@ sourceTest('a reader killed outside the translator stays stopped and is listed',
   await healthy.produce({ id: 'two' });
   await waitFor(() => healthy.state.acks.length === 1, 'the other source still reads');
   assert.deepEqual(seen, ['one', 'two']);
+});
+
+for (const value of [undefined, null]) {
+  sourceTest(`a reader whose provider ends with ${value} stays stopped, is listed and warns`, async (tc) => {
+    const { app, clock, warnings } = fixture(tc);
+    const broken = partner();
+    const healthy = partner({ subscription: 'orders-service.external.healthy' });
+    app.eventHandler(Order, () => {});
+    app.externalSource('partner', broken.provider, translate);
+    app.externalSource('healthy', healthy.provider, translate);
+    broken.state.nextResolves = { value };
+    await app.start();
+    await waitFor(() => app.stoppedSources().length === 1, 'the stopped source');
+    assert.deepEqual(app.stoppedSources(), ['partner']);
+    assert.ok(
+      warnings.mock.calls.some(({ arguments: [message] }) => /external source partner stopped reading/.test(message)),
+      'a warning names the source',
+    );
+    assert.equal(broken.state.closes, 1, 'its subscription was left');
+    clock.advance(120_000);
+    await flush();
+    assert.equal(broken.state.subscribes, 1, 'never joined again');
+    await healthy.produce({ id: 'two' });
+    await waitFor(() => healthy.state.acks.length === 1, 'the other source still reads');
+  });
+}
+
+sourceTest('a reader stopped by the app is not listed and does not warn', async (tc) => {
+  const { app, warnings } = fixture(tc);
+  const { provider, state } = partner();
+  app.externalSource('partner', provider, translate);
+  await app.start();
+  await waitFor(() => state.subscribes === 1, 'the subscription');
+  await app.stop();
+  assert.deepEqual(app.stoppedSources(), []);
+  assert.ok(
+    !warnings.mock.calls.some(({ arguments: [message] }) => /external source partner/.test(String(message))),
+    'a stop is silent',
+  );
 });
 
 sourceTest(

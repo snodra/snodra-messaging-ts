@@ -229,7 +229,11 @@ export class ExternalSources {
         return { kind: 'failed', error };
       }
       // A read that came together with the stop is not handled and not acknowledged.
-      if (event === undefined || this.signal.aborted) return { kind: 'stopped' };
+      if (this.signal.aborted) return { kind: 'stopped' };
+      // A provider that ends its subscription without an event is a provider bug: the reader stops.
+      if (event === undefined || event === null) {
+        throw new Error(`the provider's subscription returned ${String(event)} instead of an event`);
+      }
       // Assignment changes need nothing from a partner source's reader.
       if (event.kind === 'delivery') {
         reading.delivered = true;
