@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+import { inspect } from 'node:util';
 import mysql from 'mysql2/promise';
 import pg from 'pg';
 import { ConfigurationError, MessageStoreFailedError } from 'snodra-messaging';
@@ -364,3 +365,34 @@ async function startMySQL() {
     },
   };
 }
+
+test('an unreachable database is a store failure on both engines, naming no URL', { timeout: 30_000 }, async () => {
+  for (const url of [
+    'postgres://orders:S3CRET-pw@127.0.0.1:1/service',
+    'mysql://orders:S3CRET-pw@127.0.0.1:1/service',
+  ]) {
+    const store = sql({ url });
+    try {
+      for (const call of [
+        () => store.external.find('k'),
+        () => store.sagas.sagas.findById('x'),
+        () => store.transaction(async () => {}),
+        () => store.outbox.pending(),
+      ]) {
+        await assert.rejects(call(), (error) => {
+          assert.ok(
+            error instanceof MessageStoreFailedError,
+            `${url.split(':')[0]}: a store failure, got ${error?.constructor?.name}`,
+          );
+          assert.equal(error.code, 'STORE_FAILED');
+          assert.ok(error.cause instanceof Error, 'the driver error is the cause');
+          assert.ok(!inspect(error, { depth: 10 }).includes('S3CRET'), 'never the password');
+          assert.ok(!error.message.includes('orders:'), 'never the connection string');
+          return true;
+        });
+      }
+    } finally {
+      await store.close();
+    }
+  }
+});

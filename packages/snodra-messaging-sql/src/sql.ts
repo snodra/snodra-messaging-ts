@@ -1038,7 +1038,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
             (late) => late.connection.release(),
             () => {},
           );
-        throw error;
+        // A refused or lost connection is a store that cannot be reached; an abort keeps its reason.
+        throw signal?.aborted ? error : storeError(error);
       })
       .finally(() => signal?.removeEventListener('abort', abort));
     if (start === undefined) throw new MessageStoreFailedError('the SQL message store is closed');
