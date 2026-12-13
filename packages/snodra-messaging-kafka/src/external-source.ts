@@ -18,7 +18,14 @@ import {
   type EventStoreSubscription,
   type ExternalSourceProvider,
 } from 'snodra-messaging';
-import { type KafkaConfig, KafkaEventStore, kafkaConfigFromEnv, messageOf, validTopic } from './kafka.js';
+import {
+  checkClientOptions,
+  type KafkaConfig,
+  KafkaEventStore,
+  kafkaConfigFromEnv,
+  messageOf,
+  validTopic,
+} from './kafka.js';
 
 /** One partner topic read as a partner source. */
 export interface KafkaExternalSourceConfig {
@@ -30,7 +37,23 @@ export interface KafkaExternalSourceConfig {
   readonly bootstrapServers?: string;
   /** Where a group with no committed offset starts: `earliest` (the default) or `latest`. */
   readonly startAt?: 'earliest' | 'latest';
+  /**
+   * Extra client options for the partner's cluster, in librdkafka's own names (`security.protocol`,
+   * `sasl.*`, `ssl.*`), checked as `KafkaConfig.options` are. They are the source's own: the
+   * service's event store's options are not taken over. The servers, the group, the start
+   * position and topic creation are the source's fields and cannot be set here.
+   */
+  readonly options?: Readonly<Record<string, unknown>>;
 }
+
+/** Why a partner source refuses a fixed option, where its own fields set it. */
+const SOURCE_OPTION_REASONS: ReadonlyMap<string, string> = new Map([
+  ['bootstrap.servers', "it is set by the source's bootstrapServers"],
+  ['group.id', "it is set by the source's groupId"],
+  ['auto.offset.reset', "it is set by the source's startAt"],
+  ['allow.auto.create.topics', "a partner source never creates the partner's topic"],
+  ['client.id', "each consumer's client id is derived from the source's group"],
+]);
 
 /**
  * The partner source `name` of `service` over a partner's Kafka topic: an `ExternalSourceProvider`
@@ -53,6 +76,7 @@ class KafkaExternalSource implements ExternalSourceProvider {
   readonly subscription: string;
   readonly #fromBeginning: boolean;
   readonly #store: KafkaEventStore;
+  readonly #optionNames: readonly string[];
 
   constructor(name: string, service: string, config: KafkaExternalSourceConfig) {
     if (typeof name !== 'string' || name.trim() === '') {
@@ -101,7 +125,10 @@ class KafkaExternalSource implements ExternalSourceProvider {
     this.source = topic;
     this.subscription = group;
     this.#fromBeginning = startAt === 'earliest';
-    this.#store = new KafkaEventStore(kafka);
+    // Checked here first, so a refusal names the source and its own fields.
+    const options = checkClientOptions(config.options, `external Kafka source '${name}'`, SOURCE_OPTION_REASONS);
+    this.#store = new KafkaEventStore({ ...kafka, options });
+    this.#optionNames = Object.keys(options).sort();
   }
 
   /**
@@ -129,6 +156,6 @@ class KafkaExternalSource implements ExternalSourceProvider {
   }
 
   toString(): string {
-    return `KafkaExternalSource(name=${this.name}, topic=${this.source}, group=${this.subscription}, startAt=${this.#fromBeginning ? 'earliest' : 'latest'})`;
+    return `KafkaExternalSource(name=${this.name}, topic=${this.source}, group=${this.subscription}, startAt=${this.#fromBeginning ? 'earliest' : 'latest'}, options=[${this.#optionNames.join(', ')}])`;
   }
 }

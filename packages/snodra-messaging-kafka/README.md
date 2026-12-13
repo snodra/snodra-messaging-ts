@@ -36,9 +36,51 @@ const app = new App(settingsFromEnv(), {
 | `maxPollRecords` | `100` | the most records one subscription holds for its processor |
 | `statusRefreshMs` | `1_000` | how often `segments()`'s committed and end offsets are refreshed |
 | `adminTimeoutMs` | `10_000` | how long one acknowledgement's commit or one status refresh's admin reads may take |
+| `options` | none | extra client options in librdkafka's names, for every client the store builds: TLS, SASL (below) |
 
 `kafka()` refuses a blank bootstrap or client id, a client id over 255 bytes, a request timeout not longer than the
-session timeout, and a non-positive bound, with `EventStoreInvalidError`.
+session timeout, a non-positive bound and a refused option, with `EventStoreInvalidError`.
+
+### Client options: TLS and SASL
+
+On `main`, not yet in a published release. `options` are librdkafka's own settings ([its configuration list](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md)),
+given to the producer, the subscriptions' consumers, the admin client and the reset's one-off consumer alike: the place
+for `security.protocol`, `sasl.*` and `ssl.*`. A cluster that takes SCRAM over TLS:
+
+```ts
+import { readFileSync } from 'node:fs';
+import { kafka, kafkaConfigFromEnv } from 'snodra-messaging-kafka';
+
+const events = kafka({
+  ...kafkaConfigFromEnv(),
+  options: {
+    'security.protocol': 'SASL_SSL',
+    'sasl.mechanism': 'SCRAM-SHA-512',
+    'sasl.username': 'orders-service',
+    'sasl.password': readFileSync('/run/secrets/kafka-password', 'utf8').trim(),
+    'ssl.ca.location': '/etc/kafka/ca.pem',
+  },
+});
+```
+
+The add-on sets some keys itself, so `options` cannot hold them (`FIXED_OPTIONS`, exported): `bootstrap.servers`
+(`bootstrapServers`), `client.id` (`clientId`), `group.id` (the subscription's name), `enable.auto.commit` and
+`enable.auto.offset.store` (offsets are committed on acknowledgement), `allow.auto.create.topics`, `auto.offset.reset`
+(a new group starts at the earliest offset), `session.timeout.ms` (`sessionTimeoutMs`), `request.timeout.ms`
+(`requestTimeoutMs`), `partitioner` (murmur2), `enable.idempotence` and `acks` (an idempotent producer, `acks=all`),
+`transactional.id` (the producer is not transactional: it never opens a transaction), `partition.assignment.strategy` (`range`), `group.protocol` (classic), `group.instance.id`, the client's own callbacks
+(`rebalance_cb`, `offset_commit_cb`, `event_cb`, `dr_cb`, `dr_msg_cb`), `client.software.name` and
+`client.software.version`, and the JavaScript client's `js.*` serializer and deserializer builders. Keys are compared
+as librdkafka compares them: exactly (names are case-sensitive), through its aliases (`metadata.broker.list`,
+`auto.commit.enable`, `request.required.acks`) and without the `topic.` prefix it accepts on a topic-level property
+(`topic.auto.offset.reset`), so no other spelling of a fixed key gets through. The KafkaJS form (`sasl: {...}`,
+`ssl: true`, `brokers`), a key the client does not know, a value that is not a string, a finite number, a boolean or a
+callback, and a value the client refuses (`'security.protocol': 'TSL'`) are refused too. Each refusal is
+`EventStoreInvalidError` naming the key and what sets it, never the value. No secret (`sasl.password`,
+`ssl.key.password` and the like) appears in an error, a log or `inspect()` of the store; the client library's own log
+may name a configured file path (librdkafka logs the `ssl.ca.location` it fails to open, for example). A value the client accepts but the cluster does not (a wrong password, a CA file that does not verify the
+broker) fails when a client connects: `publish` and `subscribe` throw `EventStoreFailedError`, as for an unreachable
+broker.
 
 ## Partner sources
 
@@ -63,6 +105,26 @@ app.externalSource(
 | `groupId` | `<service>.external.<name>` | the consumer group the source reads in |
 | `bootstrapServers` | the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP`) | the partner's cluster |
 | `startAt` | `earliest` | where a group with no committed offset starts: `earliest` or `latest` |
+| `options` | none | extra client options for the partner's cluster (TLS, SASL), as the store's `options` |
+
+A partner's cluster that needs SASL over TLS takes the source's own `options`; the service's event store's options are
+not taken over:
+
+```ts
+kafkaExternalSource('partner', 'orders-service', {
+  topic: 'partner.orders',
+  bootstrapServers: 'partner-kafka:9093',
+  options: {
+    'security.protocol': 'SASL_SSL',
+    'sasl.mechanism': 'PLAIN',
+    'sasl.username': 'orders-service',
+    'sasl.password': process.env.PARTNER_KAFKA_PASSWORD ?? '',
+  },
+});
+```
+
+The same keys are refused as for the store; the servers (`bootstrapServers`), the group (`groupId`), the start
+position (`startAt`) and topic creation (never) are the source's own, and a refusal names the source and the field.
 
 The topic is read as a processor's subscription is: the partition in decimal is the segment, the offset in decimal the
 position, and the group commits an offset only after the core applied, ignored or gave up the record. The translator,
@@ -129,8 +191,6 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 - **The subscription's assignment is polled.** The client has no rebalance callback (`consumer.events` throws
   `ERR__NOT_IMPLEMENTED`), so the add-on reads `consumer.assignment()` every 100 ms and reports the changes; the
   assignment of a new instance, empty included, is announced within the specification's 10 s.
-- **A partner source has no TLS or SASL settings yet.** It takes a bootstrap list only; a partner cluster that needs
-  authentication cannot be read through it.
 - **No topic is created.** The infrastructure does (`snodra.events`, and `snodra.events.dlt` for the dead-letter mode
   `event-store`).
 
@@ -140,7 +200,13 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 (`allowAutoTopicCreation: false`, the start position) without a broker, and against the pinned broker (started with
 `auto.create.topics.enable=true`) that subscribing to a missing topic creates none, that records dispatch as
 `partner:<partition>:<offset>` in the group `orders-service.external.partner`, and that an offset is committed only
-after the core acknowledged its record. `tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
+after the core acknowledged its record. `tests/options.test.mjs` pins the client options: without a broker, that they
+reach the configuration every client is built from, that each fixed key and its other spellings are refused naming the
+key and never the value, that a partner source's options are its own, and that `inspect()` shows no value; against the
+pinned broker started with a SASL/PLAIN listener only, that a store without the options or with a wrong password cannot
+publish (and the client logs no password), that with them the producer, a subscription, `segments()`, `members()`,
+`plan()` and `apply()` all work, and that a partner source reads its topic through its own options.
+`tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
 the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
 `tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
@@ -162,5 +228,6 @@ node --test packages/snodra-messaging-kafka/tests/offsets.test.mjs
 node --test packages/snodra-messaging-kafka/tests/kafka-kit.test.mjs   # needs Docker
 node --test packages/snodra-messaging-kafka/tests/admin.test.mjs      # needs Docker
 node --test packages/snodra-messaging-kafka/tests/external-source.test.mjs   # needs Docker
+node --test packages/snodra-messaging-kafka/tests/options.test.mjs   # the live part needs Docker
 npm run check
 ```

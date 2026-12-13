@@ -1013,7 +1013,8 @@ bookkeeping until app shutdown closes settlement admission.
 
 `app.externalSource(name, provider, translator)` registers a partner's event stream, read from `start()` to `stop()` by
 one reader per source whatever `consumerEnabled` says. The provider is an add-on's subscription over the partner's
-source (`kafkaExternalSource` in `snodra-messaging-kafka`); the translator turns each `ExternalRecord` (source, key,
+source (`kafkaExternalSource` in `snodra-messaging-kafka`, whose `options` reach a partner cluster that needs TLS or
+SASL; see the add-on's README); the translator turns each `ExternalRecord` (source, key,
 headers, payload, segment, position) into `{ event, dedupeKey? }`, or `undefined` to ignore it. The event is dispatched
 locally as `acceptExternal` dispatches it (the ordinary handlers of every processor, then the sagas; no caller, no user)
 under the id `<name>:<dedupeKey>`, else `<name>:<segment>:<position>`, and the record is acknowledged once applied,

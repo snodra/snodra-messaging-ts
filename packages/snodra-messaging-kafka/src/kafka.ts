@@ -115,6 +115,17 @@ export interface KafkaConfig {
   readonly statusRefreshMs?: number;
   /** How long one acknowledgement's commit or one status refresh's admin reads may take (10 000 ms). */
   readonly adminTimeoutMs?: number;
+  /**
+   * Extra client options, in librdkafka's own names, for every client the store builds (the
+   * producer, the subscriptions' consumers, the admin client and the reset's one-off consumer):
+   * the place for `security.protocol`, `sasl.*` and `ssl.*` (`'security.protocol': 'SASL_SSL'`).
+   * A key the add-on sets itself (`FIXED_OPTIONS`, in any spelling the client takes), a key the
+   * client does not know, the KafkaJS form (`sasl: {...}`, `ssl: true`) and a value the client
+   * refuses are `EventStoreInvalidError`, naming the key, never its value. No secret
+   * (`sasl.password`, `ssl.key.password` and the like) appears in an error, a log or `inspect()`;
+   * the client library's own log may name a configured file path (`ssl.ca.location`).
+   */
+  readonly options?: Readonly<Record<string, unknown>>;
 }
 
 /** The validated configuration, every default materialised. */
@@ -126,6 +137,155 @@ interface ResolvedConfig {
   readonly maxPollRecords: number;
   readonly statusRefreshMs: number;
   readonly adminTimeoutMs: number;
+  readonly options: Readonly<Record<string, ClientOptionValue>>;
+}
+
+/** A client option's value as the client takes it; a function is one of its callbacks. */
+type ClientOptionValue = string | number | boolean | ((...args: never[]) => unknown);
+
+/**
+ * The client options the add-on sets itself, by librdkafka's name, with what sets them: `options`
+ * cannot hold them, since the client would let an option override the add-on's own setting.
+ */
+export const FIXED_OPTIONS: ReadonlyMap<string, string> = new Map([
+  ['bootstrap.servers', 'it is set by bootstrapServers'],
+  ['client.id', 'it is set by clientId (each consumer adds its subscription and instance)'],
+  ['group.id', "a subscription's consumer group is its name"],
+  ['enable.auto.commit', 'the add-on commits an offset on acknowledgement (auto-commit is off)'],
+  ['enable.auto.offset.store', 'the client stores the offsets itself'],
+  ['allow.auto.create.topics', 'the add-on decides topic creation (a partner source never creates its topic)'],
+  ['auto.offset.reset', "a new group starts at the earliest offset (a partner source's startAt)"],
+  ['session.timeout.ms', 'it is set by sessionTimeoutMs'],
+  ['request.timeout.ms', 'it is set by requestTimeoutMs'],
+  ['partitioner', 'the producer places a keyed record with murmur2_random, as every official library does'],
+  ['enable.idempotence', 'the producer is idempotent'],
+  ['acks', 'the idempotent producer sends with acks=all'],
+  [
+    'transactional.id',
+    "the add-on's producer is not transactional: it never opens a transaction, so publish would fail",
+  ],
+  ['partition.assignment.strategy', "the consumers offer range, the assignor every official add-on's client offers"],
+  ['group.protocol', 'the consumers join on the classic group protocol'],
+  ['group.instance.id', 'each consumer is a member of its own; one static id would fence the others'],
+  ['js.key.serializer.builder', 'the producer writes the key and the value as bytes'],
+  ['js.value.serializer.builder', 'the producer writes the key and the value as bytes'],
+  ['js.key.deserializer.builder', 'the consumers read the key and the value as bytes'],
+  ['js.value.deserializer.builder', 'the consumers read the key and the value as bytes'],
+  ['rebalance_cb', 'the client sets it itself'],
+  ['offset_commit_cb', 'the client sets it itself'],
+  ['event_cb', 'the client sets it itself'],
+  ['dr_cb', 'the client sets it itself'],
+  ['dr_msg_cb', 'the client sets it itself'],
+  ['client.software.name', 'the client sets it itself'],
+  ['client.software.version', 'the client sets it itself'],
+]);
+
+/** librdkafka's other names of a fixed key: it resolves them to the same property. */
+const OPTION_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['metadata.broker.list', 'bootstrap.servers'],
+  ['auto.commit.enable', 'enable.auto.commit'],
+  ['request.required.acks', 'acks'],
+]);
+
+/** The KafkaJS-compatible configuration's keys: `options` takes librdkafka's form only. */
+const KAFKAJS_KEYS: ReadonlySet<string> = new Set([
+  'kafkaJS',
+  'brokers',
+  'clientId',
+  'sasl',
+  'ssl',
+  'requestTimeout',
+  'enforceRequestTimeout',
+  'connectionTimeout',
+  'authenticationTimeout',
+  'retry',
+  'socketFactory',
+  'reauthenticationThreshold',
+  'logLevel',
+  'logger',
+  'idempotent',
+  'groupId',
+  'sessionTimeout',
+  'fromBeginning',
+  'autoCommit',
+  'allowAutoTopicCreation',
+]);
+
+/**
+ * The fixed key `key` stands for, compared as librdkafka compares names: exactly (case matters),
+ * through its aliases, and without the `topic.` prefix it strips from a topic-level property.
+ */
+function fixedKeyOf(key: string): string | undefined {
+  let name = key.startsWith('topic.') ? key.slice('topic.'.length) : key;
+  name = OPTION_ALIASES.get(name) ?? name;
+  return FIXED_OPTIONS.has(name) ? name : undefined;
+}
+
+/**
+ * Validates `options` for `label` and returns a frozen copy. `reasons` may say better than
+ * `FIXED_OPTIONS` why a fixed key is refused (a partner source names its own fields). No message
+ * holds a value: an option can be a password. @internal
+ */
+export function checkClientOptions(
+  options: unknown,
+  label: string,
+  reasons: ReadonlyMap<string, string> = new Map(),
+): Readonly<Record<string, ClientOptionValue>> {
+  if (options === undefined) {
+    return Object.freeze({});
+  }
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new EventStoreInvalidError(`${label}: options must be an object of client options`);
+  }
+  const checked: Record<string, ClientOptionValue> = {};
+  for (const [key, value] of Object.entries(options)) {
+    const name = JSON.stringify(key);
+    const fixed = fixedKeyOf(key);
+    if (fixed !== undefined) {
+      const why = reasons.get(fixed) ?? FIXED_OPTIONS.get(fixed);
+      throw new EventStoreInvalidError(
+        `${label}: options[${name}] cannot be set: ${why}. The add-on sets ${[...FIXED_OPTIONS.keys()].join(', ')} itself`,
+      );
+    }
+    if (KAFKAJS_KEYS.has(key)) {
+      throw new EventStoreInvalidError(
+        `${label}: options[${name}] is the client's KafkaJS form; options take librdkafka's names (security.protocol, sasl.mechanism, sasl.username, sasl.password, ssl.ca.location, ...)`,
+      );
+    }
+    if (
+      !(
+        typeof value === 'string' ||
+        typeof value === 'boolean' ||
+        typeof value === 'function' ||
+        (typeof value === 'number' && Number.isFinite(value))
+      )
+    ) {
+      throw new EventStoreInvalidError(
+        `${label}: options[${name}] must be a string, a number, a boolean or a function (a callback)`,
+      );
+    }
+    checked[key] = value as ClientOptionValue;
+  }
+  // The client checks a name and a value only when it builds a client; a configuration object
+  // of its own checks them now, without connecting. Its message can quote the value, so it is
+  // never passed on.
+  for (const [key, value] of Object.entries(checked)) {
+    // A callback, and the JavaScript client's own `js.*` settings, never reach librdkafka.
+    if (typeof value === 'function' || key.startsWith('js.')) {
+      continue;
+    }
+    try {
+      new kafkaClient.RdKafka.Producer({ [key]: value } as kafkaClient.RdKafka.ProducerGlobalConfig);
+    } catch (error) {
+      const unknown = messageOf(error).startsWith('No such configuration property');
+      throw new EventStoreInvalidError(
+        unknown
+          ? `${label}: options[${JSON.stringify(key)}] is not an option of the client (librdkafka's names, which are case-sensitive)`
+          : `${label}: the client refuses the value of options[${JSON.stringify(key)}]`,
+      );
+    }
+  }
+  return Object.freeze(checked);
 }
 
 /** The configuration from the environment: `SNODRA_KAFKA_BOOTSTRAP` (`kafka:19092` when absent). */
@@ -306,14 +466,23 @@ export class KafkaEventStore implements EventStore {
     return committed;
   }
 
+  /**
+   * The configuration every client of the store starts from: the options, then the bootstrap
+   * servers and the client id. @internal
+   */
+  clientConfig(): Record<string, unknown> {
+    return {
+      ...this.#config.options,
+      'bootstrap.servers': this.#config.bootstrapServers,
+      'client.id': this.#config.clientId,
+    };
+  }
+
   /** The shared Kafka object every client is created from. */
   #client(): kafkaClient.KafkaJS.Kafka {
     let client = this.#kafka;
     if (client === undefined) {
-      client = new Kafka({
-        'bootstrap.servers': this.#config.bootstrapServers,
-        'client.id': this.#config.clientId,
-      });
+      client = new Kafka(this.clientConfig() as kafkaClient.KafkaJS.CommonConstructorConfig);
       this.#kafka = client;
     }
     return client;
@@ -948,7 +1117,9 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   if (!Number.isInteger(adminTimeoutMs) || adminTimeoutMs < 1) {
     throw new EventStoreInvalidError(`the Kafka admin timeout must be positive, was ${adminTimeoutMs}`);
   }
+  const options = checkClientOptions(config.options, 'kafka');
   return {
+    options,
     bootstrapServers,
     clientId,
     requestTimeoutMs,
