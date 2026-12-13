@@ -361,6 +361,8 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       const overrides = new TypeOverrides();
       overrides.setTypeParser(3802, (value: string) => value);
       overrides.setTypeParser(114, (value: string) => value);
+      // pg reads the URL only at the first checkout; read it now, so a bad one is a configuration error.
+      unreadableUrl(() => new PgListener({ connectionString: settings.url }));
       this.#postgres = new PgPool({
         connectionString: settings.url,
         max: settings.maxConnections,
@@ -368,25 +370,27 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         application_name: 'snodra-messaging',
       });
     } else {
-      const pool = createMySqlPool({
-        uri: settings.url,
-        connectionLimit: settings.maxConnections,
-        // The handshake names a collation in one byte, so the layout's `utf8mb4_0900_bin` (309)
-        // cannot go there; the connection starts on `utf8mb4` and `#prepareMySQL` sets the layout's
-        // collation before the connection serves its first statement. Without it mysql2 negotiates
-        // utf8mb4_unicode_ci, and a comparison between two parameters would not order by bytes.
-        charset: 'utf8mb4',
-        // JSON as text (see above), and BIGINT as a decimal string: a `seq` never passes through a
-        // number in the driver. `jsonStrings` is required precisely because `supportBigNumbers`
-        // changes integers inside parsed JSON on Node 22+.
-        jsonStrings: true,
-        supportBigNumbers: true,
-        bigNumberStrings: true,
-        // DATETIME(3) holds a UTC instant with no zone: read and write it as UTC, never local time.
-        timezone: 'Z',
-        waitForConnections: true,
-        queueLimit: 0,
-      });
+      const pool = unreadableUrl(() =>
+        createMySqlPool({
+          uri: settings.url,
+          connectionLimit: settings.maxConnections,
+          // The handshake names a collation in one byte, so the layout's `utf8mb4_0900_bin` (309)
+          // cannot go there; the connection starts on `utf8mb4` and `#prepareMySQL` sets the layout's
+          // collation before the connection serves its first statement. Without it mysql2 negotiates
+          // utf8mb4_unicode_ci, and a comparison between two parameters would not order by bytes.
+          charset: 'utf8mb4',
+          // JSON as text (see above), and BIGINT as a decimal string: a `seq` never passes through a
+          // number in the driver. `jsonStrings` is required precisely because `supportBigNumbers`
+          // changes integers inside parsed JSON on Node 22+.
+          jsonStrings: true,
+          supportBigNumbers: true,
+          bigNumberStrings: true,
+          // DATETIME(3) holds a UTC instant with no zone: read and write it as UTC, never local time.
+          timezone: 'Z',
+          waitForConnections: true,
+          queueLimit: 0,
+        }),
+      );
       this.#mysql = pool;
     }
     this.outbox = selfTrackingStorePort<OutboxStore>({
@@ -1556,6 +1560,18 @@ function driverOf(url: string): SqlDriver {
   throw configuration(
     'cannot tell the database from the URL’s scheme; set SqlConfig.driver to "postgres" or "mysql" (SNODRA_STORE_SQL_DRIVER)',
   );
+}
+
+/**
+ * Runs a driver's URL parse. Its error quotes the whole URL, password included, so it is replaced,
+ * and never kept as the cause.
+ */
+function unreadableUrl<Result>(parse: () => Result): Result {
+  try {
+    return parse();
+  } catch {
+    throw configuration('cannot read the database URL (SqlConfig.url, SNODRA_STORE_SQL_URL)');
+  }
 }
 
 /** A bad setting: the same class the core's own settings reader raises. */

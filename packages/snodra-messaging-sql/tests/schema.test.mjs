@@ -396,3 +396,32 @@ test('an unreachable database is a store failure on both engines, naming no URL'
     }
   }
 });
+
+test('a malformed database URL is a configuration error that never holds the password', async () => {
+  for (const url of [
+    'mysql://orders:S3CRET-pw@ho st:3306/service',
+    'mysql://orders:S3CRET-pw@[::1/service',
+    'postgres://orders:S3CRET-pw@ho st:5432/service',
+    'postgres://orders:S3CRET-pw@[::1/service',
+  ]) {
+    let store;
+    try {
+      store = sql({ url });
+    } catch (error) {
+      assert.ok(error instanceof ConfigurationError, `${url}: a configuration error, got ${error?.constructor?.name}`);
+      assert.match(error.message, /SqlConfig\.url/);
+      assert.ok(!inspect(error, { depth: 10 }).includes('S3CRET'), `${url}: the password is not in the error`);
+      continue;
+    }
+    // A driver that reads the URL only at connect reports it then, as a store failure without it.
+    try {
+      await assert.rejects(store.outbox.pending(), (error) => {
+        assert.ok(error instanceof MessageStoreFailedError, `${url}: got ${error?.constructor?.name}`);
+        assert.ok(!inspect(error, { depth: 10 }).includes('S3CRET'), `${url}: the password is not in the error`);
+        return true;
+      });
+    } finally {
+      await store.close();
+    }
+  }
+});
