@@ -1,15 +1,26 @@
-# snodra-messaging-sql
+<p align="center">
+  <img alt="Snodra Messaging for TypeScript mascot" src="https://raw.githubusercontent.com/snodra/snodra-messaging-ts/main/docs/assets/brand/svg/snodra-messaging.svg" width="120">
+</p>
 
-> Published on npm as `snodra-messaging-sql`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is not
-> fixed before v1. The PostgreSQL and MySQL message store for Snodra Messaging for TypeScript, which claims feature
-> level 4 (sagas) as of 0.4.0.
+<h1 align="center">snodra-messaging-sql</h1>
 
-The SQL message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
-`MessageStore` in the service's own relational database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later**
-(InnoDB, a STRICT `sql_mode`; MariaDB is not supported). Its runtime dependencies are
-[`pg`](https://github.com/brianc/node-postgres) 8.23.1 and [`mysql2`](https://github.com/sidorares/node-mysql2) 3.26.1,
-and nothing else; the core never loads either. Both drivers are pure JavaScript, and the package runs on Node 24 and
-Node 26.
+<p align="center">
+  The PostgreSQL and MySQL message store for the Snodra messaging suite.
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/snodra-messaging-sql"><img alt="npm" src="https://img.shields.io/npm/v/snodra-messaging-sql"></a>
+  <a href="https://snodra.damoreira.com/docs/add-ons/sql-message-store/"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
+  <a href="https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+---
+
+## What it is
+
+The SQL message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own relational
+database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later** (InnoDB, a STRICT `sql_mode`; MariaDB is not
+supported). It claims feature level 4 (sagas) with the library as of 0.4.0, and its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
@@ -18,11 +29,18 @@ replayed per processor. The idempotent external calls and the five saga ports (t
 saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers, level 4) live in the
 layout's level-4 tables too.
 
+## Install
+
 ```sh
 npm install snodra-messaging@0.4.0 snodra-messaging-sql@0.4.0
 ```
 
-## Use
+It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on
+[`pg`](https://www.npmjs.com/package/pg) 8.23.1 and [`mysql2`](https://www.npmjs.com/package/mysql2) 3.26.1, and
+nothing else; the core never loads either. Both drivers are pure JavaScript, and the package runs on Node 24 and
+Node 26.
+
+## Usage
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';
@@ -39,6 +57,8 @@ the purge interval and the seven retentions below (both since 0.4.0); a field pa
 `sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
 (`SNODRA_STORE_INIT_SCHEMA`, true by default) or checks it, hands the store the application's clock and starts its
 background work.
+
+### Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -72,7 +92,7 @@ server's public key, which `mysql2` refuses to fetch unless the URL says `?allow
 connection uses TLS). Add that parameter to `SNODRA_STORE_SQL_URL` for a local plaintext server; a production database
 should use TLS instead.
 
-## What it guarantees
+### Guarantees
 
 - **The transaction is the service's.** `store.transaction(body)` begins a transaction, binds it to the current
   context and hands `body` a `Tx` whose `inner` is the normalized `SqlSession` of one pooled connection: the service's
@@ -139,7 +159,7 @@ should use TLS instead.
   `innodb_lock_wait_timeout` (50 s by default) ends it with `MessageStoreConflictError` — and `app.stop()` waits with
   it. This is Kotlin's and Python's behaviour; `MemoryStore` does not wait.
 
-## Limits
+### Limits
 
 - **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
   control state, `external` and `sagas` pass the kit's 28 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
@@ -167,7 +187,15 @@ should use TLS instead.
 - **One database per logical service.** The tables carry no service name: different services use separate databases or
   schemas.
 
-## Testing
+## Documentation
+
+The add-on's settings and guarantees: <https://snodra.damoreira.com/docs/add-ons/sql-message-store/>; the message-store
+contract: <https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/>; the library's pages:
+<https://snodra.damoreira.com/docs/messaging/typescript/>.
+
+## Contributing
+
+Branches off `main`, conventional commits, a pull request with a green workflow.
 
 `tests/schema.test.mjs` pins both schema files against the published SHA-256 values (and, in a workspace with the
 site checkout, against the site's copies) and runs `initSchema`/`checkSchema` on both engines, including the shared
@@ -192,3 +220,11 @@ node --test packages/snodra-messaging-sql/tests/schema.test.mjs   # needs Docker
 node --test packages/snodra-messaging-sql/tests/sql-kit.test.mjs  # needs Docker
 npm run check
 ```
+
+## Releases
+
+Released with every package of the repository, under one version: [Releases](https://github.com/snodra/snodra-messaging-ts#releases).
+
+## License
+
+[Apache-2.0](https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE) © 2026 Guilherme D'Amoreira.

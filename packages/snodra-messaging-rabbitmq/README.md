@@ -1,21 +1,41 @@
-# snodra-messaging-rabbitmq
+<p align="center">
+  <img alt="Snodra Messaging for TypeScript mascot" src="https://raw.githubusercontent.com/snodra/snodra-messaging-ts/main/docs/assets/brand/svg/snodra-messaging.svg" width="120">
+</p>
 
-> Published on npm as `snodra-messaging-rabbitmq`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is
-> not fixed before v1. The RabbitMQ Streams event store for Snodra Messaging for TypeScript, which claims feature
-> level 4 (sagas) as of 0.4.0; level 4 adds nothing to an event store, and this one stays at its level-3 capabilities
-> (no `replay`, SG-32).
+<h1 align="center">snodra-messaging-rabbitmq</h1>
 
-The RabbitMQ Streams event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
-`EventStore` on RabbitMQ 3.13 or later with the stream plugin, on
-[`rabbitmq-stream-js-client`](https://github.com/coders51/rabbitmq-stream-js-client) 1.1.0. That client is the only
-runtime dependency of this package besides `snodra-messaging`, and the core never loads it. It is pure JavaScript and
-runs on Node 24 and Node 26.
+<p align="center">
+  The RabbitMQ Streams event store for the Snodra messaging suite.
+</p>
 
-## Use
+<p align="center">
+  <a href="https://www.npmjs.com/package/snodra-messaging-rabbitmq"><img alt="npm" src="https://img.shields.io/npm/v/snodra-messaging-rabbitmq"></a>
+  <a href="https://snodra.damoreira.com/docs/add-ons/rabbitmq-streams-event-store/"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
+  <a href="https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+---
+
+## What it is
+
+The RabbitMQ Streams event-store add-on of `snodra-messaging`: the core's `EventStore` on RabbitMQ 3.13 or later with
+the stream plugin, on the layout the published
+[RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
+fix, so a record any official Snodra library writes is read here and the other way round. Feature level 4 (sagas),
+claimed by the library as of 0.4.0, adds nothing to an event store, and this one stays at its level-3 capabilities (no
+`replay`, SG-32). Its API is not fixed before v1.
+
+## Install
 
 ```sh
 npm install snodra-messaging@0.4.0 snodra-messaging-rabbitmq@0.4.0
 ```
+
+It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on
+[`rabbitmq-stream-js-client`](https://www.npmjs.com/package/rabbitmq-stream-js-client) 1.1.0, its only other runtime
+dependency; the core never loads it. It is pure JavaScript and runs on Node 24 and Node 26.
+
+## Usage
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';
@@ -29,6 +49,8 @@ const app = new App(settingsFromEnv(), {
 
 `rabbitmqConfigFromEnv()` reads the `SNODRA_RABBITMQ_*` settings every official add-on reads; a field passed to
 `rabbitmq()` wins over the default. The store connects on its first call; it never creates or changes a stream.
+
+### Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -62,7 +84,7 @@ boolean (`1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` are), naming the varia
 plaintext. The management login is the stream user's unless it is given, as the other official add-ons default it; its
 password file is read only with a management URL, so a service without a reset does not need one.
 
-## What it guarantees
+### Guarantees
 
 The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
 `browse`; it declares no `replay` at level 3 either, because the pinned client cannot obtain a chunk's timestamp or a
@@ -95,7 +117,7 @@ store does not honour (SG-32).
 
 The dead-letter source is the plain stream `<source>.dlt`; the store publishes to it like any other source.
 
-## The client patch
+### The client patch
 
 `rabbitmq-stream-js-client` 1.1.0 cannot set the `snodra-member` subscribe property: it builds the properties from
 `singleActive`, `consumerRef`, `filter` and `consumerTag` and offers no parameter for another. The package carries the
@@ -109,7 +131,7 @@ copies are the client's own functions, the install refuses any client version bu
 the four members it replaces exist: a bumped or de-duplicated client fails with `EventStoreUnsupportedError` naming
 the version instead of being mis-patched.
 
-## Limits
+### Limits
 
 - **No replay, no browse.** `admin()` throws at level 3 as at level 2 (SG-32): `members()`/`plan()`/`apply()` are
   unreachable without `replay`. The management settings are accepted but unread at every level, so a shared
@@ -136,7 +158,15 @@ the version instead of being mis-patched.
 - **No stream is created.** The infrastructure does (`rabbitmq-streams add_super_stream snodra.events --partitions 6`,
   and `rabbitmqadmin declare queue --name snodra.events.dlt --type stream --durable true`).
 
-## Testing
+## Documentation
+
+The add-on's settings and guarantees: <https://snodra.damoreira.com/docs/add-ons/rabbitmq-streams-event-store/>; the
+event-store contract and the wire rules: <https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/>; the
+library's pages: <https://snodra.damoreira.com/docs/messaging/typescript/>.
+
+## Contributing
+
+Branches off `main`, conventional commits, a pull request with a green workflow.
 
 `tests/routing.test.mjs` pins murmur3 against the stream clients' vectors, the pinned partitions over six partitions,
 and the segment and position helpers without a broker. `tests/config.test.mjs` pins the `SNODRA_RABBITMQ_*` settings,
@@ -161,3 +191,11 @@ node --test packages/snodra-messaging-rabbitmq/tests/config.test.mjs
 node --test packages/snodra-messaging-rabbitmq/tests/rabbitmq-kit.test.mjs   # needs Docker
 npm run check
 ```
+
+## Releases
+
+Released with every package of the repository, under one version: [Releases](https://github.com/snodra/snodra-messaging-ts#releases).
+
+## License
+
+[Apache-2.0](https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE) © 2026 Guilherme D'Amoreira.

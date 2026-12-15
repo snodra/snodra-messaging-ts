@@ -1,23 +1,44 @@
-# snodra-messaging-kafka
+<p align="center">
+  <img alt="Snodra Messaging for TypeScript mascot" src="https://raw.githubusercontent.com/snodra/snodra-messaging-ts/main/docs/assets/brand/svg/snodra-messaging.svg" width="120">
+</p>
 
-> Published on npm as `snodra-messaging-kafka`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is not
-> fixed before v1. The Kafka event store for Snodra Messaging for TypeScript, which claims feature level 4 (sagas) as
-> of 0.4.0; this add-on's level-4 part is the partner source `kafkaExternalSource`.
+<h1 align="center">snodra-messaging-kafka</h1>
 
-The Apache Kafka event store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
-`EventStore` on Kafka, on [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript)
-1.11.1 (librdkafka 2.16.0). It is the only runtime dependency of this package besides `snodra-messaging`, and the core
-never loads it.
+<p align="center">
+  The Kafka event store for the Snodra messaging suite, and a reader of a partner's Kafka topic.
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/snodra-messaging-kafka"><img alt="npm" src="https://img.shields.io/npm/v/snodra-messaging-kafka"></a>
+  <a href="https://snodra.damoreira.com/docs/add-ons/kafka-event-store/"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
+  <a href="https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+---
+
+## What it is
+
+The Kafka event-store add-on of `snodra-messaging`: the core's `EventStore` on Apache Kafka, on the layout the published
+[Kafka wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#kafka-wire-rules) fix, so a
+record any official Snodra library writes is read here and the other way round. It also reads a partner's own topic
+into the service's events (`kafkaExternalSource`), which is this add-on's part of feature level 4 (sagas), claimed as
+of 0.4.0. Its API is not fixed before v1.
+
+## Install
+
+```sh
+npm install snodra-messaging@0.4.0 snodra-messaging-kafka@0.4.0
+```
+
+It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on
+[`@confluentinc/kafka-javascript`](https://www.npmjs.com/package/@confluentinc/kafka-javascript) 1.11.1 (librdkafka
+2.16.0), its only other runtime dependency; the core never loads it.
 
 The package is a **native module**: the client ships prebuilt binaries for Node 24 and Node 26 (Linux glibc and musl,
 macOS and Windows), and its `install` script fetches the one for the running ABI with `node-pre-gyp`. An install with
 `--ignore-scripts` leaves the module unloadable; install it with scripts enabled (the default).
 
-## Use
-
-```sh
-npm install snodra-messaging@0.4.0 snodra-messaging-kafka@0.4.0
-```
+## Usage
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';
@@ -31,6 +52,8 @@ const app = new App(settingsFromEnv(), {
 
 `kafkaConfigFromEnv()` reads `SNODRA_KAFKA_BOOTSTRAP` (a `host:port` list, `kafka:19092` when absent); a field passed to
 `kafka()` wins over the default. The store connects on its first call; it never creates or changes a topic.
+
+### Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -48,9 +71,9 @@ session timeout, a non-positive bound and a refused option, with `EventStoreInva
 
 ### Client options: TLS and SASL
 
-Since 0.4.0. `options` are librdkafka's own settings ([its configuration list](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md)),
-given to the producer, the subscriptions' consumers, the admin client and the reset's one-off consumer alike: the place
-for `security.protocol`, `sasl.*` and `ssl.*`. A cluster that takes SCRAM over TLS:
+Since 0.4.0. `options` are librdkafka's own settings (the keys of its `CONFIGURATION.md`), given to the producer, the
+subscriptions' consumers, the admin client and the reset's one-off consumer alike: the place for `security.protocol`,
+`sasl.*` and `ssl.*`. A cluster that takes SCRAM over TLS:
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -87,7 +110,7 @@ may name a configured file path (librdkafka logs the `ssl.ca.location` it fails 
 broker) fails when a client connects: `publish` and `subscribe` throw `EventStoreFailedError`, as for an unreachable
 broker.
 
-## Partner sources
+### A partner's topic
 
 `kafkaExternalSource(name, service, { topic })` reads a partner's Kafka topic into the service's own events: an
 `ExternalSourceProvider` the core reads when it is registered under the same name with `app.externalSource`.
@@ -142,7 +165,7 @@ the client picks such a topic up only after it is created and its metadata is re
 name, topic, group id or bootstrap list, a topic name Kafka cannot have, no service without a group id and an unknown
 `startAt` are refused with `EventStoreInvalidError`. The app closes the source's clients when it stops.
 
-## What it guarantees
+### Guarantees
 
 The add-on declares the capabilities **`lag`**, **`native-dead-letter`** and **`replay`**. It has no event browser and
 declares no `browse`; nothing declares a capability the store does not honour.
@@ -181,7 +204,7 @@ declares no `browse`; nothing declares a capability the store does not honour.
 
 The dead-letter source is the topic `<source>.dlt`; the store publishes to it like any other source.
 
-## Limits
+### Limits
 
 - **No browse.** The store has no event browser at any level; it declares no `browse`.
 - **The client commits offsets through a JavaScript number.** The add-on parses and compares positions as `BigInt`,
@@ -199,7 +222,16 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 - **No topic is created.** The infrastructure does (`snodra.events`, and `snodra.events.dlt` for the dead-letter mode
   `event-store`).
 
-## Testing
+## Documentation
+
+The add-on's settings and guarantees: <https://snodra.damoreira.com/docs/add-ons/kafka-event-store/>; the event-store
+contract and the wire rules: <https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/>; partner sources:
+<https://snodra.damoreira.com/docs/messaging/typescript/api/#partner-sources>; the library's pages:
+<https://snodra.damoreira.com/docs/messaging/typescript/>.
+
+## Contributing
+
+Branches off `main`, conventional commits, a pull request with a green workflow.
 
 `tests/external-source.test.mjs` pins the partner source: its configuration refusals, the consumer options it passes
 (`allowAutoTopicCreation: false`, the start position) without a broker, and against the pinned broker (started with
@@ -236,3 +268,11 @@ node --test packages/snodra-messaging-kafka/tests/external-source.test.mjs   # n
 node --test packages/snodra-messaging-kafka/tests/options.test.mjs   # the live part needs Docker
 npm run check
 ```
+
+## Releases
+
+Released with every package of the repository, under one version: [Releases](https://github.com/snodra/snodra-messaging-ts#releases).
+
+## License
+
+[Apache-2.0](https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE) © 2026 Guilherme D'Amoreira.

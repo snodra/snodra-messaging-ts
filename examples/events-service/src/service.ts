@@ -41,6 +41,7 @@ export const PROCESSOR = 'projections';
 /** The second processor: it delivers notifications for the same events and never fails. */
 export const NOTIFICATIONS = 'notifications';
 
+// snippet:begin message-types
 /** A customer orders something. */
 export const PlaceOrder = message('orders.PlaceOrder', {
   shape: t.object({ orderId: t.string(), total: t.integer() }),
@@ -59,6 +60,7 @@ export const OrderAccepted = message('orders.OrderAccepted', { shape: t.object({
 export const OrderPlaced = message('orders.OrderPlaced', {
   shape: t.object({ orderId: t.string(), total: t.integer(), poison: t.optional(t.boolean()) }),
 });
+// snippet:end
 
 /** A question over what the event handler projected. */
 export const GetOrder = message('orders.GetOrder', { shape: t.object({ orderId: t.string() }) });
@@ -136,6 +138,7 @@ export function build(
   const notifications: string[] = [];
   const resets: ResetContext[] = [];
 
+  // snippet:begin command-handler
   app.commandHandler(PlaceOrder, OrderAccepted, async (command) => {
     // The outbox append is its own transaction here: in memory the event is published even if this
     // handler fails afterwards. A command that writes its own rows opens one `store.transaction()`
@@ -143,7 +146,9 @@ export function build(
     await app.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
     return OrderAccepted({});
   });
+  // snippet:end
 
+  // snippet:begin event-handler
   app.eventHandler(
     OrderPlaced,
     (event) => {
@@ -156,6 +161,7 @@ export function build(
     },
     { processor: PROCESSOR },
   );
+  // snippet:end
 
   app.eventHandler(
     OrderPlaced,

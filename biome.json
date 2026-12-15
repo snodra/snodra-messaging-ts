@@ -3,6 +3,7 @@
   "files": {
     "includes": [
       "package.json",
+      "tsconfig*.json",
       "packages/*/package.json",
       "packages/*/tsconfig*.json",
       "packages/*/src/**/*.ts",

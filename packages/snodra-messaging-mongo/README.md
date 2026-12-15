@@ -1,14 +1,26 @@
-# snodra-messaging-mongo
+<p align="center">
+  <img alt="Snodra Messaging for TypeScript mascot" src="https://raw.githubusercontent.com/snodra/snodra-messaging-ts/main/docs/assets/brand/svg/snodra-messaging.svg" width="120">
+</p>
 
-> Published on npm as `snodra-messaging-mongo`; version 0.4.0 depends on `snodra-messaging` 0.4.0, and its API is
-> not fixed before v1. The MongoDB message store for Snodra Messaging for TypeScript, which claims feature level 4
-> (sagas) as of 0.4.0.
+<h1 align="center">snodra-messaging-mongo</h1>
 
-The MongoDB message store for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the core's
-`MessageStore` in the service's own MongoDB database, on a **replica set** (a single-node one is enough: MongoDB runs a
-multi-document transaction only on a replica set). Its runtime dependency is the official
-[`mongodb`](https://github.com/mongodb/node-mongodb-native) driver 7.10.0, and nothing else; the core never loads it.
-The driver is pure JavaScript, and the package runs on Node 24 and Node 26.
+<p align="center">
+  The MongoDB message store for the Snodra messaging suite.
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/snodra-messaging-mongo"><img alt="npm" src="https://img.shields.io/npm/v/snodra-messaging-mongo"></a>
+  <a href="https://snodra.damoreira.com/docs/add-ons/mongodb-message-store/"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
+  <a href="https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+---
+
+## What it is
+
+The MongoDB message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own MongoDB
+database, on a **replica set** (a single-node one is enough: MongoDB runs a multi-document transaction only on a
+replica set). It claims feature level 4 (sagas) with the library as of 0.4.0, and its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead
@@ -16,11 +28,17 @@ letters and the processors' control state (level 3) are implemented too, in the 
 calls and the five saga ports (the sagas, the saga-side outbox and its leases, the deadlines, the parked saga events
 and the saga markers, level 4) live in the layout's level-4 collections too.
 
+## Install
+
 ```sh
 npm install snodra-messaging@0.4.0 snodra-messaging-mongo@0.4.0
 ```
 
-## Use
+It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on the official
+[`mongodb`](https://www.npmjs.com/package/mongodb) driver 7.10.0, and nothing else; the core never loads it. The driver
+is pure JavaScript, and the package runs on Node 24 and Node 26.
+
+## Usage
 
 ```ts
 import { App, settingsFromEnv } from 'snodra-messaging';
@@ -37,6 +55,8 @@ the seven retentions below (since 0.4.0); pass your own `MongoConfig` to `mongo(
 environment reader when the settings come from somewhere else. The store
 connects on its first call. `App.start` creates or checks the indexes (`SNODRA_STORE_INIT_SCHEMA`, true by default),
 hands the store the application's clock and starts its background work.
+
+### Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -73,7 +93,7 @@ export SNODRA_STORE_MONGO_URI='mongodb://localhost:27017/?directConnection=true'
 export SNODRA_STORE_MONGO_DATABASE='orders'
 ```
 
-## What it guarantees
+### Guarantees
 
 - **The transaction is the service's.** `store.transaction(body)` opens a session, runs `body` in a multi-document
   transaction with the store bound to the current context and commits it; `body` receives a `Tx` whose `inner` is the
@@ -183,7 +203,7 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **The append wake.** A committed append of this instance — on its own or with its transaction — calls every
   `onAppend` listener, so the relay publishes at once; a rolled-back append wakes nobody.
 
-## Limits
+### Limits
 
 - **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
   control state, `external` and `sagas` pass the kit's 28 checks on MongoDB 8.0.15 and carry the library's level-4
@@ -206,7 +226,16 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **One database per logical service.** The collections carry no service name: different services use separate
   databases.
 
-## Testing
+## Documentation
+
+The add-on's settings and guarantees: <https://snodra.damoreira.com/docs/add-ons/mongodb-message-store/>; the
+message-store contract: <https://snodra.damoreira.com/docs/library-authors/message-store-add-ons/>; the shared layout:
+<https://snodra.damoreira.com/docs/library-authors/mongodb-layout/>; the library's pages:
+<https://snodra.damoreira.com/docs/messaging/typescript/>.
+
+## Contributing
+
+Branches off `main`, conventional commits, a pull request with a green workflow.
 
 `tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's, the markers' and the dead
 letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
@@ -234,3 +263,11 @@ node --test packages/snodra-messaging-mongo/tests/layout.test.mjs     # needs Do
 node --test packages/snodra-messaging-mongo/tests/mongo-kit.test.mjs  # needs Docker
 npm run check
 ```
+
+## Releases
+
+Released with every package of the repository, under one version: [Releases](https://github.com/snodra/snodra-messaging-ts#releases).
+
+## License
+
+[Apache-2.0](https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE) © 2026 Guilherme D'Amoreira.

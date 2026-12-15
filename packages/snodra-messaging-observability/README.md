@@ -1,11 +1,28 @@
-# snodra-messaging-observability
+<p align="center">
+  <img alt="Snodra Messaging for TypeScript mascot" src="https://raw.githubusercontent.com/snodra/snodra-messaging-ts/main/docs/assets/brand/svg/snodra-messaging.svg" width="120">
+</p>
 
-> Published on npm as `snodra-messaging-observability`, beside `snodra-messaging`; version 0.4.0 depends on
-> `snodra-messaging` 0.4.0, which claims feature level 4 (sagas). It is pre-1.0, so its API is not fixed.
+<h1 align="center">snodra-messaging-observability</h1>
 
-OpenTelemetry instrumentation for [Snodra](https://snodra.damoreira.com/) Messaging for TypeScript: the telemetry
-interface of `snodra-messaging` implemented on `@opentelemetry/api`. The application installs the SDK and its
-exporters; this package creates no provider, reads no configuration and opens no socket.
+<p align="center">
+  OpenTelemetry metrics and tracing for the Snodra messaging suite.
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/snodra-messaging-observability"><img alt="npm" src="https://img.shields.io/npm/v/snodra-messaging-observability"></a>
+  <a href="https://snodra.damoreira.com/docs/messaging/typescript/api/#telemetry"><img alt="docs" src="https://img.shields.io/badge/docs-snodra.damoreira.com-0B5FFF"></a>
+  <a href="https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+---
+
+## What it is
+
+OpenTelemetry instrumentation for `snodra-messaging`: the core's telemetry interface implemented on
+`@opentelemetry/api`, recording the library's metrics and the traces of the requests its handlers serve, with the
+instrument names every official Snodra library uses. The application installs the SDK and its exporters; this package
+creates no provider, reads no configuration and opens no socket. It covers the library's feature level 4 (sagas), and
+its API is not fixed before v1.
 
 ## Install
 
@@ -13,7 +30,10 @@ exporters; this package creates no provider, reads no configuration and opens no
 npm install snodra-messaging@0.4.0 snodra-messaging-observability@0.4.0
 ```
 
-## Use
+It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on `@opentelemetry/api` (1.9),
+and nothing else.
+
+## Usage
 
 Install the SDK and its exporters, and its context manager, before the app — with `service.name` set to the Snodra
 service name:
@@ -38,7 +58,7 @@ none is. Pass `meterProvider`, `tracerProvider` or `propagator` to `observabilit
 request: one installed after that is not seen, while one *replaced* later is (the API's facade delegates to the
 current global).
 
-## What it records
+### What it records
 
 Twenty-three instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
 services. The six hub-client ones:
@@ -109,7 +129,7 @@ A request a handler serves gets a server span named after the message type, a ch
 `traceparent` header (with its `tracestate`). The requests the handler sends carry the span's trace context as their
 `traceparent` and `tracestate`.
 
-## Limits
+### Limits
 
 - The telemetry interface, the outcome names and the instrument names are not specified by the library-author
   specification yet; the library follows the released libraries and records the gap as `SPEC-GAPS.md` SG-17.
@@ -127,13 +147,29 @@ A request a handler serves gets a server span named after the message type, a ch
   primitives, the propagator lives in `@opentelemetry/core`, which is not a dependency here). It accepts version `00`
   only, as the core does.
 
-## Commands
+## Documentation
 
+The telemetry interface and the instruments: <https://snodra.damoreira.com/docs/messaging/typescript/api/#telemetry>;
+trace assertions in tests: <https://snodra.damoreira.com/docs/messaging/typescript/testing/#trace-assertions>; the
+library's pages: <https://snodra.damoreira.com/docs/messaging/typescript/>.
+
+## Contributing
+
+Branches off `main`, conventional commits, a pull request with a green workflow.
+
+The package's tests use the OpenTelemetry SDK's in-memory span and metric exporters, with no collector and no network.
 From the workspace root:
 
 ```sh
 npm ci --offline
-npm run build        # both packages
-npm test             # both packages' tests
+npm run test:core    # builds every package, then the core's, this package's and the examples' tests
 npm run check        # Biome: format, lint and imports
 ```
+
+## Releases
+
+Released with every package of the repository, under one version: [Releases](https://github.com/snodra/snodra-messaging-ts#releases).
+
+## License
+
+[Apache-2.0](https://github.com/snodra/snodra-messaging-ts/blob/main/LICENSE) © 2026 Guilherme D'Amoreira.
