@@ -125,7 +125,7 @@ Quick start, configuration, API and testing: <https://snodra.damoreira.com/docs/
 [level-4 settings](https://snodra.damoreira.com/docs/messaging/typescript/configuration/#level-4-settings), the
 [saga fixture](https://snodra.damoreira.com/docs/messaging/typescript/testing/#testing-sagas) and the
 [level-4 evidence](https://snodra.damoreira.com/docs/messaging/typescript/testing/#proving-an-add-on). The hub must be
-Snodra Server 0.8 or later. A complete service is
+Snodra Server 0.8 or later, whose `hub.proto` the library speaks (CI tests against 0.8.1). A complete service is
 [`examples/events-service`](https://github.com/snodra/snodra-messaging-ts/tree/main/examples/events-service), the code
 above on the in-memory stores.
 

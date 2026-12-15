@@ -174,16 +174,18 @@ The relay in every instance publishes what the outbox holds, at least once; the 
 skipped. The key is the order key: events with one key reach a processor in publish order. A handler without
 `processor` runs in `default`, which also runs the sagas.
 
-The service's own code works the parked saga events and the pause as the hub's dashboard does:
-`app.sagaFailures.retry(id)` applies a parked saga event once, and `app.pauseProcessor('projections')` pauses the
-processor on every instance. The dead letters are listed, retried and discarded from the hub's dashboard.
+From the service's own code, `app.sagaFailures.retry(id)` applies a parked saga event once and
+`app.pauseProcessor('projections')` pauses the processor on every instance, as the hub's dashboard pauses it. The dead
+letters are listed, retried and discarded from the hub's dashboard; the app has no dead-letter API (the store port
+`store.deadLetters` lists and deletes them).
 
 ## Documentation
 
-The hub must be Snodra Server 0.8 or later, whose schema catalogue is on by default and refuses a `Register` without
-contracts (this library declares them). TypeScript generates its own schemas and the generators of the libraries
-differ, so a service in another language that serves the same type must declare the same checked-in schema as this
-one ([Services in different languages](https://snodra.damoreira.com/docs/library-authors/contracts/#services-in-different-languages)).
+The hub must be Snodra Server 0.8 or later: the library speaks its `hub.proto` (CI tests against 0.8.1), and a 0.7 hub
+reports a dead-letter retry the library answers `Skipped` as a failure. The hub's schema catalogue is on by default and
+refuses a `Register` without contracts (this library declares them). TypeScript generates its own schemas and the
+generators of the libraries differ, so a service in another language that serves the same type must declare the same
+checked-in schema as this one ([Services in different languages](https://snodra.damoreira.com/docs/library-authors/contracts/#services-in-different-languages)).
 
 - [Quick start](https://snodra.damoreira.com/docs/messaging/typescript/quickstart/),
   [configuration](https://snodra.damoreira.com/docs/messaging/typescript/configuration/) (every `SNODRA_*` setting,
@@ -241,7 +243,8 @@ sh scripts/readme-versions.test.sh
 - The tests run on Node.js's built-in runner. The payload tests import the TypeScript sources directly; the others
   import the built ESM. They never talk to a real hub or fetch real keys: an in-memory duplex pair, a fake clock, a
   scripted hub and a local JWKS fixture (`packages/snodra-messaging/tests/`) stand in, and the app takes its dial,
-  clock, DNS resolver and JWKS fetch from internal test seams. The observability tests use the OpenTelemetry SDK's
+  clock, DNS resolver and JWKS fetch from internal test seams (the client-certificate test dials a closed local port
+  only to see which pair each connection presents). The observability tests use the OpenTelemetry SDK's
   in-memory exporters. `packages/snodra-messaging/tests/types.test.ts` checks `t.Infer` and the handler and send types
   at the type level.
 - The store add-ons' tests run their kit against a real broker or database through Testcontainers
