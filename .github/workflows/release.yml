@@ -10,8 +10,11 @@ name: release
 # `npm-kafka`, `npm-sql`, `npm-mongo` and `npm-rabbitmq` for the four store add-ons. The version
 # is stamped from the input into the manifests at pack time (the repository keeps no release
 # commit): the core is published first, then the observability add-on, then the four store
-# add-ons, each with its `snodra-messaging` dependency set to the released version. The tag
-# v<version> is created only after every upload succeeds.
+# add-ons, each with its `snodra-messaging` dependency set to the released version. Each publish
+# job also writes the version into the install lines of every README (scripts/readme-versions.sh),
+# so the README npm shows names the version it ships. The tag v<version> is created only after
+# every upload succeeds; then, for the highest release tag only, the `readmes` job pushes the same
+# install lines to main as `docs: install lines at <version>`.
 on:
   workflow_dispatch:
     inputs:
@@ -81,6 +84,10 @@ jobs:
           '
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging
           npm pkg delete private --workspace packages/snodra-messaging
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -120,6 +127,10 @@ jobs:
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-observability
           npm pkg delete private --workspace packages/snodra-messaging-observability
           npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-observability
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -163,6 +174,10 @@ jobs:
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-kafka
           npm pkg delete private --workspace packages/snodra-messaging-kafka
           npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-kafka
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -202,6 +217,10 @@ jobs:
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-sql
           npm pkg delete private --workspace packages/snodra-messaging-sql
           npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-sql
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -241,6 +260,10 @@ jobs:
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-mongo
           npm pkg delete private --workspace packages/snodra-messaging-mongo
           npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-mongo
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -280,6 +303,10 @@ jobs:
           npm pkg set "version=$VERSION" --workspace packages/snodra-messaging-rabbitmq
           npm pkg delete private --workspace packages/snodra-messaging-rabbitmq
           npm pkg set "dependencies.snodra-messaging=$VERSION" --workspace packages/snodra-messaging-rabbitmq
+      - name: name the version in the README install lines
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sh scripts/readme-versions.sh "$VERSION"
       - run: npm run build
       - run: npm run check
       - name: publish with trusted publishing
@@ -315,3 +342,49 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${tag}" -m "snodra-messaging ${VERSION}"
           git push origin "refs/tags/${tag}"
+
+  # The READMEs' install lines name the latest release (`npm install snodra-messaging@X.Y.Z`). No file
+  # holds the version, so once npm has it and the tag exists, this job writes it into them on main and
+  # pushes `docs: install lines at X.Y.Z` (pushed with GITHUB_TOKEN, it starts no workflow, and no
+  # push releases anything here). Only for the highest release tag: publishing an older version again
+  # leaves them alone. It runs no build and no npm install: only the shell script and git.
+  readmes:
+    needs: tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the README commit to main
+    steps:
+      # Keeps its credentials: this job pushes. It runs no action after this one.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: the install lines name the version, on main
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          highest=$(git tag --list 'v*' | grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' | sort -V | tail -n 1)
+          if [ "v${VERSION}" != "$highest" ]; then
+            echo "::notice::v${VERSION} is not the highest release tag ($highest); the READMEs stay as they are"
+            exit 0
+          fi
+          sh scripts/readme-versions.sh "$VERSION"
+          if git diff --quiet; then
+            echo "::notice::the READMEs already name $VERSION; nothing to commit"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -u
+          git commit -m "docs: install lines at $VERSION"
+          # main may move meanwhile: take it and push again, a few times.
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "::warning::push $attempt of the README install lines failed; trying again"
+            sleep $((attempt * 5))
+          done
+          echo "::error::the README install lines could not be pushed to main: check that github-actions may push to main"
+          exit 1

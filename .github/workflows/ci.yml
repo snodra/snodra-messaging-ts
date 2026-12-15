@@ -318,6 +318,16 @@ jobs:
           SNODRA_PROTO_SOURCE: ${{ github.workspace }}/snodra-server/proto/hub.proto
           SNODRA_PROTO_SYNC_REQUIRED: "true"
 
+  # The release script that writes a released version into every README's install lines
+  # (release.yml runs it), tested against copies of the READMEs.
+  readme-versions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: sh scripts/readme-versions.test.sh
+
   generated:
     runs-on: ubuntu-latest
     steps:
