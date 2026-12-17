@@ -201,6 +201,37 @@ test('the config reader reads the purge interval and the seven retentions with t
   assert.equal(sql({ url: url.SNODRA_STORE_SQL_URL, purgeInterval: -5 }).name, 'postgres', 'negative turns it off');
 });
 
+test('the SQL store refuses a transaction that is not its own', async () => {
+  for (const [label, config] of [
+    ['postgres', { url: 'postgres://db/service', dialect: 'postgresql' }],
+    ['mysql', { url: 'mysql://db/service' }],
+  ]) {
+    const store = sql(config);
+    try {
+      const foreign = { inner: {}, isNone: false };
+      await assert.rejects(
+        store.outbox.append(
+          {
+            id: 'foreign-1',
+            type: 'conformance.Owned',
+            key: undefined,
+            headers: {},
+            payload: new TextEncoder().encode('{}'),
+            createdAtMs: 1,
+            seq: 1,
+            attempts: 0,
+          },
+          foreign,
+        ),
+        (error) => error instanceof MessageStoreFailedError && /another store’s transaction/.test(error.message),
+        `${label}: another store’s transaction is refused`,
+      );
+    } finally {
+      await store.close();
+    }
+  }
+});
+
 test('the schema files are the site’s published copies', {
   skip: !existsSync(SITE) && 'no sibling snodra-site checkout',
 }, () => {

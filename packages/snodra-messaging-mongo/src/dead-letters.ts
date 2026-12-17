@@ -50,6 +50,9 @@ export class MongoDeadLetters implements DeadLetterStore {
     const seam = this.#seam;
     const document = letterDocument(seam, letter);
     try {
+      // The delete and insert are not one transaction; if another instance parks this expired id
+      // between them, this insert is a duplicate and one caller's 'new' beside the other's
+      // 'already' is the result an atomic delete-then-insert would give.
       await this.#letters.deleteOne({ _id: letter.id, expireAt: { $lte: new Date(seam.now()) } });
       await this.#letters.insertOne(document);
       return 'new';
