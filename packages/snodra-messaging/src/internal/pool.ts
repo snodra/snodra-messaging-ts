@@ -3,12 +3,22 @@ import { ClientMessage, InstanceStatus, type ProcessorStatus, type ServerMessage
 import type { Clock, ClockTimer } from './clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './connection.js';
 import type { CredentialProvider } from './credentials.js';
-import { type ReconnectingConnection, reconnectHub } from './reconnect.js';
+import { type AttemptCertificate, type ReconnectingConnection, reconnectHub } from './reconnect.js';
 import { rank } from './rendezvous.js';
+import type { ClientCertificateInfo } from './tls.js';
 import type { HubStream } from './transport.js';
 
 /** How often a `dns:///name:port` target is resolved again (`protocol.md`, Several hubs, Addresses). */
 export const DNS_REFRESH_MS = 30_000;
+
+/** The longest a certificate rollover waits, per hub, for work in flight on its old stream (10 s). */
+export const ROLLOVER_DRAIN_MS = 10_000;
+
+/** The longest a certificate rollover waits for the hub's new stream to acknowledge (30 s). */
+export const ROLLOVER_RECONNECT_MS = 30_000;
+
+/** The longest random delay before a rollover starts, once per adopted pair (30 s). */
+export const ROLLOVER_MAX_DELAY_MS = 30_000;
 
 /** How many times a request lost before it was written may move to another hub (`L1-HUB-FAILOVER`). */
 export const MAX_UNWRITTEN_MOVES = 8;
@@ -66,6 +76,10 @@ export interface PoolOptions {
    * closes its stream, at most one DNS refresh interval.
    */
   readonly inFlight?: (connection: RegisteredConnection) => boolean;
+  /** What a certificate rollover waits for on the old stream (bounded requests and handlers). */
+  readonly rollInFlight?: (connection: RegisteredConnection) => boolean;
+  /** Reads the client certificate files before every connection attempt. */
+  readonly certificate?: () => AttemptCertificate | undefined;
 }
 
 /** The hub a request goes to first, and the ones after it when it did not take the request. */
@@ -89,6 +103,8 @@ interface Entry {
   refusal: RegisterRejection | undefined;
   /** Messages read before the ack; served once the hub has an acknowledged stream. */
   readonly pending: ServerMessage[];
+  /** Being rolled over to a renewed client certificate: out of routing while another hub is live. */
+  rolling: boolean;
 }
 
 /**
@@ -121,6 +137,8 @@ export class HubPool {
   private statusTimer: ClockTimer | undefined;
   private dnsTimer: ClockTimer | undefined;
   private readonly drainWaiters = new Map<Entry, () => void>();
+  private readonly rollWaiters = new Set<() => void>();
+  private rollStopped = false;
   /** The latest `dns:///` answer applied; undefined for a fixed list. */
   private resolved: string[] | undefined;
   private stopped = false;
@@ -222,8 +240,11 @@ export class HubPool {
    * Undefined when no live untried hub exists; a hub that reconnects is a new connection to try.
    */
   pick(routingKey: string, tried: ReadonlySet<RegisteredConnection>): RegisteredConnection | undefined {
+    const live = this.live();
+    const steady = live.filter((entry) => !entry.rolling);
+    const routable = steady.length > 0 ? steady : live;
     const candidates: { readonly hubId: string; readonly entry: Entry; readonly connection: RegisteredConnection }[] = [];
-    for (const entry of this.live()) {
+    for (const entry of routable) {
       const connection = entry.connection as RegisteredConnection;
       if (!tried.has(connection)) {
         candidates.push({ hubId: hubIdOf(entry), entry, connection });
@@ -263,12 +284,109 @@ export class HubPool {
   liveIds(): string[] {
     const ids: string[] = [];
     for (const entry of this.live()) {
+      if (entry.rolling) {
+        continue;
+      }
       const id = hubIdOf(entry);
       if (!ids.includes(id)) {
         ids.push(id);
       }
     }
     return ids;
+  }
+
+  /** The certificate each live acknowledged stream presents, in target order. */
+  certificatePresentations(): readonly {
+    readonly connection: RegisteredConnection;
+    readonly generation: number;
+    readonly info: ClientCertificateInfo;
+  }[] {
+    const out: { readonly connection: RegisteredConnection; readonly generation: number; readonly info: ClientCertificateInfo }[] = [];
+    for (const entry of this.live()) {
+      const connection = entry.connection;
+      const presented = entry.loop.presentedCertificate;
+      if (connection !== undefined && presented !== undefined) {
+        out.push({ connection, generation: presented.generation, info: presented.info });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Rolls one hub's registered stream over to the adopted client certificate: it leaves the
+   * routing (when another hub is live), gets the empty `Register`, drains its work in flight (at
+   * most 10 s), is closed and opens its next stream at once, waiting at most 30 s for the ack.
+   * False when the new stream did not register in time (the caller stops rolling this pair).
+   */
+  async rollOver(connection: RegisteredConnection): Promise<boolean> {
+    const entry = this.entries.find((one) => one.role === 'active' && one.connection === connection);
+    if (entry === undefined) {
+      return true; // already left: its next connection presents the current pair
+    }
+    if (this.stopped || this.closed || this.rollStopped) {
+      return false;
+    }
+    const hadOther = this.live().some((other) => other !== entry);
+    const markRolling = (): void => {
+      if (!entry.rolling) {
+        entry.rolling = true;
+        this.changed();
+      }
+    };
+    if (hadOther) {
+      markRolling();
+    }
+    const started = this.options.clock.now();
+    // The hub stops routing to this session: the empty Register and its Heartbeat (at most 1 s ack).
+    try {
+      await connection.deregister();
+    } catch {
+      // The stream ended or the ack timed out; the wait below and the close still go on.
+    }
+    if (this.stopped || this.closed || this.rollStopped) {
+      return false;
+    }
+    const drainDeadline = started + ROLLOVER_DRAIN_MS;
+    while (!this.rollStopped && !this.stopped && !this.closed) {
+      if (entry.connection !== connection) {
+        break;
+      }
+      const busy = (this.options.rollInFlight ?? this.options.inFlight)?.(connection) ?? false;
+      if (!busy) {
+        break;
+      }
+      const remaining = drainDeadline - this.options.clock.now();
+      if (remaining <= 0) {
+        break;
+      }
+      await this.waitRoll(Math.min(remaining, 50));
+    }
+    if (this.stopped || this.closed || this.rollStopped) {
+      return false;
+    }
+    markRolling();
+    if (entry.connection === connection) {
+      // Half-close the old stream; the reconnect loop opens the next one at once with the new pair.
+      await entry.loop.rollClose().catch(() => undefined);
+    }
+    const deadline = this.options.clock.now() + ROLLOVER_RECONNECT_MS;
+    for (;;) {
+      if (this.stopped || this.closed || this.rollStopped) {
+        return false;
+      }
+      if (entry.connection !== undefined && entry.connection !== connection && entry.role === 'active') {
+        return true;
+      }
+      const remaining = deadline - this.options.clock.now();
+      if (remaining <= 0) {
+        if (entry.role === 'active' && entry.connection === connection) {
+          entry.rolling = false;
+          this.changed();
+        }
+        return false;
+      }
+      await this.waitRoll(Math.min(remaining, 50));
+    }
   }
 
   /** Resolves the next time a hub may have become live (a connect, a loss or a park). */
@@ -303,6 +421,7 @@ export class HubPool {
     this.closed = true;
     this.stopped = true;
     this.stopTimers();
+    this.stopRolls();
     this.wakeDrains();
     this.settleReady(undefined);
     const results = await Promise.allSettled(this.entries.map((entry) => entry.loop.shutdown()));
@@ -316,6 +435,7 @@ export class HubPool {
     this.closed = true;
     this.stopped = true;
     this.stopTimers();
+    this.stopRolls();
     this.wakeDrains();
     for (const entry of this.entries) {
       entry.loop.abort();
@@ -347,6 +467,7 @@ export class HubPool {
       firstAttemptOver: false,
       refusal: undefined,
       pending: [],
+      rolling: false,
     };
     this.entries.push(entry);
     return entry;
@@ -365,6 +486,7 @@ export class HubPool {
       clock: this.options.clock,
       ...(this.options.credentials === undefined ? {} : { credentials: this.options.credentials }),
       presentsCertificate: this.options.presentsCertificate,
+      ...(this.options.certificate === undefined ? {} : { certificate: this.options.certificate }),
       input: this.options.register(initialPermits),
       onMessage: (message) => {
         const connection = entry.connection;
@@ -428,6 +550,7 @@ export class HubPool {
     }
     entry.hubId = id;
     entry.connection = connection;
+    entry.rolling = false;
     entry.firstAttemptOver = false;
     entry.refusal = undefined;
     this.settleReady(connection);
@@ -438,6 +561,7 @@ export class HubPool {
       this.options.onMessage(message, connection);
     }
     this.changed();
+    this.wakeRolls();
   }
 
   private ended(entry: Entry): void {
@@ -453,6 +577,7 @@ export class HubPool {
     } else if (entry.role === 'draining') {
       this.wakeDrains();
     }
+    this.wakeRolls();
   }
 
   /** Reconnects a parked address whose hub id no active target owns any more. */
@@ -489,6 +614,9 @@ export class HubPool {
       if (entry.role !== 'active') {
         continue;
       }
+      if (entry !== including && entry.rolling) {
+        continue; // a rolling hub leaves the permit split; its new stream counts itself again
+      }
       if (entry === including || entry.connection !== undefined || !entry.firstAttemptOver) {
         count += 1;
       }
@@ -503,7 +631,9 @@ export class HubPool {
     }
     const share = shareOf(this.options.maxConcurrentHandlers, this.hubCount(undefined));
     for (const entry of this.live()) {
-      entry.connection?.permits.topUp(share);
+      if (!entry.rolling) {
+        entry.connection?.permits.topUp(share);
+      }
     }
     this.reportStatus();
     this.settleLive();
@@ -657,7 +787,41 @@ export class HubPool {
   inFlightChanged(): void {
     if (!this.stopped) {
       this.wakeDrains();
+      this.wakeRolls();
     }
+  }
+
+  /** Stops every rollover wait now (the app is shutting down). */
+  stopRolls(): void {
+    this.rollStopped = true;
+    this.wakeRolls();
+  }
+
+  private wakeRolls(): void {
+    for (const wake of [...this.rollWaiters]) {
+      wake();
+    }
+  }
+
+  /** Waits for a change, work settling or the poll timer while a rollover drains or reconnects. */
+  private waitRoll(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ClockTimer | undefined;
+      const finish = (): void => {
+        if (done) {
+          return;
+        }
+        done = true;
+        if (timer !== undefined) {
+          this.options.clock.clearTimeout(timer);
+        }
+        this.rollWaiters.delete(finish);
+        resolve();
+      };
+      this.rollWaiters.add(finish);
+      timer = this.options.clock.setTimeout(finish, Math.max(1, ms));
+    });
   }
 
   private wakeDrains(): void {

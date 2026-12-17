@@ -17,6 +17,9 @@ import type { ResolvedSettings } from '../settings.js';
  * deployment error before any dial.
  */
 
+/** How often the client certificate files are read while the app runs (3 s). */
+export const CERTIFICATE_CHECK_INTERVAL_MS = 3_000;
+
 /** What `authStatus()` reports of the client certificate the hub was told. */
 export interface ClientCertificateInfo {
   /** The first 8 hex characters of the SHA-256 of the leaf certificate, what the hub logs too. */
@@ -52,14 +55,19 @@ export interface HubTransport {
   channelOptions(): Partial<ClientOptions> | undefined;
   /** The client certificate last read (the files' at build before the first connection). */
   certificate(): ClientCertificateInfo | undefined;
-  /**
-   * Reads the pair again and reports whether the files now hold another certificate than the one
-   * last read: the app then rolls its live streams over, so a renewed pair is presented before the
-   * old one's `notAfter` (`L1-MTLS`). A pair caught half way keeps the last good one and reports
-   * false.
+   /**
+   * Reads the files again: a changed pair that is valid (same checks, already valid and not
+   * expired) becomes the current pair, counts a rotation and returns true; one that is not valid
+   * is kept out (the last good pair stays) and returns false (`L1-MTLS`).
    */
+  refresh(): boolean;
+  /** Reads the pair again; true when a new valid pair was adopted. Kept for the released surface. */
   renewed(): boolean;
-  /** How many renewed client certificates were presented since the app was built. */
+  /** The generation of the current pair: 0 at build, one more per adopted pair. */
+  generation(): number;
+  /** True when the current pair has expired now: a connection never presents it. */
+  expired(): boolean;
+  /** How many renewed client certificates were adopted since the app was built. */
   rotations(): number;
 }
 
@@ -103,14 +111,27 @@ function hasPem(data: Buffer, wanted: (type: string) => boolean): boolean {
  * leaf's, the leaf names exactly one `snodra://service/<service>` URI SAN, and it is valid now. A
  * problem is a `ConfigurationError` naming the file, never the key.
  */
-function readClientCertificate(
+interface ClientCertificatePair {
+  readonly certPem: Buffer;
+  readonly keyPem: Buffer;
+  readonly info: ClientCertificateInfo;
+}
+
+function readPairFiles(certPath: string, keyPath: string): { readonly certPem: Buffer; readonly keyPem: Buffer } {
+  return {
+    certPem: readPem(certPath, 'client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE)'),
+    keyPem: readPem(keyPath, 'client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE)'),
+  };
+}
+
+function checkClientCertificate(
+  certPem: Buffer,
+  keyPem: Buffer,
   certPath: string,
   keyPath: string,
   service: string,
   now: number,
-): { readonly certPem: Buffer; readonly keyPem: Buffer; readonly info: ClientCertificateInfo } {
-  const certPem = readPem(certPath, 'client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE)');
-  const keyPem = readPem(keyPath, 'client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE)');
+): ClientCertificatePair {
   if (!hasPem(certPem, (type) => type === 'CERTIFICATE')) {
     throw new ConfigurationError(
       `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE) ${certPath} holds no PEM certificate`,
@@ -209,7 +230,19 @@ class InsecureTransport implements HubTransport {
     return undefined;
   }
 
+  refresh(): boolean {
+    return false;
+  }
+
   renewed(): boolean {
+    return false;
+  }
+
+  generation(): number {
+    return 0;
+  }
+
+  expired(): boolean {
     return false;
   }
 
@@ -227,11 +260,12 @@ class TlsTransport implements HubTransport {
   private readonly service: string;
   private readonly serverName: string | undefined;
   private readonly now: () => number;
-  private current:
-    | { readonly certPem: Buffer; readonly keyPem: Buffer; readonly info: ClientCertificateInfo }
-    | undefined;
-  private presented = false;
+  private current: ClientCertificatePair | undefined;
+  private currentRaw: { readonly cert: Buffer; readonly key: Buffer } | undefined;
+  private generationCount = 0;
   private rotationCount = 0;
+  private lastProblem: string | undefined;
+  private warnedFor: string | undefined;
   private readonly onRotated: (() => void) | undefined;
 
   constructor(settings: ResolvedSettings, now: () => number, seams: TlsSeams, onRotated?: () => void) {
@@ -249,7 +283,17 @@ class TlsTransport implements HubTransport {
     if (this.certPath !== undefined && this.keyPath !== undefined) {
       // A configured pair that cannot be used is a deployment error, better at startup than as a
       // stream of refused handshakes.
-      this.current = readClientCertificate(this.certPath, this.keyPath, this.service, now());
+      const files = readPairFiles(this.certPath, this.keyPath);
+      this.current = checkClientCertificate(
+        files.certPem,
+        files.keyPem,
+        this.certPath,
+        this.keyPath,
+        this.service,
+        now(),
+      );
+      this.currentRaw = { cert: files.certPem, key: files.keyPem };
+      this.warnIfNearEnd();
     }
   }
 
@@ -265,16 +309,17 @@ class TlsTransport implements HubTransport {
     if (this.certPath === undefined || this.keyPath === undefined) {
       return this.seams.createSsl(this.ca ?? null, null, null);
     }
-    const read = this.readNow();
-    if (read !== undefined) {
-      if (this.presented && read.info.fingerprint !== this.current?.info.fingerprint) {
-        this.rotationCount += 1;
-        this.onRotated?.();
-      }
-      this.current = read;
-      this.presented = true;
+    this.refresh();
+    if (this.current !== undefined && this.expired()) {
+      throw new Error(
+        `the client certificate ${this.current.info.fingerprint} of ${this.service} expired at ${new Date(this.current.info.notAfter).toISOString()}: renew the files`,
+      );
     }
-    return this.seams.createSsl(this.ca ?? null, this.current?.keyPem ?? null, this.current?.certPem ?? null);
+    return this.seams.createSsl(
+      this.ca ?? null,
+      this.current?.keyPem ?? null,
+      this.current?.certPem ?? null,
+    );
   }
 
   channelOptions(): Partial<ClientOptions> | undefined {
@@ -285,40 +330,89 @@ class TlsTransport implements HubTransport {
     return this.current?.info;
   }
 
+  generation(): number {
+    return this.generationCount;
+  }
+
+  expired(): boolean {
+    return this.current !== undefined && this.current.info.notAfter <= this.now();
+  }
+
+  refresh(): boolean {
+    if (this.certPath === undefined || this.keyPath === undefined || this.current === undefined) {
+      return false;
+    }
+    let adopted = false;
+    try {
+      const files = readPairFiles(this.certPath, this.keyPath);
+      if (
+        this.currentRaw === undefined ||
+        !files.certPem.equals(this.currentRaw.cert) ||
+        !files.keyPem.equals(this.currentRaw.key)
+      ) {
+        const candidate = checkClientCertificate(
+          files.certPem,
+          files.keyPem,
+          this.certPath,
+          this.keyPath,
+          this.service,
+          this.now(),
+        );
+        this.current = candidate;
+        this.currentRaw = { cert: files.certPem, key: files.keyPem };
+        this.generationCount += 1;
+        this.rotationCount += 1;
+        adopted = true;
+        this.lastProblem = undefined;
+        try {
+          this.onRotated?.();
+        } catch {
+          // A telemetry hook must not break the certificate check.
+        }
+      } else {
+        // The files hold the pair already adopted: a problem seen before is no longer present.
+        this.lastProblem = undefined;
+      }
+    } catch (error) {
+      const problem = error instanceof Error ? error.message : String(error);
+      if (problem !== this.lastProblem) {
+        this.lastProblem = problem;
+        console.error(
+          `the hub client certificate files cannot be used, keeping certificate ${this.current.info.fingerprint}: ${problem}`,
+        );
+      }
+    }
+    this.warnIfNearEnd();
+    return adopted;
+  }
+
   renewed(): boolean {
-    const read = this.readNow();
-    if (read === undefined) {
-      return false;
-    }
-    const previous = this.current;
-    this.current = read;
-    if (!this.presented) {
-      // The first connection has not presented a pair yet: this is not a rotation.
-      return false;
-    }
-    if (previous !== undefined && read.info.fingerprint === previous.info.fingerprint) {
-      return false;
-    }
-    this.rotationCount += 1;
-    this.onRotated?.();
-    return true;
+    return this.refresh();
   }
 
   rotations(): number {
     return this.rotationCount;
   }
 
-  /** The pair the files hold now, or undefined while they cannot be used (the last good stays). */
-  private readNow(): ReturnType<typeof readClientCertificate> | undefined {
-    if (this.certPath === undefined || this.keyPath === undefined) {
-      return undefined;
+  /** Warns once per certificate when less than a tenth of its lifetime (at most 24 hours) is left. */
+  private warnIfNearEnd(): void {
+    const current = this.current;
+    if (current === undefined) {
+      return;
     }
-    try {
-      return readClientCertificate(this.certPath, this.keyPath, this.service, this.now());
-    } catch {
-      // A rotation caught half way, a file being replaced, or a pair that has expired: keep what
-      // the last connection presented; the hub closes an expired session at notAfter.
-      return undefined;
+    const now = this.now();
+    const left = current.info.notAfter - now;
+    if (left <= 0 || this.warnedFor === current.info.fingerprint) {
+      return;
+    }
+    const lifetime = current.info.notAfter - current.info.notBefore;
+    const threshold = Math.min(lifetime / 10, 24 * 60 * 60 * 1000);
+    if (left < threshold) {
+      this.warnedFor = current.info.fingerprint;
+      process.emitWarning(
+        `the client certificate ${current.info.fingerprint} of ${current.info.service} expires at ${new Date(current.info.notAfter).toISOString()} and no renewed pair is in the files; the hub closes the session then`,
+        { code: 'SNODRA_TLS' },
+      );
     }
   }
 }

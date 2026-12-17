@@ -67,7 +67,7 @@ import { DeadLetterAdmin } from './internal/letters.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
 import { OutboundStream, type StreamEvent } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
-import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
+import { HubPool, MAX_UNWRITTEN_MOVES, ROLLOVER_MAX_DELAY_MS, ROLLOVER_RECONNECT_MS } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
 import { SagaDeadlineScheduler } from './internal/saga-deadline.js';
 import { type RawSagaRoute, SagaDispatchRelay } from './internal/saga-dispatch.js';
@@ -78,7 +78,7 @@ import { inSagaHandler } from './internal/saga-scope.js';
 import { SagaStage } from './internal/saga-stage.js';
 import { currentAuthorization, currentHandlerContext, runInHandlerContext } from './internal/scope.js';
 import { guardedTelemetry } from './internal/telemetry-guard.js';
-import { buildHubTransport, type HubTransport, type TlsSeams } from './internal/tls.js';
+import { buildHubTransport, CERTIFICATE_CHECK_INTERVAL_MS, type HubTransport, type TlsSeams } from './internal/tls.js';
 import { validTraceparent } from './internal/trace.js';
 import { trackStorePortCall } from './internal/transaction.js';
 import type { HubStream } from './internal/transport.js';
@@ -1295,6 +1295,11 @@ export class App {
   private readonly active = new Map<string, ActiveHandler>();
   private readonly inflight = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
+  private certTimer: ClockTimer | undefined;
+  private readonly certStop = new AbortController();
+  private certDelayedGeneration: number | undefined;
+  private certAbandonedGeneration: number | undefined;
+  private certCheckProblem: string | undefined;
 
   private pool: HubPool | undefined;
   private controlPlane: ProcessorControlPlane | undefined;
@@ -2559,6 +2564,19 @@ export class App {
       onTick: () => this.refreshCredentials(),
       handlersInFlight: () => this.active.size,
       inFlight: (connection) => this.connectionBusy(connection),
+      rollInFlight: (connection) => this.connectionRollBusy(connection),
+      ...(this.settings.clientCert === undefined
+        ? {}
+        : {
+            certificate: () => {
+              this.transport.refresh();
+              const info = this.transport.certificate();
+              if (info === undefined) {
+                return undefined;
+              }
+              return { generation: this.transport.generation(), info, expired: this.transport.expired() };
+            },
+          }),
       processors: () => this.processorStatuses(),
       ...(this.resolve === undefined ? {} : { resolve: this.resolve }),
     });
@@ -2569,6 +2587,7 @@ export class App {
     if (this.state !== 'started') return;
     this.pool.start();
     if (this.state !== 'started') return;
+    this.startCertificateWatch();
     // A renewed access token (or a changed token file, read on the heartbeat tick) reaches the live
     // stream as `ClientMessage.credentials`; between attempts it simply rides the next Register.
     this.unsubscribeCredentials = this.credentials.follow(() => this.refreshCredentials());
@@ -3103,6 +3122,159 @@ export class App {
     }
   }
 
+  /**
+   * What a certificate rollover waits for on `connection`: requests this instance sent with a
+   * bounded answer (unary calls and gathers) and incoming handlers running (or waiting for a
+   * slot). Outgoing streams and subscriptions this instance consumes have no end of their own
+   * and passive served subscription targets are not handlers: the close cuts them.
+   */
+  private connectionRollBusy(connection: RegisteredConnection): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.connection === connection) {
+        return true;
+      }
+    }
+    for (const gather of this.gathers.values()) {
+      if (gather.connection === connection) {
+        return true;
+      }
+    }
+    for (const active of this.active.values()) {
+      if (active.connection === connection) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Starts reading the client certificate files every 3 s and rolling the hubs over to a renewed pair. */
+  private startCertificateWatch(): void {
+    if (this.settings.clientCert === undefined) {
+      return;
+    }
+    const tick = (): void => {
+      this.certTimer = undefined;
+      if (this.state !== 'started' || this.certStop.signal.aborted) {
+        return;
+      }
+      void this.certificateCheck()
+        .then(() => {
+          this.certCheckProblem = undefined;
+        })
+        .catch((error: unknown) => {
+          const problem = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+          if (problem !== this.certCheckProblem) {
+            this.certCheckProblem = problem;
+            console.error(`the client certificate check failed, rotation continues at the next check: ${problem}`);
+          }
+        })
+        .finally(() => {
+          if (this.state === 'started' && !this.certStop.signal.aborted) {
+            this.certTimer = this.clock.setTimeout(tick, CERTIFICATE_CHECK_INTERVAL_MS);
+          }
+        });
+    };
+    this.certTimer = this.clock.setTimeout(tick, CERTIFICATE_CHECK_INTERVAL_MS);
+  }
+
+  private stopCertificateWatch(): void {
+    if (this.certTimer !== undefined) {
+      this.clock.clearTimeout(this.certTimer);
+      this.certTimer = undefined;
+    }
+    if (!this.certStop.signal.aborted) {
+      this.certStop.abort();
+    }
+  }
+
+  /**
+   * One certificate check: reads the files, then rolls the hubs whose live stream presents an
+   * older pair over to the current one, one at a time in target order. Before the first roll to a
+   * pair it waits once, a random delay in `[0, min(30 s, a tenth of the lifetime the presented
+   * certificate has left)]`; when the delay ends the files are read again, so a pair renewed again
+   * meanwhile is the one rolled to. A roll that does not complete abandons that pair until the
+   * files change again.
+   */
+  private async certificateCheck(): Promise<void> {
+    this.transport.refresh();
+    let generation = this.transport.generation();
+    if (this.certStop.signal.aborted || generation === this.certAbandonedGeneration) {
+      return;
+    }
+    const pool = this.pool;
+    if (pool === undefined) {
+      return;
+    }
+    const stale = pool.certificatePresentations().filter((presented) => presented.generation < generation);
+    if (stale.length === 0) {
+      return;
+    }
+    if (generation !== this.certDelayedGeneration) {
+      const left = Math.min(...stale.map((presented) => presented.info.notAfter)) - this.clock.now();
+      const bound = Math.max(0, Math.min(ROLLOVER_MAX_DELAY_MS, left / 10));
+      const unit = Math.min(1, Math.max(0, this.random?.() ?? Math.random()));
+      const wait = Math.floor(bound * unit);
+      if (wait > 0) {
+        const woken = await this.waitCertificateDelay(wait);
+        if (!woken || this.certStop.signal.aborted) {
+          return;
+        }
+        this.transport.refresh();
+        generation = this.transport.generation();
+        if (generation === this.certAbandonedGeneration) {
+          return;
+        }
+      }
+      this.certDelayedGeneration = generation;
+    }
+    for (const presented of pool.certificatePresentations()) {
+      if (this.certStop.signal.aborted) {
+        return;
+      }
+      if (presented.generation >= generation) {
+        continue;
+      }
+      const rolled = await pool.rollOver(presented.connection);
+      if (this.certStop.signal.aborted) {
+        return;
+      }
+      if (!rolled) {
+        this.certAbandonedGeneration = generation;
+        const fingerprint = this.transport.certificate()?.fingerprint ?? '';
+        console.error(
+          `the roll of a hub over to the renewed client certificate ${fingerprint} did not complete within ${durationText(ROLLOVER_RECONNECT_MS)}; the other hubs keep the old pair until the files change again`,
+        );
+        return;
+      }
+    }
+  }
+
+  /** Waits the rollover delay on the injected clock, or less when the app stops. */
+  private waitCertificateDelay(ms: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      if (this.certStop.signal.aborted) {
+        resolve(false);
+        return;
+      }
+      let done = false;
+      let timer: ClockTimer | undefined;
+      const onAbort = (): void => finish(false);
+      const finish = (waited: boolean): void => {
+        if (done) {
+          return;
+        }
+        done = true;
+        if (timer !== undefined) {
+          this.clock.clearTimeout(timer);
+        }
+        this.certStop.signal.removeEventListener('abort', onAbort);
+        resolve(waited);
+      };
+      timer = this.clock.setTimeout(() => finish(true), ms);
+      this.certStop.signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   /** Gives every live stream the newest credential when it differs from what its hub was told. */
   private refreshCredentials(): void {
     if (this.pool === undefined) {
@@ -3112,14 +3284,6 @@ export class App {
       if (connection.refreshCredentials(this.credentials.latest())) {
         this.refreshesSent += 1;
         this.telemetry.credentialsRefreshSent();
-      }
-    }
-    // A renewed client certificate is presented before the old one's notAfter: the live streams
-    // are closed and reconnect with the pair the files hold now (`L1-MTLS`). The transport reads
-    // the files again here; a pair caught half way keeps the last good one.
-    if (this.transport.renewed()) {
-      for (const connection of this.pool.connections()) {
-        void connection.close().catch(() => undefined);
       }
     }
   }
@@ -4699,6 +4863,8 @@ export class App {
    */
   private async doStop(): Promise<void> {
     const pool = this.pool;
+    this.stopCertificateWatch();
+    pool?.stopRolls();
     // Stop taking new saga work immediately, while already-sent commands keep their reply path.
     const sagaDrain = Promise.allSettled([
       this.sagaAdmin.stop(),

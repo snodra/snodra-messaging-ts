@@ -230,3 +230,77 @@ test('the CA is read again at every connection, keeping the last good one on a b
   transport.channelCredentials();
   assert.deepEqual(calls.ssl[2].ca, readFileSync(cert));
 });
+
+
+test('an invalid replacement keeps the last good pair and logs one error per distinct problem', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'snodra-tls-bad-'));
+  const liveCert = join(directory, 'client.pem');
+  const liveKey = join(directory, 'client.key');
+  copyFileSync(cert, liveCert);
+  copyFileSync(key, liveKey);
+  const transport = buildHubTransport(settings({ clientCert: liveCert, clientKey: liveKey }), () => Date.now());
+  const errors = [];
+  const original = console.error;
+  console.error = (message) => errors.push(String(message));
+  try {
+    writeFileSync(liveCert, 'garbage');
+    transport.channelCredentials();
+    transport.channelCredentials();
+    assert.equal(errors.length, 1, errors.join('\n'));
+    assert.match(errors[0], /cannot be used|holds no PEM|cannot be parsed/);
+    assert.equal(transport.certificate()?.fingerprint, fingerprintOf(cert), 'the last good pair keeps presenting');
+    assert.equal(transport.generation(), 0);
+
+    copyFileSync(cert2, liveCert);
+    copyFileSync(key2, liveKey);
+    transport.channelCredentials();
+    assert.equal(transport.certificate()?.fingerprint, fingerprintOf(cert2), 'the fixed pair is adopted');
+    assert.equal(transport.generation(), 1);
+
+    copyFileSync(cert2, liveCert);
+    copyFileSync(key, liveKey);
+    transport.channelCredentials();
+    transport.channelCredentials();
+    assert.equal(errors.length, 2, 'a distinct problem is logged once again');
+    assert.equal(transport.certificate()?.fingerprint, fingerprintOf(cert2));
+  } finally {
+    console.error = original;
+  }
+});
+
+test('a certificate near its end warns once per certificate when no renewed pair appeared', () => {
+  const certificate = new X509Certificate(readFileSync(cert));
+  const notAfter = certificate.validToDate.getTime();
+  let now = notAfter - 24 * 60 * 60 * 1000; // exactly a day left: not less than the cap
+  const transport = buildHubTransport(settings({ clientCert: cert, clientKey: key }), () => now);
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => warnings.push({ warning: String(warning), code: options?.code });
+  try {
+    transport.refresh();
+    assert.equal(warnings.length, 0);
+    now = notAfter - 23 * 60 * 60 * 1000;
+    transport.refresh();
+    transport.refresh();
+    const near = warnings.filter((entry) => entry.code === 'SNODRA_TLS');
+    assert.equal(near.length, 1, near.map((entry) => entry.warning).join('\n'));
+    assert.match(near[0].warning, /no renewed pair/);
+    assert.ok(near[0].warning.includes(fingerprintOf(cert)));
+  } finally {
+    process.emitWarning = original;
+  }
+});
+
+test('a pair that has expired is never presented and channel creation refuses it', () => {
+  const certificate = new X509Certificate(readFileSync(cert));
+  let now = certificate.validToDate.getTime() - 1;
+  const { calls, seams } = spySeams();
+  const transport = buildHubTransport(settings({ clientCert: cert, clientKey: key }), () => now, seams);
+  transport.channelCredentials();
+  assert.equal(calls.ssl.length, 1);
+  assert.equal(transport.expired(), false);
+  now = certificate.validToDate.getTime();
+  assert.equal(transport.expired(), true);
+  assert.throws(() => transport.channelCredentials(), /expired/);
+  assert.equal(calls.ssl.length, 1, 'no credentials are created with an expired pair');
+});

@@ -14,6 +14,7 @@ import {
   rejectionFrom,
 } from './connection.js';
 import type { CredentialProvider } from './credentials.js';
+import type { ClientCertificateInfo } from './tls.js';
 import type { HubDial, HubStream, HubStreamEnd } from './transport.js';
 
 /**
@@ -31,6 +32,15 @@ export type ReconnectStop =
   | { readonly kind: 'shutdown' }
   | { readonly kind: 'aborted' }
   | { readonly kind: 'failed'; readonly error: Error };
+
+/** What one connection attempt presents of the client certificate, tracked per ack for rollover. */
+export interface AttemptCertificate {
+  /** The adopted pair's generation: 0 at build, one more per adopted pair. */
+  readonly generation: number;
+  readonly info: ClientCertificateInfo;
+  /** True when the pair had expired before the attempt: the hub is not dialled. */
+  readonly expired: boolean;
+}
 
 /** The seams and policy a reconnecting connection takes. Everything is internal. */
 export interface ReconnectOptions {
@@ -52,6 +62,12 @@ export interface ReconnectOptions {
    * reconnect at the backoff floor, not a refusal (`protocol.md`, Refusals; L1-MTLS).
    */
   readonly presentsCertificate?: boolean;
+  /**
+   * Reads the client certificate files before every attempt (when the instance presents one):
+   * returns the current generation, its info and whether it has expired (a locally refused,
+   * never-dialled attempt names the expiry as `UNAUTHENTICATED`).
+   */
+  readonly certificate?: () => AttemptCertificate | undefined;
   /** The consumer seam, as for `connectRegister`: every message of the current attempt. */
   readonly onMessage?: (message: ServerMessage) => void;
   /** A request, `Cancel` or `Flow` before the ack, served at once (as `connectRegister`). */
@@ -131,6 +147,8 @@ export interface ReconnectingConnection {
   readonly lastRejection: RegisterRejection | undefined;
   /** The refusal of the attempts since the last ack; cleared by an ack. What `ready()` reads. */
   readonly currentRejection: RegisterRejection | undefined;
+  /** The certificate the live acknowledged stream presents; undefined between attempts or without one. */
+  readonly presentedCertificate: AttemptCertificate | undefined;
   /**
    * Resolves with the next refusal recorded, or never; `cancel()` removes the waiter. `ready()`
    * races it against the ack.
@@ -161,6 +179,12 @@ export interface ReconnectingConnection {
   shutdown(): Promise<void>;
   /** Abrupt local stop: cancels a backoff wait or a handshake and closes a live stream; idempotent. */
   abort(): void;
+  /**
+   * Half-closes the live stream for a certificate rollover and opens the next stream at once with
+   * the renewed pair (no backoff); no-op when no stream is live. The caller accounts for the
+   * drain before this closes the stream.
+   */
+  rollClose(): Promise<void>;
 }
 
 type Stopping = 'shutdown' | 'abort';
@@ -182,6 +206,8 @@ class ReconnectLoop implements ReconnectingConnection {
   private refusalWaiters: ((rejection: RegisterRejection) => void)[] = [];
   private stopping: Stopping | undefined;
   private finished = false;
+  private rollNext = false;
+  private presented: AttemptCertificate | undefined;
   private dialled: HubStream | undefined;
   private timer: ClockTimer | undefined;
   private wake: (() => void) | undefined;
@@ -233,6 +259,10 @@ class ReconnectLoop implements ReconnectingConnection {
     return this.refusal;
   }
 
+  get presentedCertificate(): AttemptCertificate | undefined {
+    return this.presented;
+  }
+
   waitForRejection(): { readonly promise: Promise<RegisterRejection>; cancel(): void } {
     let resolve!: (rejection: RegisterRejection) => void;
     const promise = new Promise<RegisterRejection>((done) => {
@@ -249,6 +279,18 @@ class ReconnectLoop implements ReconnectingConnection {
 
   get hubId(): string | undefined {
     return this.ackedHubId;
+  }
+
+  async rollClose(): Promise<void> {
+    if (this.finished) {
+      return;
+    }
+    const live = this.live;
+    if (live === undefined) {
+      return;
+    }
+    this.rollNext = true;
+    await live.close();
   }
 
   async deregister(): Promise<void> {
@@ -297,6 +339,29 @@ class ReconnectLoop implements ReconnectingConnection {
         break;
       }
       this.attemptsStarted += 1;
+      let attemptCertificate: AttemptCertificate | undefined;
+      if (this.options.certificate !== undefined) {
+        try {
+          attemptCertificate = this.options.certificate();
+        } catch {
+          attemptCertificate = undefined;
+        }
+        if (attemptCertificate?.expired === true) {
+          // Never present a certificate the library knows has expired: a local rejection the
+          // backoff still retries until a renewed pair is adopted.
+          const text = `client certificate ${attemptCertificate.info.fingerprint} of ${attemptCertificate.info.service} expired at ${new Date(attemptCertificate.info.notAfter).toISOString()}: renew the files`;
+          this.noteRejection({
+            code: status.UNAUTHENTICATED,
+            details: text,
+            message: text,
+            metadata: new Metadata(),
+          });
+          this.dialled = undefined;
+          failures += 1;
+          backoff = await this.waitBeforeRetry(backoff, failures);
+          continue;
+        }
+      }
       let presented: Credentials | undefined;
       try {
         // The credential answers first: a token endpoint that refuses opens no stream, and a token
@@ -361,6 +426,7 @@ class ReconnectLoop implements ReconnectingConnection {
       backoff = this.backoffMinMs;
       failures = 0;
       this.live = connection;
+      this.presented = attemptCertificate;
       this.ackedHubId = connection.ack.hubId;
       this.refusal = undefined; // a refusal no longer describes a hub that has answered since
       this.settleReady(connection);
@@ -371,8 +437,16 @@ class ReconnectLoop implements ReconnectingConnection {
       }
       const end = await connection.reader.ended;
       this.live = undefined;
+      this.presented = undefined;
       if (this.stopping !== undefined) {
         break;
+      }
+      if (this.rollNext) {
+        // A rollover closed this stream on purpose: reconnect at once with the renewed pair.
+        this.rollNext = false;
+        backoff = this.backoffMinMs;
+        failures = 0;
+        continue;
       }
       // The hub ends a certificate session at the certificate's notAfter ("certificate expired"):
       // an ordinary reconnect at the floor, not a refusal, and never in `lastRejection`.
