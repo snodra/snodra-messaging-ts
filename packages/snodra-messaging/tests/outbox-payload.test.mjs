@@ -124,28 +124,25 @@ test('a payload that is not a JSON object is refused, naming what it is', () => 
   assertRefused('true', /is a boolean, not a JSON object/);
 });
 
-test('an integer outside the range a JavaScript number holds is refused (SG-1)', () => {
+test('an integer outside the signed 64-bit range is refused', () => {
   for (const payload of [
     '{"n":9007199254740991}',
     '{"n":-9007199254740991}',
+    '{"n":9007199254740993}',
+    '{"n":-9223372036854775808}',
+    '{"n":9223372036854775807}',
     '{"a":[1,{"b":[2,-9007199254740991]}]}',
   ]) {
     assertAccepted(payload);
   }
   for (const payload of [
-    '{"n":9007199254740992}',
-    '{"n":-9007199254740992}',
+    '{"n":9223372036854775808}',
+    '{"n":-9223372036854775809}',
     '{"n":18446744073709551615}',
     '{"n":123456789012345678901234567890}',
     '{"a":[1,{"b":[2,-99999999999999999999]}]}',
-    // Within a signed 64-bit integer and still refused: the published divergence from the
-    // released libraries (Q8), which refuse only outside the 64-bit range.
-    '{"n":9223372036854775807}',
   ]) {
-    assertRefused(
-      payload,
-      /holds the integer -?\d+, outside -\(2\^53 - 1\) \.\. 2\^53 - 1, so it cannot be an outbox entry/,
-    );
+    assertRefused(payload, /holds the integer -?\d+, outside the signed 64-bit range, so it cannot be an outbox entry/);
   }
   // The same digits in a string, a decimal and an exponent are fine.
   assertAccepted('{"s":"123456789012345678901234567890","d":1.5,"e":1e30}');

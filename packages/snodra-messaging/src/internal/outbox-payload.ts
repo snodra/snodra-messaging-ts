@@ -14,7 +14,7 @@ import { MessageStoreInvalidMessageError } from '../store.js';
 // two cannot drift. The classification deliberately differs: an integer-valued exponent form such as
 // `9007199254740993e0` is a double to an outbox payload and is accepted (an outbox keeps what the other
 // libraries' publishers accept), while `payload.ts` reads it as an integer field and refuses it (SG-2).
-import { MAX_SAFE_INTEGER_DECIMAL } from './payload.js';
+
 
 /**
  * The deepest outbox payload, as MySQL's `JSON_DEPTH` counts it: a scalar or an empty object or
@@ -33,8 +33,8 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
  * Refuses the payload of an outbox entry no store may hold, with
  * `MessageStoreInvalidMessageError` naming the event type: bytes that are not UTF-8, a leading
  * byte order mark, text that is not JSON, a value that is not a JSON object, an integer outside
- * ±(2^53 - 1) (SG-1), a number no double holds, a lone surrogate escape in a value or a name, or a
- * document deeper than `MAX_PAYLOAD_DEPTH`.
+ * the signed 64-bit range, a number no double holds, a lone surrogate escape in a value or a name,
+ * or a document deeper than `MAX_PAYLOAD_DEPTH`.
  */
 export function checkOutboxPayload(type: string, payload: Uint8Array): void {
   // The decoder drops a leading byte order mark, so the bytes are checked for it.
@@ -154,11 +154,10 @@ function isNumberCharacter(character: string): boolean {
 /** Refuses an integer outside ±(2^53 - 1) and a number no double holds. */
 function checkNumber(type: string, token: string): void {
   if (!/[.eE]/.test(token)) {
-    if (!fitsSafeInteger(token)) {
-      // TODO(spec-gap): SG-1: the released libraries refuse only outside a signed 64-bit range.
+    if (!fitsInt64(token)) {
       throw refuse(
         type,
-        `holds the integer ${shown(token)}, outside -(2^53 - 1) .. 2^53 - 1, so it cannot be an outbox entry`,
+        `holds the integer ${shown(token)}, outside the signed 64-bit range, so it cannot be an outbox entry`,
       );
     }
     return;
@@ -168,14 +167,16 @@ function checkNumber(type: string, token: string): void {
   }
 }
 
-/** Whether the integer `token` (digits with an optional sign) is within ±(2^53 - 1). */
-function fitsSafeInteger(token: string): boolean {
-  const digits = token.startsWith('-') ? token.slice(1) : token;
+/** Whether the integer `token` (digits with an optional sign) fits a signed 64-bit integer. */
+function fitsInt64(token: string): boolean {
+  const negative = token.startsWith('-');
+  const digits = negative ? token.slice(1) : token;
   const significant = digits.replace(/^0+/, '') || '0';
-  if (significant.length !== MAX_SAFE_INTEGER_DECIMAL.length) {
-    return significant.length < MAX_SAFE_INTEGER_DECIMAL.length;
+  const bound = negative ? '9223372036854775808' : '9223372036854775807';
+  if (significant.length !== bound.length) {
+    return significant.length < bound.length;
   }
-  return significant <= MAX_SAFE_INTEGER_DECIMAL;
+  return significant <= bound;
 }
 
 /** `token` for a message, cut so a bad payload cannot make the message long. */

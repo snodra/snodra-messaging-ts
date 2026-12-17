@@ -68,6 +68,8 @@ export function canonicalJson(value: Json): string {
       return value ? 'true' : 'false';
     case 'number':
       return JSON.stringify(value);
+    case 'bigint':
+      return (value as unknown as bigint).toString();
     case 'object': {
       if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
       const keys = Object.keys(value).sort(compareCodePoints);
@@ -191,6 +193,7 @@ function bodyOf(shape: t.Shape, title: string, path: string, seen: Set<t.Shape>)
     case 'string':
       return { type: 'string' };
     case 'integer':
+    case 'int64':
       return { type: 'integer' };
     case 'number':
       return { type: 'number' };

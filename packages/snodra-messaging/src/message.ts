@@ -1,7 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { InvalidRequestError } from './internal/errors.js';
-import { decodeObjectPayloadOptional, encodeObjectPayload } from './internal/payload.js';
+import {
+  decodeObjectPayloadOptional,
+  encodeObjectPayload,
+  int64FromToken,
+  integerFromToken,
+  MAX_INT64,
+  MIN_INT64,
+} from './internal/payload.js';
 import { setOwn } from './internal/record.js';
 import { canonicalJson, checkSchemaDocument, generateSchema, type Json } from './schema.js';
 import type { t } from './shape.js';
@@ -11,7 +18,12 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
-type WireValue = Json;
+type WireValue = null | boolean | number | string | bigint | WireValue[] | { readonly [key: string]: WireValue };
+
+/** A JSON number kept as its exact source token, so an int64 field does not round through a double. */
+class NumberToken {
+  constructor(readonly source: string) {}
+}
 
 /** What `message()` takes: the wire name, an optional version, the shape and an optional override. */
 export interface MessageOptions<Shape extends t.Shape> {
@@ -186,8 +198,12 @@ export function decodeShapeValue(shape: t.Shape, bytes: Uint8Array): unknown {
   const base = unwrap(shape);
   let wire: unknown;
   try {
-    wire =
-      base.kind === 'object' ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(shape)) : decodeJsonValue(bytes);
+    const hasInt64 = containsInt64(shape);
+    wire = hasInt64
+      ? decodeJsonWithNumberTokens(bytes)
+      : base.kind === 'object'
+        ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(shape))
+        : decodeJsonValue(bytes);
   } catch (error) {
     if (error instanceof InvalidRequestError) {
       throw error;
@@ -230,6 +246,63 @@ function decodeJsonValue(bytes: Uint8Array): unknown {
   }
 }
 
+/** True when any field of `shape` is a `t.int64()`. */
+function containsInt64(shape: t.Shape, seen: Set<t.Shape> = new Set()): boolean {
+  if (seen.has(shape)) return false;
+  seen.add(shape);
+  switch (shape.kind) {
+    case 'int64':
+      return true;
+    case 'optional':
+    case 'nullable':
+      return containsInt64(shape.inner, seen);
+    case 'array':
+    case 'set':
+      return containsInt64(shape.item, seen);
+    case 'map':
+      return containsInt64(shape.value, seen);
+    case 'object':
+      return Object.values(shape.fields).some((field) => containsInt64(field, seen));
+    default:
+      return false;
+  }
+}
+
+/** Parses JSON keeping every number as its exact token under a `NumberToken`. */
+function decodeJsonWithNumberTokens(bytes: Uint8Array): unknown {
+  let text: string;
+  try {
+    text = decoder.decode(bytes);
+  } catch {
+    throw new InvalidRequestError('the payload is not valid UTF-8');
+  }
+  type Reviver = (this: object, key: string, value: unknown, context?: { source?: string }) => unknown;
+  try {
+    return (JSON.parse as (text: string, reviver: Reviver) => unknown)(text, function (_key, value, context) {
+      if (typeof value === 'number' && context?.source !== undefined) {
+        return new NumberToken(context.source);
+      }
+      return value;
+    });
+  } catch (error) {
+    throw new InvalidRequestError(`the payload is not valid JSON: ${(error as Error).message}`);
+  }
+}
+
+/** Replaces every `NumberToken` in an any-JSON value with the number it names. */
+function unwrapNumberTokens(value: unknown): unknown {
+  if (value instanceof NumberToken) return Number(value.source);
+  if (Array.isArray(value)) return value.map(unwrapNumberTokens);
+  if (isPlainObject(value)) {
+    const entries: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      setOwn(entries, key, unwrapNumberTokens(item));
+    }
+    return entries;
+  }
+  return value;
+}
+
 function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
   switch (shape.kind) {
     case 'optional':
@@ -239,11 +312,29 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
     case 'string':
     case 'uuid':
     case 'enum':
-    case 'integer':
-    case 'number':
     case 'boolean':
-    case 'anyJson':
       return value;
+    case 'integer': {
+      if (value instanceof NumberToken) {
+        const integer = integerFromToken(value.source);
+        if (integer === undefined) refuse(path, 'must be a safe integer', value.source);
+        return integer;
+      }
+      return value;
+    }
+    case 'int64': {
+      if (value instanceof NumberToken) {
+        const integer = int64FromToken(value.source);
+        if (integer === undefined) refuse(path, 'must be a 64-bit integer (a bigint)', value.source);
+        return integer;
+      }
+      refuse(path, 'must be a 64-bit integer (a bigint)', value);
+    }
+    case 'number':
+      if (value instanceof NumberToken) return Number(value.source);
+      return value;
+    case 'anyJson':
+      return unwrapNumberTokens(value);
     case 'timestamp': {
       if (typeof value !== 'string') refuse(path, 'must be an ISO 8601 timestamp string', value);
       const date = new Date(value);
@@ -339,6 +430,12 @@ function validateShape(shape: t.Shape, value: unknown, path: string, seen: Set<t
         refuse(path, 'must be a safe integer', value);
       }
       return Object.is(value, -0) ? 0 : value;
+    case 'int64':
+      if (typeof value !== 'bigint') refuse(path, 'must be a 64-bit integer (a bigint)', value);
+      if (value < MIN_INT64 || value > MAX_INT64) {
+        refuse(path, 'must be within the signed 64-bit range', value);
+      }
+      return value;
     case 'number':
       if (typeof value !== 'number' || !Number.isFinite(value)) {
         refuse(path, 'must be a finite number', value);
@@ -389,7 +486,7 @@ function validateShape(shape: t.Shape, value: unknown, path: string, seen: Set<t
           const at = `${path}[${index}]`;
           const item = validateShape(set.item, element, at, seen);
           if (item === undefined) refuse(at, 'must not be undefined', element);
-          const key = canonicalJson(toWire(set.item, item) as WireValue);
+          const key = canonicalJson(toWire(set.item, item) as Json);
           if (keys.has(key)) refuse(at, 'must be unique', element);
           keys.add(key);
           items.add(item);
@@ -506,6 +603,8 @@ function toWire(shape: t.Shape, value: unknown): WireValue | undefined {
     case 'number':
     case 'boolean':
       return value as number | boolean;
+    case 'int64':
+      return value as bigint;
     case 'timestamp':
       return (value as Date).toISOString();
     case 'bytes':
@@ -541,13 +640,17 @@ function toWire(shape: t.Shape, value: unknown): WireValue | undefined {
 function encodeWire(shape: t.Shape, wire: WireValue): Uint8Array {
   if (isPlainObject(wire)) {
     try {
-      return encodeObjectPayload(wire, topLevelIntegers(shape, wire));
+      return encodeObjectPayload(wire, topLevelIntegers(shape, wire), topLevelInt64s(shape, wire));
     } catch (error) {
       if (error instanceof InvalidRequestError) throw error;
       throw new InvalidRequestError((error as Error).message);
     }
   }
-  const text = JSON.stringify(wire);
+  const text = JSON.stringify(wire, (_key, value: unknown) =>
+    typeof value === 'bigint'
+      ? (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON(value.toString())
+      : value,
+  );
   if (typeof text !== 'string') throw new InvalidRequestError('the payload is not a JSON value');
   return encoder.encode(text);
 }
@@ -562,6 +665,18 @@ function topLevelIntegers(shape: t.Shape, wire: Record<string, WireValue>): stri
     if (value !== undefined && value !== null) integers.push(name);
   }
   return integers;
+}
+
+function topLevelInt64s(shape: t.Shape, wire: Record<string, WireValue>): string[] {
+  const base = unwrap(shape);
+  if (base.kind !== 'object') return [];
+  const int64s: string[] = [];
+  for (const [name, field] of Object.entries(base.fields)) {
+    if (unwrap(field).kind !== 'int64' || !Object.hasOwn(wire, name)) continue;
+    const value = wire[name];
+    if (value !== undefined && value !== null) int64s.push(name);
+  }
+  return int64s;
 }
 
 function unwrap(shape: t.Shape): t.Shape {

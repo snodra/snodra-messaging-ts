@@ -27,6 +27,15 @@ export class t {
     return INTEGER;
   }
 
+  /**
+   * A 64-bit signed integer, held as a `bigint` with every digit exact and written as the same
+   * JSON integer token every other library writes (the wire bytes do not change). Opt-in: a plain
+   * `t.integer()` stays a JavaScript number and refuses values beyond ±(2^53−1).
+   */
+  static int64(): t.Int64Shape {
+    return INT64;
+  }
+
   /** Any finite number. */
   static number(): t.NumberShape {
     return NUMBER;
@@ -127,6 +136,10 @@ export namespace t {
     readonly kind: 'integer';
   }
 
+  export interface Int64Shape {
+    readonly kind: 'int64';
+  }
+
   export interface NumberShape {
     readonly kind: 'number';
   }
@@ -190,6 +203,7 @@ export namespace t {
   export type Shape =
     | StringShape
     | IntegerShape
+    | Int64Shape
     | NumberShape
     | BooleanShape
     | TimestampShape
@@ -228,8 +242,10 @@ export namespace t {
     ? string
     : ShapeType extends IntegerShape
       ? number
-      : ShapeType extends NumberShape
-        ? number
+      : ShapeType extends Int64Shape
+        ? bigint
+        : ShapeType extends NumberShape
+          ? number
         : ShapeType extends BooleanShape
           ? boolean
           : ShapeType extends TimestampShape
@@ -269,6 +285,7 @@ export namespace t {
 
 const STRING: t.StringShape = Object.freeze({ kind: 'string' });
 const INTEGER: t.IntegerShape = Object.freeze({ kind: 'integer' });
+const INT64: t.Int64Shape = Object.freeze({ kind: 'int64' });
 const NUMBER: t.NumberShape = Object.freeze({ kind: 'number' });
 const BOOLEAN: t.BooleanShape = Object.freeze({ kind: 'boolean' });
 const TIMESTAMP: t.TimestampShape = Object.freeze({ kind: 'timestamp' });
