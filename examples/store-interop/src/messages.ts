@@ -165,8 +165,9 @@ export const SAGA_SLOW_STARTED_TYPE = 'store.runner.SlowStarted';
 
 /**
  * Starts a saga; `mode` selects what the later advanced event makes it do (`continue`, `lease`,
- * `notice` or `deadline`). It has no shared file: its generated document is the one the Go and
- * Python probes generate.
+ * `notice` or `deadline`). It has no shared file: its generated document allows null for the
+ * optional `deadlineDelayMs` (written null when absent), unlike the Go and Python probes'
+ * non-nullable omitempty/default field.
  */
 export const SagaStarted = message(SAGA_STARTED_TYPE, {
   shape: t.object({

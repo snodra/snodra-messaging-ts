@@ -279,24 +279,26 @@ test("the commands declare the profile's shared schema documents byte for byte",
   assert.deepEqual([...used].sort(), [...files].sort(), 'every shared file is declared by a contract');
 });
 
-// The generated event documents of the Go probe, as its Register declares them (the saga events
-// have no shared file). Captured on 2026-12-12 from snodra-messaging-go commit c229368
+// The generated event documents of the Go and Python probes, as their Registers declare them (the
+// saga events have no shared file). Captured on 2026-12-12 from snodra-messaging-go commit c229368
 // (examples/store-interop), by a throwaway test in a copy of that directory whose go.mod replaces
 // the five snodra modules with the local checkout: `newProbe(settings, familyKafka, ...)` then
 // `p.app.Contracts()` printing each `Events[i].Schema`, run with
 // `GOWORK=off GOFLAGS=-mod=mod go test -run TestCaptureEventContracts -count=1 -v .` (Go 1.27).
 // snodra-messaging-python d656cf8 generates the same documents (`Probe(...).app.contracts().events`,
-// serialized with sorted keys and no whitespace): the two agree, so the TypeScript probe must too.
-const GO_EVENT_DOCUMENTS = {
+// serialized with sorted keys and no whitespace). TypeScript writes an absent optional field as
+// JSON null, so its OrderPlaced `poison` document allows null (`anyOf`); the probes' Go omitempty
+// bool and Python default bool stay non-nullable.
+const EVENT_DOCUMENTS = {
   'orders.OrderPlaced':
-    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"family":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"poison":{"type":"boolean"},"publisher":{"type":"string"},"run":{"type":"string"},"seq":{"type":"integer"}},"required":["family","id","key","publisher","run","seq"],"title":"orders.OrderPlaced","type":"object"}',
+    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"family":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"poison":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"publisher":{"type":"string"},"run":{"type":"string"},"seq":{"type":"integer"}},"required":["family","id","key","publisher","run","seq"],"title":"orders.OrderPlaced","type":"object"}',
   'orders.interop.SagaAdvanced':
     '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"family":{"type":"string"},"mode":{"type":"string"},"orderId":{"type":"string"},"run":{"type":"string"}},"required":["family","mode","orderId","run"],"title":"orders.interop.SagaAdvanced","type":"object"}',
   'orders.interop.SagaStarted':
-    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"deadlineDelayMs":{"type":"integer"},"family":{"type":"string"},"mode":{"type":"string"},"orderId":{"type":"string"},"run":{"type":"string"}},"required":["family","mode","orderId","run"],"title":"orders.interop.SagaStarted","type":"object"}',
+    '{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"deadlineDelayMs":{"anyOf":[{"type":"integer"},{"type":"null"}]},"family":{"type":"string"},"mode":{"type":"string"},"orderId":{"type":"string"},"run":{"type":"string"}},"required":["family","mode","orderId","run"],"title":"orders.interop.SagaStarted","type":"object"}',
 };
 
-test("the consumed events' generated documents are the Go and Python probes'", () => {
+test("the consumed events' generated documents follow the probes' rules and allow null optional poison", () => {
   const settings = settingsFromEnvironment(env());
   const [probe] = buildProbes(settings, {
     hubEnabled: false,
@@ -309,13 +311,13 @@ test("the consumed events' generated documents are the Go and Python probes'", (
   const events = probe.app.contracts().events;
   assert.deepEqual(
     events.map((contract) => contract.type),
-    Object.keys(GO_EVENT_DOCUMENTS),
+    Object.keys(EVENT_DOCUMENTS),
     'the saga events and OrderPlaced; the local SagaCommandFailed notice has no contract',
   );
   for (const contract of events) {
     assert.equal(contract.version, 1, contract.type);
     assert.equal(contract.schemaOverride, false, `${contract.type} is generated, not overridden`);
-    assert.equal(Buffer.from(contract.schema).toString('utf8'), GO_EVENT_DOCUMENTS[contract.type], contract.type);
+    assert.equal(Buffer.from(contract.schema).toString('utf8'), EVENT_DOCUMENTS[contract.type], contract.type);
   }
 });
 

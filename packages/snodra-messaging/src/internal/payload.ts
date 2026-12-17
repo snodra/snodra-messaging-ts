@@ -181,17 +181,12 @@ function readIntegers(
   sources: Map<string, string> | undefined,
   integerFields: IntegerField,
   int64Fields: IntegerField,
-  deferMissingAndNullToShape: boolean,
 ): void {
   for (const field of integerFields) {
     if (!Object.hasOwn(payload, field)) {
-      if (deferMissingAndNullToShape) {
-        continue;
-      }
       throw new TypeError(`integer field ${JSON.stringify(field)} is missing`);
     }
     const token = sources?.get(field);
-    if (deferMissingAndNullToShape && token === 'null') continue;
     const integer = token === undefined ? undefined : integerFromToken(token);
     if (integer === undefined) {
       throw new TypeError(
@@ -202,13 +197,9 @@ function readIntegers(
   }
   for (const field of int64Fields) {
     if (!Object.hasOwn(payload, field)) {
-      if (deferMissingAndNullToShape) {
-        continue;
-      }
       throw new TypeError(`64-bit integer field ${JSON.stringify(field)} is missing`);
     }
     const token = sources?.get(field);
-    if (deferMissingAndNullToShape && token === 'null') continue;
     const integer = token === undefined ? undefined : int64FromToken(token);
     if (integer === undefined) {
       throw new TypeError(
@@ -225,20 +216,6 @@ export function decodeObjectPayload(
   int64Fields: IntegerField = [],
 ): Record<string, unknown> {
   const { payload, sources } = parseObjectPayload(bytes);
-  readIntegers(payload, sources, integerFields, int64Fields, false);
-  return payload;
-}
-
-/**
- * Reads a payload object, checking the exact token of every named integer field except absent
- * fields and explicit nulls. The shape validator decides which are optional or nullable.
- */
-export function decodeObjectPayloadOptional(
-  bytes: Uint8Array,
-  integerFields: IntegerField,
-  int64Fields: IntegerField = [],
-): Record<string, unknown> {
-  const { payload, sources } = parseObjectPayload(bytes);
-  readIntegers(payload, sources, integerFields, int64Fields, true);
+  readIntegers(payload, sources, integerFields, int64Fields);
   return payload;
 }

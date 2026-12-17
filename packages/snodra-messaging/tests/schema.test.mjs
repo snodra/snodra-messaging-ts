@@ -36,7 +36,7 @@ const goldenPayload = {
     orderId: { type: 'string' },
     quantity: { type: 'integer' },
     price: { type: 'number' },
-    express: { type: 'boolean' },
+    express: { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
     note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     tags: { type: 'array', items: { type: 'string' } },
     attributes: { type: 'object', additionalProperties: { type: 'string' } },
@@ -108,6 +108,8 @@ test('generates every field rule of the specification', () => {
       nullable: t.nullable(t.string()),
       optional: t.optional(t.string()),
       nullableAny: t.nullable(t.anyJson()),
+      optionalNullable: t.optional(t.nullable(t.string())),
+      optionalAny: t.optional(t.anyJson()),
     }),
   });
   const document = JSON.parse(Fields.schema);
@@ -126,8 +128,10 @@ test('generates every field rule of the specification', () => {
     nested: { type: 'object', properties: { street: { type: 'string' } }, required: ['street'] },
     any: {},
     nullable: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    optional: { type: 'string' },
+    optional: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     nullableAny: { anyOf: [{}, { type: 'null' }] },
+    optionalNullable: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    optionalAny: { anyOf: [{}, { type: 'null' }] },
   });
   assert.deepEqual(document.required, [
     'any',
@@ -144,6 +148,32 @@ test('generates every field rule of the specification', () => {
     'timestamp',
     'uuid',
   ]);
+});
+
+test('a payload with a null optional field validates against the generated schema', () => {
+  for (const inner of [
+    t.string(),
+    t.integer(),
+    t.int64(),
+    t.boolean(),
+    t.anyJson(),
+    t.object({ id: t.string() }),
+    t.nullable(t.string()),
+  ]) {
+    const Shape = message('fixtures.OptionalValidation', { shape: t.object({ opt: t.optional(inner) }) });
+    const document = JSON.parse(Shape.schema);
+    const field = document.properties.opt;
+    assert.ok(Array.isArray(field.anyOf), 'the optional field has an anyOf schema');
+    assert.ok(!(document.required ?? []).includes('opt'), 'the optional field stays not required');
+    assert.equal(matchesSchema(document, { opt: null }), true, 'null validates for the optional field');
+    assert.equal(matchesSchema(document, {}), true, 'an absent optional field still validates');
+  }
+  const Plain = message('fixtures.OptionalPlain', { shape: t.object({ opt: t.optional(t.string()) }) });
+  const document = JSON.parse(Plain.schema);
+  assert.deepEqual(document.properties.opt, { anyOf: [{ type: 'string' }, { type: 'null' }] });
+  assert.equal(matchesSchema(document, { opt: 'value' }), true);
+  assert.equal(matchesSchema(document, { opt: 3 }), false, 'a wrong type is refused');
+  assert.equal(matchesSchema(document, { opt: null }), true, 'null validates against the generated schema');
 });
 
 test('sorts required by code point and omits an empty required', () => {
@@ -189,6 +219,42 @@ test('a shape field named __proto__ is an ordinary wire field', () => {
   assert.deepEqual(Object.getOwnPropertyDescriptor(schema.properties, '__proto__')?.value, { type: 'integer' });
   assert.deepEqual(schema.required, ['__proto__', 'name']);
 });
+
+/** A minimal JSON Schema validator for the generated subset, to check wire values against the published schema. */
+function matchesSchema(schema, value) {
+  if (schema === true || (schema !== null && typeof schema === 'object' && Object.keys(schema).length === 0))
+    return true;
+  if (schema === false) return false;
+  if (schema.anyOf !== undefined) return schema.anyOf.some((option) => matchesSchema(option, value));
+  if (schema.type === 'null') return value === null;
+  if (schema.type === 'boolean') return typeof value === 'boolean';
+  if (schema.type === 'string') {
+    if (typeof value !== 'string') return false;
+    if (schema.enum !== undefined) return schema.enum.includes(value);
+    return true;
+  }
+  if (schema.type === 'integer') return typeof value === 'number' && Number.isSafeInteger(value);
+  if (schema.type === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (schema.type === 'array') {
+    if (!Array.isArray(value)) return false;
+    if (schema.uniqueItems === true && new Set(value.map((item) => JSON.stringify(item))).size !== value.length)
+      return false;
+    return schema.items === undefined || value.every((item) => matchesSchema(schema.items, item));
+  }
+  if (schema.type === 'object') {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) return false;
+    for (const [key, item] of Object.entries(value)) {
+      if (schema.properties !== undefined && Object.hasOwn(schema.properties, key)) {
+        if (!matchesSchema(schema.properties[key], item)) return false;
+      } else if (schema.additionalProperties !== undefined && schema.additionalProperties !== true) {
+        if (!matchesSchema(schema.additionalProperties, item)) return false;
+      } else if (schema.properties !== undefined) return false;
+    }
+    return true;
+  }
+  return true;
+}
 
 // ---- checked-in schemas ---------------------------------------------------------------------
 

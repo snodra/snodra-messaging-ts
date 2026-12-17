@@ -76,7 +76,7 @@ const goldenPayload = {
     orderId: { type: 'string' },
     quantity: { type: 'integer' },
     price: { type: 'number' },
-    express: { type: 'boolean' },
+    express: { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
     note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     tags: { type: 'array', items: { type: 'string' } },
     attributes: { type: 'object', additionalProperties: { type: 'string' } },
