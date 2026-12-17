@@ -216,6 +216,36 @@ export class HubPool {
   }
 
   /**
+   * The hub a request goes to now among the live ones not in `tried` (one try per hub): the
+   * highest rendezvous score for a routing key, else `candidates[turn % len(candidates)]` over the
+   * untried live hubs in target order, advancing the shared round-robin counter at every pick.
+   * Undefined when no live untried hub exists; a hub that reconnects is a new connection to try.
+   */
+  pick(routingKey: string, tried: ReadonlySet<RegisteredConnection>): RegisteredConnection | undefined {
+    const candidates: { readonly hubId: string; readonly entry: Entry; readonly connection: RegisteredConnection }[] = [];
+    for (const entry of this.live()) {
+      const connection = entry.connection as RegisteredConnection;
+      if (!tried.has(connection)) {
+        candidates.push({ hubId: hubIdOf(entry), entry, connection });
+      }
+    }
+    if (candidates.length === 0) {
+      return undefined;
+    }
+    if (routingKey !== '') {
+      const byId = new Map<string, RegisteredConnection>();
+      for (const candidate of candidates) {
+        byId.set(candidate.hubId, candidate.connection);
+      }
+      const winner = rank([...byId.keys()], routingKey)[0];
+      return winner === undefined ? undefined : byId.get(winner);
+    }
+    const chosen = candidates[this.turn % candidates.length] as (typeof candidates)[number];
+    this.turn += 1;
+    return chosen.connection;
+  }
+
+  /**
    * True when every kept (active) hub has an acknowledged stream: parked duplicates and drained
    * targets are not kept, so `ready()` does not wait for them.
    */

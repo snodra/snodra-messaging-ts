@@ -809,6 +809,99 @@ appTest('when every hub declines, the last NO_HANDLER is the answer', async () =
   await stopApp(app, hubs);
 });
 
+appTest('a hub that becomes live after the call started is a candidate on the next hop', async () => {
+  const hubs = farm();
+  const dialled = [];
+  const dial = (target) => {
+    dialled.push(target);
+    const client = hubs.dial(target);
+    if (target === 'hub-b:7000') {
+      hubs.hub(target).holdRegisters();
+    }
+    return client;
+  };
+  const app = new App(
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'hub-a:7000,hub-b:7000' },
+    { dial },
+  );
+  await app.start();
+  await flush();
+  const first = hubs.hub('hub-a:7000');
+  const late = hubs.hub('hub-b:7000');
+  const call = app.commands.send(placeOrder(), OrderReceipt);
+  await flush();
+  const request = requests(first)[0];
+  assert.ok(request !== undefined);
+  assert.equal(requests(late).length, 0, 'the late hub had not acknowledged yet');
+
+  // The second hub acknowledges while the call waits for its NO_HANDLER answer.
+  late.releaseRegisters();
+  await flush();
+  replyError(first, request.id, ErrorCode.NO_HANDLER);
+  await flush();
+  const retried = requests(late)[0];
+  assert.ok(retried !== undefined, 'the hub that came up during the call is tried');
+  assert.equal(retried.id, request.id, 'the moved request keeps its id');
+  replyPayload(late, retried.id, receipt());
+  assert.deepEqual(await call, receipt());
+  await stopApp(app, hubs);
+});
+
+appTest('when no untried live hub is left, a reconnected hub lets the call start over', async () => {
+  const clock = fakeClock(0);
+  const hubs = farm();
+  const app = newApp('hub-a:7000', hubs, {}, { clock, random: () => 0.5 });
+  await app.start();
+  await flush();
+  const first = hubs.hub('hub-a:7000');
+  first.client.write = () => {
+    throw new Error('the stream is gone');
+  };
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  await flush();
+  assert.equal(requests(first).length, 0, 'the first hop was never written');
+
+  // The hub reconnects; the live hubs changed, so the call starts over with the new stream.
+  first.end();
+  await flush();
+  clock.advance(500);
+  await flush();
+  const second = hubs.hubs('hub-a:7000')[1];
+  assert.ok(second !== undefined, 'the app reconnected');
+  const request = requests(second)[0];
+  assert.ok(request !== undefined, 'the call started over on the reconnected hub');
+  replyPayload(second, request.id, receipt());
+  assert.deepEqual(await call, receipt());
+  await stopApp(app, hubs, clock);
+});
+
+appTest('an unkeyed walk picks over the untried live hubs with the shared round-robin turn', async () => {
+  const hubs = farm();
+  const app = newApp('hub-a:7000,hub-b:7000,hub-c:7000', hubs, { maxConcurrentHandlers: 8 });
+  await app.start();
+  await flush();
+  const call = app.commands.send(placeOrder(), OrderReceipt);
+  const rejected = assert.rejects(call, (error) => error instanceof NoHandlerError);
+  const seen = [];
+  for (let attempt = 0; attempt < 30 && seen.length < 3; attempt += 1) {
+    await flush();
+    for (const target of ['hub-a:7000', 'hub-b:7000', 'hub-c:7000']) {
+      const request = requests(hubs.hub(target))[0];
+      if (request !== undefined && !seen.includes(target)) {
+        seen.push(target);
+        replyError(hubs.hub(target), request.id, ErrorCode.NO_HANDLER);
+      }
+    }
+  }
+  await rejected;
+  // turn 0 picks hub-a; the shared turn is 1, over the untried [hub-b, hub-c] it picks
+  // index 1 (hub-c); then over [hub-b] index 0.
+  assert.deepEqual(seen, ['hub-a:7000', 'hub-c:7000', 'hub-b:7000']);
+  const ids = seen.map((target) => requests(hubs.hub(target))[0].id);
+  assert.deepEqual(new Set(ids).size, 1, 'every hop reuses the call id');
+  await stopApp(app, hubs);
+});
+
 appTest("a written call stays on its hub and ignores another stream's answer", async () => {
   const hubs = farm();
   const app = newApp('hub-a:7000,hub-b:7000', hubs);

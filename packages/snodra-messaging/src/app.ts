@@ -324,29 +324,24 @@ interface HandlerEntry {
   readonly idempotent: boolean;
 }
 
+/** What one hop of a unary call received from its hub: a Reply or an Error frame. */
+type HopAnswer =
+  | { readonly kind: 'reply'; readonly reply: WireReply }
+  | { readonly kind: 'error'; readonly error: WireError };
+
+/** One unary request waiting for its answer on the stream it was written to. */
 interface PendingCall {
   readonly id: string;
   readonly type: string;
   /** A saga command waits for the reply but does not read it. */
   readonly reply: MessageDefinition | undefined;
-  /** The stream the request is waiting on now: it moves between hubs while it was not written. */
-  connection: RegisteredConnection;
-  readonly resolve: (value: unknown) => void;
+  readonly connection: RegisteredConnection;
+  /** Resolves the hop with the hub's frame (decoded by the route). */
+  readonly resolve: (answer: HopAnswer) => void;
   readonly reject: (error: unknown) => void;
   cancelGuard: (() => void) | undefined;
   readonly signal: AbortSignal | undefined;
   onAbort: (() => void) | undefined;
-  /** The request as it was built: a hop to another hub sends it unchanged, with the same id. */
-  readonly request: Request;
-  /** The hubs to try, in the order the routing chose, and the position of the current one. */
-  readonly candidates: readonly RegisteredConnection[];
-  next: number;
-  /** The call's one deadline (`clock.now()` based): no new hop starts after it. */
-  readonly deadline: number;
-  /** The caller's timeout, sent unchanged on every hop. */
-  readonly timeoutMs: number;
-  /** Requests lost before they were written: at most `MAX_UNWRITTEN_MOVES`. */
-  moves: number;
 }
 
 interface ActiveHandler {
@@ -1966,15 +1961,9 @@ export class App {
       mode: RequestMode.SCATTER_GATHER,
       maxResults,
     });
+    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
     return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
       const parts: ReplyPart[] = [];
-      let connection: RegisteredConnection;
-      try {
-        connection = this.writeRequest(prepared.candidates, wire, definition.type);
-      } catch (error) {
-        reject(error);
-        return;
-      }
       const gather: PendingGather = {
         id,
         type: definition.type,
@@ -1996,7 +1985,7 @@ export class App {
       this.gathers.set(id, gather);
       gather.timer = this.clock.setTimeout(
         () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
-        prepared.guard,
+        guardMs(connection.ack, definition.type, prepared.timeoutMs),
       );
       if (options.signal !== undefined) {
         const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
@@ -2043,7 +2032,7 @@ export class App {
         mode: RequestMode.SCATTER_GATHER,
         maxResults,
       });
-      const connection = this.writeRequest(prepared.candidates, wire, definition.type);
+      const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
       const gather: PendingGather = {
         id,
         type: definition.type,
@@ -2058,7 +2047,7 @@ export class App {
       this.gathers.set(id, gather);
       gather.timer = this.clock.setTimeout(
         () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
-        prepared.guard,
+        guardMs(connection.ack, definition.type, prepared.timeoutMs),
       );
       if (options.signal !== undefined) {
         const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
@@ -2143,7 +2132,8 @@ export class App {
       maxResults,
     });
     // A subscription is bound to the hub it was written to; only an unwritten one moves.
-    const connection = this.writeRequest(prepared.candidates, wire, definition.type);
+    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
+    const guard = guardMs(connection.ack, definition.type, prepared.timeoutMs);
     const stream = new OutboundStream(id, definition.type, connection, this.clock, credit);
     this.outboundStreams.set(id, stream);
     const close = (): void => {
@@ -2155,7 +2145,7 @@ export class App {
       stream.dispose();
     };
     for (;;) {
-      const event = await stream.next(prepared.guard, options.signal);
+      const event = await stream.next(guard, options.signal);
       if (event === 'timeout') {
         stream.cancel('no initial result within the local guard');
         cleanup();
@@ -3530,19 +3520,7 @@ export class App {
     this.pending.delete(reply.requestId);
     this.clearPending(pending);
     this.pool?.inFlightChanged();
-    if (reply.result?.$case === 'payload') {
-      try {
-        pending.resolve(
-          pending.reply === undefined ? undefined : decodeMessageValue(pending.reply, reply.result.payload),
-        );
-      } catch (error) {
-        pending.reject(error);
-      }
-    } else if (reply.result?.$case === 'error') {
-      pending.reject(errorFromWire(pending.type, reply.result.error));
-    } else {
-      pending.reject(new InvalidRequestError('the reply carries no result'));
-    }
+    pending.resolve({ kind: 'reply', reply });
   }
 
   /**
@@ -3574,23 +3552,10 @@ export class App {
     if (pending === undefined || pending.connection !== connection) {
       return;
     }
-    // A unary NO_HANDLER means the request was never delivered: the other live hubs get it in turn,
-    // each at most once, with the same id and its full timeout (`L1-HUB-FAILOVER`). When every live
-    // hub declined, the last NO_HANDLER is the answer; a hub still untried at the call's deadline
-    // makes the call never sent instead.
-    if (error.code === WireErrorCode.NO_HANDLER) {
-      const next = pending.next + 1;
-      if (next < pending.candidates.length) {
-        if (this.clock.now() >= pending.deadline) {
-          this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}' within its deadline`));
-          return;
-        }
-        pending.next = next;
-        this.sendPending(pending);
-        return;
-      }
-    }
-    this.settlePendingFailure(pending, errorFromWire(pending.type, error));
+    this.pending.delete(error.requestId);
+    this.clearPending(pending);
+    this.pool?.inFlightChanged();
+    pending.resolve({ kind: 'error', error });
   }
 
   /** One part: a gather target's answer, or an item of a streaming query this instance sent. */
@@ -3822,51 +3787,8 @@ export class App {
   }
 
   /**
-   * The hubs a call may use: the caller's own cancellation (which reports nothing), the lifecycle
-   * checks, the hubless refusal, and the wait for a hub to acknowledge the registration (at most
-   * `READY_TIMEOUT_MS`). A call that fails here cannot reach a hub, but it is still a call: its
-   * outcome is reported (`no_handler` for a hubless app, `unavailable` for a stopped or
-   * not-started one and for a wait that ran out), with the wait included in its duration.
-   */
-  private async connectionsForCall(
-    type: string,
-    options: SendOptions,
-    mode: 'unary' | 'multi',
-    readyBoundMs?: number,
-  ): Promise<readonly RegisteredConnection[]> {
-    // The caller's own cancellation first, whatever the app's state: it reports nothing, so a
-    // pre-aborted call of a stopped, never-started or hubless app is not `unavailable`/`no_handler`.
-    if (options.signal?.aborted) {
-      throw new NeverSentError('the request was cancelled before it was sent');
-    }
-    if (this.state === 'stopped') {
-      throw new RegistrationClosedError('the app was shut down');
-    }
-    if (this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not started');
-    }
-    if (this.hubless()) {
-      // A gather, a stream and a subscription are the hub's: no hub exists, so the refusal says so.
-      throw mode === 'multi'
-        ? new NeverSentError(`the app connects to no hub (sending ${type})`)
-        : new NoHandlerError(type);
-    }
-    // A retry passes what is left of its budget, and that wins over the caller's timeout: a retried
-    // call whose hubs are all reconnecting must not outwait the budget every attempt shares. Without
-    // a retry (or for a multi-part call) the caller's chosen timeout is the bound, as before.
-    const chosen = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : undefined;
-    const readyBound = readyBoundMs ?? chosen;
-    const candidates = await this.connectionsFor(options.routingKey ?? '', type, options.signal, readyBound);
-    if (options.signal?.aborted) {
-      throw new NeverSentError('the request was cancelled before it was sent');
-    }
-    return candidates;
-  }
-
-  /**
-   * Everything a call of any mode shares: the caller's part (`prepareRequest`), the hubs
-   * (`connectionsForCall`) and the local guard. A call that never reached the wire fails
-   * `NEVER_SENT` before this returns.
+   * Everything a multi-part call shares before it is written: the caller's part (`prepareRequest`)
+   * and the state checks; the hubs are chosen live at every hop when it is written (`writeRequest`).
    */
   private async prepareCall(
     definition: MessageDefinition,
@@ -3875,25 +3797,24 @@ export class App {
     options: SendOptions,
     mode: 'unary' | 'multi' = 'unary',
   ): Promise<{
-    readonly candidates: readonly RegisteredConnection[];
     readonly timeoutMs: number;
-    readonly guard: number;
     readonly payload: Uint8Array;
     readonly headers: Record<string, string>;
     readonly priority: number;
   }> {
     const prepared = this.prepareRequest(definition, reply, value, options);
-    const candidates = await this.connectionsForCall(definition.type, options, mode);
-    const connection = candidates[0] as RegisteredConnection;
-    // The local guard is the hub's own bound for this request plus 1 s (Go `requestTiming`, Rust
-    // `request_timing`, Kotlin `HubProtocol.hubDeadlineBoundMs`): a chosen timeout is sent and
-    // bounded by the type override or the ack's maximum; a call that sends 0 is bounded by the
-    // override or the maximum, because the hub applies its own default to it.
-    return {
-      candidates,
-      ...prepared,
-      guard: guardMs(connection.ack, definition.type, prepared.timeoutMs),
-    };
+    if (this.state === 'stopped') {
+      throw new RegistrationClosedError('the app was shut down');
+    }
+    if (this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (this.hubless()) {
+      throw mode === 'multi'
+        ? new NeverSentError(`the app connects to no hub (sending ${definition.type})`)
+        : new NoHandlerError(definition.type);
+    }
+    return prepared;
   }
 
   /**
@@ -3925,13 +3846,14 @@ export class App {
       maxResults,
     });
     // A stream is bound to the hub it was written to; only an unwritten one moves.
-    const connection = this.writeRequest(prepared.candidates, wire, definition.type);
+    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
+    const guard = guardMs(connection.ack, definition.type, prepared.timeoutMs);
     const stream = new OutboundStream(id, definition.type, connection, this.clock, credit);
     this.outboundStreams.set(id, stream);
     return {
       stream,
-      firstGuard: Math.min(prepared.guard + Math.max(prepared.guard - LOCAL_GUARD_MARGIN_MS, 0), 0x7fffffff),
-      guard: prepared.guard,
+      firstGuard: Math.min(guard + Math.max(guard - LOCAL_GUARD_MARGIN_MS, 0), 0x7fffffff),
+      guard,
       decode: (part) => decodeMessageValue(item, part.payload),
       close: () => {
         this.outboundStreams.delete(id);
@@ -3996,9 +3918,11 @@ export class App {
   }
 
   /**
-   * One attempt of a unary call: the hubs a call may use, then one request written with `timeoutMs`
-   * and its fresh id. A retry calls it again with the remaining budget, so every attempt has its
-   * own id and its own deadline (`protocol.md`, "Never sent or outcome unknown").
+   * One attempt of a unary call: a fresh id, then the live hubs tried one by one, read again at
+   * every hop, within one deadline (`protocol.md`, Several hubs, L1-HUB-FAILOVER). A request not
+   * written (its stream refused the write) moves with the same id; a `NO_HANDLER` walks the
+   * remaining live hubs. A hub is tried once per call; when no live untried hub is left and none
+   * declined, a change of the live hubs starts over with them, within the deadline.
    */
   private async attemptCall(
     kind: RequestKind,
@@ -4009,10 +3933,20 @@ export class App {
     timeoutMs: number,
     onCallerAbort: () => void,
   ): Promise<unknown> {
-    const candidates = await this.connectionsForCall(type, options, 'unary', timeoutMs);
-    const id = randomUUID();
+    if (options.signal?.aborted) {
+      throw new NeverSentError('the request was cancelled before it was sent');
+    }
+    if (this.state === 'stopped') {
+      throw new RegistrationClosedError('the app was shut down');
+    }
+    if (this.state !== 'started') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (this.hubless()) {
+      throw new NoHandlerError(type);
+    }
     const request = Request.create({
-      id,
+      id: randomUUID(),
       kind,
       type,
       routingKey: options.routingKey ?? '',
@@ -4021,37 +3955,178 @@ export class App {
       timeoutMs,
       priority: prepared.priority,
     });
-    return new Promise<unknown>((resolve, reject) => {
+    const waitBound = timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS;
+    const pool = this.pool;
+    if (pool === undefined) {
+      throw new NoHandlerError(type);
+    }
+    const deadline = this.clock.now() + waitBound;
+    const tried = new Set<RegisteredConnection>();
+    let moves = 0;
+    let declined: unknown;
+    for (;;) {
+      const connection = pool.pick(request.routingKey, tried);
+      if (connection === undefined && declined !== undefined) {
+        throw declined;
+      }
+      const left = deadline - this.clock.now();
+      if (connection === undefined || left <= 0) {
+        if (connection === undefined && left > 0) {
+          const outcome = await this.waitPoolChange(pool, left, options.signal, onCallerAbort);
+          if (outcome === 'changed') {
+            tried.clear();
+            continue;
+          }
+          if (outcome === 'aborted') {
+            throw new NeverSentError('the request was cancelled before it was sent');
+          }
+          if (outcome === 'stopped') {
+            throw new NeverSentError('the app stopped before a hub acknowledged the registration');
+          }
+        }
+        if (declined !== undefined) {
+          throw new NeverSentError(`no hub took '${type}' within its deadline`);
+        }
+        if (tried.size === 0) {
+          throw new NeverSentError(`no hub took '${type}' within ${durationText(waitBound)}`);
+        }
+        throw new NeverSentError(`no hub took '${type}' within its deadline`);
+      }
+      const hop = await this.sendUnaryHop(request, type, reply, connection, timeoutMs, options.signal, onCallerAbort);
+      if (hop.kind === 'not-taken') {
+        tried.add(connection);
+        moves += 1;
+        if (moves > MAX_UNWRITTEN_MOVES) {
+          throw new NeverSentError(`'${type}' not written: ${moves} hub streams lost before it was`);
+        }
+        continue;
+      }
+      if (hop.kind === 'declined') {
+        tried.add(connection);
+        declined = hop.error;
+        continue;
+      }
+      return hop.value;
+    }
+  }
+
+  /** Sends one hop of a unary call on `connection`; resolves with the decoded answer or what came of it. */
+  private sendUnaryHop(
+    request: Request,
+    type: string,
+    reply: MessageDefinition | undefined,
+    connection: RegisteredConnection,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    onCallerAbort: () => void,
+  ): Promise<
+    | { readonly kind: 'value'; readonly value: unknown }
+    | { readonly kind: 'not-taken' }
+    | { readonly kind: 'declined'; readonly error: unknown }
+  > {
+    return new Promise((resolve, reject) => {
+      try {
+        connection.send(ClientMessage.create({ message: { $case: 'request', request } }));
+      } catch {
+        resolve({ kind: 'not-taken' });
+        return;
+      }
       const pending: PendingCall = {
-        id,
+        id: request.id,
         type,
         reply,
-        connection: candidates[0] as RegisteredConnection,
-        resolve,
+        connection,
+        resolve: (answer) => {
+          if (answer.kind === 'error') {
+            if (answer.error.code === WireErrorCode.NO_HANDLER) {
+              resolve({ kind: 'declined', error: errorFromWire(type, answer.error) });
+            } else {
+              reject(errorFromWire(type, answer.error));
+            }
+            return;
+          }
+          const result = answer.reply.result;
+          if (result?.$case === 'payload') {
+            try {
+              resolve({ kind: 'value', value: reply === undefined ? undefined : decodeMessageValue(reply, result.payload) });
+            } catch (error) {
+              reject(error);
+            }
+          } else if (result?.$case === 'error') {
+            reject(errorFromWire(type, result.error));
+          } else {
+            reject(new InvalidRequestError('the reply carries no result'));
+          }
+        },
         reject,
         cancelGuard: undefined,
-        signal: options.signal,
+        signal,
         onAbort: undefined,
-        request,
-        candidates,
-        next: 0,
-        deadline: this.clock.now() + (timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_DEADLINE_MS),
-        timeoutMs,
-        moves: 0,
       };
-      this.pending.set(id, pending);
-      if (options.signal !== undefined) {
+      this.pending.set(request.id, pending);
+      // The local guard is the hub's bound for the request plus 1 s: the hub answers TIMEOUT
+      // itself normally, this covers a hub that never answers.
+      const guard = reply === undefined ? hubGuardMs : guardMs;
+      pending.cancelGuard = scheduleDelay(
+        this.clock,
+        guard(connection.ack, type, timeoutMs),
+        () => this.cancelPending(request.id, new MessageTimeoutError(type)),
+      );
+      if (signal !== undefined) {
         const onAbort = () => {
           onCallerAbort();
-          this.cancelPending(id, new CancelledError('the request was cancelled'));
+          this.cancelPending(request.id, new CancelledError('the request was cancelled'));
         };
         pending.onAbort = onAbort;
-        options.signal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
       }
-      this.sendPending(pending);
-      if (options.signal?.aborted) {
-        onCallerAbort();
-        this.cancelPending(id, new CancelledError('the request was cancelled'));
+    });
+  }
+
+  /**
+   * Waits for the pool's live hubs to change, the call's remaining time or its cancellation.
+   * Resolves `changed`, `timeout`, `aborted` or `stopped`.
+   */
+  private waitPoolChange(
+    pool: HubPool,
+    leftMs: number,
+    signal: AbortSignal | undefined,
+    onCallerAbort: () => void,
+  ): Promise<'changed' | 'timeout' | 'aborted' | 'stopped'> {
+    return new Promise((resolve) => {
+      let done = false;
+      let timer: ClockTimer | undefined;
+      let onAbort: (() => void) | undefined;
+      const live = pool.waitForLive();
+      const finish = (outcome: 'changed' | 'timeout' | 'aborted' | 'stopped'): void => {
+        if (done) {
+          return;
+        }
+        done = true;
+        live.cancel();
+        if (timer !== undefined) {
+          this.clock.clearTimeout(timer);
+        }
+        if (signal !== undefined && onAbort !== undefined) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve(outcome);
+      };
+      live.promise.then(() => finish('changed'));
+      pool.done.then(() => finish('stopped'));
+      timer = this.clock.setTimeout(
+        () => finish('timeout'),
+        Math.max(0, leftMs),
+      );
+      if (signal !== undefined) {
+        onAbort = () => {
+          onCallerAbort();
+          finish('aborted');
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) {
+          onAbort();
+        }
       }
     });
   }
@@ -4183,60 +4258,6 @@ export class App {
         signal.addEventListener('abort', onAbort, { once: true });
       }
     });
-  }
-
-  /**
-   * Writes one unary request to the hub at `pending.next`, with the call's full timeout as this
-   * hop's guard. A write that throws was never sent: the request moves to the next hub with the
-   * same id (`protocol.md`, Several hubs, L1-HUB-FAILOVER).
-   */
-  private sendPending(pending: PendingCall): void {
-    const connection = pending.candidates[pending.next] as RegisteredConnection;
-    pending.connection = connection;
-    try {
-      connection.send(ClientMessage.create({ message: { $case: 'request', request: pending.request } }));
-    } catch {
-      this.movePending(pending);
-      return;
-    }
-    pending.cancelGuard?.();
-    const guard = pending.reply === undefined ? hubGuardMs : guardMs;
-    pending.cancelGuard = scheduleDelay(this.clock, guard(connection.ack, pending.type, pending.timeoutMs), () =>
-      this.cancelPending(pending.id, new MessageTimeoutError(pending.type)),
-    );
-  }
-
-  /** A request lost before it was written: at most 8 moves, and no hop starts after the deadline. */
-  private movePending(pending: PendingCall): void {
-    pending.moves += 1;
-    if (pending.moves > MAX_UNWRITTEN_MOVES) {
-      this.settlePendingFailure(
-        pending,
-        new NeverSentError(`'${pending.type}' not written: ${pending.moves} hub streams lost before it was`),
-      );
-      return;
-    }
-    const next = pending.next + 1;
-    if (this.clock.now() >= pending.deadline) {
-      this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}' within its deadline`));
-      return;
-    }
-    if (next >= pending.candidates.length) {
-      this.settlePendingFailure(pending, new NeverSentError(`no hub took '${pending.type}': every live hub was tried`));
-      return;
-    }
-    pending.next = next;
-    this.sendPending(pending);
-  }
-
-  private settlePendingFailure(pending: PendingCall, error: unknown): void {
-    if (this.pending.get(pending.id) !== pending) {
-      return;
-    }
-    this.pending.delete(pending.id);
-    this.clearPending(pending);
-    this.pool?.inFlightChanged();
-    pending.reject(error);
   }
 
   /**
@@ -4404,94 +4425,57 @@ export class App {
   }
 
   /**
-   * Writes a request that may still move: a hub that did not take it (its stream closed before the
-   * request could be queued) is not tried again, and at most 8 losses fail the call as never sent.
-   * The request keeps its id across the hubs (`protocol.md`, Several hubs, L1-HUB-FAILOVER).
+   * Writes a request that may still move to a live hub, read again at every hop: the request keeps
+   * its id across the hubs and its full timeout (`protocol.md`, Several hubs, L1-HUB-FAILOVER). A
+   * stream that refused the write is tried once, at most 8 losses fail the call as never sent; a
+   * hub that went down is skipped; no live untried hub waits for the live hubs to change within
+   * the deadline.
    */
-  private writeRequest(
-    candidates: readonly RegisteredConnection[],
+  private async writeRequest(
     request: Request,
     type: string,
-  ): RegisteredConnection {
+    chosenTimeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<RegisteredConnection> {
+    const pool = this.pool;
+    if (pool === undefined) {
+      throw new NeverSentError(`the app connects to no hub (sending ${type})`);
+    }
+    const waitBound = chosenTimeoutMs > 0 ? chosenTimeoutMs : DEFAULT_CALL_DEADLINE_MS;
+    const deadline = this.clock.now() + waitBound;
+    const tried = new Set<RegisteredConnection>();
     let moves = 0;
-    for (const connection of candidates) {
+    for (;;) {
+      const connection = pool.pick(request.routingKey, tried);
+      const left = deadline - this.clock.now();
+      if (connection === undefined || left <= 0) {
+        if (connection === undefined && left > 0) {
+          const outcome = await this.waitPoolChange(pool, left, signal, () => {});
+          if (outcome === 'changed') {
+            tried.clear();
+            continue;
+          }
+          if (outcome === 'aborted') {
+            throw new NeverSentError('the request was cancelled before it was sent');
+          }
+          if (outcome === 'stopped') {
+            throw new NeverSentError('the app stopped before a hub acknowledged the registration');
+          }
+        }
+        if (tried.size === 0) {
+          throw new NeverSentError(`no hub took '${type}' within ${durationText(waitBound)}`);
+        }
+        throw new NeverSentError(`no hub took '${type}' within its deadline`);
+      }
       try {
         connection.send(ClientMessage.create({ message: { $case: 'request', request } }));
         return connection;
       } catch {
+        tried.add(connection);
         moves += 1;
         if (moves > MAX_UNWRITTEN_MOVES) {
           throw new NeverSentError(`'${type}' not written: ${moves} hub streams lost before it was`);
         }
-      }
-    }
-    throw new NeverSentError(`no hub took '${type}' before it was written`);
-  }
-
-  /**
-   * The hubs a call with `key` may go to, in routing order (`protocol.md`, Several hubs): round-robin
-   * for an unkeyed call, descending rendezvous score for a keyed one. While no hub is acknowledged
-   * it waits for one for at most `READY_TIMEOUT_MS`, then fails as never sent.
-   */
-  private async connectionsFor(
-    key: string,
-    type: string,
-    signal: AbortSignal | undefined,
-    chosenTimeoutMs: number | undefined,
-  ): Promise<readonly RegisteredConnection[]> {
-    const pool = this.pool;
-    if (pool === undefined) {
-      throw new NoHandlerError(type);
-    }
-    // The caller's own timeout bounds the wait for a hub that acknowledged the registration: a
-    // call that chose 2 s must not wait 5 s for a stream the hub never acknowledged
-    // (L1-NEVER-SENT, and the service's inner send of conformance.Send).
-    const readyTimeoutMs =
-      chosenTimeoutMs !== undefined && chosenTimeoutMs > 0
-        ? Math.min(READY_TIMEOUT_MS, chosenTimeoutMs)
-        : READY_TIMEOUT_MS;
-    let timer: ClockTimer | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      const timedOut = new Promise<'timeout'>((resolve) => {
-        timer = this.clock.setTimeout(() => resolve('timeout'), readyTimeoutMs);
-      });
-      const aborted = new Promise<'aborted'>((resolve) => {
-        if (signal === undefined) {
-          return;
-        }
-        onAbort = () => resolve('aborted');
-        signal.addEventListener('abort', onAbort, { once: true });
-      });
-      for (;;) {
-        const order = pool.order(key);
-        if (order.length > 0) {
-          return order;
-        }
-        const live = pool.waitForLive();
-        const result = await Promise.race([
-          live.promise.then((): 'live' => 'live'),
-          pool.done.then((): 'stopped' => 'stopped'),
-          timedOut,
-          aborted,
-        ]);
-        live.cancel();
-        if (result === 'timeout') {
-          throw new NeverSentError(`no hub took '${type}' within ${durationText(readyTimeoutMs)}`);
-        }
-        if (result === 'aborted') {
-          throw new NeverSentError('the request was cancelled before it was sent');
-        }
-        if (result === 'stopped') {
-          throw new NeverSentError('the app stopped before a hub acknowledged the registration');
-        }
-      }
-    } finally {
-      if (timer !== undefined) {
-        this.clock.clearTimeout(timer);
-      }
-      if (signal !== undefined && onAbort !== undefined) {
-        signal.removeEventListener('abort', onAbort);
       }
     }
   }
