@@ -11,6 +11,7 @@ import {
   ProcessorState,
   Register,
   Reply,
+  Request,
   RequestKind,
   ServerMessage,
   Error as WireError,
@@ -548,7 +549,7 @@ appTest('every status tick carries one ProcessorStatus per started processor, th
   assert.equal(first.subscription, 'orders-service.default');
   assert.equal(first.source, 'snodra.events');
   assert.equal(first.eventStore, 'memory');
-  assert.deepEqual(first.capabilities, ['replay'], 'the store offers replay but not lag');
+  assert.deepEqual(first.capabilities, ['browse', 'replay'], 'the store offers browse and replay but not lag');
   assert.equal(first.deadLetterMode, 'collection');
   assert.equal(first.state, ProcessorState.PROCESSOR_RUNNING);
   assert.equal(first.operationId, '');
@@ -948,6 +949,170 @@ appTest('a dns target is resolved again, connecting new addresses and draining v
   assert.equal(vanished.registers.length, 2);
   assert.deepEqual(vanished.registers[1].commandTypes, []);
   assert.equal(vanished.client.destroyed, true);
+  await stopApp(app, hubs, clock);
+});
+
+appTest('a vanished address stays open while a call is in flight and closes once it answers', async () => {
+  const clock = fakeClock(0);
+  const answers = [['10.0.0.1:7000'], ['10.0.0.2:7000']];
+  let resolution = 0;
+  const hubs = farm({
+    hubId: (target) => `hub-${target}`,
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const app = newApp(
+    'dns:///hubs.test:7000',
+    hubs,
+    {},
+    {
+      clock,
+      random: () => 0.5,
+      resolve: async () => answers[Math.min(resolution++, answers.length - 1)],
+    },
+  );
+  await app.start();
+  await flush();
+  const vanished = hubs.hub('10.0.0.1:7000');
+  let halfClosed = false;
+  void vanished.halfClosed.then(() => {
+    halfClosed = true;
+  });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 60_000 });
+  await flush();
+  const request = requests(vanished)[0];
+  assert.ok(request !== undefined, 'the call is pending on the vanished address');
+
+  clock.advance(30_000);
+  await flush();
+  assert.equal(vanished.registers.length, 2, 'the drained address gets the empty Register at once');
+  assert.deepEqual(vanished.registers[1].commandTypes, []);
+  assert.equal(halfClosed, false, 'the stream stays open while the call is in flight');
+  let settled = false;
+  void call.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await flush();
+  assert.equal(settled, false, 'the call is still waiting for its answer');
+
+  replyPayload(vanished, request.id, receipt());
+  assert.deepEqual(await call, receipt());
+  await waitFor(() => halfClosed, 'the drained stream to half-close once the call answered');
+  vanished.end();
+  await flush();
+  await stopApp(app, hubs, clock);
+});
+
+appTest('a vanished address never holds its stream past one DNS refresh interval', async () => {
+  const clock = fakeClock(0);
+  const answers = [['10.0.0.1:7000'], ['10.0.0.2:7000']];
+  let resolution = 0;
+  const hubs = farm({
+    hubId: (target) => `hub-${target}`,
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const app = newApp(
+    'dns:///hubs.test:7000',
+    hubs,
+    {},
+    {
+      clock,
+      random: () => 0.5,
+      resolve: async () => answers[Math.min(resolution++, answers.length - 1)],
+    },
+  );
+  await app.start();
+  await flush();
+  const vanished = hubs.hub('10.0.0.1:7000');
+  let halfClosed = false;
+  void vanished.halfClosed.then(() => {
+    halfClosed = true;
+  });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 120_000 });
+  const failed = assert.rejects(call, (error) => error instanceof Error && /stream ended/.test(error.message));
+  await flush();
+  const request = requests(vanished)[0];
+  assert.ok(request !== undefined);
+  void vanished.halfClosed.then(() => vanished.end());
+
+  clock.advance(30_000); // the DNS answer leaves; the drain begins
+  await flush();
+  assert.equal(halfClosed, false);
+  clock.advance(29_999);
+  await flush();
+  assert.equal(halfClosed, false, 'the drained stream is held within its 30 s bound');
+  clock.advance(1);
+  await waitFor(() => halfClosed, 'the drained stream to half-close at the 30 s bound');
+  await failed;
+  await stopApp(app, hubs, clock);
+});
+
+appTest('a vanished address waits for a served handler to reply before closing', async () => {
+  const clock = fakeClock(0);
+  const answers = [['10.0.0.1:7000'], ['10.0.0.2:7000']];
+  let resolution = 0;
+  const hubs = farm({
+    hubId: (target) => `hub-${target}`,
+    overrides: () => ({ heartbeatIntervalMs: 600_000, heartbeatTimeoutMs: 1_800_000 }),
+  });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const app = new App(
+    {
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'dns:///hubs.test:7000',
+      outboxEnabled: false,
+    },
+    {
+      dial: hubs.dial,
+      clock,
+      random: () => 0.5,
+      resolve: async () => answers[Math.min(resolution++, answers.length - 1)],
+    },
+  );
+  app.commandHandler(PlaceOrder, OrderReceipt, async () => {
+    entered.resolve();
+    await release.promise;
+    return receipt();
+  });
+  await app.start();
+  await flush();
+  const vanished = hubs.hub('10.0.0.1:7000');
+  let halfClosed = false;
+  void vanished.halfClosed.then(() => {
+    halfClosed = true;
+  });
+  vanished.send(
+    ServerMessage.create({
+      message: {
+        $case: 'request',
+        request: Request.create({
+          id: 'r-1',
+          kind: RequestKind.COMMAND,
+          type: PlaceOrder.type,
+          payload: encoder.encode(JSON.stringify(placeOrder())),
+          headers: {},
+        }),
+      },
+    }),
+  );
+  await entered.promise;
+  clock.advance(30_000);
+  await flush();
+  assert.equal(halfClosed, false, 'the stream waits for the running handler');
+  release.resolve();
+  await waitFor(
+    () => vanished.received.some((entry) => entry.message?.$case === 'reply'),
+    'the handler reply to be written',
+  );
+  await waitFor(() => halfClosed, 'the drained stream to half-close once the handler answered');
+  vanished.end();
+  await flush();
   await stopApp(app, hubs, clock);
 });
 

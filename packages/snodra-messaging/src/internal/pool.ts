@@ -60,6 +60,12 @@ export interface PoolOptions {
   readonly processors?: () => readonly ProcessorStatus[];
   /** How a `dns:///` name is resolved: `host:port` targets; a test supplies its own. */
   readonly resolve?: (name: string, port: number) => Promise<readonly string[]>;
+  /**
+   * True while anything of the instance is in flight on `connection` (a request pending, a gather,
+   * a stream or subscription, a handler running): a drained DNS address waits for idle before it
+   * closes its stream, at most one DNS refresh interval.
+   */
+  readonly inFlight?: (connection: RegisteredConnection) => boolean;
 }
 
 /** The hub a request goes to first, and the ones after it when it did not take the request. */
@@ -114,6 +120,7 @@ export class HubPool {
   private turn = 0;
   private statusTimer: ClockTimer | undefined;
   private dnsTimer: ClockTimer | undefined;
+  private readonly drainWaiters = new Map<Entry, () => void>();
   /** The latest `dns:///` answer applied; undefined for a fixed list. */
   private resolved: string[] | undefined;
   private stopped = false;
@@ -266,6 +273,7 @@ export class HubPool {
     this.closed = true;
     this.stopped = true;
     this.stopTimers();
+    this.wakeDrains();
     this.settleReady(undefined);
     const results = await Promise.allSettled(this.entries.map((entry) => entry.loop.shutdown()));
     this.settleLive();
@@ -278,6 +286,7 @@ export class HubPool {
     this.closed = true;
     this.stopped = true;
     this.stopTimers();
+    this.wakeDrains();
     for (const entry of this.entries) {
       entry.loop.abort();
     }
@@ -411,6 +420,8 @@ export class HubPool {
     this.options.onEnd(connection);
     if (entry.role === 'active') {
       this.changed();
+    } else if (entry.role === 'draining') {
+      this.wakeDrains();
     }
   }
 
@@ -544,26 +555,61 @@ export class HubPool {
     }
   }
 
-  /** Takes a vanished address out of the routing, announces it and closes it. */
+  /**
+   * Takes a vanished address out of the routing, announces it and closes it once nothing of the
+   * instance is in flight on its stream, or after one DNS refresh interval (30 s), whichever
+   * comes first (`protocol.md`, Several hubs, Addresses).
+   */
   private drain(entry: Entry): void {
     entry.role = 'draining';
     this.changed();
-    const connection = entry.connection;
     const finish = (): void => {
-      this.entries.splice(this.entries.indexOf(entry), 1);
+      const index = this.entries.indexOf(entry);
+      if (index >= 0) {
+        this.entries.splice(index, 1);
+      }
       // The hub id the drained address kept is free now: a parked address behind it connects again
       // at once (`protocol.md`, Several hubs, L1-HUBS; Go `pool.go` `remove` → `reviveLocked`).
       this.reviveParked();
     };
-    if (connection === undefined) {
-      void entry.loop.shutdown().then(finish, finish);
-      return;
-    }
-    void connection
-      .deregister()
-      .catch(() => undefined)
-      .then(() => entry.loop.shutdown())
-      .then(finish, finish);
+    const run = async (): Promise<void> => {
+      const first = entry.connection;
+      if (first === undefined) {
+        await entry.loop.shutdown().catch(() => undefined);
+        finish();
+        return;
+      }
+      await first.deregister().catch(() => undefined);
+      if (this.stopped) {
+        return;
+      }
+      const deadline = this.options.clock.now() + DNS_REFRESH_MS;
+      for (;;) {
+        if (this.stopped) {
+          return;
+        }
+        const connection = entry.connection;
+        if (connection === undefined || !(this.options.inFlight?.(connection) ?? false)) {
+          break;
+        }
+        const remaining = deadline - this.options.clock.now();
+        if (remaining <= 0) {
+          break;
+        }
+        // The app wakes a drain as its work settles; the short poll bounds a missed signal while
+        // the clock runs, and the timeout is the specification's 30 s bound.
+        await this.drainWait(entry, Math.min(remaining, 50));
+      }
+      if (this.stopped) {
+        return;
+      }
+      await entry.loop.shutdown().catch(() => undefined);
+      if (this.stopped) {
+        return;
+      }
+      finish();
+    };
+    void run();
   }
 
   private stopTimers(): void {
@@ -575,6 +621,40 @@ export class HubPool {
       this.options.clock.clearTimeout(this.dnsTimer);
       this.dnsTimer = undefined;
     }
+  }
+
+  /** App work settled: a draining address may have nothing in flight on its stream any more. */
+  inFlightChanged(): void {
+    if (!this.stopped) {
+      this.wakeDrains();
+    }
+  }
+
+  private wakeDrains(): void {
+    for (const wake of [...this.drainWaiters.values()]) {
+      wake();
+    }
+  }
+
+  /** Waits for an app change, the poll bound or the clock deadline; returns when woken. */
+  private drainWait(entry: Entry, ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ClockTimer | undefined;
+      const finish = (): void => {
+        if (done) {
+          return;
+        }
+        done = true;
+        if (timer !== undefined) {
+          this.options.clock.clearTimeout(timer);
+        }
+        this.drainWaiters.delete(entry);
+        resolve();
+      };
+      this.drainWaiters.set(entry, finish);
+      timer = this.options.clock.setTimeout(finish, Math.max(1, ms));
+    });
   }
 
   private view(entry: Entry, rejection: RegisterRejection): PoolRejection {

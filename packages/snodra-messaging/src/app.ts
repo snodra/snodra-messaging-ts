@@ -352,6 +352,8 @@ interface PendingCall {
 interface ActiveHandler {
   readonly requestId: string;
   readonly controller: AbortController;
+  /** The stream the request arrived on: the handler runs on its hub's behalf. */
+  readonly connection: RegisteredConnection;
 }
 
 type Admission =
@@ -588,7 +590,10 @@ class ServedSubscription {
 class ServedSubscriptions {
   private readonly byId = new Map<string, ServedSubscription>();
 
-  constructor(private readonly max: number) {}
+  constructor(
+    private readonly max: number,
+    private readonly changed: () => void = () => {},
+  ) {}
 
   get size(): number {
     return this.byId.size;
@@ -615,7 +620,18 @@ class ServedSubscriptions {
     }
     const subscription = new ServedSubscription(id, type, connection, query, decoded);
     this.byId.set(id, subscription);
+    this.changed();
     return { subscription };
+  }
+
+  /** True while any open subscription target sits on `connection`: the stream carries in-flight work. */
+  busyOn(connection: RegisteredConnection): boolean {
+    for (const subscription of this.byId.values()) {
+      if (subscription.connection === connection) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** One update for every open subscription of `type` its match accepts; the number it reached. */
@@ -638,6 +654,7 @@ class ServedSubscriptions {
       }
       this.byId.delete(subscription.id);
       subscription.end();
+      this.changed();
       ended += 1;
     }
     return ended;
@@ -652,6 +669,7 @@ class ServedSubscriptions {
       }
       this.byId.delete(subscription.id);
       subscription.end(subscriptionFailure(subscription.id, error));
+      this.changed();
       ended += 1;
     }
     return ended;
@@ -665,6 +683,7 @@ class ServedSubscriptions {
   refuse(subscription: ServedSubscription, error: WireError): boolean {
     this.byId.delete(subscription.id);
     subscription.refuse(error);
+    this.changed();
     return true;
   }
 
@@ -676,6 +695,7 @@ class ServedSubscriptions {
     }
     this.byId.delete(id);
     subscription.cancel();
+    this.changed();
     return true;
   }
 
@@ -688,6 +708,7 @@ class ServedSubscriptions {
       }
       this.byId.delete(subscription.id);
       subscription.cancel();
+      this.changed();
       dropped += 1;
     }
     return dropped;
@@ -699,6 +720,9 @@ class ServedSubscriptions {
     this.byId.clear();
     for (const subscription of all) {
       subscription.end();
+    }
+    if (all.length > 0) {
+      this.changed();
     }
     return all.length;
   }
@@ -1343,7 +1367,9 @@ export class App {
     this.resolve = seams.resolve;
     this.clientVersion = clientVersionOf(seams.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
-    this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions);
+    this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions, () => {
+      this.pool?.inFlightChanged();
+    });
     // The credential's files are checked here, before anything dials: a configured secret that is
     // not there is a deployment error, not a stream of failed fetches.
     this.credentials = buildCredentials(
@@ -2122,6 +2148,7 @@ export class App {
     this.outboundStreams.set(id, stream);
     const close = (): void => {
       this.outboundStreams.delete(id);
+      this.pool?.inFlightChanged();
     };
     const cleanup = (): void => {
       close();
@@ -2457,6 +2484,7 @@ export class App {
       onEnd: (connection) => this.streamEnded(connection),
       onTick: () => this.refreshCredentials(),
       handlersInFlight: () => this.active.size,
+      inFlight: (connection) => this.connectionBusy(connection),
       processors: () => this.processorStatuses(),
       ...(this.resolve === undefined ? {} : { resolve: this.resolve }),
     });
@@ -3028,6 +3056,41 @@ export class App {
     this.failPending(connection);
   }
 
+  /**
+   * True while anything of the instance is in flight on `connection`: a request pending its
+   * answer, a gather, an outbound stream or subscription, a served stream or subscription, or a
+   * handler running (or waiting for a handler slot). A drained DNS address waits for this to be
+   * false before it closes its stream.
+   */
+  private connectionBusy(connection: RegisteredConnection): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.connection === connection) {
+        return true;
+      }
+    }
+    for (const gather of this.gathers.values()) {
+      if (gather.connection === connection) {
+        return true;
+      }
+    }
+    for (const stream of this.outboundStreams.values()) {
+      if (stream.connection === connection) {
+        return true;
+      }
+    }
+    for (const stream of this.servedStreams.values()) {
+      if (stream.connection === connection) {
+        return true;
+      }
+    }
+    for (const active of this.active.values()) {
+      if (active.connection === connection) {
+        return true;
+      }
+    }
+    return this.subscriptions.busyOn(connection);
+  }
+
   /** @internal The plane a test reads (the route test drives it through `routeForTest`). */
   controlPlaneForTest(): ProcessorControlPlane | undefined {
     return this.controlPlane;
@@ -3207,7 +3270,7 @@ export class App {
       }
       const { entry, caller, authorization } = admission;
       const controller = new AbortController();
-      this.active.set(request.id, { requestId: request.id, controller });
+      this.active.set(request.id, { requestId: request.id, controller, connection });
       // The local capacity, announced as `Register.initial_permits`: no more handlers run at once,
       // so a hub that ignores flow control still cannot overrun the instance.
       await this.slots.acquire();
@@ -3262,6 +3325,7 @@ export class App {
         this.sendReply(connection, request.id, { $case: 'payload', payload: bytes });
       } finally {
         this.active.delete(request.id);
+        this.pool?.inFlightChanged();
         this.slots.release();
       }
     } finally {
@@ -3286,7 +3350,7 @@ export class App {
       }
       const { entry, caller, authorization } = admission;
       const controller = new AbortController();
-      this.active.set(request.id, { requestId: request.id, controller });
+      this.active.set(request.id, { requestId: request.id, controller, connection });
       const credit = new StreamCredit(request.initialCredit === 0 ? DEFAULT_INITIAL_CREDIT : request.initialCredit);
       const served = new ServedStream(request.id, connection, credit);
       this.servedStreams.set(request.id, served);
@@ -3345,6 +3409,7 @@ export class App {
       } finally {
         this.active.delete(request.id);
         this.servedStreams.delete(request.id);
+        this.pool?.inFlightChanged();
       }
     } finally {
       connection.permits.finished();
@@ -3464,6 +3529,7 @@ export class App {
     }
     this.pending.delete(reply.requestId);
     this.clearPending(pending);
+    this.pool?.inFlightChanged();
     if (reply.result?.$case === 'payload') {
       try {
         pending.resolve(
@@ -3493,6 +3559,7 @@ export class App {
       }
       this.gathers.delete(error.requestId);
       this.clearGather(gather);
+      this.pool?.inFlightChanged();
       gather.fail(errorFromWire(gather.type, error));
       return;
     }
@@ -3550,6 +3617,7 @@ export class App {
       }
       this.gathers.delete(end.requestId);
       this.clearGather(gather);
+      this.pool?.inFlightChanged();
       if (end.error !== undefined) {
         gather.fail(errorFromWire(gather.type, end.error));
         return;
@@ -3570,6 +3638,7 @@ export class App {
     }
     this.gathers.delete(id);
     this.clearGather(gather);
+    this.pool?.inFlightChanged();
     try {
       gather.connection.send(
         ClientMessage.create({
@@ -3589,6 +3658,7 @@ export class App {
     }
     this.gathers.delete(id);
     this.clearGather(gather);
+    this.pool?.inFlightChanged();
   }
 
   private clearGather(gather: PendingGather): void {
@@ -3609,6 +3679,7 @@ export class App {
       }
       this.gathers.delete(id);
       this.clearGather(gather);
+      this.pool?.inFlightChanged();
       gather.fail(new OutcomeUnknownError(`the hub stream ended before the gather of '${gather.type}' answered`));
     }
     for (const [id, stream] of this.outboundStreams) {
@@ -3616,6 +3687,7 @@ export class App {
         continue;
       }
       this.outboundStreams.delete(id);
+      this.pool?.inFlightChanged();
       stream.lost();
     }
     // A streaming request served here held its permit for a stream the hub has forgotten: cancel
@@ -3625,6 +3697,7 @@ export class App {
         continue;
       }
       this.servedStreams.delete(id);
+      this.pool?.inFlightChanged();
       served.cancel();
       this.active.get(id)?.controller.abort();
     }
@@ -3635,6 +3708,7 @@ export class App {
       }
       this.pending.delete(id);
       this.clearPending(pending);
+      this.pool?.inFlightChanged();
       pending.reject(new OutcomeUnknownError(`the hub stream ended before '${pending.type}' answered`));
     }
   }
@@ -3654,6 +3728,7 @@ export class App {
       this.clearPending(pending);
       pending.reject(error);
     }
+    this.pool?.inFlightChanged();
   }
 
   private clearPending(pending: PendingCall): void {
@@ -3672,6 +3747,7 @@ export class App {
     }
     this.pending.delete(id);
     this.clearPending(pending);
+    this.pool?.inFlightChanged();
     try {
       pending.connection.send(
         ClientMessage.create({
@@ -3859,6 +3935,7 @@ export class App {
       decode: (part) => decodeMessageValue(item, part.payload),
       close: () => {
         this.outboundStreams.delete(id);
+        this.pool?.inFlightChanged();
       },
     };
   }
@@ -4158,6 +4235,7 @@ export class App {
     }
     this.pending.delete(pending.id);
     this.clearPending(pending);
+    this.pool?.inFlightChanged();
     pending.reject(error);
   }
 
