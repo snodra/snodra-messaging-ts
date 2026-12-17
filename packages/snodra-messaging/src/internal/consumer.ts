@@ -218,6 +218,10 @@ export class EventConsumer {
   private readonly closedSubscriptions = new WeakSet<EventStoreSubscription>();
   private startPromise: Promise<void> | undefined;
   private stopPromise: Promise<void> | undefined;
+  /** The reader loop's promise; resolves once the reader and its last record ended. */
+  private readerDone: Promise<void> | undefined;
+  /** Whether the reader loop is still running (a stopped consumer left behind keeps it true). */
+  private readerActive = false;
   /** The (type, version) pairs already reported as skipped, so one publisher is named once. */
   private readonly skippedVersions = new Set<string>();
   /** The table reached its cap: the "too many distinct skipped versions" sentence was reported. */
@@ -521,14 +525,19 @@ export class EventConsumer {
     }
     this.started = true;
     this.readControl().catch(() => undefined);
+    this.readerActive = true;
     // The read loop handles every failure it expects; anything else (a foreign store that resolves
     // no subscription, a Clock seam that throws) must be reported and end the consumer instead of
     // becoming an unhandled rejection that crashes the process.
-    void this.run().catch((error: unknown) => {
-      warn(`the event processor ${this.processor} stopped with an unexpected error`, detail(error));
-      this.failing(detail(error));
-      this.stopController.abort();
-    });
+    this.readerDone = this.run()
+      .catch((error: unknown) => {
+        warn(`the event processor ${this.processor} stopped with an unexpected error`, detail(error));
+        this.failing(detail(error));
+        this.stopController.abort();
+      })
+      .finally(() => {
+        this.readerActive = false;
+      });
   }
 
   /** Reads the processor's control document once: a pause another instance wrote holds this one too. */
@@ -557,6 +566,47 @@ export class EventConsumer {
   stop(): Promise<void> {
     this.stopPromise ??= this.stopNow();
     return this.stopPromise;
+  }
+
+  /** True once the reader loop ended and no record is in hand (a handler that ignored the abort keeps it false). */
+  get stopped(): boolean {
+    return !this.readerActive && this.inHand === undefined;
+  }
+
+  /**
+   * Stops reading within `boundMs` (from `arrivedAtMs` when given, else from now) and resolves true
+   * only when the reader and the record in hand ended inside the bound. A handler or reader still
+   * running at the bound is left behind, already told to stop, and false lets the control plane
+   * refuse; a later call waits for it again, and nothing starts a new reader beside it.
+   */
+  stopWithin(boundMs: number, arrivedAtMs?: number): Promise<boolean> {
+    if (!this.stopController.signal.aborted) {
+      this.stopController.abort();
+    }
+    const deadline = arrivedAtMs === undefined ? this.clock.now() + boundMs : arrivedAtMs + boundMs;
+    return this.waitStopped(deadline, boundMs);
+  }
+
+  private async waitStopped(deadline: number, boundMs: number): Promise<boolean> {
+    const remaining = (): number => Math.max(0, deadline - this.clock.now());
+    const reader = this.readerDone;
+    if (reader !== undefined) {
+      if (await settleWithin(this.clock, reader, remaining())) {
+        return true;
+      }
+      warn(
+        `the event processor ${this.processor} did not stop within ${durationText(boundMs)}: a handler is still running (the reader is left behind, already told to stop)`,
+      );
+      return false;
+    }
+    const inHand = this.inHand;
+    if (inHand !== undefined && !(await settleWithin(this.clock, inHand, remaining()))) {
+      warn(
+        `the event processor ${this.processor} did not stop within ${durationText(boundMs)}: a handler is still running (the reader is left behind, already told to stop)`,
+      );
+      return false;
+    }
+    return true;
   }
 
   private async stopNow(): Promise<void> {

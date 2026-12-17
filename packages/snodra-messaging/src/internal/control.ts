@@ -60,6 +60,12 @@ export const CONTROL_POLL_MS = 5_000;
 /** The shortest lease a `ResetPrepare` may ask for (the hub asks for 30 s). */
 export const MIN_RESET_LEASE_MS = 1_000;
 
+/**
+ * How long a reset prepare waits, from its arrival, for the processor's consumer to stop (and how
+ * long a poll's stop waits): 8 s, leaving 2 s of the hub's 10 s control timeout.
+ */
+export const RESET_PREPARE_BOUND_MS = 8_000;
+
 /** The executor of a reset extends its lease at least this often (at most a third of the lease). */
 export const LEASE_EXTENSION_MS = 10_000;
 
@@ -167,6 +173,8 @@ export class ProcessorControl {
   private readonly deadLetterMode: DeadLetterMode;
   private readonly letters: DeadLetterAdmin;
   private readonly slots = new Map<string, Slot>();
+  /** When each prepare request arrived: its 8 s bound counts from there, queue wait included. */
+  private readonly prepareArrivals = new WeakMap<ControlRequest, number>();
   private pollTimer: ClockTimer | undefined;
   private sampleTimer: ClockTimer | undefined;
   /** A parked-letter resample is queued or running: later kicks join it. */
@@ -317,6 +325,9 @@ export class ProcessorControl {
       return;
     }
     const prepare = request.action?.$case === 'resetPrepare' ? request.action.resetPrepare : undefined;
+    if (prepare !== undefined) {
+      this.prepareArrivals.set(request, this.clock.now());
+    }
     if (prepare !== undefined && Number(prepare.leaseMs) < MIN_RESET_LEASE_MS) {
       this.answer(request, connection, this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, BAD_PREPARE));
       return;
@@ -494,6 +505,14 @@ export class ProcessorControl {
     const processor = slot.processor;
     const now = this.clock.now();
     if (await this.store.control.extend(processor, op, now + leaseMs, now)) {
+      // Renewal is a prepare too: it answers ok only once the consumer has left the subscription,
+      // waiting at most the prepare bound from this request's arrival.
+      if (slot.running || !slot.consumer.stopped) {
+        const stopped = await this.stopConsumer(slot, this.prepareArrivals.get(request));
+        if (!stopped) {
+          return this.notStopped(request, processor, op);
+        }
+      }
       return this.ok(request, 'lease renewed');
     }
     // Its lease passed and was cleared, or it finished meanwhile: a late renewal must not take the free lock.
@@ -545,11 +564,26 @@ export class ProcessorControl {
     slot.held = { id: op, leaseMs };
     slot.changes += 1;
     slot.consumer.operationId = op;
-    if (slot.running) {
-      // The consumer leaves its subscription: a reset must move positions nobody reads.
-      await this.stopConsumer(slot);
+    // The consumer leaves its subscription: a reset must move positions nobody reads. The stop
+    // waits at most 8 s from this request's arrival; a handler still running at the bound refuses
+    // and keeps the lock, never answering ok while it may still read or acknowledge records.
+    let stopped = true;
+    if (slot.running || !slot.consumer.stopped) {
+      stopped = await this.stopConsumer(slot, this.prepareArrivals.get(request));
+    }
+    if (!stopped) {
+      return this.notStopped(request, processor, op);
     }
     return this.ok(request, `stopped, left the subscription ${slot.consumer.spec.name}`);
+  }
+
+  /** The prepare bound passed with a reader or handler still running: FAILED, the lock kept. */
+  private notStopped(request: ControlRequest, processor: string, op: string): ControlReply {
+    return this.refused(
+      request,
+      ControlRefusal.CONTROL_REFUSAL_FAILED,
+      `the subscription did not stop within ${durationText(RESET_PREPARE_BOUND_MS)}: the handler of the record in hand of processor ${processor} is still running (it ignored its cancellation); operation ${op} keeps the lock`,
+    );
   }
 
   private async execute(slot: Slot, request: ControlRequest): Promise<ControlReply> {
@@ -1121,6 +1155,11 @@ export class ProcessorControl {
       return;
     }
     if (slot.terminal) {
+      // A stopped consumer whose handler or reader ignored its abort is still running: never
+      // start a second reader beside it; a later poll starts one once it has ended.
+      if (!slot.consumer.stopped) {
+        return;
+      }
       slot.consumer = this.buildConsumer(slot.processor);
       slot.terminal = false;
       this.listen(slot);
@@ -1140,14 +1179,20 @@ export class ProcessorControl {
     }
   }
 
-  /** Stops the slot's consumer for good: `EventConsumer.stop()` is terminal, so a restart rebuilds one. */
-  private async stopConsumer(slot: Slot): Promise<void> {
+  /**
+   * Stops the slot's consumer for good within the prepare bound (from `arrivedAtMs` when given):
+   * `EventConsumer.stop()` is terminal, so a restart rebuilds one once the old one ended. True
+   * when nothing of it runs any more; false when a handler or reader still runs, left behind
+   * already told to stop.
+   */
+  private async stopConsumer(slot: Slot, arrivedAtMs?: number): Promise<boolean> {
     slot.running = false;
     slot.terminal = true;
     try {
-      await slot.consumer.stop();
+      return await slot.consumer.stopWithin(RESET_PREPARE_BOUND_MS, arrivedAtMs);
     } catch (error) {
       warn(`stopping the event processor ${slot.processor} failed`, detail(error));
+      return false;
     }
   }
 

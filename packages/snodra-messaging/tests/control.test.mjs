@@ -372,6 +372,136 @@ controlTest('a good prepare takes the lock, stops the consumer and answers ok', 
   }
 });
 
+controlTest('a prepare waits at most 8s for a handler ignoring its abort and keeps the lock refusing', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.add(OrderPlaced, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane, store } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await harness.eventStore.publish(outgoing('slow-1', 'o-1'));
+    await entered.promise;
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.advance(5_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(connection.sent.length, 0, 'a cancelled handler still running is waited for, never ok at 5s');
+    clock.advance(2_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(connection.sent.length, 0, 'still inside the 8s bound');
+    clock.advance(1);
+    const reply = await replyOf(connection, 'p');
+    assert.equal(reply.result.$case, 'refused');
+    assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_FAILED);
+    assert.match(reply.result.refused.message, /^the subscription did not stop within 8s: /);
+    assert.match(reply.result.refused.message, /operation op-1 keeps the lock/i);
+    const state = await store.control.get('default');
+    assert.equal(state.operation?.id, 'op-1', 'the lock stays taken after the failed prepare');
+    assert.equal(harness.built[0].stopped, false, 'the handler is left behind, still running');
+
+    // A renewal of the same operation is a prepare too: it never answers ok while the handler runs.
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p2' }), connection);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.advance(7_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(connection.sent.length, 1, 'the renewal waits within its own 8s bound');
+    clock.advance(1);
+    const renewed = await replyOf(connection, 'p2');
+    assert.equal(renewed.result.$case, 'refused');
+    assert.equal(renewed.result.refused.code, ControlRefusal.CONTROL_REFUSAL_FAILED);
+    const kept = await store.control.get('default');
+    assert.equal(kept.operation?.leaseUntilMs, 38_000, 'the lease was extended and the lock stays taken');
+  } finally {
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    plane.detach();
+  }
+});
+
+controlTest('a cancelled handler that returns inside the bound still lets the prepare answer ok', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.add(OrderPlaced, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await harness.eventStore.publish(outgoing('slow-2', 'o-1'));
+    await entered.promise;
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.advance(7_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(connection.sent.length, 0, 'the handler still runs inside the bound');
+    release.resolve();
+    const reply = await replyOf(connection, 'p');
+    assert.equal(reply.result.$case, 'ok');
+    assert.equal(reply.result.ok.detail, `stopped, left the subscription ${SUBSCRIPTION}`);
+  } finally {
+    release.resolve();
+    plane.detach();
+  }
+});
+
+controlTest('a poll stop waits at most 8s, leaves a stuck reader behind and starts again only once it ended', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.add(OrderPlaced, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane, store } = harness;
+  await harness.start();
+  try {
+    await harness.eventStore.publish(outgoing('slow-3', 'o-1'));
+    await entered.promise;
+    await store.control.lock('default', 'foreign-op', 1_000_000, 0);
+    let polled = false;
+    const polling = plane.pollOnce().then(() => {
+      polled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.advance(7_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(polled, false, 'the poll stop is still bounded by 8s');
+    clock.advance(1);
+    await polling;
+    assert.equal(polled, true);
+    assert.equal(harness.built.length, 1, 'no new reader starts beside the left-behind one');
+    assert.equal(harness.built[0].stopped, false);
+
+    // The lock gone but the old reader still stuck: a poll must not start a second consumer.
+    await store.control.release('default', 'foreign-op', 9_000);
+    await plane.pollOnce();
+    assert.equal(harness.built.length, 1, 'a reader still running is never joined by another');
+
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await plane.pollOnce();
+    await waitFor(() => harness.built.length === 2, 'a fresh consumer after the old reader ended');
+  } finally {
+    release.resolve();
+    plane.detach();
+  }
+});
+
 controlTest('a renewal whose lock is gone answers NOT_PREPARED and never takes the lock', async () => {
   const harness = planeHarness();
   const { plane, store } = harness;
