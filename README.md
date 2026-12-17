@@ -60,7 +60,7 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
   fixture (`sagaFixture`), and an app with no hub and the in-memory stores runs a service in one process.
 - **Checked by tests anyone can run**: feature level 4 (sagas) of the
   [library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/) is claimed as of 0.4.0:
-  the conformance runner's 39 checks prove level 1 on every push, and the add-on kits (28 message-store checks at level
+  the conformance runner's 39 checks prove level 1 on every push, and the add-on kits (30 message-store checks at level
   4), the cross-language stores interop run (39 scenarios with Go and Python) and the library's own tests prove levels
   2 to 4.
 
@@ -86,16 +86,17 @@ and each add-on depends on `snodra-messaging` pinned to its own version. The pub
 | Add-on | Package | Holds |
 |---|---|---|
 | Kafka event store | [`snodra-messaging-kafka`](packages/snodra-messaging-kafka/) | Events, in ordered partitions, with `replay`, `lag` and `native-dead-letter`; it also reads a partner's topic (`kafkaExternalSource`) |
-| RabbitMQ Streams event store | [`snodra-messaging-rabbitmq`](packages/snodra-messaging-rabbitmq/) | Events, in a partitioned super stream, with `lag` and `native-dead-letter`; no `replay` (SG-32) |
+| RabbitMQ Streams event store | [`snodra-messaging-rabbitmq`](packages/snodra-messaging-rabbitmq/) | Events, in a partitioned super stream, with `browse`, `lag` and `native-dead-letter`; no `replay` |
 | MongoDB message store | [`snodra-messaging-mongo`](packages/snodra-messaging-mongo/) | Outbox, markers, dead letters, processor control, external calls and saga records, in the shared collections |
 | SQL message store | [`snodra-messaging-sql`](packages/snodra-messaging-sql/) | The same, on PostgreSQL or MySQL, in the shared V1 tables |
 | OpenTelemetry | [`snodra-messaging-observability`](packages/snodra-messaging-observability/) | Metrics and traces with the standard Snodra instrument names |
 
 A service needs one event store and one message store, passed to `new App(settings, { eventStore, store })`. The
-event stores follow the shared wire layouts and declare their capabilities; the library has no event browser, so they
-declare no `browse`. The RabbitMQ Streams add-on declares no `replay`: its pinned client cannot obtain a chunk's
-timestamp or a stream's first record, so `admin()` throws `EventStoreUnsupportedError('replay')`
-([`SPEC-GAPS.md`](SPEC-GAPS.md), SG-32). The message stores follow the shared SQL V1 and MongoDB layouts. The settings
+event stores follow the shared wire layouts and declare the shared capability set (`replay`, `browse`, `lag` and
+`native-dead-letter` as each supports; the library ships no event browser interface, and an add-on declares `browse`
+because another program can read its records). The RabbitMQ Streams add-on declares no `replay`: its pinned client
+cannot obtain a chunk's timestamp or a stream's first record, so `admin()` throws
+`EventStoreUnsupportedError('replay')`. The message stores follow the shared SQL V1 and MongoDB layouts. The settings
 and guarantees are on <https://snodra.damoreira.com/docs/add-ons/>.
 
 ## A message type
@@ -196,8 +197,7 @@ checked-in schema as this one ([Services in different languages](https://snodra.
 - The add-ons: [Add-ons](https://snodra.damoreira.com/docs/add-ons/), and each package's README.
 - A complete service: [`examples/events-service`](examples/events-service/) (the code above: an orders service on the
   in-memory stores, with two processors, the pause, a reset handler and a dead-letter retry, runnable without a hub).
-- The library speaks the Snodra protocol (`snodra.hub.v1`). Where the specification is silent,
-  [`SPEC-GAPS.md`](SPEC-GAPS.md) records what this library does.
+- The library speaks the Snodra protocol (`snodra.hub.v1`) and the shared library-author specification.
 - The other languages: <https://snodra.damoreira.com/>.
 
 ## Contributing

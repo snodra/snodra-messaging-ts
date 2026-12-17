@@ -83,7 +83,6 @@ export class EventRegistry {
       );
     }
     const label = labelOf(handler, processor);
-    // TODO(spec-gap): SG-21
     for (const types of this.byProcessor.values()) {
       for (const other of types.get(definition.type) ?? []) {
         if (other.version !== definition.version) {

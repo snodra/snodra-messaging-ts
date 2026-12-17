@@ -55,7 +55,7 @@ export interface HubTransport {
   channelOptions(): Partial<ClientOptions> | undefined;
   /** The client certificate last read (the files' at build before the first connection). */
   certificate(): ClientCertificateInfo | undefined;
-   /**
+  /**
    * Reads the files again: a changed pair that is valid (same checks, already valid and not
    * expired) becomes the current pair, counts a rotation and returns true; one that is not valid
    * is kept out (the last good pair stays) and returns false (`L1-MTLS`).
@@ -315,11 +315,7 @@ class TlsTransport implements HubTransport {
         `the client certificate ${this.current.info.fingerprint} of ${this.service} expired at ${new Date(this.current.info.notAfter).toISOString()}: renew the files`,
       );
     }
-    return this.seams.createSsl(
-      this.ca ?? null,
-      this.current?.keyPem ?? null,
-      this.current?.certPem ?? null,
-    );
+    return this.seams.createSsl(this.ca ?? null, this.current?.keyPem ?? null, this.current?.certPem ?? null);
   }
 
   channelOptions(): Partial<ClientOptions> | undefined {

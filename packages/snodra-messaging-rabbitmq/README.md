@@ -22,8 +22,8 @@ The RabbitMQ Streams event-store add-on of `snodra-messaging`: the core's `Event
 the stream plugin, on the layout the published
 [RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
 fix, so a record any official Snodra library writes is read here and the other way round. Feature level 4 (sagas),
-claimed by the library as of 0.4.0, adds nothing to an event store, and this one stays at its level-3 capabilities (no
-`replay`, SG-32). Its API is not fixed before v1.
+claimed by the library as of 0.4.0, adds nothing to an event store, and this one stays at its capabilities: `browse`,
+`lag` and `native-dead-letter`, with no `replay`. Its API is not fixed before v1.
 
 ## Install
 
@@ -65,7 +65,7 @@ const app = new App(settingsFromEnv(), {
 | `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
 | `offsetStoreInterval` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`, unit form `_OFFSET_STORE_INTERVAL`) | or this often, whichever comes first |
 | `confirmTimeout` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`, unit form `_CONFIRM_TIMEOUT`) | the longest a publish waits for the broker's confirm |
-| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread (no replay, SG-32) |
+| `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread (no replay) |
 | `managementUsername` / `managementPassword` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_USERNAME`, `SNODRA_RABBITMQ_MANAGEMENT_PASSWORD`) | the management API's own login |
 | `managementPasswordFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE`) | a file holding the management password, read only when a URL is set; it wins |
 | `managementCaFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_CA_FILE`) | the CA an `https` management API is verified against; no default |
@@ -87,10 +87,10 @@ password file is read only with a management URL, so a service without a reset d
 
 ### Guarantees
 
-The add-on declares the capabilities **`lag`** and **`native-dead-letter`**. It has no event browser and declares no
-`browse`; it declares no `replay` at level 3 either, because the pinned client cannot obtain a chunk's timestamp or a
-stream's first record, so `admin()` throws `EventStoreUnsupportedError('replay')` and nothing declares a capability the
-store does not honour (SG-32).
+The add-on declares **`browse`**, **`lag`** and **`native-dead-letter`** (the library ships no event browser
+interface; `browse` is declared because another program can read the streams' records). It declares no `replay`:
+the pinned client cannot obtain a chunk's timestamp or a stream's first record, so `admin()` throws
+`EventStoreUnsupportedError('replay')`.
 
 - **Publish**: the outbox relay hands it one event; it returns once the broker confirmed it, one event at a time. A
   message over the frame limit, a refused authorization (`access_refused`) or an oversized frame (`frame_too_large`) is
@@ -125,31 +125,25 @@ The dead-letter source is the plain stream `<source>.dlt`; the store publishes t
 patched function in its own `dist` (`src/client-patch.ts`, installed on the client's prototype before the first
 connection), so a packed tarball behaves the same with `--ignore-scripts` as without: nothing rewrites `node_modules`
 and there is no `patch-package` postinstall. The same module adds smaller hooks the client's public API leaves out — the
-`active` flag of a consumer update, which tells an assignment from a revocation, and two readers that accept what the
-other libraries write: an empty header value (see the limits below) and a `group-sequence` in the compact one-byte form
-a Go client writes (the stock reader consumes four bytes of the next section and ends the connection). Because the
-copies are the client's own functions, the install refuses any client version but the pinned `1.1.0` and checks that
-the four members it replaces exist: a bumped or de-duplicated client fails with `EventStoreUnsupportedError` naming
-the version instead of being mis-patched.
+`active` flag of a consumer update, which tells an assignment from a revocation; two readers that accept what the
+other libraries write: an empty header value, an AMQP null or an empty string, and a `group-sequence` in the compact
+one-byte form a Go client writes (the stock reader consumes four bytes of the next section and ends the connection);
+and the encoder, whose stock version writes an empty string as an AMQP null, where this one writes an empty AMQP
+string (an empty header value and an empty key included). Because the copies are the client's own functions, the
+install refuses any client version but the pinned `1.1.0` and checks that the six members it replaces exist: a bumped
+or de-duplicated client fails with `EventStoreUnsupportedError` naming the version instead of being mis-patched.
 
 ### Limits
 
-- **No replay, no browse.** `admin()` throws at level 3 as at level 2 (SG-32): `members()`/`plan()`/`apply()` are
-  unreachable without `replay`. The management settings are accepted but unread at every level, so a shared
-  deployment's environment is unchanged.
+- **No replay.** `admin()` throws at level 3 as at level 2: `members()`/`plan()`/`apply()` are unreachable without
+  `replay`. The management settings are accepted but unread at every level, so a shared deployment's environment is
+  unchanged.
 - **A delivery's time is the event's `timestamp` header, not the chunk's.** The client discards a delivered chunk's
   timestamp, so the add-on reports the publishing record's time: it is the append time to the millisecond for an event
-  this library publishes, and it does not move when the event is delivered again (SG-28).
-- **An empty header value is an AMQP null on the wire.** The client writes an empty string as null, and reads both as
-  the empty value the header means; a reader that refuses nulls (the stock client does) sees no value (SG-26).
-- **A `group-sequence` of zero is one byte.** A Go client writes the field in the AMQP `uint0` form; the stock reader
-  assumes a four-byte uint and desynchronises on the next section (SG-31). The add-on's reader reads every property by
-  its own format code.
-- **An empty key carries no `x-routing-key` annotation.** The client has no way to write an empty AMQP string, so the
-  annotation is left out; the routing still uses the empty key (SG-27).
+  this library publishes, and it does not move when the event is delivered again.
 - **The consumer's connection may be a replica.** The client picks a replica for a consumer, so an offset read or a
-  read-back goes to whichever node the consumer sits on rather than to the partition's leader (SG-29). On one node the
-  two are the same.
+  read-back goes to whichever node the consumer sits on rather than to the partition's leader. On one node the two are
+  the same.
 - **`lag` is a lower bound until a partition delivered something.** The add-on knows a partition's head from the
   records it saw; before the first delivery it counts the records it holds, not the ones the stream has.
 - **No partner source.** The core reads partner sources (`app.externalSource`), but this add-on ships no provider for a
@@ -176,8 +170,8 @@ fallback to the stream user's. `tests/rabbitmq-kit.test.mjs` starts
 `rabbitmq@sha256:753099a19b577c322117f793f864b3129cbba96d40317221a69d73976e3c843c` (RabbitMQ 4.4.0 with the stream,
 stream-management and management plugins) through `tests/support/containers.mjs`, creates a super stream with six
 partitions and its dead-letter stream, and runs the event-store conformance kit at level 2 (all nine checks) and at
-level 3 (the nine plus the four capability checks this store's set picks: `admin_without_replay_is_unsupported`,
-`lag_counts_unacked`, `dead_letter_source_receives` and `no_browser_without_capability`); it also pins the message
+level 3 (the nine plus the three capability checks this store's set picks: `admin_without_replay_is_unsupported`,
+`lag_counts_unacked` and `dead_letter_source_receives`; `browse` skips `no_browser_without_capability`); it also pins the message
 layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored offset,
 the 5 s and every-N-acknowledgements offset stores, the crash redelivery and the oversized frame. It skips without
 Docker locally and fails instead in CI.

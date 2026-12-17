@@ -4,16 +4,14 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
-
 import { createRequire } from 'node:module';
+import test from 'node:test';
 import { ApplicationProperties } from 'rabbitmq-stream-js-client/dist/amqp10/applicationProperties.js';
 import { Properties } from 'rabbitmq-stream-js-client/dist/amqp10/properties.js';
 import { BufferDataWriter } from 'rabbitmq-stream-js-client/dist/requests/buffer_data_writer.js';
 import { BufferDataReader } from 'rabbitmq-stream-js-client/dist/response_decoder.js';
-import { installClientPatch } from '../dist/client-patch.js';
-
 import { EVENT_HEADERS } from 'snodra-messaging';
+import { installClientPatch } from '../dist/client-patch.js';
 
 installClientPatch();
 
@@ -60,7 +58,6 @@ test('an empty header value is read as an empty string, a null too', () => {
   assert.deepEqual(ApplicationProperties.parse(reader, elements), { id: 'xyz', empty: '', nul: '' });
   assert.equal(reader.position(), map.length);
 });
-
 
 test('the patched encoder writes an empty header and an empty annotation as an empty AMQP string', () => {
   const encoder = createRequire(import.meta.url)('rabbitmq-stream-js-client/dist/amqp10/encoder.js');

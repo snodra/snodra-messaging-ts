@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { status } from '@grpc/grpc-js';
+import { ErrorCode, Reply, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
+import * as api from '../dist/index.js';
 import {
   App,
   ConfigurationError,
+  durationText,
   InvalidRequestError,
   MemoryEventStore,
   MemoryStore,
@@ -11,10 +14,7 @@ import {
   Rejected,
   t,
 } from '../dist/index.js';
-import * as api from '../dist/index.js';
 import { resolveSettings, settingsFromEnv } from '../dist/settings.js';
-import { durationText } from '../dist/index.js';
-import { ErrorCode, Reply, RequestKind, ServerMessage } from '../dist/hubpb/hub.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -58,8 +58,11 @@ test('the retry multiplier accepts decimal forms with a sign and exponent, never
   ]) {
     assert.equal(parseFloat(String(expected)), expected);
     assert.equal(
-      settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_RETRY_ENABLED: 'true', SNODRA_SERVER_RETRY_MULTIPLIER: text })
-        .retry?.multiplier,
+      settingsFromEnv({
+        SNODRA_SERVICE_NAME: 'svc',
+        SNODRA_SERVER_RETRY_ENABLED: 'true',
+        SNODRA_SERVER_RETRY_MULTIPLIER: text,
+      }).retry?.multiplier,
       expected,
       text,
     );
@@ -110,10 +113,7 @@ test('the saga relay lease at or below the 10ms heartbeat floor is refused namin
     );
   }
   assert.equal(resolveSettings({ serviceName: 'svc', sagasRelayLease: 11 }).sagasRelayLease, 11);
-  assert.equal(
-    settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SAGAS_RELAY_LEASE: '11ms' }).sagasRelayLease,
-    11,
-  );
+  assert.equal(settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SAGAS_RELAY_LEASE: '11ms' }).sagasRelayLease, 11);
 });
 
 test('a retention not longer than the lease it guards fails the app naming both settings', async () => {
@@ -327,10 +327,7 @@ test('ready() waits to its timeout and reports false when not started, hubless, 
   clock.advance(100);
   assert.equal(await waiting, false, 'no ack within the timeout is false');
 
-  const hubless = new App(
-    { serviceName: 'orders-service', instanceId: 'i-2', hubEnabled: false },
-    { clock },
-  );
+  const hubless = new App({ serviceName: 'orders-service', instanceId: 'i-2', hubEnabled: false }, { clock });
   await hubless.start();
   const hublessWait = hubless.ready(30);
   await flush();

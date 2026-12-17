@@ -617,10 +617,9 @@ class OAuth2Source implements TokenSource {
       lifetimeMs = Math.min(expiresIn * 1000, MAX_TOKEN_LIFETIME_MS);
     } else if (!this.warnedNoExpiry) {
       this.warnedNoExpiry = true;
-      process.emitWarning(
-        'the token endpoint answered without an expires_in: assuming a 60s token lifetime',
-        { code: 'SNODRA_CREDENTIALS' },
-      );
+      process.emitWarning('the token endpoint answered without an expires_in: assuming a 60s token lifetime', {
+        code: 'SNODRA_CREDENTIALS',
+      });
     }
     return { value, expiresAt: this.clock.now() + lifetimeMs };
   }

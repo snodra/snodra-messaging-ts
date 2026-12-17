@@ -7,7 +7,7 @@
  * - **Every write commits on its own**, outside any transaction (the `upsert`s below), so a pause,
  *   a lock or a replay range outlives a handler that rolls back.
  * - **A lock is a renewal after a conditional take.** The holder renews by its own operation id
- *   (whatever the lease says, SG-37); otherwise the take matches only a free lock or one whose
+ *   (whatever the lease says); otherwise the take matches only a free lock or one whose
  *   holder's lease has passed (`operation: null` or `operation.leaseUntil <= now`), and a refusal
  *   reads the document once to name the holder. A take whose upsert failed on a duplicate key may
  *   still find the same operation holding it: another instance prepared it concurrently, and a
@@ -168,9 +168,8 @@ export class MongoControl implements ProcessorControlStore {
 
   /**
    * Moves the lease of `operation` when it holds the lock, whatever the lease says: a lapsed holder
-   * keeps it until another operation has taken it (SG-37). How many documents it wrote.
+   * keeps it until another operation has taken it. How many documents it wrote.
    */
-  // TODO(spec-gap): SG-37
   async #renew(processor: string, operation: string, leaseUntilMs: number, nowMs: number): Promise<number> {
     const seam = this.#seam;
     try {

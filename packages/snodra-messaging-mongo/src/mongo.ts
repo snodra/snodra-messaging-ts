@@ -23,7 +23,7 @@
  *   a field it does not know. A marker is `{_id, type, processedAt}`, plus `processor`,
  *   `topic`, `partition` and `offset` on a stage-1 marker, a canonical segment stored as an `Int32`
  *   and a canonical position as a `Long`.
- * - **The payload keeps its digits (SG-1).** The client is opened with `promoteValues: false`, so
+ * - **The payload keeps its digits.** The client is opened with `promoteValues: false`, so
  *   the store reads the stored BSON types instead of the driver's promoted JavaScript values, and
  *   it re-encodes the payload to compact relaxed Extended JSON itself: a `Long` keeps its digits
  *   instead of passing through a `number`, so an integer above 2^53 is refused on decode rather
@@ -62,12 +62,12 @@ import {
   type MongoClientOptions,
   MongoError,
 } from 'mongodb';
-import { durationText } from 'snodra-messaging';
 import {
   ConfigurationError,
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
+  durationText,
   type ExternalCallStore,
   envDuration,
   envValue,
@@ -1157,7 +1157,9 @@ function resolveConfig(config: MongoConfig): Settings {
   for (const [field, variable, fallback] of RETENTIONS) {
     const value = config[field] ?? fallback;
     if (!Number.isSafeInteger(value) || value < 1) {
-      throw configuration(`needs a positive whole ${field} (${variable}) in milliseconds, has ${Number.isFinite(value) ? durationText(value) : String(value)}`);
+      throw configuration(
+        `needs a positive whole ${field} (${variable}) in milliseconds, has ${Number.isFinite(value) ? durationText(value) : String(value)}`,
+      );
     }
     if (Math.floor(value / 1000) > INT32_MAX) {
       throw configuration(
@@ -1384,7 +1386,7 @@ function numberValue(number: JsonNumber): unknown {
 /**
  * The stored payload as compact relaxed Extended JSON, written here rather than by the driver's
  * `EJSON.stringify`, which turns a `Long` into a JavaScript number and would round an integer above
- * 2^53 (SG-1). A `Long` keeps its digits.
+ * 2^53. A `Long` keeps its digits.
  */
 function payloadText(document: Document): string {
   return relaxedJSON(document, 'payload');

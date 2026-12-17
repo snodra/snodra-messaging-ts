@@ -28,7 +28,7 @@
  *   in use (an unsent outbox entry, a live saga, a pending dispatch entry, a scheduled deadline)
  *   is never deleted. `purgeExpired()` is the same purge as a public call.
  * - **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and round an integer
- *   above 2^53 (SG-1); the store reads every JSON column as text through a per-pool type override
+ *   above 2^53; the store reads every JSON column as text through a per-pool type override
  *   (PostgreSQL) or `jsonStrings` (MySQL), so a payload another library wrote is returned exactly
  *   as stored and the strict decoder refuses it instead of seeing a rounded number. The module
  *   global `pg.types` is never touched.
@@ -45,7 +45,6 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { durationText } from 'snodra-messaging';
 import {
   createPool as createMySqlPool,
   type PoolConnection as MySqlConnection,
@@ -57,6 +56,7 @@ import {
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
+  durationText,
   type ExternalCallStore,
   envDuration,
   envFlag,

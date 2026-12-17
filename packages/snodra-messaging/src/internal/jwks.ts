@@ -82,7 +82,10 @@ export function jwksVerifier(options: JwksOptions): CallerVerifier {
   const rolesClaim = options.rolesClaim?.trim() || 'roles';
   const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const minRefreshMs = options.minRefreshMs ?? DEFAULT_MIN_REFRESH_MS;
-  const firstRetryMs = Math.min(options.firstRetryMs ?? DEFAULT_FIRST_RETRY_MS, options.firstRetryMaxMs ?? DEFAULT_FIRST_RETRY_MAX_MS);
+  const firstRetryMs = Math.min(
+    options.firstRetryMs ?? DEFAULT_FIRST_RETRY_MS,
+    options.firstRetryMaxMs ?? DEFAULT_FIRST_RETRY_MAX_MS,
+  );
   const firstRetryMaxMs = options.firstRetryMaxMs ?? DEFAULT_FIRST_RETRY_MAX_MS;
   const leewayMs = options.leewayMs ?? DEFAULT_LEEWAY_MS;
 

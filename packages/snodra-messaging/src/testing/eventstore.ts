@@ -34,7 +34,6 @@
  */
 
 import assert from 'node:assert/strict';
-import { durationText } from '../internal/duration.js';
 import { randomUUID } from 'node:crypto';
 import {
   type Assigned,
@@ -52,6 +51,7 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
 } from '../eventstore.js';
+import { durationText } from '../internal/duration.js';
 import type { ProcessedEvents } from '../store.js';
 import { EVENT_STORE_L3_CHECKS } from './eventstore-l3.js';
 

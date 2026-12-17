@@ -39,6 +39,7 @@ import {
   type Capability,
   ConfigurationError,
   type Delivery,
+  durationText,
   EVENT_HEADERS,
   type EventStore,
   type EventStoreAdmin,
@@ -55,7 +56,6 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
-  durationText,
 } from 'snodra-messaging';
 import { KafkaAdmin } from './admin.js';
 import { committedOffset, comparePositions, parsePosition, parseSegment, positionOf, segmentOf } from './offsets.js';
@@ -857,7 +857,8 @@ class KafkaSubscription implements EventStoreSubscription {
     if (head === undefined && delivered === undefined) {
       return;
     }
-    const known = head !== undefined && delivered !== undefined ? (head > delivered ? head : delivered) : (head ?? delivered ?? 0n);
+    const known =
+      head !== undefined && delivered !== undefined ? (head > delivered ? head : delivered) : (head ?? delivered ?? 0n);
     if (offset >= known) {
       throw new EventStoreInvalidError(`position ${offset} is at or past the head ${known} of partition ${partition}`);
     }
@@ -1253,10 +1254,14 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   const statusRefresh = config.statusRefresh ?? DEFAULT_STATUS_REFRESH_MS;
   const adminTimeout = config.adminTimeout ?? DEFAULT_ADMIN_TIMEOUT_MS;
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka request timeout must be at least ${durationText(1)}, was ${durationText(requestTimeoutMs)}`);
+    throw new EventStoreInvalidError(
+      `the Kafka request timeout must be at least ${durationText(1)}, was ${durationText(requestTimeoutMs)}`,
+    );
   }
   if (!Number.isInteger(sessionTimeoutMs) || sessionTimeoutMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka session timeout must be at least ${durationText(1)}, was ${durationText(sessionTimeoutMs)}`);
+    throw new EventStoreInvalidError(
+      `the Kafka session timeout must be at least ${durationText(1)}, was ${durationText(sessionTimeoutMs)}`,
+    );
   }
   if (requestTimeoutMs <= sessionTimeoutMs) {
     throw new EventStoreInvalidError(

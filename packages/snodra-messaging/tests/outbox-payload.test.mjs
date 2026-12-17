@@ -9,7 +9,7 @@ import {
 
 // The outbox payload contract every store shares: JSON, an object at most MAX_PAYLOAD_DEPTH deep
 // as MySQL's JSON_DEPTH counts, no lone surrogate escape, no number a double cannot hold, and
-// every integer inside the range a JavaScript number holds (SG-1). The check refuses on its own,
+// every integer inside the range a JavaScript number holds. The check refuses on its own,
 // before a store is handed the bytes, so a store never holds what another store would refuse.
 
 const TYPE = 'conformance.Invalid';

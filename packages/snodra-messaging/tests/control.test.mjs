@@ -456,51 +456,54 @@ controlTest('a cancelled handler that returns inside the bound still lets the pr
   }
 });
 
-controlTest('a poll stop waits at most 8s, leaves a stuck reader behind and starts again only once it ended', async () => {
-  const clock = fakeClock(0);
-  const registry = new EventRegistry();
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  registry.add(OrderPlaced, async () => {
-    entered.resolve();
-    await release.promise;
-  });
-  const harness = planeHarness({ clock, registry });
-  const { plane, store } = harness;
-  await harness.start();
-  try {
-    await harness.eventStore.publish(outgoing('slow-3', 'o-1'));
-    await entered.promise;
-    await store.control.lock('default', 'foreign-op', 1_000_000, 0);
-    let polled = false;
-    const polling = plane.pollOnce().then(() => {
-      polled = true;
+controlTest(
+  'a poll stop waits at most 8s, leaves a stuck reader behind and starts again only once it ended',
+  async () => {
+    const clock = fakeClock(0);
+    const registry = new EventRegistry();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    registry.add(OrderPlaced, async () => {
+      entered.resolve();
+      await release.promise;
     });
-    await new Promise((resolve) => setImmediate(resolve));
-    clock.advance(7_999);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(polled, false, 'the poll stop is still bounded by 8s');
-    clock.advance(1);
-    await polling;
-    assert.equal(polled, true);
-    assert.equal(harness.built.length, 1, 'no new reader starts beside the left-behind one');
-    assert.equal(harness.built[0].stopped, false);
+    const harness = planeHarness({ clock, registry });
+    const { plane, store } = harness;
+    await harness.start();
+    try {
+      await harness.eventStore.publish(outgoing('slow-3', 'o-1'));
+      await entered.promise;
+      await store.control.lock('default', 'foreign-op', 1_000_000, 0);
+      let polled = false;
+      const polling = plane.pollOnce().then(() => {
+        polled = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      clock.advance(7_999);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(polled, false, 'the poll stop is still bounded by 8s');
+      clock.advance(1);
+      await polling;
+      assert.equal(polled, true);
+      assert.equal(harness.built.length, 1, 'no new reader starts beside the left-behind one');
+      assert.equal(harness.built[0].stopped, false);
 
-    // The lock gone but the old reader still stuck: a poll must not start a second consumer.
-    await store.control.release('default', 'foreign-op', 9_000);
-    await plane.pollOnce();
-    assert.equal(harness.built.length, 1, 'a reader still running is never joined by another');
+      // The lock gone but the old reader still stuck: a poll must not start a second consumer.
+      await store.control.release('default', 'foreign-op', 9_000);
+      await plane.pollOnce();
+      assert.equal(harness.built.length, 1, 'a reader still running is never joined by another');
 
-    release.resolve();
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
-    await plane.pollOnce();
-    await waitFor(() => harness.built.length === 2, 'a fresh consumer after the old reader ended');
-  } finally {
-    release.resolve();
-    plane.detach();
-  }
-});
+      release.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      await plane.pollOnce();
+      await waitFor(() => harness.built.length === 2, 'a fresh consumer after the old reader ended');
+    } finally {
+      release.resolve();
+      plane.detach();
+    }
+  },
+);
 
 controlTest('a renewal whose lock is gone answers NOT_PREPARED and never takes the lock', async () => {
   const harness = planeHarness();

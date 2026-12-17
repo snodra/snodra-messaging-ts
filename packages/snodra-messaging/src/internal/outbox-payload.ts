@@ -13,7 +13,7 @@ import { MessageStoreInvalidMessageError } from '../store.js';
 // The safe-integer bound is the one `internal/payload.ts` states, imported rather than restated so the
 // two cannot drift. The classification deliberately differs: an integer-valued exponent form such as
 // `9007199254740993e0` is a double to an outbox payload and is accepted (an outbox keeps what the other
-// libraries' publishers accept), while `payload.ts` reads it as an integer field and refuses it (SG-2).
+// libraries' publishers accept), while `payload.ts` reads it as an integer field and refuses it.
 
 /**
  * The deepest outbox payload, as MySQL's `JSON_DEPTH` counts it: a scalar or an empty object or

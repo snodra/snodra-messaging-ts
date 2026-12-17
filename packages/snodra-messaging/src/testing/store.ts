@@ -32,10 +32,10 @@
  */
 
 import assert from 'node:assert/strict';
-import { durationText } from '../internal/duration.js';
 import { randomUUID } from 'node:crypto';
 import type { ProcessedMarker } from '../eventstore.js';
 import { MAX_PAYLOAD_DEPTH } from '../index.js';
+import { durationText } from '../internal/duration.js';
 import {
   type MessageStore,
   MessageStoreInvalidMessageError,

@@ -22,7 +22,7 @@ import { sql } from '../dist/index.js';
 // level-2, eight level-3 and eleven level-4 checks, and the rules the published SQL layout pins that the kit cannot
 // see — the service's own statement in the store's transaction, a claim that skips a row another
 // transaction holds (`FOR UPDATE SKIP LOCKED`) in `(created_at, seq)` order, READ COMMITTED, the
-// PostgreSQL NOTIFY wake-up and MySQL's poll, the bounds and U+0000, the SG-1 read path (JSON as
+// PostgreSQL NOTIFY wake-up and MySQL's poll, the bounds and U+0000, the digits-exact read path (JSON as
 // text, so an integer above 2^53 is returned exactly and refused by the strict decoder, never
 // rounded), and the dead letters' and the processor control's columns.
 //

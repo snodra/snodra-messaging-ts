@@ -57,14 +57,8 @@ test('a timestamp follows the table: zones, at most nine fraction digits, no com
     decode(Event, '{"at":"2026-10-28T14:03:22.123456789Z"}').at.getTime(),
     Date.UTC(2026, 9, 28, 14, 3, 22, 123),
   );
-  assert.equal(
-    decode(Event, '{"at":"2026-10-28T16:03:22+02:00"}').at.getTime(),
-    Date.UTC(2026, 9, 28, 14, 3, 22),
-  );
-  assert.equal(
-    decode(Event, '{"at":"2026-10-28T09:03:22-05:00"}').at.getTime(),
-    Date.UTC(2026, 9, 28, 14, 3, 22),
-  );
+  assert.equal(decode(Event, '{"at":"2026-10-28T16:03:22+02:00"}').at.getTime(), Date.UTC(2026, 9, 28, 14, 3, 22));
+  assert.equal(decode(Event, '{"at":"2026-10-28T09:03:22-05:00"}').at.getTime(), Date.UTC(2026, 9, 28, 14, 3, 22));
   assert.equal(
     encode(Event, { at: new Date(Date.UTC(2026, 9, 28, 14, 3, 22)) }),
     '{"at":"2026-10-28T14:03:22Z"}',
@@ -94,7 +88,8 @@ test('an enum, bytes and floats refuse what the table refuses', () => {
     shape: t.object({ color: t.enum(['RED', 'BLUE']), data: t.bytes(), ratio: t.number() }),
   });
   assert.equal(decode(Doc, '{"color":"RED","data":"AQIDBA==","ratio":1.5}').color, 'RED');
-  for (const bad of ['{"color":0,"data":"AQIDBA==","ratio":1}',
+  for (const bad of [
+    '{"color":0,"data":"AQIDBA==","ratio":1}',
     '{"color":"red","data":"AQIDBA==","ratio":1}',
     '{"color":"RED","data":"AQIDBA","ratio":1}',
     '{"color":"RED","data":"AQID BA==","ratio":1}',
@@ -108,7 +103,10 @@ test('an enum, bytes and floats refuse what the table refuses', () => {
   for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     assert.throws(() => Doc({ color: 'RED', data: Uint8Array.of(1, 2, 3, 4), ratio: value }), InvalidRequestError);
   }
-  assert.equal(encode(Doc, { color: 'RED', data: Uint8Array.of(1, 2, 3, 4), ratio: 1 }), '{"color":"RED","data":"AQIDBA==","ratio":1}');
+  assert.equal(
+    encode(Doc, { color: 'RED', data: Uint8Array.of(1, 2, 3, 4), ratio: 1 }),
+    '{"color":"RED","data":"AQIDBA==","ratio":1}',
+  );
 });
 
 test('integers keep the table rules, plain numbers beyond 2^53 refused and int64 exact', () => {
@@ -117,8 +115,15 @@ test('integers keep the table rules, plain numbers beyond 2^53 refused and int64
     small: 12,
     big: 9007199254740993n,
   });
-  for (const bad of ['{"small":1.5,"big":1}', '{"small":1.5e0,"big":1}', '{"small":"3","big":1}', '{"small":true,"big":1}',
-    '{"small":9007199254740992,"big":1}', '{"small":1,"big":9223372036854775808}', '{"small":1,"big":1e20}']) {
+  for (const bad of [
+    '{"small":1.5,"big":1}',
+    '{"small":1.5e0,"big":1}',
+    '{"small":"3","big":1}',
+    '{"small":true,"big":1}',
+    '{"small":9007199254740992,"big":1}',
+    '{"small":1,"big":9223372036854775808}',
+    '{"small":1,"big":1e20}',
+  ]) {
     assert.throws(() => decode(Counts, bad), InvalidRequestError, bad);
   }
   assert.equal(encode(Counts, { small: 100, big: 9007199254740993n }), '{"small":100,"big":9007199254740993}');

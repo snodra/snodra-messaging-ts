@@ -845,7 +845,8 @@ consumerTest('a failing subscription is joined again after a doubling backoff', 
   process.emitWarning = (warning, options) => {
     warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
   };
-  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
+  const announced = (ms) =>
+    warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
   try {
     await app.start();
     await waitFor(() => eventStore.subscribes.length === 1, 'the first subscription');
@@ -1211,7 +1212,8 @@ consumerTest('a subscription that delivered a record starts its re-subscribe wai
   process.emitWarning = (warning, options) => {
     warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
   };
-  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
+  const announced = (ms) =>
+    warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
   try {
     await app.start();
     await waitFor(() => subscribes.length === 1, 'the first subscription');

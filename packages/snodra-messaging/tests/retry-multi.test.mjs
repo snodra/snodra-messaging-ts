@@ -1,21 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  ErrorCode,
-  ReplyEnd,
-  ReplyPart,
-  RequestKind,
-  ServerMessage,
-  Error as WireError,
-} from '../dist/hubpb/hub.js';
-import {
-  App,
-  CancelledError,
-  NoHandlerError,
-  RetryPolicy,
-  message,
-  t,
-} from '../dist/index.js';
+import { ErrorCode, ReplyEnd, ReplyPart, RequestKind, ServerMessage, Error as WireError } from '../dist/hubpb/hub.js';
+import { App, CancelledError, message, NoHandlerError, RetryPolicy, t } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
 
@@ -118,7 +104,10 @@ appTest('a scatter-gather is retried whole with a fresh id and what is left of t
   partFrame(hub, second.id, 1, { id: 'o-1' });
   endFrame(hub, second.id, 1);
   const gathered = await gathering;
-  assert.deepEqual(gathered.parts.map((part) => part.value), [{ id: 'o-1' }]);
+  assert.deepEqual(
+    gathered.parts.map((part) => part.value),
+    [{ id: 'o-1' }],
+  );
   assert.equal(gathered.targets, 1);
   await stop(app, hubs, clock);
 });

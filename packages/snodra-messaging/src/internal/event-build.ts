@@ -42,7 +42,6 @@ export interface OutboxEntryInput {
  */
 export function eventHeaders(telemetry: Telemetry): Record<string, string> {
   const context = currentHandlerContext();
-  // TODO(spec-gap): SG-22
   const correlationId = context === undefined || context.correlationId === '' ? randomUUID() : context.correlationId;
   const headers: Record<string, string> = {
     [EVENT_HEADERS.correlationId]: correlationId,

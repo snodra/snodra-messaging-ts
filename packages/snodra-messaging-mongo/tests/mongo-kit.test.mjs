@@ -4,7 +4,7 @@
  * cannot see — a claim is one conditional `findOneAndUpdate` per entry in `(createdAt, seq)` order,
  * a transaction rolls back its entry and its marker together, a duplicate marker records `false`
  * rather than throwing, a committed append wakes the relay and a rolled-back one does not, the
- * times the store stamps itself are the application's clock, the SG-1 read path (a `Long` above
+ * times the store stamps itself are the application's clock, the digits-exact read path (a `Long` above
  * 2^53 written by another library comes back exact and is refused on decode, never rounded), and a
  * transaction's body run once under an injected transient or unknown-outcome error (the
  * `failCommand` fail point), an unknown commit is an ordinary failure, never committed again;

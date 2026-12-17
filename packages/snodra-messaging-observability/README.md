@@ -131,8 +131,6 @@ A request a handler serves gets a server span named after the message type, a ch
 
 ### Limits
 
-- The telemetry interface, the outcome names and the instrument names are not specified by the library-author
-  specification yet; the library follows the released libraries and records the gap as `SPEC-GAPS.md` SG-17.
 - One `Observability` serves one app: the gauges it observes are that app's. Nothing unregisters them when the app is
   shut down; from then on the callback observes the hub-client gauges at zero and no outbox, processor or saga series
   (each segment `snodra.processor.lag` reported reads 0 once, as a departed segment does, then its series ends). With a

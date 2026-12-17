@@ -12,9 +12,9 @@ import type { ExternalRecord, ExternalSourceProvider, ExternalTranslator, Transl
 import { definitionOfValue, encodeMessageValue } from '../message.js';
 import { MessageStoreInvalidMessageError, NO_TRANSACTION, runInTransaction } from '../store.js';
 import { nextBackoff } from './backoff.js';
-import { durationText } from './duration.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type BackoffSettings, CLOSE_TIMEOUT_MS, RECORD_DRAIN_MS, settleWithin } from './consumer.js';
+import { durationText } from './duration.js';
 import { externalEventHeaders, RESERVED_SOURCES } from './ingress.js';
 import type { LocalDispatcher } from './local-dispatch.js';
 import { runIndependentDelivery } from './transaction.js';
@@ -51,7 +51,6 @@ export function validateExternalSource(
   }
   // The dedupe id `<name>:...` must not look like a failed notice's (`failed:<id>`) or one of the
   // library's own marker families.
-  // TODO(spec-gap): SG-41
   if (RESERVED_SOURCES.has(name.split(':', 1)[0] ?? '')) {
     throw new ConfigurationError(
       `external source '${name}': the name is reserved (its dedupe ids would collide with the library's marker families ${[...RESERVED_SOURCES].sort().join(', ')}): choose another name`,
@@ -147,7 +146,9 @@ export class ExternalSources {
             CLOSE_TIMEOUT_MS,
           ))
         ) {
-          warn(`closing the provider of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`);
+          warn(
+            `closing the provider of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`,
+          );
         }
       } catch (error) {
         warn(`closing the provider of external source ${name} failed`, detail(error));
@@ -371,7 +372,9 @@ export class ExternalSources {
           CLOSE_TIMEOUT_MS,
         ))
       ) {
-        warn(`closing the subscription of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`);
+        warn(
+          `closing the subscription of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`,
+        );
       }
     } catch (error) {
       warn(`closing the subscription of external source ${name} failed`, detail(error));

@@ -55,7 +55,7 @@ drivers:
 - **Both drivers parse JSON with JavaScript numbers.** An integer above 2^53 is rounded silently:
   `{"n":9007199254740993}` read through either driver becomes `…992`. The payload must be read as
   text — `pg.types.setTypeParser(3802, (v) => v)` (and `114` for `json`) and `mysql2`'s
-  `jsonStrings: true` — and decoded by the library's strict decoder, which refuses the integer (SG-1)
+  `jsonStrings: true` — and decoded by the library's strict decoder, which refuses the integer
   instead of rounding it.
 - **MySQL's connection collation is not the table collation.** `collation_connection` is
   `utf8mb4_unicode_ci` while every table is `utf8mb4_0900_bin`. A comparison between a column and a

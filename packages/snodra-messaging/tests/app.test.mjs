@@ -2966,7 +2966,10 @@ appTest('a short clean end fails the reader without a Cancel and finishes it', a
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
   assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
   hub.send(streamEnd(request.id, 2));
-  await assert.rejects(items.next(), (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message));
+  await assert.rejects(
+    items.next(),
+    (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message),
+  );
 
   assert.deepEqual(cancels(hub), []);
   assert.equal(app.outboundStreams.size, 0);

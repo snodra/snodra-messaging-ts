@@ -34,7 +34,6 @@
  */
 
 import assert from 'node:assert/strict';
-import { durationText } from '../internal/duration.js';
 import {
   deadLetterSource,
   type EventStore,
@@ -49,6 +48,7 @@ import {
   type SubscriptionSpec,
   segmentOrder,
 } from '../eventstore.js';
+import { durationText } from '../internal/duration.js';
 import {
   type EventStoreCheck,
   type EventStoreKit,

@@ -779,7 +779,10 @@ function elementKey(shape: t.Shape, value: unknown): string {
     case 'array':
       return `[${(value as unknown[]).map((item) => elementKey(shape.item, item)).join(',')}]`;
     case 'set':
-      return `{${[...(value as Set<unknown>)].map((item) => elementKey(shape.item, item)).sort().join(',')}}`;
+      return `{${[...(value as Set<unknown>)]
+        .map((item) => elementKey(shape.item, item))
+        .sort()
+        .join(',')}}`;
     case 'map': {
       const entries = Object.entries(value as Record<string, unknown>)
         .map(([key, item]) => `${JSON.stringify(key)}:${elementKey(shape.value, item)}`)

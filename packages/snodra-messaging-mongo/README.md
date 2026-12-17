@@ -124,12 +124,11 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt, seq, attempts,
   sentAt, failedAt}`, with `owner` and `leaseUntil` added by a claim: camelCase names, `_id` a string (never an
   ObjectId), `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the application's clock, and the payload a
-  BSON document. `key`, `sentAt` and `failedAt` are written as `null` when they have no value (the rule the Rust and Go
-  add-ons follow), and a reader treats `null` and absent the same, accepts a document another add-on wrote (Kotlin
-  leaves the three fields out) and ignores a field it does not know, `_class` included. A marker is `{_id, type,
-  processedAt}`, plus `processor`, `topic`, `partition` and `offset` on a stage-1 marker of a delivered record; a
-  canonical segment is stored as an `Int32` and a canonical position as a `Long`, anything else as its string.
-- **The payload keeps its digits and its form (SG-1).** The client is opened with `promoteValues: false`, so the store
+  BSON document. `key`, `sentAt` and `failedAt` are left out when they have no value, never written as `null`; a
+  reader treats absent and `null` the same and ignores a field it does not know, `_class` included. A marker is
+  `{_id, type, processedAt}`, plus `processor`, `topic`, `partition` and `offset` on a stage-1 marker of a delivered
+  record; a canonical segment is stored as an `Int32` and a canonical position as a `Long`, anything else as its string.
+- **The payload keeps its digits and its form.** The client is opened with `promoteValues: false`, so the store
   reads the stored BSON types rather than the driver's promoted JavaScript values, and it re-encodes the payload to
   compact relaxed Extended JSON itself instead of using `EJSON.stringify`, which turns a `Long` into a JavaScript
   number. A `Long` keeps its digits: a payload another library wrote with an integer above 2^53 comes back exactly and
@@ -172,9 +171,8 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   processor see exactly one the winner; a refusal names the holder.
 - **External calls outlive the handler.** Every `external_calls` write is a single-document write of its
   own, outside any session, so a handler that rolls back never forgets a call that happened; every write after the
-  insert is conditional on the record the caller owns or the one it read (status, owner, lease, attempts and update
-  time; stricter than the layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never
-  overwrites the call that took it over. `reply`, `error`, `leaseUntil` and
+  insert is conditional on the record the caller owns or the one it read (status, owner and lease), so a call whose
+  lease ran out never overwrites the call that took it over. `reply`, `error`, `leaseUntil` and
   `owner` are written only when they have a value, and a settled record has no lease and no owner.
 - **Sagas join the service's transaction; the relays' work does not.** The saga runtime's reads and writes
   (sagas, recorded commands and events, deadlines, parked events, the `saga:` markers in `processed_events`) run in the
@@ -210,12 +208,11 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 - **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
   control state, `external` and `sagas` pass the kit's 28 checks on MongoDB 8.0.15 and carry the library's level-4
-  runtime. External-call writes are stricter than the layout (`SPEC-GAPS.md`, SG-40), and a commit whose outcome is
-  unknown is committed again (SG-42).
+  runtime. External-call writes follow the layout's rules, and a commit whose outcome is unknown is an ordinary
+  failure, never committed again.
 - **One set of retentions per database.** A dead letter keeps its own `expireAtMs` (the caller's), and the TTL indexes
   with `expireAfterSeconds: 0` (`dead_letters_expire`, `until_ttl`) have no setting. Since 0.4.0 every other TTL comes
-  from its retention above (`SPEC-GAPS.md`, SG-24, settled); in the 0.3.x releases `sentAt_ttl` and `processedAt_ttl`
-  were always 7 and 30 days.
+  from its retention above; in the 0.3.x releases `sentAt_ttl` and `processedAt_ttl` were always 7 and 30 days.
   `initSchema()` never changes an index that exists (no `collMod`): an instance whose retention differs from the one
   the index was created with fails `checkSchema()`, which names the index, both TTLs and the variable, and MongoDB
   refuses its `initSchema()` too. Every instance sharing a database needs the same retentions; to change one, drop the
@@ -249,11 +246,11 @@ retention variables and a closed store's refusals need no database. `tests/mongo
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) with
 `enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its
 single-node replica set through the driver (the container helper has no `exec`), creates a fresh database per check,
-runs the message-store conformance kit at level 4 (the nine level-2 checks, the eight level-3 ones and the eleven
-level-4 ones — twenty-eight in all), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a
+runs the message-store conformance kit at level 4 (the nine level-2 checks, the nine level-3 ones and the twelve
+level-4 ones — thirty in all), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a
 transaction rolling back its entry and marker together, a duplicate marker recording `false`, the append wake, the
-application's clock, the SG-1 read path, a transaction body (and a saga handler) run once under an injected transient
-or unknown-outcome commit, a parked failure changed, deleted or replaced after a transactional read conflicting at
+application's clock, the digits-exact read path, a transaction body (and a saga handler) run once under an injected
+transient commit, a parked failure changed, deleted or replaced after a transactional read conflicting at
 once, a racing start conflicting at once without naming its start key, and an external call outliving a rollback.
 Both tests skip without Docker locally and fail instead in CI.
 

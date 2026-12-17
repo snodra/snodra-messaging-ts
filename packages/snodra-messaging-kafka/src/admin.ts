@@ -13,7 +13,7 @@
  * A group the broker has never known is read through `listGroups` first: on a fresh broker the
  * client's `describeGroups` of a name that never existed crashes the native module (a null
  * partition assignor) and its `fetchOffsets` times out, where a group the coordinator has known —
- * live, empty or dead — answers both (SG-36).
+ * live, empty or dead — answers both.
  *
  * Built by `KafkaEventStore.admin`, which has already validated the subscription; never exported
  * from the package, whose public reset surface is the core's `EventStoreAdmin`.
@@ -101,7 +101,7 @@ export class KafkaAdmin implements EventStoreAdmin {
     const admin = await this.#admin();
     // The group is described only when the broker lists it: on a fresh broker whose coordinator
     // has known no group, the client's describeGroups of a name that never existed crashes the
-    // native module (a null partition assignor; TODO(spec-gap): SG-36), where a listed one —
+    // native module (a null partition assignor), where a listed one —
     // live, empty or dead — answers. listGroups never does.
     if (!(await this.#listed(admin))) {
       return [];
@@ -466,7 +466,7 @@ export class KafkaAdmin implements EventStoreAdmin {
     const topic = this.#spec.source;
     // On a fresh broker whose coordinator has known no group, the client's fetchOffsets of a name
     // that never existed times out rather than answering empty; a listed group — live, empty or
-    // dead — answers (TODO(spec-gap): SG-36). The listing is cheap and always safe.
+    // dead — answers. The listing is cheap and always safe.
     if (!(await this.#listed(admin))) {
       return new Map();
     }

@@ -261,7 +261,14 @@ function thrownConfig(config) {
 test('an empty source or subscription name is invalid', async () => {
   const store = kafka({});
   try {
-    const event = { source: '', id: 'e-1', type: 'conformance.Happened', key: undefined, headers: {}, payload: new TextEncoder().encode('{}') };
+    const event = {
+      source: '',
+      id: 'e-1',
+      type: 'conformance.Happened',
+      key: undefined,
+      headers: {},
+      payload: new TextEncoder().encode('{}'),
+    };
     await assert.rejects(store.publish(event), (error) => {
       assert.ok(error instanceof EventStoreInvalidError);
       assert.equal(error.message, 'invalid: the event has no source');

@@ -13,10 +13,9 @@
  * - one AMQP 1.0 message per event, published with protocol version 1, no sub-entry batching and
  *   no compression: exactly one `data` section (the JSON payload), the event id as the string
  *   `properties.message-id`, the symbol `application/json` as `properties.content-type`, the key as
- *   the symbol-keyed message annotation `x-routing-key` (absent when the event has none), and every
- *   header an application property with a string value. The client writes an empty string as an
- *   AMQP null, so an event whose key is empty carries no annotation and a reader sees no key
- *   (SG-27); its routing still uses the empty key, as every other library does;
+ *   the symbol-keyed message annotation `x-routing-key` (absent when the event has none, an empty
+ *   string when the key is empty), and every header an application property with a string value,
+ *   an empty one included (the patched encoder never writes one as an AMQP null);
  * - the partition is the stream clients' hash routing: murmur3 x86_32 of the routing key's UTF-8
  *   bytes (the event's key, else its id), seed 104729, taken unsigned, modulo the partitions in the
  *   broker's order;
@@ -58,6 +57,7 @@ import {
   type Capability,
   ConfigurationError,
   type Delivery,
+  durationText,
   type EventStore,
   type EventStoreAdmin,
   EventStoreFailedError,
@@ -74,7 +74,6 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
-  durationText,
 } from 'snodra-messaging';
 import {
   type ConsumerUpdate,
@@ -368,9 +367,8 @@ export class RabbitMQEventStore implements EventStore {
     return subscription;
   }
 
-  // TODO(spec-gap): SG-32 — the pinned client cannot obtain a chunk's timestamp or a stream's bounds,
   // so the add-on declares no `replay`; `admin()` throws EventStoreUnsupportedError('replay').
-  /** The reset side of `spec`: unsupported (SG-32 — no replay at level 3). */
+  /** The reset side of `spec`: unsupported (no replay at level 3). */
   admin(spec: SubscriptionSpec): EventStoreAdmin {
     if (spec.name === '' || spec.source === '') {
       throw new EventStoreInvalidError('a subscription needs a name and a source');
@@ -475,8 +473,8 @@ export class RabbitMQEventStore implements EventStore {
     for (const host of this.#config.hosts) {
       const { hostname, port } = addressOf(host, this.#config.port);
       try {
-        // TODO(spec-gap): SG-29 — the client picks a replica for a consumer, so the subscription's
-        // offsets are read and written on whichever node it sits on, not on the leader's.
+        // The client picks a replica for a consumer, so the subscription's offsets are read and
+        // written on whichever node it sits on, not on the leader's.
         const client = await connect({
           hostname,
           port,
@@ -802,9 +800,7 @@ class RabbitSubscription implements EventStoreSubscription {
       if (value !== undefined && value > known) known = value;
     }
     if (offset >= known) {
-      throw new EventStoreInvalidError(
-        `position ${offset} is at or past the head ${known} of segment ${part.segment}`,
-      );
+      throw new EventStoreInvalidError(`position ${offset} is at or past the head ${known} of segment ${part.segment}`);
     }
   }
 
@@ -1273,7 +1269,6 @@ function headersOf(message: Message): Record<string, string> {
   return headers;
 }
 
-// TODO(spec-gap): SG-28
 /**
  * When the event store appended the event. The client discards a delivered chunk's own timestamp
  * (it keeps the messages only), so the event's `timestamp` header is the closest the add-on can

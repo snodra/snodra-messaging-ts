@@ -43,7 +43,6 @@ import { durationText } from './duration.js';
 import { outgoingEvent } from './event-build.js';
 
 /** The most one publish to the event store takes; one still unanswered then counts as a failed attempt. */
-// TODO(spec-gap): SG-19
 export const OUTBOX_SEND_TIMEOUT_MS = 45_000;
 
 /** The relay counts the outbox for its gauges at most this often (milliseconds). */
@@ -294,7 +293,10 @@ export class OutboxRelay {
     let onStop: (() => void) | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = this.clock.setTimeout(
-        () => reject(new EventStoreFailedError(`no answer from the event store within ${durationText(this.sendTimeoutMs)}`)),
+        () =>
+          reject(
+            new EventStoreFailedError(`no answer from the event store within ${durationText(this.sendTimeoutMs)}`),
+          ),
         this.sendTimeoutMs,
       );
     });

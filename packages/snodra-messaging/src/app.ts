@@ -52,8 +52,8 @@ import type { RegisteredConnection, RegisterInput, RegisterRejection } from './i
 import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
 import { ProcessorControl as ProcessorControlPlane } from './internal/control.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
-import { durationText } from './internal/duration.js';
 import { StreamCredit } from './internal/credit.js';
+import { durationText } from './internal/duration.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
 import { EventRegistry } from './internal/event-registry.js';
@@ -99,7 +99,7 @@ import {
   retryPolicyOf,
 } from './retry.js';
 import { type SagaDefinition, SagaError } from './saga.js';
-import { type AppSettingsInput, type ResolvedSettings, checkStoreRetentions, resolveSettings } from './settings.js';
+import { type AppSettingsInput, checkStoreRetentions, type ResolvedSettings, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
 import { type ExternalCallStore, isStoreLifecycle, type MessageStore, MessageStoreUnsupportedError } from './store.js';
 import {
@@ -1048,7 +1048,9 @@ class UpdateSubscription<Initial, Update> implements Subscription<Initial, Updat
             }
             if (event.end.parts > this.received) {
               // A clean end short of the parts it counts: a loss, and no Cancel (the hub ended it).
-              throw new InvalidRequestError(`subscription ${this.type} lost ${event.end.parts - this.received} part(s)`);
+              throw new InvalidRequestError(
+                `subscription ${this.type} lost ${event.end.parts - this.received} part(s)`,
+              );
             }
             this.finish();
             return { done: true, value: undefined };
@@ -1997,7 +1999,10 @@ export class App {
             push: (part) => {
               parts.push(part);
             },
-            end: (end) => resolve(assembleGather(definition.type, replyDefinition, parts, end) as Gathered<t.InferShape<ReplyShape>>),
+            end: (end) =>
+              resolve(
+                assembleGather(definition.type, replyDefinition, parts, end) as Gathered<t.InferShape<ReplyShape>>,
+              ),
             fail: reject,
           };
           this.gathers.set(id, gather);
@@ -2042,8 +2047,7 @@ export class App {
       const prepared = await this.prepareCall(definition, replyDefinition, request, options, 'multi');
       const policy = retryPolicyOf(options.retry, this.settings.retry);
       const abandon = new AbortController();
-      const signal =
-        options.signal === undefined ? abandon.signal : AbortSignal.any([options.signal, abandon.signal]);
+      const signal = options.signal === undefined ? abandon.signal : AbortSignal.any([options.signal, abandon.signal]);
       const attemptOptions: SendOptions = { ...options, signal };
       let abandoned = false;
       let currentId: string | undefined;
@@ -2497,10 +2501,7 @@ export class App {
     }
     if (this.hasIdempotentHandlers) this.prepareExternalCalls();
     // B12: a reset handler whose processor runs nothing would never run, named at startup.
-    this.resets.validate(
-      (processor) => this.eventRegistry.hasHandlers(processor),
-      this.sagas.size > 0,
-    );
+    this.resets.validate((processor) => this.eventRegistry.hasHandlers(processor), this.sagas.size > 0);
     // L2-NO-ADD-ON: an event handler needs the two stores it runs on, named before anything dials.
     this.checkEventStores();
     // C4: a store without the processor-control port, or without the dead-letter port in mode
@@ -4099,8 +4100,7 @@ export class App {
       options,
       policy,
       true,
-      (timeoutMs) =>
-        this.openStreamAttempt(definition, item, options, prepared, credit, maxResults, timeoutMs),
+      (timeoutMs) => this.openStreamAttempt(definition, item, options, prepared, credit, maxResults, timeoutMs),
       undefined,
     );
   }
@@ -4390,7 +4390,10 @@ export class App {
           const result = answer.reply.result;
           if (result?.$case === 'payload') {
             try {
-              resolve({ kind: 'value', value: reply === undefined ? undefined : decodeMessageValue(reply, result.payload) });
+              resolve({
+                kind: 'value',
+                value: reply === undefined ? undefined : decodeMessageValue(reply, result.payload),
+              });
             } catch (error) {
               reject(error);
             }
@@ -4409,10 +4412,8 @@ export class App {
       // The local guard is the hub's bound for the request plus 1 s: the hub answers TIMEOUT
       // itself normally, this covers a hub that never answers.
       const guard = reply === undefined ? hubGuardMs : guardMs;
-      pending.cancelGuard = scheduleDelay(
-        this.clock,
-        guard(connection.ack, type, timeoutMs),
-        () => this.cancelPending(request.id, new MessageTimeoutError(type)),
+      pending.cancelGuard = scheduleDelay(this.clock, guard(connection.ack, type, timeoutMs), () =>
+        this.cancelPending(request.id, new MessageTimeoutError(type)),
       );
       if (signal !== undefined) {
         const onAbort = () => {
@@ -4459,10 +4460,7 @@ export class App {
       live.promise.then(() => finish('changed'));
       closed.promise.then(() => finish('stopped'));
       pool.done.then(() => finish('stopped'));
-      timer = this.clock.setTimeout(
-        () => finish('timeout'),
-        Math.max(0, leftMs),
-      );
+      timer = this.clock.setTimeout(() => finish('timeout'), Math.max(0, leftMs));
       if (signal !== undefined) {
         onAbort = () => {
           onCallerAbort();

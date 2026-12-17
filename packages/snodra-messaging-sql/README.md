@@ -122,7 +122,7 @@ should use TLS instead.
 - **One marker per id.** A marker records once (`ON CONFLICT DO NOTHING` on PostgreSQL, a duplicate key on MySQL), a
   marker recorded in a transaction is visible only when it commits, and a purge keeps the markers recorded after its
   bound.
-- **JSON is read as text (SG-1).** Both drivers parse JSON with JavaScript numbers and would round an integer above
+- **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and would round an integer above
   2^53; the store reads every JSON column as the text the database stored — a per-pool `TypeOverrides` on PostgreSQL
   (never the module-global `pg.types`, which would change the host application's parsers) and `jsonStrings` on MySQL
   — so a payload another library wrote is returned exactly and the strict decoder refuses it instead of seeing a
@@ -135,9 +135,8 @@ should use TLS instead.
   the instant it was written.
 - **External calls outlive the handler.** Every external-call write commits on its own connection, so a
   handler that rolls back never forgets a call that happened; every write after the insert is conditional on the
-  record the caller owns or the one it read (status, owner, lease, attempts and update time; stricter than the
-  layout's owner and lease, `SPEC-GAPS.md` SG-40), so a call whose lease ran out never overwrites the call that took it
-  over. The row is keyed by the key's SHA-256 (`id_hash`).
+  record the caller owns or the one it read (status, owner and lease), so a call whose lease ran out never overwrites
+  the call that took it over. The row is keyed by the key's SHA-256 (`id_hash`).
 - **Sagas join the service's transaction; the relays' work does not.** The saga runtime's reads and writes
   (sagas, recorded commands and events, deadlines, parked events, markers) run in the caller's transaction. The
   dispatch relay's bookkeeping, its per-saga leases, the failure-notice claims and the deadline claims commit on their
@@ -164,9 +163,9 @@ should use TLS instead.
 ### Limits
 
 - **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
-  control state, `external` and `sagas` pass the kit's 28 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
-  library's level-4 runtime. External-call writes are stricter than the layout (`SPEC-GAPS.md`, SG-40).
-- **Retention** (`SPEC-GAPS.md`, SG-24, settled). Since 0.4.0 `background(signal)` runs one loop that purges
+  control state, `external` and `sagas` pass the kit's 30 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
+  library's level-4 runtime. External-call writes follow the layout's rules.
+- **Retention.** Since 0.4.0 `background(signal)` runs one loop that purges
   everything the retentions above let go, once at the start and then every `purgeInterval`, as the Go and Python
   add-ons do: sent outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever
   their status (`updated_at`, so a call still in progress past its retention goes too), ended sagas (`ended = TRUE AND ended_at`),
@@ -205,7 +204,7 @@ lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs
 `postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
 `mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
 `tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
-kit at level 4 (the nine level-2 checks, the eight level-3 ones and the eleven level-4 ones — twenty-eight in all) on
+kit at level 4 (the nine level-2 checks, the nine level-3 ones and the twelve level-4 ones — thirty in all) on
 both, and pins the layout's own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as
 text or binary, the key index in use), the control row's upsert and its replay JSON, the start-key and association
 hashes, a racing start's bounded wait (and MySQL's lock-wait timeout put back), an external call outliving the

@@ -810,8 +810,7 @@ telemetryTest('a call of a stopped or not-started app records unavailable', asyn
   await assert.rejects(
     app.commands.send(placeOrder(), OrderReceipt),
     (error) =>
-      error instanceof NeverSentError &&
-      error.message === "'orders.PlaceOrder' not sent: the app is shutting down",
+      error instanceof NeverSentError && error.message === "'orders.PlaceOrder' not sent: the app is shutting down",
   );
 
   assert.deepEqual(

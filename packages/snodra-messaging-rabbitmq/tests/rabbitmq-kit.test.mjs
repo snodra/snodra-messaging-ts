@@ -226,7 +226,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         for (const [name, value] of Object.entries(published.headers)) {
           assert.equal(seen.applicationProperties?.[name], value, `application property ${name}`);
         }
-        // An empty header value travels as an empty AMQP string, never a null (SG-26).
+        // An empty header value travels as an empty AMQP string, never a null.
         assert.equal(seen.applicationProperties?.[EVENT_HEADERS.userId], '', 'an empty header value');
       } finally {
         await consumer.close();

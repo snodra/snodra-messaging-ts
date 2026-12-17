@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { App, EVENT_HEADERS, MemoryEventStore, MemoryStore, NeverSentError, message, t } from '../dist/index.js';
+import { App, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, NeverSentError, t } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
 import { scriptedHub } from './scripted-hub.mjs';

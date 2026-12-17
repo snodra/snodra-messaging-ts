@@ -50,7 +50,7 @@ The driver declares `engines: node >= 20.19`, so both supported Node versions ar
   `Long` the store reads is normalised at its boundary (`attempts`, `seq`, a saga `version`).
 - **Re-encode the payload without a JavaScript `number` in the path.** The outbox payload is the one
   BSON object, and a `Long` above 2^53 that is passed through a `number` on the way out publishes a
-  rounded payload that still passes `checkOutboxPayload` — the silent corruption SG-1 exists to
+  rounded payload that still passes `checkOutboxPayload` — silent corruption to avoid
   prevent. The relay re-encodes from the stored BSON (relaxed EJSON), where a `Long` keeps its digits.
 - **Create every index before the first transaction.** A collection created inside a transaction is
   refused by the server; `initSchema()` creates the collections and their indexes first, as the layout

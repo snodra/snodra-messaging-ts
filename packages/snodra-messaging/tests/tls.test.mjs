@@ -231,7 +231,6 @@ test('the CA is read again at every connection, keeping the last good one on a b
   assert.deepEqual(calls.ssl[2].ca, readFileSync(cert));
 });
 
-
 test('an invalid replacement keeps the last good pair and logs one error per distinct problem', () => {
   const directory = mkdtempSync(join(tmpdir(), 'snodra-tls-bad-'));
   const liveCert = join(directory, 'client.pem');

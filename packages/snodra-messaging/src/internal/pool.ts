@@ -277,7 +277,8 @@ export class HubPool {
     const live = this.live();
     const steady = live.filter((entry) => !entry.rolling);
     const routable = steady.length > 0 ? steady : live;
-    const candidates: { readonly hubId: string; readonly entry: Entry; readonly connection: RegisteredConnection }[] = [];
+    const candidates: { readonly hubId: string; readonly entry: Entry; readonly connection: RegisteredConnection }[] =
+      [];
     for (const entry of routable) {
       const connection = entry.connection as RegisteredConnection;
       if (!tried.has(connection)) {
@@ -335,7 +336,11 @@ export class HubPool {
     readonly generation: number;
     readonly info: ClientCertificateInfo;
   }[] {
-    const out: { readonly connection: RegisteredConnection; readonly generation: number; readonly info: ClientCertificateInfo }[] = [];
+    const out: {
+      readonly connection: RegisteredConnection;
+      readonly generation: number;
+      readonly info: ClientCertificateInfo;
+    }[] = [];
     for (const entry of this.live()) {
       const connection = entry.connection;
       const presented = entry.loop.presentedCertificate;

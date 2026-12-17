@@ -259,8 +259,14 @@ async function anExpiredDeadLetterDoesNotBlockItsKey(store: MessageStore): Promi
   assert.equal(await getLetter(letters, expired.id), undefined);
   assert.deepEqual(await parkedKeys(letters, processor, SOURCE, ['0', '1']), new Set(['k1']));
   assert.equal(await countLetters(letters, processor), 1);
-  assert.deepEqual((await listLetters(letters, processor)).map((one) => one.id), [live.id]);
-  assert.deepEqual((await summariesOf(letters, processor)).map((one) => one.id), [live.id]);
+  assert.deepEqual(
+    (await listLetters(letters, processor)).map((one) => one.id),
+    [live.id],
+  );
+  assert.deepEqual(
+    (await summariesOf(letters, processor)).map((one) => one.id),
+    [live.id],
+  );
   assert.equal(await recordFailure(letters, expired.id, { type: 'Boom', message: 'gone' }, now), false);
   assert.equal(await deleteLetter(letters, expired.id), false);
   const anew = { ...expired, expireAtMs: now + DAY_MS };

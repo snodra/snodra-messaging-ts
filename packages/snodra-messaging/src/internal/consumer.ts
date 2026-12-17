@@ -11,7 +11,7 @@
  *   malformed one makes the record invalid, which is counted `failed` and acknowledged.
  * - **A record that cannot be read** — no `type` header, a payload that is not a JSON object, or
  *   one whose value the handler's message cannot hold (a payload that does not decode, an integer
- *   outside ±(2^53 - 1)) — is logged, counted `failed` and acknowledged (Review Focus 3, SG-1). No
+ *   outside ±(2^53 - 1)) — is logged, counted `failed` and acknowledged. No
  *   retry can change it, and a queue that redelivers it forever is the bug.
  * - **Otherwise** the consumer records the stage-1 marker `processor:<processor>:<eventId>` and runs
  *   the processor's handlers in one transaction of the message store: the marker and the handlers'
@@ -84,8 +84,8 @@ import type { DeadLetterMode } from '../settings.js';
 import { type DeadLetter, letterId, type MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
 import { nextBackoff } from './backoff.js';
-import { durationText } from './duration.js';
 import type { Clock, ClockTimer } from './clock.js';
+import { durationText } from './duration.js';
 import { DEFAULT_PROCESSOR, type EventRegistry, processorMarker, processorSubscription } from './event-registry.js';
 import { deadLetterFailure, invalidError, LetterRuntime } from './letters.js';
 import type { SagaStage } from './saga-stage.js';
@@ -132,7 +132,7 @@ export const MAX_CAPABILITIES = 16;
 export interface BackoffSettings {
   /**
    * The wait between two attempts of one record: a fixed 1 s, the wait Kotlin, Python, Go and Rust
-   * all use (SG-23).
+   * all use.
    */
   readonly attemptMs: number;
   /** The first wait after a failed subscription, and the floor after a reset. */
@@ -143,7 +143,6 @@ export interface BackoffSettings {
   readonly stableMs: number;
 }
 
-// TODO(spec-gap): SG-23
 /**
  * The consumer's timings unless an app passes its own: a fixed 1 s between two attempts, and the
  * re-subscribe schedule of 1 s doubling to 30 s, reset after a record or 30 s of life.
@@ -998,7 +997,7 @@ export class EventConsumer {
           `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${durationText(this.backoff.attemptMs)}`,
           detail(failed.error),
         );
-        // One fixed second between two attempts, as every released consumer waits (SG-23): the
+        // One fixed second between two attempts, as every released consumer waits: the
         // retries run in place on the read loop, so a doubling wait would stall the segment longer
         // than any other library's.
         if (!(await this.sleep(this.backoff.attemptMs))) {

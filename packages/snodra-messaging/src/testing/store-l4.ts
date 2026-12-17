@@ -498,7 +498,7 @@ async function anEmptyClaimOwnerIsRefused(store: MessageStore): Promise<void> {
   );
   assert.equal(await bounded('dispatch lease claim', dispatch.claimLease(sagaId, 'relay', now, now + 30_000)), true);
   await bounded('dispatch lease release', dispatch.releaseLease(sagaId, 'relay'));
-  let found;
+  let found: DeadlineDocument | undefined;
   for (let attempt = 0; attempt < 10_000 && found === undefined; attempt += 1) {
     const due = await bounded('deadline claim', deadlines.claimDue('scheduler', now, now + 30_000));
     if (due === undefined) break;

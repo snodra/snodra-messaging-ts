@@ -516,7 +516,11 @@ function writeMessageProperties(writer: DataWriter, properties: MessagePropertie
 /** The client's `amqpEncode`, with an empty string written as an empty AMQP string, not null. */
 function amqpEncode(writer: DataWriter, message: EncodedMessage): void {
   writer.writeUInt32(amqpMessageSize(message));
-  writeMap(writer, FormatCodeType.Annotations, toEntries(message.messageAnnotations as Record<string, unknown> | undefined));
+  writeMap(
+    writer,
+    FormatCodeType.Annotations,
+    toEntries(message.messageAnnotations as Record<string, unknown> | undefined),
+  );
   writeMessageProperties(writer, message.messageProperties);
   writeMap(
     writer,

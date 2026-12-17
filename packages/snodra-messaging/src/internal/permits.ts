@@ -21,7 +21,7 @@ export const PERMIT_FLUSH_AFTER_MS = 50;
  * or when 16 grants are pending, otherwise 50 ms after the first grant not sent yet. The mark is
  * what this stream offered in total: its `Register.initial_permits` plus every top-up, so a
  * survivor of a hub outage is topped up before it is held to a low-water mark of the split
- * (`SG-4`). A stream that ends takes its permits with it; the hub resets a lost session's permits.
+ * A stream that ends takes its permits with it; the hub resets a lost session's permits.
  *
  * This mirrors `PermitLedger` in the Kotlin base implementation (`received`, `returned`, `pending`
  * and the same three rules) and `permitLedger` in the Go library.

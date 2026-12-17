@@ -7,7 +7,7 @@
  *   which joins it so the letter goes only when the retry commits.
  * - **The expiry is the TTL index's.** `dead_letters_expire` deletes a letter at its own
  *   `expireAt`; every read also filters `expireAt > now`, so a TTL monitor that has not run yet
- *   cannot resurrect a letter (SG-38).
+ *   cannot resurrect a letter.
  * - **The payload is the record's bytes.** The layout holds it as `payload` when it is valid UTF-8,
  *   as `payloadBinary` (subtype 0) when it is not, and as neither when it is empty.
  * - **The position is the stored `offset`**: a `Long` for a canonical decimal and the string
@@ -460,8 +460,7 @@ function attemptsOf(value: unknown): number {
 }
 // ---- values ------------------------------------------------------------------------------------
 
-/** The filter of the letters whose retention has not passed (SG-38): a TTL monitor lag resurrects none. */
-// TODO(spec-gap): SG-38: every read filters `expireAt > now`, where Python and Kotlin rely on the TTL index alone.
+/** The filter of the letters whose retention has not passed: a TTL monitor lag resurrects none. */
 function alive(seam: PortSeam): Document {
   return { expireAt: { $gt: new Date(seam.now()) } };
 }
