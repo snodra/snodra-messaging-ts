@@ -155,7 +155,8 @@ export interface SqlConfig {
   /**
    * How often the background purge runs, in milliseconds (default 60 000, at most 2 147 483 647);
    * 0 is the default, as in Go and Python, and a negative value turns it off, so the service purges
-   * by other means (`SNODRA_STORE_SQL_PURGE_INTERVAL_MS`, where 0 or negative turns it off).
+   * by other means (`SNODRA_STORE_SQL_PURGE_INTERVAL_MS`, where 0 turns it off and a negative value
+   * is refused).
    */
   readonly purgeInterval?: number;
   /** How long a sent outbox entry is kept, in milliseconds (default 7 days, `SNODRA_OUTBOX_RETENTION_MS`). */
