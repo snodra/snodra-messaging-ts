@@ -2333,12 +2333,12 @@ export class App {
   }
 
   /**
-   * Resolves once the hub acknowledged this instance's registration. A refusal of the registration
-   * is reported here at once as `Rejected`/`ContractRejected` while the connection keeps retrying
-   * it at the cap (the released libraries' `Ready` ends the wait on a refusal too, without
-   * stopping the loop). It rejects at once when the app is not running (start it first; after
-   * `shutdown()` nothing can acknowledge it), and with `NeverSentError` after `timeoutMs` without an
-   * ack.
+   * Resolves `true` once every kept hub acknowledged this instance's registration, `false` after
+   * `timeoutMs` (5 s by default) otherwise — also before `start()`, after `shutdown()` and for a
+   * hubless app. A refusal of the registration is reported here at once as
+   * `Rejected`/`ContractRejected` while the connection keeps retrying it at the cap (the released
+   * libraries' `Ready` ends the wait on a refusal too, without stopping the loop). An invalid
+   * `timeoutMs` is a `ConfigurationError`.
    */
   async ready(timeoutMs?: number): Promise<boolean> {
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {

@@ -116,11 +116,10 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
     1 s apart) and dead-letters the record when the attempts run out;
   - the saga stage retries it with its own conflict backoff.
 
-  Only a commit whose outcome is unknown (`UnknownTransactionCommitResult`) is tried again — the commit alone, never
-  `body` — so a commit that actually landed is applied once. No new commit attempt starts after 120 s (the bound of
-  the driver's own `withTransaction`), but one attempt can add the server selection timeout (30 s) and the commit's
-  `wtimeoutMS` (10 s), so a commit can take about 160 s to fail. This matches the Kotlin, Python and Go MongoDB
-  add-ons and the TypeScript SQL add-on, none of which reruns a transaction's body.
+  A commit whose outcome is unknown (`UnknownTransactionCommitResult`) is an ordinary failure
+  (`MessageStoreFailedError`), never committed again; only a write conflict is reported as
+  `MessageStoreConflictError`. This matches the Kotlin, Python and Go MongoDB add-ons and the TypeScript SQL add-on,
+  none of which reruns a transaction's body or retries an unknown commit.
 - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt, seq, attempts,
   sentAt, failedAt}`, with `owner` and `leaseUntil` added by a claim: camelCase names, `_id` a string (never an
   ObjectId), `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the application's clock, and the payload a
