@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigurationError, settingsFromEnv } from '../dist/index.js';
+import { ConfigurationError, parseNumber, settingsFromEnv } from '../dist/index.js';
 import { OLD_NAMES, resolveSettings } from '../dist/settings.js';
 
 const sagaNumbers = [
@@ -395,6 +395,39 @@ test('the retry variables are checked even while retry is off, naming the variab
       () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [name]: value }),
       (error) => error instanceof ConfigurationError && error.message.includes(name),
       `${name}=${value}`,
+    );
+  }
+});
+
+test('the retry multiplier is a decimal number, not a JavaScript numeric literal', () => {
+  for (const value of ['0x2', '0b11', '0o7', '1e3', '+2', '2_0', '.5', '2.']) {
+    assert.throws(
+      () =>
+        settingsFromEnv({
+          SNODRA_SERVICE_NAME: 'svc',
+          SNODRA_SERVER_RETRY_ENABLED: 'true',
+          SNODRA_SERVER_RETRY_MULTIPLIER: value,
+        }),
+      (error) =>
+        error instanceof ConfigurationError &&
+        error.message.includes('SNODRA_SERVER_RETRY_MULTIPLIER') &&
+        error.message.includes(JSON.stringify(value)),
+      value,
+    );
+  }
+  assert.equal(
+    settingsFromEnv({
+      SNODRA_SERVICE_NAME: 'svc',
+      SNODRA_SERVER_RETRY_ENABLED: 'true',
+      SNODRA_SERVER_RETRY_MULTIPLIER: '2.0',
+    }).retry.multiplier,
+    2,
+  );
+  for (const value of ['', '   ', '0x2', '1e3']) {
+    assert.throws(
+      () => parseNumber('SNODRA_SERVER_RETRY_MULTIPLIER', value, 1),
+      (error) => error instanceof ConfigurationError && error.message.includes('SNODRA_SERVER_RETRY_MULTIPLIER'),
+      value,
     );
   }
 });

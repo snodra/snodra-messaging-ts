@@ -80,7 +80,11 @@ export function envNumber(env: NodeJS.ProcessEnv, name: string, min: number): nu
 
 /** `value` as a finite decimal number of `name` at least `min`. */
 export function parseNumber(name: string, value: string, min: number): number {
-  const number = Number(value.trim());
+  const text = value.trim();
+  if (!/^[0-9]+(?:\.[0-9]+)?$/.test(text)) {
+    throw new ConfigurationError(`${name} must be a finite number of at least ${min}, got ${JSON.stringify(value)}`);
+  }
+  const number = Number(text);
   if (!Number.isFinite(number) || number < min) {
     throw new ConfigurationError(`${name} must be a finite number of at least ${min}, got ${JSON.stringify(value)}`);
   }
