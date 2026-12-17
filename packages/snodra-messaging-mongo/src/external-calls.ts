@@ -7,9 +7,8 @@
  * - **Every operation commits on its own**, a single-document write outside any session, never in
  *   the caller's transaction: a handler that rolls back never forgets a call that happened.
  * - **Every write after the insert is conditional**: on the record the caller owns (`IN_PROGRESS`
- *   and its owner) or on the record it read (`IN_PROGRESS` with the same owner, lease, attempts and
- *   update time), so a call whose lease ran out never overwrites the record of the call that took
- *   it over.
+ *   and its owner) or on the record it read (`IN_PROGRESS` with the same owner and lease), so a
+ *   call whose lease ran out never overwrites the record of the call that took it over.
  */
 
 import { BSON, type Document } from 'mongodb';
@@ -130,19 +129,15 @@ function owned(key: string, owner: string): Document {
 }
 
 /**
- * The record `seen` as read, still in progress: its owner, lease, attempts and update time (a field
- * read as absent matches absent or `null`). Stricter than the owner and lease alone, so a record
- * taken over and lapsed again by the same owner token is never mistaken for the one read.
+ * The record `seen` as read, still in progress: its owner and lease and nothing else (a field read
+ * as absent matches absent or `null`), as the layout says.
  */
-// TODO(spec-gap): SG-40
 function asRead(seen: ExternalCall): Document {
   return {
     _id: seen.key,
     status: 'IN_PROGRESS',
     owner: seen.owner ?? null,
     leaseUntil: seen.leaseUntilMs === undefined ? null : new Date(seen.leaseUntilMs),
-    attempts: seen.attempts,
-    updatedAt: new Date(seen.updatedAtMs),
   };
 }
 

@@ -6,9 +6,8 @@
  * - **Every operation commits on its own**, on a session of the store's, never in the caller's
  *   transaction: a handler that rolls back never forgets a call that happened.
  * - **Every write after the insert is conditional**: on the record the caller owns (`IN_PROGRESS`
- *   and its owner) or on the record it read (`IN_PROGRESS` with the same owner, lease, attempts and
- *   update time), so a call whose lease ran out never overwrites the record of the call that took
- *   it over.
+ *   and its owner) or on the record it read (`IN_PROGRESS` with the same owner and lease), so a
+ *   call whose lease ran out never overwrites the record of the call that took it over.
  */
 
 import type { ExternalCall, ExternalCallStatus, ExternalCallStore } from 'snodra-messaging';
@@ -150,14 +149,12 @@ export class SqlExternalCalls implements ExternalCallStore {
 }
 
 /**
- * The record `seen` as read, still in progress: its owner, lease, attempts and update time (a null
- * one as null). Stricter than the owner and lease alone, so a record taken over and lapsed again
- * by the same owner token is never mistaken for the one read.
+ * The record `seen` as read, still in progress: its owner and lease and nothing else (a null one
+ * as null), as the layout says.
  */
-// TODO(spec-gap): SG-40
 function asRead(seen: ExternalCall): { sql: string; values: unknown[] } {
-  const values: unknown[] = [hash(seen.key), seen.attempts, new Date(seen.updatedAtMs)];
-  let sql = "id_hash = ? AND status = 'IN_PROGRESS' AND attempts = ? AND updated_at = ?";
+  const values: unknown[] = [hash(seen.key)];
+  let sql = "id_hash = ? AND status = 'IN_PROGRESS'";
   if (seen.owner === undefined) {
     sql += ' AND owner IS NULL';
   } else {

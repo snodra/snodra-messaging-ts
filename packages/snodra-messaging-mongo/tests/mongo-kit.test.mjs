@@ -7,7 +7,7 @@
  * times the store stamps itself are the application's clock, the SG-1 read path (a `Long` above
  * 2^53 written by another library comes back exact and is refused on decode, never rounded), and a
  * transaction's body run once under an injected transient or unknown-outcome error (the
- * `failCommand` fail point), only an unknown commit committed again;
+ * `failCommand` fail point), an unknown commit is an ordinary failure, never committed again;
  * and at level 4, a saga handler run once per stage attempt, a parked failure changed after a
  * transactional read conflicting at once, a racing start conflicting at once, and an external call
  * outliving a rollback.
@@ -24,6 +24,7 @@ import {
   checkOutboxPayload,
   MemoryEventStore,
   MessageStoreConflictError,
+  MessageStoreFailedError,
   MessageStoreInvalidMessageError,
   message,
   NoTelemetry,
@@ -326,23 +327,26 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
         assert.equal(runs, 1, 'the body ran once');
         assert.equal(await store.processed.exists(inBody.id), false, 'and rolled back');
 
-        // A commit whose outcome is unknown is committed again — the commit, never the body.
+        // A commit whose outcome is unknown is an ordinary failure: the store does not commit again.
         const unknown = marker('unknown');
         runs = 0;
         fired = await withFailPoint(
           client,
           { failCommands: ['commitTransaction'], errorCode: 91, errorLabels: ['UnknownTransactionCommitResult'] },
           () =>
-            store.transaction(async (tx) => {
-              runs += 1;
-              await store.processed.record(unknown, tx);
-            }),
+            assert.rejects(
+              store.transaction(async (tx) => {
+                runs += 1;
+                await store.processed.record(unknown, tx);
+              }),
+              MessageStoreFailedError,
+            ),
         );
         assert.equal(fired, 1, 'the commit failed once with an unknown outcome');
         assert.equal(runs, 1, 'the body ran once');
-        assert.equal(await store.processed.exists(unknown.id), true, 'the second commit committed it');
+        assert.equal(await store.processed.exists(unknown.id), false, 'the commit was not retried');
 
-        // The explicit begin/commit pair commits again too, and reports a transient commit as the conflict.
+        // The explicit begin/commit pair reports a transient commit as the conflict and does not commit again.
         const explicit = await store.begin();
         const explicitMarker = marker('explicit');
         await store.processed.record(explicitMarker, explicit);
@@ -353,6 +357,17 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
         );
         assert.equal(fired, 1, 'the explicit commit failed once');
         assert.equal(await store.processed.exists(explicitMarker.id), false, 'and nothing committed');
+
+        const explicitUnknown = await store.begin();
+        const explicitUnknownMarker = marker('explicit-unknown');
+        await store.processed.record(explicitUnknownMarker, explicitUnknown);
+        fired = await withFailPoint(
+          client,
+          { failCommands: ['commitTransaction'], errorCode: 91, errorLabels: ['UnknownTransactionCommitResult'] },
+          () => assert.rejects(store.commit(explicitUnknown), MessageStoreFailedError),
+        );
+        assert.equal(fired, 1, 'an unknown explicit commit is an ordinary failure, not retried');
+        assert.equal(await store.processed.exists(explicitUnknownMarker.id), false, 'nothing committed there either');
       } finally {
         await client.close();
       }
@@ -394,19 +409,23 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
           { runs: 2, conflicts: 1 },
           'the stage saw the conflict, and the handler ran once per stage attempt, never again inside one',
         );
-        // An unknown commit outcome: committed again, the handler not run again, no attempt counted.
+        // An unknown commit outcome is an ordinary failure: the commit is not retried and no
+        // conflict is counted.
         conflicts = 0;
         runs.length = 0;
         const fired = await withFailPoint(
           client,
           { failCommands: ['commitTransaction'], errorCode: 91, errorLabels: ['UnknownTransactionCommitResult'] },
-          () => app.acceptExternal('partner', 'order-2', Placed({ id: 'order-2' })),
+          () =>
+            assert.rejects(
+              app.acceptExternal('partner', 'order-2', Placed({ id: 'order-2' })),
+              MessageStoreFailedError,
+            ),
         );
-        assert.equal(fired, 1);
+        assert.equal(fired, 1, 'the commit failed once');
         assert.deepEqual([runs.length, conflicts], [1, 0], 'one run, no conflict');
         const live = await store.sagas.sagas.findLive('orders.Payment', 'id', 'order-2');
-        assert.equal(live.length, 1, 'one saga, started once');
-        assert.equal(JSON.parse(live[0].state).n, 1, 'its state written once');
+        assert.equal(live.length, 0, 'nothing committed');
       } finally {
         await app.shutdown();
         await client.close();

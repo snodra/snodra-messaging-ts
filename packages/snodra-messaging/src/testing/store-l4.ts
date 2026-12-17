@@ -118,6 +118,20 @@ async function externalCallIdempotencyReturnsFirstResult(store: MessageStore): P
   assert.equal(unknown.owner, undefined);
   assert.equal(unknown.leaseUntilMs, undefined);
 
+  // A take-over or expiry matches the record as it was read: key, status, owner and lease only,
+  // never its attempts or update time.
+  const lookalike = { ...first, key: newKey(), owner: 'owner-9', leaseUntilMs: now + 10 };
+  assert.equal(await insert(lookalike), true);
+  assert.equal(
+    await bounded(
+      'external.expire ignoring attempts and updatedAt',
+      calls.expire({ ...lookalike, attempts: 7, updatedAtMs: now + 123 }, now + 20),
+    ),
+    true,
+    'the as-read match compares only key, status, owner and lease',
+  );
+  assert.equal((await find(lookalike.key))?.status, 'UNKNOWN');
+
   const owned = { ...first, key: newKey(), attempts: 0 };
   assert.equal(await insert(owned), true);
   assert.equal(

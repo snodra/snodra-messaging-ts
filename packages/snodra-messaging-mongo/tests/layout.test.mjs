@@ -12,7 +12,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BSON } from 'mongodb';
-import { ConfigurationError, checkOutboxPayload, MessageStoreInvalidMessageError } from 'snodra-messaging';
+import {
+  ConfigurationError,
+  checkOutboxPayload,
+  MessageStoreFailedError,
+  MessageStoreInvalidMessageError,
+  runInTransaction,
+} from 'snodra-messaging';
 import { skipOrFail } from '../../../tests/support/containers.mjs';
 import { COLLECTIONS, LEVEL2_COLLECTIONS, mongo, mongoConfigFromEnv } from '../dist/index.js';
 import { startMongo } from './support.mjs';
@@ -167,6 +173,30 @@ test('every port of the four levels is there, and a closed store refuses them al
   await closed.close();
 });
 
+test('the MongoDB store refuses a transaction that is not its own', async () => {
+  const store = mongo({ uri: 'mongodb://127.0.0.1:1/?directConnection=true', database: 'orders' });
+  try {
+    const foreign = { inner: {}, isNone: false };
+    await assert.rejects(
+      runInTransaction(foreign, () =>
+        store.outbox.append({
+          id: 'foreign-1',
+          type: 'conformance.Owned',
+          key: undefined,
+          headers: {},
+          payload: new TextEncoder().encode('{}'),
+          createdAtMs: 1,
+          seq: 1,
+          attempts: 0,
+        }),
+      ),
+      (error) => error instanceof MessageStoreFailedError && /another store’s transaction/.test(error.message),
+    );
+  } finally {
+    await store.close();
+  }
+});
+
 test('the layout’s documents and indexes on a real replica set', { timeout: 600_000 }, async (t) => {
   if (!skipOrFail(t)) return;
   const server = await startMongo();
@@ -193,15 +223,15 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         assert.ok(stored !== null, 'the entry is stored');
         assert.deepEqual(
           Object.keys(stored).sort(),
-          ['_id', 'attempts', 'createdAt', 'failedAt', 'headers', 'key', 'payload', 'sentAt', 'seq', 'type'],
+          ['_id', 'attempts', 'createdAt', 'headers', 'key', 'payload', 'seq', 'type'],
           'exactly the layout’s fields, in camelCase, with no owner nor lease until a claim',
         );
         for (const sqlName of ['created_at', 'sent_at', 'failed_at', 'lease_until', '_class']) {
           assert.equal(sqlName in stored, false, `${sqlName} is never written`);
         }
         assert.equal(stored.key, 'order-7');
-        assert.equal(stored.sentAt, null, 'sentAt is null, as the Rust and Go add-ons write it');
-        assert.equal(stored.failedAt, null, 'failedAt is null, as the Rust and Go add-ons write it');
+        assert.equal('sentAt' in stored, false, 'sentAt is absent until sent');
+        assert.equal('failedAt' in stored, false, 'failedAt is absent until failed');
         assert.deepEqual(stored.headers, withKey.headers);
         assert.deepEqual(stored.payload, { orderId: 'order-7', total: 1230 });
 
@@ -222,8 +252,8 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
           createdAt: 'date',
           seq: 'long',
           attempts: 'int',
-          sentAt: 'null',
-          failedAt: 'null',
+          sentAt: 'missing',
+          failedAt: 'missing',
           key: 'string',
           headers: 'object',
           payload: 'object',
@@ -236,7 +266,13 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
           true,
           'every header value is a string',
         );
-        assert.equal((await outbox.findOne({ _id: withoutKey.id })).key, null, 'an event without a key is null');
+        const withoutKeyDoc = await outbox.findOne({ _id: withoutKey.id });
+        assert.equal('key' in withoutKeyDoc, false, 'an event without a key leaves key out');
+        assert.equal(
+          (await typesOf(outbox, withoutKey.id, { key: '$key' })).key,
+          'missing',
+          'an absent key is absent, never null',
+        );
 
         const claimed = await store.outbox.claim('relay-a', 60_000, 10);
         assert.deepEqual(

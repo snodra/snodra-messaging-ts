@@ -1063,13 +1063,8 @@ class MemoryExternalCalls implements ExternalCallStore {
     const current = this.#get(seen.key);
     if (
       current?.status === 'IN_PROGRESS' &&
-      current.status === seen.status &&
       current.owner === seen.owner &&
-      current.leaseUntilMs === seen.leaseUntilMs &&
-      current.updatedAtMs === seen.updatedAtMs &&
-      current.attempts === seen.attempts &&
-      current.reply === seen.reply &&
-      current.error === seen.error
+      current.leaseUntilMs === seen.leaseUntilMs
     ) {
       return current;
     }

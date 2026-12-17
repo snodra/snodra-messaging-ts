@@ -12,14 +12,15 @@
  * - **A body runs once.** The store never uses the driver's `withTransaction`, which runs its
  *   callback again on a `TransientTransactionError`: a handler inside it would run twice below the
  *   caller's attempts. A write conflict or a transient error, in the body or at commit, rolls back
- *   and is `MessageStoreConflictError`, the caller's to retry; a commit whose outcome is unknown is
- *   committed again (the commit only, never the body; see `COMMIT_RETRY_MS` for the bound).
+ *   and is `MessageStoreConflictError`, the caller's to retry. A commit whose outcome MongoDB
+ *   reports as unknown is an ordinary failure of the transaction, unless it is also a write
+ *   conflict or labelled `TransientTransactionError`; the store never commits again on its own.
  * - **The layout's documents.** The outbox entry is `{_id, type, key, headers, payload, createdAt,
  *   seq, attempts, sentAt, failedAt}` with `owner` and `leaseUntil` added by a claim: camelCase
  *   names, `_id` a string, `seq` a `Long`, `attempts` an `Int32`, times BSON dates from the
- *   application's clock. The optional fields `key`, `sentAt` and `failedAt` are written as `null`
- *   (the rule the Rust and Go add-ons follow); a reader treats `null` and absent the same, and
- *   ignores a field it does not know. A marker is `{_id, type, processedAt}`, plus `processor`,
+ *   application's clock. The optional fields `key`, `sentAt` and `failedAt` are left out when they
+ *   have no value, never written as `null`; a reader treats `null` and absent the same, and ignores
+ *   a field it does not know. A marker is `{_id, type, processedAt}`, plus `processor`,
  *   `topic`, `partition` and `offset` on a stage-1 marker, a canonical segment stored as an `Int32`
  *   and a canonical position as a `Long`.
  * - **The payload keeps its digits (SG-1).** The client is opened with `promoteValues: false`, so
@@ -130,15 +131,6 @@ export const COLLECTIONS: readonly string[] = Object.freeze([
  * no index besides `_id`); level 4 adds the other six, which their indexes create too.
  */
 export const LEVEL2_COLLECTIONS: readonly string[] = Object.freeze([OUTBOX, PROCESSED_EVENTS]);
-
-/**
- * How long a commit whose outcome is unknown is tried again: no new commit attempt starts once
- * 120 s (the bound of the driver's own `withTransaction`) have passed since the first. The deadline
- * is checked only before a new attempt, and one attempt can take up to the server selection timeout
- * (30 s) plus the commit's `wtimeoutMS` (10 s), so a commit can take about 160 s before it fails.
- * Only the commit is tried again, never the transaction's body.
- */
-const COMMIT_RETRY_MS = 120_000;
 
 /** The smallest and largest `Int32` MongoDB stores. */
 const INT32_MIN = -(2 ** 31);
@@ -532,10 +524,10 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
   /**
    * Runs `body` in a transaction: joins the bound one, or opens a session and runs `body` once in a
    * transaction of its own, which commits when `body` resolves and rolls back when it throws. The
-   * body is never run again below the caller: a transient conflict (a write conflict, or an error
-   * labelled `TransientTransactionError`, in `body` or at commit) rolls back and is
-   * `MessageStoreConflictError`, the caller's to retry; only a commit whose outcome is unknown is
-   * committed again, which never runs `body` again.
+   * body is never run again below the caller: a transient conflict (a write conflict, a duplicate
+   * key, or an error labelled `TransientTransactionError`, in `body` or at commit) rolls back and is
+   * `MessageStoreConflictError`, the caller's to retry; a commit whose outcome is unknown is an
+   * ordinary failure unless also a conflict or transient, and is never committed again.
    */
   async transaction<Result>(body: (tx: Tx<ClientSession>) => Promise<Result>): Promise<Result> {
     this.#ensureOpen();
@@ -1193,7 +1185,7 @@ function configuration(why: string): ConfigurationError {
 
 // ---- the documents -----------------------------------------------------------------------------
 
-/** The document an outbox entry is appended as: the layout's fields, with the nulls Rust and Go write. */
+/** The document an outbox entry is appended as: the layout's fields, optional ones absent when empty. */
 function outboxDocument(entry: OutboxEntry): Stored {
   checkOutboxPayload(entry.type, entry.payload);
   checkText('an outbox entry’s id', entry.id);
@@ -1208,19 +1200,19 @@ function outboxDocument(entry: OutboxEntry): Stored {
   if (!Number.isInteger(entry.attempts) || entry.attempts < INT32_MIN || entry.attempts > INT32_MAX) {
     throw invalid('keeps an outbox entry’s attempts in a signed 32-bit integer');
   }
-  return {
+  const document: Stored = {
     _id: entry.id,
     type: entry.type,
-    // TODO(spec-gap): SG-25
-    key: entry.key ?? null,
     headers: headersDocument(entry.headers),
     payload: payloadDocument(entry.type, entry.payload),
     createdAt: new Date(entry.createdAtMs),
     seq: BSON.Long.fromNumber(entry.seq),
     attempts: new BSON.Int32(entry.attempts),
-    sentAt: null,
-    failedAt: null,
   };
+  if (entry.key !== undefined) {
+    document.key = entry.key;
+  }
+  return document;
 }
 
 /** The document a processed-event marker is recorded as. */
@@ -1695,34 +1687,17 @@ async function runOnce<Result>(state: TransactionState, body: () => Promise<Resu
 }
 
 /**
- * Commits the session's transaction. A commit whose outcome is unknown (the driver labels it
- * `UnknownTransactionCommitResult`) is committed again, for as long as the driver's own
- * `withTransaction` would; committing again never runs the transaction's body again. Any other
- * failure is the store's error: a transient one is `MessageStoreConflictError`.
+ * Commits the session's transaction once. A commit whose outcome is unknown (the driver labels it
+ * `UnknownTransactionCommitResult`) is an ordinary failure unless it is also a write conflict or
+ * carries `TransientTransactionError`; the store never commits again on its own.
  */
-// TODO(spec-gap): SG-42
 async function commitSession(session: ClientSession): Promise<void> {
-  const deadline = performance.now() + COMMIT_RETRY_MS;
-  for (;;) {
-    try {
-      await session.commitTransaction();
-      return;
-    } catch (error) {
-      if (
-        error instanceof MongoError &&
-        error.hasErrorLabel('UnknownTransactionCommitResult') &&
-        codeOf(error) !== MAX_TIME_MS_EXPIRED &&
-        performance.now() < deadline
-      ) {
-        continue;
-      }
-      throw translate(error);
-    }
+  try {
+    await session.commitTransaction();
+  } catch (error) {
+    throw translate(error);
   }
 }
-
-/** The server's code of an operation that ran out of its `maxTimeMS`: never committed again. */
-const MAX_TIME_MS_EXPIRED = 50;
 
 /** Whether `value` is a plain object or a BSON document, not a wrapper or an array. */
 function isDocument(value: unknown): value is Document {
