@@ -41,8 +41,9 @@
  * string as an AMQP **null** (`if (!data) return amqpWriteNull(writer)`), where the wire rules say
  * every header is an application property with an AMQP string value and the `x-routing-key`
  * annotation holds the event key as a string, an empty key included. {@link amqpEncode} writes an
- * empty string as the one-byte Str8 of length zero, keeping every other byte as the client wrote
- * it.
+ * empty string as the one-byte Str8 of length zero and writes message-annotation map keys as AMQP
+ * symbols (their AMQP 1.0 type; application-property keys stay strings), keeping every other byte
+ * as the client wrote it.
  */
 
 import { createRequire } from 'node:module';
@@ -466,7 +467,7 @@ function amqpWriteDate(writer: DataWriter, date: Date | undefined): void {
   writer.writeUInt64(BigInt(date.getTime()));
 }
 
-function writeMap(writer: DataWriter, code: number, list: readonly EncodedEntry[]): void {
+function writeMap(writer: DataWriter, code: number, list: readonly EncodedEntry[], symbolKeys: boolean): void {
   if (list.length === 0) {
     return;
   }
@@ -477,7 +478,11 @@ function writeMap(writer: DataWriter, code: number, list: readonly EncodedEntry[
   writer.writeUInt32(getListSize(list) + 3 + 1);
   writer.writeUInt32(list.length * 2);
   for (const entry of list.filter((one) => one.key)) {
-    amqpWriteString(writer, entry.key);
+    if (symbolKeys) {
+      amqpWriteSymbol(writer, entry.key);
+    } else {
+      amqpWriteString(writer, entry.key);
+    }
     if (entry.value instanceof AmqpByte) {
       amqpWriteByte(writer, entry.value);
     } else if (typeof entry.value === 'string') {
@@ -520,12 +525,14 @@ function amqpEncode(writer: DataWriter, message: EncodedMessage): void {
     writer,
     FormatCodeType.Annotations,
     toEntries(message.messageAnnotations as Record<string, unknown> | undefined),
+    true,
   );
   writeMessageProperties(writer, message.messageProperties);
   writeMap(
     writer,
     FormatCodeType.ApplicationProperties,
     toEntries(message.applicationProperties as Record<string, unknown> | undefined),
+    false,
   );
   writer.writeByte(FormatCode.Described);
   writer.writeByte(FormatCode.SmallUlong);

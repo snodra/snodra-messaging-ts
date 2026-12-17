@@ -82,4 +82,16 @@ test('the patched encoder writes an empty header and an empty annotation as an e
   assert.deepEqual(ApplicationProperties.parse(reader, properties), { userId: '', other: 'x' });
   assert.equal(reader.position(), encoded.length - 7, 'the data section follows');
   assert.ok(encoded.includes(Buffer.from([0xa1, 0x00])), 'an empty value is a Str8 of length zero');
+  // AMQP 1.0 map keys: message-annotation keys are symbols (Sym8 0xa3), application-property keys strings (Str8 0xa1).
+  const annotationKey = Buffer.from('x-routing-key');
+  assert.ok(
+    encoded.includes(Buffer.concat([Buffer.from([0xa3, annotationKey.length]), annotationKey])),
+    'an annotation key is written as an AMQP symbol',
+  );
+  assert.ok(
+    !encoded.includes(Buffer.concat([Buffer.from([0xa1, annotationKey.length]), annotationKey])),
+    'an annotation key is never written as an AMQP string',
+  );
+  assert.ok(encoded.includes(Buffer.from([0xa1, 6])), 'an application-property key stays an AMQP string');
+  assert.ok(encoded.includes(Buffer.from('userId')), 'the application property key is userId');
 });
