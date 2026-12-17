@@ -17,7 +17,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { connect, Offset } from 'rabbitmq-stream-js-client';
-import { EVENT_HEADERS, EventStoreRejectedError, EventStoreUnsupportedError, MemoryStore } from 'snodra-messaging';
+import {
+  EVENT_HEADERS,
+  EventStoreInvalidError,
+  EventStoreRejectedError,
+  EventStoreUnsupportedError,
+  MemoryStore,
+} from 'snodra-messaging';
 import { EVENT_STORE_CHECKS, EVENT_STORE_L3_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
 import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { partitionFor, rabbitmq } from '../dist/index.js';
@@ -509,6 +515,49 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         return true;
       });
     });
+
+    await t.test(
+      'redeliver moves only back: a buffered delivery is the next one and a later one is ahead',
+      async () => {
+        const source = await create(1);
+        const events = store();
+        const name = `orders.redeliver.${suffix}`;
+        for (let index = 0; index < 3; index += 1) {
+          await events.publish(event(source, 'order-1'));
+        }
+        const subscription = await events.subscribe({ name, source });
+        try {
+          const assigned = await within(subscription.next(), 30_000, 'the assignment');
+          assert.equal(assigned.kind, 'assigned', 'the subscription joined');
+          const status = await eventually(
+            () => Promise.resolve(subscription.segments()[0]),
+            (segment) => segment?.head === '3',
+            30_000,
+          );
+          assert.equal(status?.position, '0', 'all three events wait to be delivered');
+          assert.equal(status?.head, '3', 'the broker sent all three');
+          await assert.rejects(subscription.redeliver('0', '1'), (error) => {
+            assert.ok(
+              error instanceof EventStoreInvalidError,
+              `an invalid redelivery, got ${error?.constructor?.name}`,
+            );
+            assert.equal(
+              error.message,
+              'invalid: position 1 is ahead of the next position 0 of segment 0: a redelivery only moves back',
+            );
+            return true;
+          });
+          await subscription.redeliver('0', '0');
+          const positions = [];
+          for (let index = 0; index < 3; index += 1) {
+            positions.push((await delivery(subscription)).position);
+          }
+          assert.deepEqual(positions, ['0', '1', '2'], 'the no-op redelivery changed nothing');
+        } finally {
+          await subscription.close();
+        }
+      },
+    );
 
     await t.test('the store declares lag and native-dead-letter, and admin is unsupported without replay', () => {
       const events = store();

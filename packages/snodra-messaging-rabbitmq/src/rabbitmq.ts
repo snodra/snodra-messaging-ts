@@ -771,7 +771,10 @@ class RabbitSubscription implements EventStoreSubscription {
       return;
     }
     this.#belowHead(part, from);
-    const nextPosition = part.next;
+    // The next position to deliver: a buffered chunk's first delivery while one waits, else the
+    // next offset to take from the broker (never a delivery already handed out: a redelivery of
+    // one of those moves back and hands it out again).
+    const nextPosition = part.ready.length > 0 ? parsePosition((part.ready[0] as Delivery).position) : part.next;
     if (nextPosition !== undefined && from > nextPosition) {
       throw new EventStoreInvalidError(
         `position ${from} is ahead of the next position ${nextPosition} of segment ${segment}: a redelivery only moves back`,
