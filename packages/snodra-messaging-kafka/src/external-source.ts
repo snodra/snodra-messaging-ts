@@ -21,8 +21,8 @@ import {
 import {
   checkClientOptions,
   type KafkaConfig,
+  defaultBootstrapServers,
   KafkaEventStore,
-  kafkaConfigFromEnv,
   messageOf,
   validTopic,
 } from './kafka.js';
@@ -114,7 +114,7 @@ class KafkaExternalSource implements ExternalSourceProvider {
     }
     let kafka: KafkaConfig;
     if (config.bootstrapServers === undefined) {
-      kafka = kafkaConfigFromEnv();
+      kafka = { bootstrapServers: defaultBootstrapServers() };
     } else {
       if (config.bootstrapServers.trim() === '') {
         throw new EventStoreInvalidError(`external Kafka source '${name}': the bootstrap servers must not be blank`);

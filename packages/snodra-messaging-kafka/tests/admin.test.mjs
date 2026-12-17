@@ -104,8 +104,8 @@ test('the Kafka reset side works against a real broker', {
     const opened = kafka({
       bootstrapServers: bootstrap,
       clientId: CLIENT_ID,
-      statusRefreshMs: 1_000,
-      adminTimeoutMs: 10_000,
+      statusRefresh: 1_000,
+      adminTimeout: 10_000,
     });
     stores.push(opened);
     return opened;

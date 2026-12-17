@@ -16,5 +16,15 @@
  */
 
 export { type KafkaExternalSourceConfig, kafkaExternalSource } from './external-source.js';
-export { FIXED_OPTIONS, type KafkaConfig, KafkaEventStore, kafka, kafkaConfigFromEnv } from './kafka.js';
+export {
+  FIXED_OPTIONS,
+  type KafkaConfig,
+  KafkaEventStore,
+  kafka,
+  kafkaConfigFromEnv,
+  SASL_MECHANISMS,
+  SECURITY_PROTOCOLS,
+  type KafkaSaslMechanism,
+  type KafkaSecurityProtocol,
+} from './kafka.js';
 export { murmur2, partitionFor } from './offsets.js';

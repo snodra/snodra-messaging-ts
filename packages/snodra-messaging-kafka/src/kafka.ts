@@ -33,6 +33,7 @@
  */
 
 import * as kafkaClient from '@confluentinc/kafka-javascript';
+import { readFileSync } from 'node:fs';
 import {
   type Capability,
   type Delivery,
@@ -48,6 +49,11 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
+  ConfigurationError,
+  envDuration,
+  envInteger,
+  envValue,
+  refuseOldNames,
 } from 'snodra-messaging';
 import { KafkaAdmin } from './admin.js';
 import { committedOffset, comparePositions, parsePosition, parseSegment, positionOf, segmentOf } from './offsets.js';
@@ -58,7 +64,7 @@ const { Kafka } = kafkaClient.KafkaJS;
 const NAME = 'kafka';
 
 /** The bootstrap servers used when the configuration names none. */
-const DEFAULT_BOOTSTRAP = 'kafka:19092';
+const DEFAULT_BOOTSTRAP = 'broker:19092';
 
 /** The client id used when the configuration names none. */
 const DEFAULT_CLIENT_ID = 'snodra-messaging';
@@ -96,10 +102,38 @@ const PERMANENT_PUBLISH_CODES = new Set<number>([
   kafkaClient.KafkaJS.ErrorCodes.ERR_UNSUPPORTED_COMPRESSION_TYPE,
 ]);
 
+/** The values of `SNODRA_KAFKA_SECURITY_PROTOCOL`. */
+export const SECURITY_PROTOCOLS = Object.freeze(['PLAINTEXT', 'SSL', 'SASL_PLAINTEXT', 'SASL_SSL'] as const);
+
+/** The values of `SNODRA_KAFKA_SASL_MECHANISM`. */
+export const SASL_MECHANISMS = Object.freeze(['PLAIN', 'SCRAM-SHA-256', 'SCRAM-SHA-512'] as const);
+
+/** One value of `SNODRA_KAFKA_SECURITY_PROTOCOL`. */
+export type KafkaSecurityProtocol = (typeof SECURITY_PROTOCOLS)[number];
+
+/** One value of `SNODRA_KAFKA_SASL_MECHANISM`. */
+export type KafkaSaslMechanism = (typeof SASL_MECHANISMS)[number];
+
 /** How the store reaches Kafka, and the add-on's own bounds. */
 export interface KafkaConfig {
-  /** The broker list as `host:port` entries, comma separated; `'kafka:19092'` when absent. */
+  /** The broker list as `host:port` entries, comma separated; `'broker:19092'` when absent. */
   readonly bootstrapServers?: string;
+  /** `security.protocol`: one of {@link SECURITY_PROTOCOLS} (`SNODRA_KAFKA_SECURITY_PROTOCOL`). */
+  readonly securityProtocol?: KafkaSecurityProtocol | string;
+  /** `sasl.mechanism`: one of {@link SASL_MECHANISMS} (`SNODRA_KAFKA_SASL_MECHANISM`). */
+  readonly saslMechanism?: KafkaSaslMechanism | string;
+  /** `sasl.username` (`SNODRA_KAFKA_SASL_USERNAME`); needs the password and the mechanism. */
+  readonly saslUsername?: string;
+  /** `sasl.password` (`SNODRA_KAFKA_SASL_PASSWORD`); needs the user. Never shown. */
+  readonly saslPassword?: string;
+  /** A file holding the password, read once and trimmed (`SNODRA_KAFKA_SASL_PASSWORD_FILE`); wins over the password. */
+  readonly saslPasswordFile?: string;
+  /** `ssl.ca.location` (`SNODRA_KAFKA_TLS_CA_FILE`): PEM CA certificates of the brokers. */
+  readonly tlsCaFile?: string;
+  /** `ssl.certificate.location` (`SNODRA_KAFKA_TLS_CLIENT_CERT_FILE`); needs the key. */
+  readonly tlsClientCertFile?: string;
+  /** `ssl.key.location` (`SNODRA_KAFKA_TLS_CLIENT_KEY_FILE`); needs the certificate. */
+  readonly tlsClientKeyFile?: string;
   /** The client id every client of the store starts from (`'snodra-messaging'`). */
   readonly clientId?: string;
   /** How long a broker has to answer a produce request (30 000 ms). */
@@ -111,10 +145,10 @@ export interface KafkaConfig {
    * (100). The client fetches in bytes, so this is the add-on's own backpressure bound.
    */
   readonly maxPollRecords?: number;
-  /** How often `segments()`'s committed and end offsets are refreshed (1 000 ms). */
-  readonly statusRefreshMs?: number;
-  /** How long one acknowledgement's commit or one status refresh's admin reads may take (10 000 ms). */
-  readonly adminTimeoutMs?: number;
+  /** How often `segments()`'s committed and end offsets are refreshed (1 000 ms, `SNODRA_KAFKA_STATUS_REFRESH_MS`). */
+  readonly statusRefresh?: number;
+  /** How long one acknowledgement's commit or one status refresh's admin reads may take (10 000 ms, `SNODRA_KAFKA_ADMIN_TIMEOUT_MS`). */
+  readonly adminTimeout?: number;
   /**
    * Extra client options, in librdkafka's own names, for every client the store builds (the
    * producer, the subscriptions' consumers, the admin client and the reset's one-off consumer):
@@ -135,8 +169,8 @@ interface ResolvedConfig {
   readonly requestTimeoutMs: number;
   readonly sessionTimeoutMs: number;
   readonly maxPollRecords: number;
-  readonly statusRefreshMs: number;
-  readonly adminTimeoutMs: number;
+  readonly statusRefresh: number;
+  readonly adminTimeout: number;
   readonly options: Readonly<Record<string, ClientOptionValue>>;
 }
 
@@ -288,10 +322,81 @@ export function checkClientOptions(
   return Object.freeze(checked);
 }
 
-/** The configuration from the environment: `SNODRA_KAFKA_BOOTSTRAP` (`kafka:19092` when absent). */
+const OLD_NAMES: readonly (readonly [string, string])[] = Object.freeze([
+  ['SNODRA_KAFKA_BOOTSTRAP', 'SNODRA_KAFKA_BOOTSTRAP_SERVERS'],
+]);
+
+const INT32_MAX = 2_147_483_647;
+
+/** The bootstrap servers from the environment (or `broker:19092`), without the service's security subset. */
+export function defaultBootstrapServers(env: NodeJS.ProcessEnv = process.env): string {
+  try {
+    refuseOldNames(env, OLD_NAMES);
+    return envValue(env, 'SNODRA_KAFKA_BOOTSTRAP_SERVERS') ?? DEFAULT_BOOTSTRAP;
+  } catch (error) {
+    throw asInvalid(error);
+  }
+}
+
+/**
+ * The configuration from the environment: `SNODRA_KAFKA_BOOTSTRAP_SERVERS` (`broker:19092` when
+ * absent), the shared security subset (`SNODRA_KAFKA_SECURITY_PROTOCOL`, `SNODRA_KAFKA_SASL_*`,
+ * `SNODRA_KAFKA_TLS_*`), `SNODRA_KAFKA_ADMIN_TIMEOUT_MS`, `SNODRA_KAFKA_STATUS_REFRESH_MS` (both
+ * also in their unit form) and `SNODRA_KAFKA_MAX_POLL_RECORDS`. A blank variable is unset; the old
+ * `SNODRA_KAFKA_BOOTSTRAP` is refused naming its replacement.
+ */
 export function kafkaConfigFromEnv(env: NodeJS.ProcessEnv = process.env): KafkaConfig {
-  const bootstrap = (env.SNODRA_KAFKA_BOOTSTRAP ?? '').trim();
-  return { bootstrapServers: bootstrap === '' ? DEFAULT_BOOTSTRAP : bootstrap };
+  try {
+    return readKafkaConfigFromEnv(env);
+  } catch (error) {
+    throw asInvalid(error);
+  }
+}
+
+function asInvalid(error: unknown): EventStoreInvalidError {
+  if (error instanceof ConfigurationError) {
+    return new EventStoreInvalidError(error.message);
+  }
+  return error as EventStoreInvalidError;
+}
+
+function readKafkaConfigFromEnv(env: NodeJS.ProcessEnv): KafkaConfig {
+  const bootstrap = defaultBootstrapServers(env);
+  const config: { -readonly [Field in keyof KafkaConfig]: KafkaConfig[Field] } = {
+    bootstrapServers: bootstrap,
+  };
+  const text = (name: string): string | undefined => envValue(env, name);
+  const protocol = text('SNODRA_KAFKA_SECURITY_PROTOCOL');
+  if (protocol !== undefined) config.securityProtocol = protocol.toUpperCase();
+  const mechanism = text('SNODRA_KAFKA_SASL_MECHANISM');
+  if (mechanism !== undefined) config.saslMechanism = mechanism.toUpperCase();
+  const username = text('SNODRA_KAFKA_SASL_USERNAME');
+  if (username !== undefined) config.saslUsername = username;
+  const password = text('SNODRA_KAFKA_SASL_PASSWORD');
+  if (password !== undefined) config.saslPassword = password;
+  const passwordFile = text('SNODRA_KAFKA_SASL_PASSWORD_FILE');
+  if (passwordFile !== undefined) config.saslPasswordFile = passwordFile;
+  const caFile = text('SNODRA_KAFKA_TLS_CA_FILE');
+  if (caFile !== undefined) config.tlsCaFile = caFile;
+  const certFile = text('SNODRA_KAFKA_TLS_CLIENT_CERT_FILE');
+  if (certFile !== undefined) config.tlsClientCertFile = certFile;
+  const keyFile = text('SNODRA_KAFKA_TLS_CLIENT_KEY_FILE');
+  if (keyFile !== undefined) config.tlsClientKeyFile = keyFile;
+  const adminTimeout = envDuration(env, 'SNODRA_KAFKA_ADMIN_TIMEOUT_MS', {
+    min: 1,
+    max: INT32_MAX,
+    what: 'must be positive',
+  });
+  if (adminTimeout !== undefined) config.adminTimeout = adminTimeout;
+  const statusRefresh = envDuration(env, 'SNODRA_KAFKA_STATUS_REFRESH_MS', {
+    min: 1,
+    max: INT32_MAX,
+    what: 'must be positive',
+  });
+  if (statusRefresh !== undefined) config.statusRefresh = statusRefresh;
+  const maxPollRecords = envInteger(env, 'SNODRA_KAFKA_MAX_POLL_RECORDS', 1, INT32_MAX);
+  if (maxPollRecords !== undefined) config.maxPollRecords = maxPollRecords;
+  return config;
 }
 
 /** Creates the Kafka event store. The store connects on its first call. */
@@ -404,7 +509,7 @@ export class KafkaEventStore implements EventStore {
       throw new EventStoreInvalidError(`the topic ${JSON.stringify(spec.source)} cannot exist`);
     }
     return new KafkaAdmin(this.#client(), spec, () => this.#adminClient(), {
-      adminTimeoutMs: this.#config.adminTimeoutMs,
+      adminTimeoutMs: this.#config.adminTimeout,
       sessionTimeoutMs: this.#config.sessionTimeoutMs,
       clientId: this.#config.clientId,
     });
@@ -440,7 +545,7 @@ export class KafkaEventStore implements EventStore {
   async endOffsets(topic: string): Promise<ReadonlyMap<number, bigint>> {
     const admin = await this.#adminClient();
     const ends = new Map<number, bigint>();
-    const offsets = await bounded(admin.fetchTopicOffsets(topic), this.#config.adminTimeoutMs, 'the end offsets');
+    const offsets = await bounded(admin.fetchTopicOffsets(topic), this.#config.adminTimeout, 'the end offsets');
     for (const entry of offsets) {
       ends.set(entry.partition, BigInt(entry.high));
     }
@@ -453,7 +558,7 @@ export class KafkaEventStore implements EventStore {
     const committed = new Map<number, bigint>();
     const offsets = await bounded(
       admin.fetchOffsets({ groupId: group, topics: [topic] }),
-      this.#config.adminTimeoutMs,
+      this.#config.adminTimeout,
       'the committed offsets',
     );
     for (const entry of offsets) {
@@ -638,7 +743,7 @@ class KafkaSubscription implements EventStoreSubscription {
     }
     this.#assignmentTimer = setInterval(() => this.#pollAssignment(), ASSIGNMENT_POLL_MS);
     this.#assignmentTimer.unref();
-    this.#statusTimer = setInterval(() => void this.#refreshStatus(), this.#config.statusRefreshMs);
+    this.#statusTimer = setInterval(() => void this.#refreshStatus(), this.#config.statusRefresh);
     this.#statusTimer.unref();
   }
 
@@ -907,7 +1012,7 @@ class KafkaSubscription implements EventStoreSubscription {
   }
 
   async #commitNow(partition: number, next: bigint): Promise<void> {
-    const deadline = Date.now() + this.#config.adminTimeoutMs;
+    const deadline = Date.now() + this.#config.adminTimeout;
     for (;;) {
       if (!this.#announced.has(partition) || this.#closed) {
         return; // revoked meanwhile: the record comes again to the segment's next holder
@@ -936,7 +1041,7 @@ class KafkaSubscription implements EventStoreSubscription {
       return;
     }
     try {
-      await bounded(this.#consumer.commitOffsets(offsets), this.#config.adminTimeoutMs, 'the acknowledged offsets');
+      await bounded(this.#consumer.commitOffsets(offsets), this.#config.adminTimeout, 'the acknowledged offsets');
     } catch (error) {
       this.#recordError(`kafka: the acknowledged offsets were not committed: ${messageOf(error)}`);
     }
@@ -1095,8 +1200,8 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const sessionTimeoutMs = config.sessionTimeoutMs ?? DEFAULT_SESSION_TIMEOUT_MS;
   const maxPollRecords = config.maxPollRecords ?? DEFAULT_MAX_POLL_RECORDS;
-  const statusRefreshMs = config.statusRefreshMs ?? DEFAULT_STATUS_REFRESH_MS;
-  const adminTimeoutMs = config.adminTimeoutMs ?? DEFAULT_ADMIN_TIMEOUT_MS;
+  const statusRefresh = config.statusRefresh ?? DEFAULT_STATUS_REFRESH_MS;
+  const adminTimeout = config.adminTimeout ?? DEFAULT_ADMIN_TIMEOUT_MS;
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
     throw new EventStoreInvalidError(`the Kafka request timeout must be at least 1 ms, was ${requestTimeoutMs}`);
   }
@@ -1109,25 +1214,158 @@ function resolve(config: KafkaConfig): ResolvedConfig {
     );
   }
   if (!Number.isInteger(maxPollRecords) || maxPollRecords < 1) {
-    throw new EventStoreInvalidError(`the Kafka max poll records must be at least 1, was ${maxPollRecords}`);
+    throw new EventStoreInvalidError(
+      `maxPollRecords (SNODRA_KAFKA_MAX_POLL_RECORDS) must be at least 1, was ${maxPollRecords}`,
+    );
   }
-  if (!Number.isInteger(statusRefreshMs) || statusRefreshMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka status refresh must be positive, was ${statusRefreshMs}`);
+  if (!Number.isInteger(statusRefresh) || statusRefresh < 1) {
+    throw new EventStoreInvalidError(
+      `statusRefresh (SNODRA_KAFKA_STATUS_REFRESH_MS) must be positive, was ${statusRefresh}`,
+    );
   }
-  if (!Number.isInteger(adminTimeoutMs) || adminTimeoutMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka admin timeout must be positive, was ${adminTimeoutMs}`);
+  if (!Number.isInteger(adminTimeout) || adminTimeout < 1) {
+    throw new EventStoreInvalidError(
+      `adminTimeout (SNODRA_KAFKA_ADMIN_TIMEOUT_MS) must be positive, was ${adminTimeout}`,
+    );
   }
-  const options = checkClientOptions(config.options, 'kafka');
+
+  const securityProtocol = enumValue(
+    config.securityProtocol,
+    'securityProtocol (SNODRA_KAFKA_SECURITY_PROTOCOL)',
+    SECURITY_PROTOCOLS,
+  );
+  const saslMechanism = enumValue(
+    config.saslMechanism,
+    'saslMechanism (SNODRA_KAFKA_SASL_MECHANISM)',
+    SASL_MECHANISMS,
+  );
+  const saslUsername = nonBlank(config.saslUsername);
+  const saslPassword = nonBlank(config.saslPassword);
+  const saslPasswordFile = nonBlank(config.saslPasswordFile);
+  const tlsCaFile = nonBlank(config.tlsCaFile);
+  const tlsClientCertFile = nonBlank(config.tlsClientCertFile);
+  const tlsClientKeyFile = nonBlank(config.tlsClientKeyFile);
+
+  // The incomplete pairs fail the startup naming the setting that is set and the one it needs.
+  if (saslUsername !== undefined && saslPassword === undefined && saslPasswordFile === undefined) {
+    throw new EventStoreInvalidError(
+      'SNODRA_KAFKA_SASL_USERNAME needs SNODRA_KAFKA_SASL_PASSWORD or SNODRA_KAFKA_SASL_PASSWORD_FILE',
+    );
+  }
+  if ((saslPassword !== undefined || saslPasswordFile !== undefined) && saslUsername === undefined) {
+    const set = [
+      ...(saslPassword === undefined ? [] : ['SNODRA_KAFKA_SASL_PASSWORD']),
+      ...(saslPasswordFile === undefined ? [] : ['SNODRA_KAFKA_SASL_PASSWORD_FILE']),
+    ].join(' and ');
+    throw new EventStoreInvalidError(`${set} needs SNODRA_KAFKA_SASL_USERNAME`);
+  }
+  if (saslUsername !== undefined && saslMechanism === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_SASL_USERNAME needs SNODRA_KAFKA_SASL_MECHANISM');
+  }
+  if (tlsClientCertFile !== undefined && tlsClientKeyFile === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_TLS_CLIENT_CERT_FILE needs SNODRA_KAFKA_TLS_CLIENT_KEY_FILE');
+  }
+  if (tlsClientKeyFile !== undefined && tlsClientCertFile === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_TLS_CLIENT_KEY_FILE needs SNODRA_KAFKA_TLS_CLIENT_CERT_FILE');
+  }
+
+  const password = saslPasswordFile === undefined ? saslPassword : readPasswordFile(saslPasswordFile);
+  if (tlsCaFile !== undefined) requireFile(tlsCaFile, 'SNODRA_KAFKA_TLS_CA_FILE');
+  if (tlsClientCertFile !== undefined) requireFile(tlsClientCertFile, 'SNODRA_KAFKA_TLS_CLIENT_CERT_FILE');
+  if (tlsClientKeyFile !== undefined) requireFile(tlsClientKeyFile, 'SNODRA_KAFKA_TLS_CLIENT_KEY_FILE');
+
+  const checked = checkClientOptions(config.options, 'kafka');
+  const clashes: string[] = [];
+  const clash = (variable: string, field: unknown, keys: readonly string[]): void => {
+    if (field === undefined) return;
+    for (const key of keys) {
+      if (Object.hasOwn(checked, key)) {
+        clashes.push(`${variable} and options[${JSON.stringify(key)}] are both set: set the client setting once`);
+      }
+    }
+  };
+  clash('SNODRA_KAFKA_SECURITY_PROTOCOL', securityProtocol, ['security.protocol']);
+  clash('SNODRA_KAFKA_SASL_MECHANISM', saslMechanism, ['sasl.mechanism', 'sasl.mechanisms']);
+  clash('SNODRA_KAFKA_SASL_USERNAME', saslUsername, ['sasl.username']);
+  clash(
+    saslPasswordFile !== undefined ? 'SNODRA_KAFKA_SASL_PASSWORD_FILE' : 'SNODRA_KAFKA_SASL_PASSWORD',
+    password,
+    ['sasl.password'],
+  );
+  clash('SNODRA_KAFKA_TLS_CA_FILE', tlsCaFile, ['ssl.ca.location', 'ssl.ca.pem']);
+  const certificateKeys = ['ssl.certificate.location', 'ssl.certificate.pem', 'ssl.key.location', 'ssl.key.pem'];
+  clash('SNODRA_KAFKA_TLS_CLIENT_CERT_FILE', tlsClientCertFile, certificateKeys);
+  clash('SNODRA_KAFKA_TLS_CLIENT_KEY_FILE', tlsClientKeyFile, certificateKeys);
+  if (clashes.length > 0) {
+    throw new EventStoreInvalidError(clashes.join('; '));
+  }
+
+  const options: Record<string, ClientOptionValue> = { ...checked };
+  const put = (key: string, value: ClientOptionValue | undefined): void => {
+    if (value !== undefined) options[key] = value;
+  };
+  put('security.protocol', securityProtocol);
+  put('sasl.mechanism', saslMechanism);
+  put('sasl.username', saslUsername);
+  put('sasl.password', password);
+  put('ssl.ca.location', tlsCaFile);
+  put('ssl.certificate.location', tlsClientCertFile);
+  put('ssl.key.location', tlsClientKeyFile);
   return {
-    options,
+    options: Object.freeze(options),
     bootstrapServers,
     clientId,
     requestTimeoutMs,
     sessionTimeoutMs,
     maxPollRecords,
-    statusRefreshMs,
-    adminTimeoutMs,
+    statusRefresh,
+    adminTimeout,
   };
+}
+
+function nonBlank(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+function enumValue<Value extends string>(
+  value: string | undefined,
+  setting: string,
+  allowed: readonly Value[],
+): Value | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim().toUpperCase();
+  if (trimmed === '') return undefined;
+  if (!(allowed as readonly string[]).includes(trimmed)) {
+    throw new EventStoreInvalidError(`${setting} must be one of ${allowed.join(', ')}, got ${JSON.stringify(value)}`);
+  }
+  return trimmed as Value;
+}
+
+/** The trimmed content of a password file, refusing an unreadable or empty one naming its variable. */
+function readPasswordFile(path: string): string {
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8').trim();
+  } catch (error) {
+    throw new EventStoreInvalidError(
+      `SNODRA_KAFKA_SASL_PASSWORD_FILE ${path} cannot be read: ${messageOf(error)}`,
+    );
+  }
+  if (content === '') {
+    throw new EventStoreInvalidError(`SNODRA_KAFKA_SASL_PASSWORD_FILE ${path} is empty: it must hold the password`);
+  }
+  return content;
+}
+
+/** Checks that a TLS file can be read, naming the setting (never its content). */
+function requireFile(path: string, setting: string): void {
+  try {
+    readFileSync(path);
+  } catch (error) {
+    throw new EventStoreInvalidError(`${setting} ${path} cannot be read: ${messageOf(error)}`);
+  }
 }
 
 /** `<client id>-<subscription>-<instance>`, cut to the bytes Kafka accepts. @internal */

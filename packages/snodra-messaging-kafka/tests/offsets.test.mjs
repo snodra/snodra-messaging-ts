@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { EventStoreInvalidError } from 'snodra-messaging';
 import { kafka, kafkaConfigFromEnv } from '../dist/index.js';
@@ -75,11 +76,95 @@ test('segments and positions are decimal, and positions compare as strings of an
 });
 
 test('the configuration defaults, comes from the environment and refuses a bad value', () => {
-  assert.deepEqual(kafkaConfigFromEnv({}), { bootstrapServers: 'kafka:19092' });
-  assert.deepEqual(kafkaConfigFromEnv({ SNODRA_KAFKA_BOOTSTRAP: ' k1:9092,k2:9092 ' }), {
+  assert.deepEqual(kafkaConfigFromEnv({}), { bootstrapServers: 'broker:19092' });
+  assert.deepEqual(kafkaConfigFromEnv({ SNODRA_KAFKA_BOOTSTRAP_SERVERS: ' k1:9092,k2:9092 ' }), {
     bootstrapServers: 'k1:9092,k2:9092',
   });
-  assert.deepEqual(kafkaConfigFromEnv({ SNODRA_KAFKA_BOOTSTRAP: '  ' }), { bootstrapServers: 'kafka:19092' });
+  assert.deepEqual(kafkaConfigFromEnv({ SNODRA_KAFKA_BOOTSTRAP_SERVERS: '  ' }), {
+    bootstrapServers: 'broker:19092',
+  });
+  assert.throws(
+    () => kafkaConfigFromEnv({ SNODRA_KAFKA_BOOTSTRAP: 'k1:9092' }),
+    (error) =>
+      error instanceof EventStoreInvalidError &&
+      /SNODRA_KAFKA_BOOTSTRAP/.test(error.message) &&
+      /SNODRA_KAFKA_BOOTSTRAP_SERVERS/.test(error.message),
+  );
+  assert.throws(
+    () =>
+      kafkaConfigFromEnv({
+        SNODRA_KAFKA_BOOTSTRAP: 'k1:9092',
+        SNODRA_KAFKA_BOOTSTRAP_SERVERS: 'k1:9092',
+      }),
+    (error) =>
+      error instanceof EventStoreInvalidError &&
+      /SNODRA_KAFKA_BOOTSTRAP/.test(error.message) &&
+      /SNODRA_KAFKA_BOOTSTRAP_SERVERS/.test(error.message),
+  );
+  assert.deepEqual(
+    kafkaConfigFromEnv({
+      SNODRA_KAFKA_BOOTSTRAP_SERVERS: 'k1:9092',
+      SNODRA_KAFKA_SECURITY_PROTOCOL: 'sasl_ssl',
+      SNODRA_KAFKA_SASL_MECHANISM: 'scram-sha-512',
+      SNODRA_KAFKA_SASL_USERNAME: 'orders',
+      SNODRA_KAFKA_SASL_PASSWORD: 'secret',
+      SNODRA_KAFKA_TLS_CA_FILE: '/ca.pem',
+      SNODRA_KAFKA_ADMIN_TIMEOUT: '2s',
+      SNODRA_KAFKA_STATUS_REFRESH_MS: '2500',
+      SNODRA_KAFKA_MAX_POLL_RECORDS: '7',
+    }),
+    {
+      bootstrapServers: 'k1:9092',
+      securityProtocol: 'SASL_SSL',
+      saslMechanism: 'SCRAM-SHA-512',
+      saslUsername: 'orders',
+      saslPassword: 'secret',
+      tlsCaFile: '/ca.pem',
+      adminTimeout: 2000,
+      statusRefresh: 2500,
+      maxPollRecords: 7,
+    },
+  );
+  // The shared subset, the three settings and their checks.
+  for (const [env, pattern] of [
+    [{ SNODRA_KAFKA_SECURITY_PROTOCOL: 'none' }, /SNODRA_KAFKA_SECURITY_PROTOCOL/],
+    [{ SNODRA_KAFKA_SASL_MECHANISM: 'GSSAPI' }, /SNODRA_KAFKA_SASL_MECHANISM/],
+    [{ SNODRA_KAFKA_SASL_USERNAME: 'orders' }, /SNODRA_KAFKA_SASL_PASSWORD/],
+    [{ SNODRA_KAFKA_SASL_USERNAME: 'orders', SNODRA_KAFKA_SASL_PASSWORD: 'p' }, /MECHANISM/],
+    [{ SNODRA_KAFKA_SASL_PASSWORD: 'p' }, /SNODRA_KAFKA_SASL_USERNAME/],
+    [{ SNODRA_KAFKA_SASL_PASSWORD_FILE: '/p' }, /SNODRA_KAFKA_SASL_USERNAME/],
+    [{ SNODRA_KAFKA_SASL_MECHANISM: 'PLAIN', SNODRA_KAFKA_SASL_PASSWORD: 'p' }, /USERNAME/],
+    [{ SNODRA_KAFKA_TLS_CLIENT_CERT_FILE: '/c.pem' }, /SNODRA_KAFKA_TLS_CLIENT_KEY_FILE/],
+    [{ SNODRA_KAFKA_TLS_CLIENT_KEY_FILE: '/k.pem' }, /SNODRA_KAFKA_TLS_CLIENT_CERT_FILE/],
+    [{ SNODRA_KAFKA_ADMIN_TIMEOUT_MS: '200', SNODRA_KAFKA_ADMIN_TIMEOUT: '200ms' }, /both set/],
+    [{ SNODRA_KAFKA_STATUS_REFRESH: 'PT5S' }, /SNODRA_KAFKA_STATUS_REFRESH/],
+    [{ SNODRA_KAFKA_MAX_POLL_RECORDS: '0' }, /SNODRA_KAFKA_MAX_POLL_RECORDS/],
+    [{ SNODRA_KAFKA_ADMIN_TIMEOUT_MS: '0' }, /SNODRA_KAFKA_ADMIN_TIMEOUT_MS/],
+  ]) {
+    assert.throws(() => kafka(kafkaConfigFromEnv(env)), pattern, JSON.stringify(env));
+  }
+  // A mechanism alone and a CA file alone are complete; a user needs the mechanism, password and a
+  // complete pair; the password file wins and is read trimmed.
+  assert.equal(
+    kafka({ saslMechanism: 'PLAIN' }).clientConfig()['sasl.mechanism'],
+    'PLAIN',
+  );
+  assert.equal(kafka({ tlsCaFile: import.meta.filename }).clientConfig()['security.protocol'], undefined);
+  const passwordFile = `${process.env.TMPDIR ?? '/tmp'}/snodra-kafka-password-${process.pid}`;
+  writeFileSync(passwordFile, '  from-file  \n');
+  try {
+    assert.equal(
+      kafka({
+        saslMechanism: 'PLAIN',
+        saslUsername: 'orders',
+        saslPassword: 'from-value',
+        saslPasswordFile: passwordFile,
+      }).clientConfig()['sasl.password'],
+      'from-file',
+    );
+  } finally {
+    rmSync(passwordFile, { force: true });
+  }
 
   const store = kafka({});
   assert.equal(store.name, 'kafka');
@@ -98,9 +183,78 @@ test('the configuration defaults, comes from the environment and refuses a bad v
     { sessionTimeoutMs: 0 },
     { requestTimeoutMs: 5_000, sessionTimeoutMs: 10_000 },
     { maxPollRecords: 0 },
-    { statusRefreshMs: 0 },
-    { adminTimeoutMs: 0 },
+    { statusRefresh: 0 },
+    { adminTimeout: 0 },
+    { securityProtocol: 'none' },
+    { saslUsername: 'orders' },
+    { saslMechanism: 'PLAIN', saslUsername: 'orders' },
+    { tlsClientCertFile: '/c' },
   ]) {
     assert.throws(() => kafka(config), EventStoreInvalidError, JSON.stringify(config));
   }
 });
+
+
+test('a subset setting and the same client setting in options are both refused, naming both', () => {
+  const cases = [
+    [
+      { securityProtocol: 'SSL', options: { 'security.protocol': 'SSL' } },
+      'SNODRA_KAFKA_SECURITY_PROTOCOL',
+      'security.protocol',
+    ],
+    [
+      { saslMechanism: 'PLAIN', options: { 'sasl.mechanisms': 'PLAIN' } },
+      'SNODRA_KAFKA_SASL_MECHANISM',
+      'sasl.mechanisms',
+    ],
+    [
+      {
+        saslMechanism: 'PLAIN',
+        saslUsername: 'orders',
+        saslPassword: 'p',
+        options: { 'sasl.username': 'orders' },
+      },
+      'SNODRA_KAFKA_SASL_USERNAME',
+      'sasl.username',
+    ],
+    [
+      {
+        saslMechanism: 'PLAIN',
+        saslUsername: 'orders',
+        saslPassword: 'p',
+        options: { 'sasl.password': 'p' },
+      },
+      'SNODRA_KAFKA_SASL_PASSWORD',
+      'sasl.password',
+    ],
+    [
+      { tlsCaFile: import.meta.filename, options: { 'ssl.ca.pem': 'x' } },
+      'SNODRA_KAFKA_TLS_CA_FILE',
+      'ssl.ca.pem',
+    ],
+    [
+      {
+        tlsClientCertFile: import.meta.filename,
+        tlsClientKeyFile: import.meta.filename,
+        options: { 'ssl.certificate.location': 'x' },
+      },
+      'SNODRA_KAFKA_TLS_CLIENT_CERT_FILE',
+      'ssl.certificate.location',
+    ],
+  ];
+  for (const [config, variable, key] of cases) {
+    const error = thrownConfig(config);
+    assert.ok(error instanceof EventStoreInvalidError, `${variable}: ${error}`);
+    assert.ok(error.message.includes(variable), `${variable}: ${error.message}`);
+    assert.ok(error.message.includes(key), `${key}: ${error.message}`);
+  }
+});
+
+function thrownConfig(config) {
+  try {
+    return kafka(config);
+  } catch (error) {
+    return error;
+  }
+  assert.fail('expected a refusal');
+}
