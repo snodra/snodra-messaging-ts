@@ -27,7 +27,7 @@ its API is not fixed before v1.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.4.0 snodra-messaging-observability@0.4.0
+npm install snodra-messaging@0.5.0 snodra-messaging-observability@0.5.0
 ```
 
 It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on `@opentelemetry/api` (1.9),

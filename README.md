@@ -67,14 +67,14 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.4.0
-npm install snodra-messaging-observability@0.4.0   # optional: OpenTelemetry
+npm install snodra-messaging@0.5.0
+npm install snodra-messaging-observability@0.5.0   # optional: OpenTelemetry
 
 # One event store and one message store, when the service publishes or handles events:
-npm install snodra-messaging-kafka@0.4.0      # Kafka event store, and partner topics
-npm install snodra-messaging-rabbitmq@0.4.0   # RabbitMQ Streams event store
-npm install snodra-messaging-mongo@0.4.0      # MongoDB message store
-npm install snodra-messaging-sql@0.4.0        # SQL message store (PostgreSQL, MySQL)
+npm install snodra-messaging-kafka@0.5.0      # Kafka event store, and partner topics
+npm install snodra-messaging-rabbitmq@0.5.0   # RabbitMQ Streams event store
+npm install snodra-messaging-mongo@0.5.0      # MongoDB message store
+npm install snodra-messaging-sql@0.5.0        # SQL message store (PostgreSQL, MySQL)
 ```
 
 The packages are on npm, ship ECMAScript modules with their declarations, and need Node.js 24 or later; the core

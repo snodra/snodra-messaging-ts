@@ -28,7 +28,7 @@ claimed by the library as of 0.4.0, adds nothing to an event store, and this one
 ## Install
 
 ```sh
-npm install snodra-messaging@0.4.0 snodra-messaging-rabbitmq@0.4.0
+npm install snodra-messaging@0.5.0 snodra-messaging-rabbitmq@0.5.0
 ```
 
 It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on

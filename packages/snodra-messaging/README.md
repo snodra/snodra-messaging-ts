@@ -41,7 +41,7 @@ retries and timeouts.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.4.0
+npm install snodra-messaging@0.5.0
 ```
 
 It needs Node.js 24 or later, is an ECMAScript module with its declarations, and depends only on `@grpc/grpc-js` and
