@@ -8,6 +8,7 @@ import {
   type App,
   CancelledError,
   type Gathered,
+  InvalidRequestError,
   NeverSentError,
   OutcomeUnknownError,
   ReservedHeaderError,
@@ -121,6 +122,13 @@ function detailsText(details: unknown): string | null {
   return text === undefined ? null : text;
 }
 
+/**
+ * A stream or subscription that detected lost parts is the library's `InvalidRequestError`, with
+ * the protocol page's text `stream <type> lost <n> part(s)` (`subscription ...`); the contract
+ * classifies it as its own `lost-parts` kind.
+ */
+const LOST_PARTS = /^(?:stream|subscription) .+ lost \d+ part\(s\)$/;
+
 const PROTOCOL_CODES: ReadonlySet<string> = new Set([
   'NO_HANDLER',
   'TIMEOUT',
@@ -147,6 +155,8 @@ export function classify(error: unknown): Record<string, unknown> {
     out.kind = 'never-sent';
   } else if (error instanceof OutcomeUnknownError) {
     out.kind = 'outcome-unknown';
+  } else if (error instanceof InvalidRequestError && LOST_PARTS.test(error.message)) {
+    out.kind = 'lost-parts';
   } else if (
     error !== null &&
     typeof error === 'object' &&

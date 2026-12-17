@@ -18,6 +18,20 @@ test('the contract kinds come from the library typed errors', () => {
   assert.equal(classify(new Error('cannot decode')).kind, 'local');
 });
 
+test('a stream or subscription that lost parts is the lost-parts kind, not a protocol code', () => {
+  for (const [text, message] of [
+    ['stream', 'stream conformance.Stream lost 1 part(s)'],
+    ['subscription', 'subscription conformance.Watch lost 2 part(s)'],
+  ]) {
+    const out = classify(new InvalidRequestError(message));
+    assert.equal(out.kind, 'lost-parts', text);
+    assert.equal(out.code, null, text);
+    assert.equal(out.message, message, text);
+  }
+  // A validation refusal that happens to mention the words is still INVALID_REQUEST.
+  assert.equal(classify(new InvalidRequestError('invalid orders.Stream: lost part(s) in payload')).kind, 'code');
+});
+
 test('a protocol code keeps its name, message and details', () => {
   const noHandler = classify(new NoHandlerError('orders.PlaceOrder'));
   assert.equal(noHandler.kind, 'code');
