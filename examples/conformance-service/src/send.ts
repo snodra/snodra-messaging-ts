@@ -98,7 +98,7 @@ interface Operation {
 }
 
 function build(definition: Builder, payload: unknown): unknown {
-  // An absent payload is sent as `{}`: App.send finds a request's definition only on an object
+  // An absent payload is sent as `{}`: app.commands.send finds a request's definition only on an object
   // value, so a top-level null is refused before sending (the builder itself accepts one). The
   // references send `null`; the runner's scripted answers do not tell `{}` from it.
   return definition((payload === undefined ? {} : payload) as never);

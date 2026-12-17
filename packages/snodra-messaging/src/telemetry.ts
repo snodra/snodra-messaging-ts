@@ -157,7 +157,7 @@ export interface Telemetry extends Partial<SagaTelemetryHooks> {
   /**
    * Called once by `App.start`, under no library lock: `read` returns the app's gauges as they are
    * now, from memory. Call it whenever the gauges are collected; it stays valid until the app is
-   * shut down. It must not call `App.stop`.
+   * shut down. It must not call `App.shutdown`.
    */
   observeGauges(read: () => Gauges): void;
 

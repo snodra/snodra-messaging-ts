@@ -3,8 +3,8 @@
  * message text.
  *
  * The protocol's codes are the values of `ErrorCode` (library-authors/messages, "Error codes").
- * A handler throws a `HandlerError`, which names the code to answer; a caller of `App.send`/
- * `App.query` receives the matching class, whose `code` is the code the hub or the handler answered
+ * A handler throws a `HandlerError`, which names the code to answer; a caller of `app.commands.send` /
+ * `app.queries.send` receives the matching class, whose `code` is the code the hub or the handler answered
  * with. The narrower classes below are what a caller receives, and `HandlerError(msg, { code })` is
  * the one way a handler answers one of their codes.
  */
