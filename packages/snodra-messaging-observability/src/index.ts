@@ -20,7 +20,8 @@
  * (`snodra.sagas.started`, `snodra.sagas.ended`, `snodra.saga.events`,
  * `snodra.saga.command.failures`, `snodra.deadlines.fired`, `snodra.external.calls`), each series
  * from its first count, and three gauges the app samples when asked (`countsSagas`):
- * `snodra.sagas.active` and `snodra.saga.dispatch.pending` from the app's first successful sample,
+ * `snodra.sagas.active` (one series per registered saga type, at 0 from the start) and
+ * `snodra.saga.dispatch.pending` (at 0 from the start) exist before the first sample,
  * `snodra.deadlines.due` per name from its scheduler's first count. The package starts no timer:
  * the app's own sampler counts in the store, and a collection reads its last sample from memory.
  *
@@ -70,7 +71,6 @@ import {
 /** The instrumentation scope of the instruments and the spans. */
 export const SCOPE_NAME = 'snodra';
 
-// TODO(spec-gap): SG-17 (the telemetry's names and the instrument names are not specified).
 const REQUEST_DURATION = 'snodra.hub.client.request.duration';
 const HANDLERS_IN_FLIGHT = 'snodra.hub.client.handlers.in.flight';
 const CONNECTED_HUBS = 'snodra.hub.client.connected.hubs';
@@ -129,8 +129,9 @@ export interface ObservabilityOptions {
  * the first event. Both send outcomes of the outbox exist at 0 from the relay's first count, and
  * the outbox gauges exist from it too: until then the outbox is unknown, not empty. The gauges are
  * read at each collection from what the app samples in memory, so an export never waits for a
- * connection. The saga gauges exist once the app has sampled them; a saga hook that fails is
- * dropped, never thrown into the app.
+ * connection. The saga gauges exist at zero from the start, before the first sample (the
+ * registered saga types and the dispatch pending count); a saga hook that fails is dropped, never
+ * thrown into the app.
  */
 export class Observability extends NoTelemetry {
   /** The outbox gauges are wanted: the relay counts the outbox for them. */
@@ -506,9 +507,10 @@ function count(counter: Counter, attributes: () => Record<string, string>): void
 }
 
 /**
- * The three saga gauges of one collection: the live instances per type and the pending dispatch
- * entries once the app's sampler has succeeded once (an unsampled store never reads as an empty
- * one), and the overdue deadlines per name the scheduler counted (a name once counted stays, at 0).
+ * The three saga gauges of one collection: the live instances per registered type and the pending
+ * dispatch entries from the start (at zero before the first sample; none after stop, when the app
+ * reports no saga gauges), and the overdue deadlines per name the scheduler counted (a name once
+ * counted stays, at 0).
  */
 function observeSagas(
   observer: BatchObservableResult,

@@ -62,6 +62,7 @@ export function idempotent<Value>(
   reply?: MessageDefinition,
 ): (payload: Value, context: HandlerContext) => Promise<Uint8Array> {
   const { key: deriveKey, externalIdempotent = false } = options;
+  const handlerName = handler.name.trim() || '<anonymous>';
   return async (payload, context) => {
     work.signal.throwIfAborted();
     let key: string | undefined;
@@ -76,11 +77,11 @@ export function idempotent<Value>(
     const calls = getCalls();
     const label = `the call with key ${JSON.stringify(key)} (handler ${type})`;
     const retry = (message: string) => {
-      telemetry.externalCall(type, 'retryable');
+      telemetry.externalCall(handlerName, 'retryable');
       return new RetryableError(new Error(`${label} ${message}`));
     };
     const unknown = (message: string) => {
-      telemetry.externalCall(type, 'unknown');
+      telemetry.externalCall(handlerName, 'unknown');
       return new UnknownOutcomeError(new Error(`${label} ${message}`));
     };
     const signal = AbortSignal.any([context.signal, work.signal]);
@@ -108,13 +109,13 @@ export function idempotent<Value>(
     if (begun.kind === 'retryable') throw retry(begun.message);
     if (begun.kind === 'unknown') throw unknown('has an unknown outcome: the external system may have acted');
     if (begun.kind === 'failed') {
-      telemetry.externalCall(type, 'failed');
+      telemetry.externalCall(handlerName, 'failed');
       throw new HandlerError(storedMessage(begun.record));
     }
     if (begun.kind === 'replay') {
       const bytes = encoder.encode(begun.reply ?? '{}');
       if (reply !== undefined) decodeMessageValue(reply, bytes);
-      telemetry.externalCall(type, 'replayed');
+      telemetry.externalCall(handlerName, 'replayed');
       return bytes;
     }
 
@@ -129,16 +130,16 @@ export function idempotent<Value>(
         await work.settle(async () => {
           if (error instanceof RetryableError) {
             await bestEffort(clock, leaseMs, label, 'reset', () => calls.reset(key, owner));
-            telemetry.externalCall(type, 'retryable');
+            telemetry.externalCall(handlerName, 'retryable');
           } else if (error instanceof UnknownOutcomeError) {
             await bestEffort(clock, leaseMs, label, 'mark unknown', () => calls.markUnknown(key, owner, clock.now()));
-            telemetry.externalCall(type, 'unknown');
+            telemetry.externalCall(handlerName, 'unknown');
           } else {
             const failure = JSON.stringify({ code: 'HANDLER_ERROR', message: messageOf(error) });
             await bestEffort(clock, leaseMs, label, 'record failure', () =>
               calls.fail(key, owner, failure, clock.now()),
             );
-            telemetry.externalCall(type, 'failed');
+            telemetry.externalCall(handlerName, 'failed');
           }
         });
       }
@@ -169,7 +170,7 @@ export function idempotent<Value>(
         if (externalIdempotent) throw retry('no longer owns its record; the partner de-duplicates repeats');
         throw unknown('ran but no longer owns its record');
       }
-      telemetry.externalCall(type, 'succeeded');
+      telemetry.externalCall(handlerName, 'succeeded');
       return bytes;
     });
   };

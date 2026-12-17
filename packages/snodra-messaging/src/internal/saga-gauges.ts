@@ -13,13 +13,18 @@ export class SagaGaugeSampler {
   private stopped = false;
   private work: Promise<void> | undefined;
   private cancelDelay: (() => void) | undefined;
-  private latest: SagaGaugeSample | undefined;
+  private latest: SagaGaugeSample;
 
   constructor(
     private readonly store: SagaStores,
     private readonly types: readonly string[],
     private readonly clock: Clock,
-  ) {}
+  ) {
+    // The registered types are known from the start: their gauges exist at zero before the first sample.
+    const active = new Map<string, number>();
+    for (const type of types) active.set(type, 0);
+    this.latest = { active, pending: 0 };
+  }
 
   get sample(): SagaGaugeSample | undefined {
     return this.latest;

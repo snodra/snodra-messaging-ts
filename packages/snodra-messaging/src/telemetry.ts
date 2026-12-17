@@ -94,10 +94,15 @@ export interface Gauges {
   readonly outboxPending: number;
   /** The age in seconds of the oldest pending entry now; 0 when none. */
   readonly outboxOldestAgeSeconds: number;
-  /** Whether the saga gauges have been sampled yet. */
+  /**
+   * Whether the app has its saga gauges: true from the start to the shutdown when the telemetry
+   * counts sagas, before the first sample too; false when it does not count them, is not started
+   * or has stopped.
+   */
   readonly sagasSampled: boolean;
-  /** Live instances per registered saga type, including zeroes. */
+  /** Live instances per registered saga type, including zeroes (zeroes before the first sample). */
   readonly sagasActive: ReadonlyMap<string, number>;
+  /** Commands and events recorded by saga handlers not dispatched yet (0 before the first sample). */
   readonly sagaDispatchPending: number;
   /** Deadlines due by name; a known name stays at zero when none are due. */
   readonly deadlinesDue: ReadonlyMap<string, number>;

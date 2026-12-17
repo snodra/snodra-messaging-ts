@@ -94,10 +94,25 @@ check('replays the encoded command reply, preserves the key verbatim and shares 
   assert.equal((await store.external.find(' order ')).reply, '{"number":1}');
   assert.deepEqual(await call(app, 'order'), { number: 2 });
   assert.deepEqual(outcomes, [
-    [Charge.type, 'succeeded'],
-    [Charge.type, 'replayed'],
-    [Refund.type, 'replayed'],
-    [Charge.type, 'succeeded'],
+    ['<anonymous>', 'succeeded'],
+    ['<anonymous>', 'replayed'],
+    ['<anonymous>', 'replayed'],
+    ['<anonymous>', 'succeeded'],
+  ]);
+});
+
+check('the external-call label is the handler function name, never the message type', async (t) => {
+  const { app, outcomes } = harness(t);
+  function chargeCustomer() {
+    return { number: 1 };
+  }
+  app.idempotentCommandHandler(Charge, Receipt, chargeCustomer);
+  await app.start();
+  assert.deepEqual(await call(app, 'named'), { number: 1 });
+  assert.deepEqual(await call(app, 'named'), { number: 1 });
+  assert.deepEqual(outcomes, [
+    ['chargeCustomer', 'succeeded'],
+    ['chargeCustomer', 'replayed'],
   ]);
 });
 
@@ -291,7 +306,7 @@ check('retries a lost lease CAS at most three rounds and reports a retryable res
   await app.start();
   await assert.rejects(call(app, 'racing'), marked(isRetryable));
   assert.equal(races, 3);
-  assert.deepEqual(outcomes, [[Charge.type, 'retryable']]);
+  assert.deepEqual(outcomes, [['<anonymous>', 'retryable']]);
   assert.equal(clock.now(), epoch);
 });
 
@@ -429,8 +444,8 @@ check('timed-out success and best-effort UNKNOWN are distinct owner-guarded writ
   await setImmediate();
   assert.deepEqual(await call(app, 'settle'), { number: 1 });
   assert.deepEqual(outcomes, [
-    [Charge.type, 'unknown'],
-    [Charge.type, 'replayed'],
+    ['<anonymous>', 'unknown'],
+    ['<anonymous>', 'replayed'],
   ]);
 });
 
@@ -553,14 +568,14 @@ check(
     assert.equal(stoppedBeforeFollowUpExpired, false);
     assert.equal(isUnknownOutcome(await pending), true);
     assert.equal(clock.pendingTimers(), 0);
-    assert.deepEqual(outcomes, [[Charge.type, 'unknown']]);
+    assert.deepEqual(outcomes, [['<anonymous>', 'unknown']]);
     release.resolve();
     await until(
       async () => (await store.external.find('follow-up')).status === 'SUCCEEDED',
       'an issued write can still commit',
     );
     assert.equal(clock.pendingTimers(), 0);
-    assert.deepEqual(outcomes, [[Charge.type, 'unknown']]);
+    assert.deepEqual(outcomes, [['<anonymous>', 'unknown']]);
   },
 );
 
@@ -744,7 +759,7 @@ check('a rejected acquisition is retryable at the absolute deadline even before 
   clock.jump(100);
   write.reject(new Error('store rejected at deadline'));
   assert.equal(isRetryable(await pending), true);
-  assert.deepEqual(outcomes, [[Charge.type, 'retryable']]);
+  assert.deepEqual(outcomes, [['<anonymous>', 'retryable']]);
 });
 
 check('an early store rejection preserves its message, and cancellation beats the acquisition deadline', async (t) => {
@@ -844,8 +859,8 @@ check(
     assert.equal(await store.external.find('skip:first'), undefined);
     assert.equal(await store.external.find('skip:second'), undefined);
     assert.deepEqual(outcomes.slice(0, 2), [
-      [Order.type, 'succeeded'],
-      [Order.type, 'replayed'],
+      ['<anonymous>', 'succeeded'],
+      ['<anonymous>', 'replayed'],
     ]);
   },
 );

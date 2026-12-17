@@ -654,7 +654,10 @@ level4Test('the saga, deadline and external-call counters record through a real 
     return insert(document, tx);
   });
   let runs = 0;
-  app.idempotentCommandHandler(Charge, Receipt, () => ({ number: ++runs }));
+  function charge() {
+    return { number: ++runs };
+  }
+  app.idempotentCommandHandler(Charge, Receipt, charge);
   await app.start();
 
   await publish(eventStore, Placed, { id: 'one' });
@@ -696,8 +699,8 @@ level4Test('the saga, deadline and external-call counters record through a real 
   });
   assert.deepEqual(valuesOf(byName.get('snodra.deadlines.fired'), 'name'), { expire: 1 });
   assert.deepEqual(valuesOf(byName.get('snodra.external.calls'), 'handler', 'outcome'), {
-    'billing.Charge/succeeded': 1,
-    'billing.Charge/replayed': 1,
+    'charge/succeeded': 1,
+    'charge/replayed': 1,
   });
   for (const name of [
     'snodra.sagas.started',
@@ -714,7 +717,7 @@ level4Test('the saga, deadline and external-call counters record through a real 
   }
 });
 
-level4Test('the saga gauges exist from the app’s first successful sample, never before', async (context) => {
+level4Test('the saga gauges exist at zero from the start, before the first sample', async (context) => {
   const sink = metricsOf(AggregationTemporality.CUMULATIVE);
   const obs = new Observability({ meterProvider: sink.provider });
   assert.equal(obs.countsSagas, true, 'the package asks the app for the saga gauges');
@@ -763,14 +766,23 @@ level4Test('the saga gauges exist from the app’s first successful sample, neve
 
   const sagaSeries = (byName) =>
     ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due'].filter((name) => byName.has(name));
-  assert.deepEqual(sagaSeries(await collect(sink)), [], 'no saga series before the first count');
+  let byName = await collect(sink);
+  assert.deepEqual(
+    sagaSeries(byName),
+    ['snodra.sagas.active', 'snodra.saga.dispatch.pending'],
+    'the registered saga types and pending dispatch exist at zero before the first sample',
+  );
+  assert.deepEqual(valuesOf(byName.get('snodra.sagas.active'), 'type'), { [PAYMENT]: 0, 'orders.Shipping': 0 });
+  assert.equal(byName.get('snodra.saga.dispatch.pending').dataPoints[0].value, 0);
 
   ready.resolve();
   overdue.resolve();
   await until(() => overdueCounts === 1 && samples === 1, 'the first counts ran');
   await setImmediate();
-  let byName = await collect(sink);
-  assert.deepEqual(sagaSeries(byName), ['snodra.deadlines.due'], 'a failed sample is no sample');
+  byName = await collect(sink);
+  assert.deepEqual(sagaSeries(byName), ['snodra.sagas.active', 'snodra.saga.dispatch.pending', 'snodra.deadlines.due']);
+  assert.deepEqual(valuesOf(byName.get('snodra.sagas.active'), 'type'), { [PAYMENT]: 0, 'orders.Shipping': 0 });
+  assert.equal(byName.get('snodra.saga.dispatch.pending').dataPoints[0].value, 0, 'a failed sample keeps the zeros');
   assert.deepEqual(valuesOf(byName.get('snodra.deadlines.due'), 'name'), { expire: 1 });
 
   clock.advance(15_000);

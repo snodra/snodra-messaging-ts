@@ -886,8 +886,9 @@ for (const boundary of ['live', 'pending']) {
         await setImmediate();
         assert.equal(live.mock.callCount(), 1);
         assert.equal(pending.mock.callCount(), Number(boundary === 'pending'));
-        assert.equal(gauges().sagasSampled, false);
-        assert.deepEqual([...gauges().sagasActive], []);
+        assert.equal(gauges().sagasSampled, true);
+        assert.deepEqual([...gauges().sagasActive], [[payment, 0]]);
+        assert.equal(gauges().sagaDispatchPending, 0);
         let stopped = false;
         const stopping = app.shutdown().then(() => {
           stopped = true;
