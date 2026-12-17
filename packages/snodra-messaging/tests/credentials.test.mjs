@@ -706,24 +706,92 @@ appTest('the OAuth2 client id and secret are form-encoded before Basic', async (
   await stopApp(app, farm.hubs[0]);
 });
 
-appTest('an expires_in that is missing reads as 60 s and one past the cap as 10 years', async () => {
-  for (const { response, expected } of [
-    { response: { status: 200, body: JSON.stringify({ access_token: 'jwt-1' }) }, expected: 60_000 },
-    {
-      response: { status: 200, body: JSON.stringify({ access_token: 'jwt-1', expires_in: 999_999_999 }) },
-      expected: 10 * 365 * 24 * 3600 * 1000,
-    },
-  ]) {
+appTest('an expires_in that is missing reads as 60 s, warns once, and one past the cap as 10 years', async () => {
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => {
+    warnings.push({ message: String(warning), code: typeof options === 'object' ? options.code : undefined });
+  };
+  try {
     const clock = fakeClock(0);
     const farm = hubFarm({ heartbeatIntervalMs: 1_000_000 });
-    const { http } = tokenHttp([response]);
+    const { http, calls } = tokenHttp([
+      { status: 200, body: JSON.stringify({ access_token: 'jwt-1' }) },
+      { status: 200, body: JSON.stringify({ access_token: 'jwt-2', expires_in: null }) },
+    ]);
     const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
       tokenHttp: http,
     });
     await app.start();
     await flush();
-    assert.equal(app.authStatus().tokenExpiresAt, expected);
+    assert.equal(app.authStatus().tokenExpiresAt, 60_000);
+    const noExpiry = warnings.filter((entry) => entry.code === 'SNODRA_CREDENTIALS');
+    assert.equal(noExpiry.length, 1, 'a missing expires_in is warned once');
+    assert.match(noExpiry[0].message, /without an expires_in/);
+    // The 60 s token is renewed with 12 s left; the second answer with a null expires_in does not warn again.
+    clock.advance(48_000);
+    await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(app.authStatus().tokenExpiresAt, 108_000);
+    assert.equal(warnings.filter((entry) => entry.code === 'SNODRA_CREDENTIALS').length, 1);
     await stopApp(app, farm.hubs[0]);
+
+    const clock2 = fakeClock(0);
+    const farm2 = hubFarm({ heartbeatIntervalMs: 1_000_000 });
+    const second = tokenHttp([
+      {
+        status: 200,
+        body: JSON.stringify({ access_token: 'jwt-1', expires_in: 999_999_999 }),
+      },
+    ]);
+    const capped = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm2, clock2, {
+      tokenHttp: second.http,
+    });
+    await capped.start();
+    await flush();
+    assert.equal(capped.authStatus().tokenExpiresAt, 10 * 365 * 24 * 3600 * 1000);
+    await stopApp(capped, farm2.hubs[0]);
+  } finally {
+    process.emitWarning = original;
+  }
+});
+
+appTest('only HTTP 200 is a token endpoint success', async () => {
+  for (const statusCode of [201, 204, 299, 302, 400, 500]) {
+    const clock = fakeClock(0);
+    const farm = hubFarm();
+    const { http, calls } = tokenHttp([
+      { status: statusCode, body: JSON.stringify({ access_token: 'jwt-1', token_type: 'Bearer', expires_in: 100 }) },
+    ]);
+    const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+      tokenHttp: http,
+    });
+    await app.start();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.equal(farm.hubs.length, 0, `HTTP ${statusCode} opens no stream`);
+    assert.match(app.authStatus().lastTokenError ?? '', new RegExp(`HTTP ${statusCode}`));
+    assert.equal(app.rejection()?.code, 'UNAUTHENTICATED');
+    await app.shutdown();
+  }
+});
+
+appTest('expires_in must be a positive JSON number, never a numeric string', async () => {
+  for (const expiresIn of ['60', ' 60 ', true, false, 0, -5, [], {}]) {
+    const clock = fakeClock(0);
+    const farm = hubFarm();
+    const { http } = tokenHttp([
+      { status: 200, body: JSON.stringify({ access_token: 'jwt-1', token_type: 'Bearer', expires_in: expiresIn }) },
+    ]);
+    const app = newApp({ oauth2TokenUrl: 'https://idp.test/token', oauth2ClientSecret: 's3cret' }, farm, clock, {
+      tokenHttp: http,
+    });
+    await app.start();
+    await flush();
+    assert.equal(farm.hubs.length, 0, `expires_in ${JSON.stringify(expiresIn)} opens no stream`);
+    assert.match(app.authStatus().lastTokenError ?? '', /expires_in that is not a positive number/);
+    assert.equal(app.rejection()?.code, 'UNAUTHENTICATED');
+    await app.shutdown();
   }
 });
 

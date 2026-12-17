@@ -518,6 +518,7 @@ class OAuth2Source implements TokenSource {
   private readonly http: TokenHttp;
   private readonly ca: readonly string[] | undefined;
   private readonly secret: string | undefined;
+  private warnedNoExpiry = false;
 
   constructor(
     grant: OAuth2Settings,
@@ -588,7 +589,7 @@ class OAuth2Source implements TokenSource {
     }
     const object =
       typeof document === 'object' && document !== null ? (document as Record<string, unknown>) : undefined;
-    if (response.status < 200 || response.status > 299) {
+    if (response.status !== 200) {
       const code = typeof object?.error === 'string' ? object.error : '';
       const description = typeof object?.error_description === 'string' ? object.error_description : '';
       const text = code === '' ? `HTTP ${response.status}` : description === '' ? code : `${code}: ${description}`;
@@ -610,11 +611,16 @@ class OAuth2Source implements TokenSource {
     const expiresIn = object.expires_in;
     let lifetimeMs = DEFAULT_TOKEN_LIFETIME_MS;
     if (expiresIn !== undefined && expiresIn !== null) {
-      const seconds = typeof expiresIn === 'string' ? Number(expiresIn.trim()) : expiresIn;
-      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+      if (typeof expiresIn !== 'number' || !Number.isFinite(expiresIn) || expiresIn <= 0) {
         throw new TokenError('the token endpoint answered an expires_in that is not a positive number', 'bad_response');
       }
-      lifetimeMs = Math.min(seconds * 1000, MAX_TOKEN_LIFETIME_MS);
+      lifetimeMs = Math.min(expiresIn * 1000, MAX_TOKEN_LIFETIME_MS);
+    } else if (!this.warnedNoExpiry) {
+      this.warnedNoExpiry = true;
+      process.emitWarning(
+        'the token endpoint answered without an expires_in: assuming a 60s token lifetime',
+        { code: 'SNODRA_CREDENTIALS' },
+      );
     }
     return { value, expiresAt: this.clock.now() + lifetimeMs };
   }
