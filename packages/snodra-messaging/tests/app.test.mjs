@@ -634,7 +634,7 @@ appTest('a send inside a handler carries the handled request correlation id', as
   await stopApp(app, hub);
 });
 
-appTest('app.send writes a command and returns the decoded reply', async () => {
+appTest('app.commands.send writes a command and returns the decoded reply', async () => {
   const hub = scriptedHub();
   // The type is handled here too, so the flag is what sends it through the hub (D-29 rule 3).
   const app = newApp(hub, { alwaysRouteThroughHub: true });
@@ -754,7 +754,7 @@ appTest('a shared query handler registers its type as shared', async () => {
   await stopApp(app, hub);
 });
 
-appTest('app.send forwards the routing key', async () => {
+appTest('app.commands.send forwards the routing key', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
@@ -3206,7 +3206,7 @@ appTest('a queued subscription end is replaced by the admission refusal', async 
   await stopApp(app, hub);
 });
 
-// --- Task 10: pauseProcessor, resumeProcessor, resetHandler ---
+// --- Task 10: processorControl.pause/resume, resetHandler ---
 
 const OrderPlaced = message('orders.OrderPlaced', { shape: t.object({ orderId: t.string() }) });
 
@@ -3255,7 +3255,7 @@ function watchingControl(store, { hang = false } = {}) {
   return paused;
 }
 
-appTest('pauseProcessor writes the pause by local and pauses the consumer; resume clears both', async () => {
+appTest('processorControl.pause writes the pause by local and pauses the consumer; resume clears both', async () => {
   const { app, store } = eventApp();
   await app.start();
   try {
@@ -3286,7 +3286,7 @@ appTest('pauseProcessor writes the pause by local and pauses the consumer; resum
   }
 });
 
-appTest('pauseProcessor refuses a processor this instance does not run, naming it', async () => {
+appTest('processorControl.pause refuses a processor this instance does not run, naming it', async () => {
   const { app } = eventApp({ processors: ['default'] });
   await app.start();
   try {
@@ -3304,7 +3304,7 @@ appTest('pauseProcessor refuses a processor this instance does not run, naming i
   }
 });
 
-appTest('pauseProcessor before start and after stop refuses naming the state, as send does', async () => {
+appTest('processorControl.pause before start and after stop refuses naming the state, as send does', async () => {
   const { app } = eventApp();
   await assert.rejects(
     app.processorControl.pause('default'),

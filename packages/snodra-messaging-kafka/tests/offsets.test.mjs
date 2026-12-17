@@ -141,6 +141,7 @@ test('the configuration defaults, comes from the environment and refuses a bad v
     [{ SNODRA_KAFKA_MAX_POLL_RECORDS: '0' }, /SNODRA_KAFKA_MAX_POLL_RECORDS/],
     [{ SNODRA_KAFKA_ADMIN_TIMEOUT_MS: '0' }, /SNODRA_KAFKA_ADMIN_TIMEOUT_MS/],
   ]) {
+    assert.throws(() => kafkaConfigFromEnv(env), pattern, JSON.stringify(env));
     assert.throws(() => kafka(kafkaConfigFromEnv(env)), pattern, JSON.stringify(env));
   }
   // A mechanism alone and a CA file alone are complete; a user needs the mechanism, password and a

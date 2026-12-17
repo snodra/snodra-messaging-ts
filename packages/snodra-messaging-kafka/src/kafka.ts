@@ -396,6 +396,32 @@ function readKafkaConfigFromEnv(env: NodeJS.ProcessEnv): KafkaConfig {
   if (statusRefresh !== undefined) config.statusRefresh = statusRefresh;
   const maxPollRecords = envInteger(env, 'SNODRA_KAFKA_MAX_POLL_RECORDS', 1, INT32_MAX);
   if (maxPollRecords !== undefined) config.maxPollRecords = maxPollRecords;
+  // The subset's values and pairs are checked here too, so a bad environment fails the reader.
+  enumValue(config.securityProtocol, 'securityProtocol (SNODRA_KAFKA_SECURITY_PROTOCOL)', SECURITY_PROTOCOLS);
+  enumValue(config.saslMechanism, 'saslMechanism (SNODRA_KAFKA_SASL_MECHANISM)', SASL_MECHANISMS);
+  const hasUser = config.saslUsername !== undefined;
+  const hasPassword = config.saslPassword !== undefined || config.saslPasswordFile !== undefined;
+  if (hasUser && !hasPassword) {
+    throw new EventStoreInvalidError(
+      'SNODRA_KAFKA_SASL_USERNAME needs SNODRA_KAFKA_SASL_PASSWORD or SNODRA_KAFKA_SASL_PASSWORD_FILE',
+    );
+  }
+  if (hasPassword && !hasUser) {
+    const set = [
+      ...(config.saslPassword === undefined ? [] : ['SNODRA_KAFKA_SASL_PASSWORD']),
+      ...(config.saslPasswordFile === undefined ? [] : ['SNODRA_KAFKA_SASL_PASSWORD_FILE']),
+    ].join(' and ');
+    throw new EventStoreInvalidError(`${set} needs SNODRA_KAFKA_SASL_USERNAME`);
+  }
+  if (hasUser && config.saslMechanism === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_SASL_USERNAME needs SNODRA_KAFKA_SASL_MECHANISM');
+  }
+  if (config.tlsClientCertFile !== undefined && config.tlsClientKeyFile === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_TLS_CLIENT_CERT_FILE needs SNODRA_KAFKA_TLS_CLIENT_KEY_FILE');
+  }
+  if (config.tlsClientKeyFile !== undefined && config.tlsClientCertFile === undefined) {
+    throw new EventStoreInvalidError('SNODRA_KAFKA_TLS_CLIENT_KEY_FILE needs SNODRA_KAFKA_TLS_CLIENT_CERT_FILE');
+  }
   return config;
 }
 

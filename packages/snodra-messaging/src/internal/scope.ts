@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { HandlerContext } from '../context.js';
 
-// The request being handled travels with the handler's async continuations, so `app.send` and
-// `app.query` called inside a handler carry the correlation id and the caller's token without a
+// The request being handled travels with the handler's async continuations, so `app.commands.send` and
+// `app.queries.send` called inside a handler carry the correlation id and the caller's token without a
 // parameter. An event handler binds the delivered event's context the same way, and its `userId`
 // beside it: an event carries a `userId` header, never a token, so `caller` stays undefined.
 interface HandlerScope {
