@@ -23,6 +23,7 @@ import {
   type DeadlineDocument,
   type MessageStore,
   MessageStoreConflictError,
+  MessageStoreFailedError,
   MessageStoreInvalidMessageError,
   NO_TRANSACTION,
   runInTransaction,
@@ -660,6 +661,9 @@ export class SagaStage {
         if (error instanceof Duplicate || error instanceof UnclaimedNotice || error instanceof StaleDeadline)
           throw error;
         signal.throwIfAborted();
+        // A store that failed (not a conflict) is the caller's/consumer's to retry: never run the
+        // handler again as if it threw and never park the event as a saga failure.
+        if (error instanceof MessageStoreFailedError) throw error;
         if (error instanceof MessageStoreConflictError) {
           conflict();
           if (made >= this.deps.maxAttempts) throw new AttemptsExhausted(error, made);

@@ -101,6 +101,26 @@ test('ingress runs every processor then the header-routed saga with authoritativ
   assert.deepEqual(seen, ['default', 'reporting', 'saga']);
 });
 
+test('a message store failure in the saga stage rejects without rerunning the handler or parking', async (tc) => {
+  const { app, store } = fixture(tc);
+  let runs = 0;
+  app.saga(
+    payment(() => {
+      runs += 1;
+    }),
+  );
+  store.sagas.sagas.insert = () => {
+    throw new snodra.MessageStoreFailedError('store failed');
+  };
+  await app.start();
+  await assert.rejects(
+    app.acceptExternal('partner', 'one', order, { headers: { tracking: 'one' } }),
+    (error) => error instanceof snodra.MessageStoreFailedError && error.message.includes('store failed'),
+  );
+  assert.equal(runs, 1, 'the handler ran once, not again as a handler failure');
+  assert.deepEqual(await store.sagas.failures.list(), [], 'the event was not parked as a saga failure');
+});
+
 test('retry after partial failure runs only the processor that rolled back', async (tc) => {
   const { app, store } = fixture(tc);
   const failed = new Error('transaction failed');
