@@ -703,7 +703,7 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
               ? ''
               : ` (${RETENTIONS.find(([field]) => field === index.retention)?.[1]}, MongoConfig.${index.retention} = ${durationText(this.#retentions[index.retention])})`;
           throw new MessageStoreFailedError(
-            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${ttlText(actual.expireAfterSeconds)}, not ${ttlText(index.ttlSeconds)}${setting}: every instance sharing a database needs the same retentions`,
+            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${ttlText(ttlOf(actual.expireAfterSeconds))}, not ${ttlText(index.ttlSeconds)}${setting}: every instance sharing a database needs the same retentions`,
           );
         }
         if (

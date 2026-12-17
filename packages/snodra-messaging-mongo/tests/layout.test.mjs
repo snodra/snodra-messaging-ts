@@ -1306,7 +1306,10 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         const second = mongo({ uri: server.uri, database, outboxRetention: 3_600_000 });
         stores.push(second);
         await assert.rejects(second.checkSchema(), (error) => {
-          assert.match(error.message, /'sentAt_ttl' on 'outbox' has the TTL 90 s, not 3600 s/);
+          assert.match(
+            error.message,
+            /'sentAt_ttl' on 'outbox' has the TTL 90s \(expireAfterSeconds 90\), not 1h \(expireAfterSeconds 3600\)/,
+          );
           assert.match(error.message, /SNODRA_OUTBOX_RETENTION_MS/);
           assert.match(error.message, /every instance sharing a database needs the same retentions/);
           return true;

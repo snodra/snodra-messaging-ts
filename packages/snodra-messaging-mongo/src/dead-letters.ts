@@ -41,11 +41,16 @@ export class MongoDeadLetters implements DeadLetterStore {
     return this.#seam.collection(DEAD_LETTERS);
   }
 
-  /** Inserts `letter` on its own; a duplicate id is `'already'`, and the first letter stays as it is. */
+  /**
+   * Inserts `letter` on its own, after deleting a letter of the same id whose retention passed
+   * (the TTL monitor has not removed it yet, and its id is free again); a duplicate live id is
+   * `'already'`, and the first letter stays as it is.
+   */
   async park(letter: DeadLetter): Promise<Parked> {
     const seam = this.#seam;
     const document = letterDocument(seam, letter);
     try {
+      await this.#letters.deleteOne({ _id: letter.id, expireAt: { $lte: new Date(seam.now()) } });
       await this.#letters.insertOne(document);
       return 'new';
     } catch (error) {
