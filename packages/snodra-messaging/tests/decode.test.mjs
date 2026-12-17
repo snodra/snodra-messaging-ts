@@ -50,6 +50,38 @@ test('a top-level integer keeps its exact value from the JSON token', () => {
   );
 });
 
+test('a number token in a non-number field is refused with its exact token, never [object Object]', () => {
+  const Mixed = message('fixtures.MixedTokens', {
+    shape: t.object({
+      text: t.string(),
+      flag: t.boolean(),
+      at: t.timestamp(),
+      big: t.int64(),
+    }),
+  });
+  const wire = { text: 'ok', flag: true, at: '2026-01-02T03:04:05.000Z', big: 1 };
+  for (const [field, reason] of [
+    ['text', 'must be a string'],
+    ['flag', 'must be a boolean'],
+    ['at', 'must be an ISO 8601 timestamp string'],
+  ]) {
+    const token = `{"text":"ok","flag":true,"at":"2026-01-02T03:04:05.000Z","big":1}`.replace(
+      field === 'text' ? '"ok"' : field === 'flag' ? 'true' : '"2026-01-02T03:04:05.000Z"',
+      '9007199254740993',
+    );
+    assert.throws(
+      () => decodeMessageValue(Mixed, encoder.encode(token)),
+      (error) =>
+        error instanceof InvalidRequestError &&
+        error.path === field &&
+        error.message.includes(`${field} ${reason}: 9007199254740993`) &&
+        !error.message.includes('[object Object]'),
+      field,
+    );
+  }
+  assert.deepEqual(decodeMessageValue(Mixed, encoder.encode(JSON.stringify(wire))).big, 1n);
+});
+
 test('unknown fields are ignored on read, as the payload specification says', () => {
   const wire = JSON.parse(new TextDecoder().decode(encodeMessageValue(Doc, doc())));
   wire.unknown = 'ignored';

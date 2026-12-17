@@ -317,7 +317,7 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
     case 'integer': {
       if (value instanceof NumberToken) {
         const integer = integerFromToken(value.source);
-        if (integer === undefined) refuse(path, 'must be a safe integer', value.source);
+        if (integer === undefined) refuse(path, 'must be a safe integer', value);
         return integer;
       }
       return value;
@@ -325,7 +325,7 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
     case 'int64': {
       if (value instanceof NumberToken) {
         const integer = int64FromToken(value.source);
-        if (integer === undefined) refuse(path, 'must be a 64-bit integer (a bigint)', value.source);
+        if (integer === undefined) refuse(path, 'must be a 64-bit integer (a bigint)', value);
         return integer;
       }
       return refuse(path, 'must be a 64-bit integer (a bigint)', value);
@@ -710,6 +710,7 @@ function refuse(path: string, reason: string, value: unknown): never {
 }
 
 function describe(value: unknown): string {
+  if (value instanceof NumberToken) return value.source;
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'bigint') return `${value}n`;
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? 'Invalid Date' : `Date(${value.toISOString()})`;
