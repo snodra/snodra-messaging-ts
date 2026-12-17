@@ -32,13 +32,13 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
   commands and queries, shared ones too, are answered in-process, another type fails with `NO_HANDLER`, and a gather, a
   stream and a subscription fail `NEVER_SENT`, because they need the hub.
 - **Every query mode**: point (`send`, `query`), scatter-gather (`gather`), streaming (`stream`, an async iterator) and
-  subscription (`subscribe`), with `streamHandler` and `subscriptionHandler` on the serving side.
+  subscription (`subscribe`), with `streamingQueryHandler` and `subscriptionQueryHandler` on the serving side.
 - **Message contracts**: `message(name, { version?, shape })` declares a wire type, its version (1 by default) and a
   shape built with `t`; the library generates its JSON Schema (or keeps a checked-in one byte for byte) and declares
   the contract of every handled type and consumed event, and every request and event carries its version headers.
 - **Events** through an outbox: `app.events.publish` appends the event in the transaction bound to the current context, and a
   relay in every instance publishes it to the event store, at least once. `key` is the order key.
-- **Event processors** with processed-event markers: `app.eventHandler(definition, handler, { processor })` runs in the
+- **Event processors** with processed-event markers: `app.eventHandler(definition, handler, { processingGroup })` runs in the
   `default` processor or a named one, each with its own subscription and `processor:<processor>:<eventId>` markers, so
   a redelivery is skipped and one processor's failure does not hold another's.
 - **Dead letters and processor control**: a record that exhausts its attempts is parked in the message store
@@ -122,7 +122,7 @@ export const OrderPlaced = message('orders.OrderPlaced', {
 ```
 
 A message is a definition `message()` returns: calling it builds and validates a value, and `t.Infer<typeof PlaceOrder>`
-is that value's TypeScript type. `t` offers exactly the specification's field table (strings, safe integers, numbers,
+is that value's TypeScript type. `t` offers exactly the specification's field table (strings, safe integers, 64-bit integers as `bigint` (`t.int64()`), numbers,
 timestamps as `Date`, UUIDs, bytes, arrays, sets, maps, enums, objects, any-JSON, nullable and optional), and the
 payload is a JSON object. `version` names the version of its contract (1 by default), and the library generates its
 JSON Schema from the shape; `schema` and `responseSchema` replace a generated document with a checked-in one, and a
@@ -172,7 +172,7 @@ app.eventHandler(
 The relay in every instance publishes what the outbox holds, at least once; the handler's writes and its
 `processor:projections:<eventId>` marker commit in one transaction of the message store, so a redelivered event is
 skipped. The key is the order key: events with one key reach a processor in publish order. A handler without
-`processor` runs in `default`, which also runs the sagas.
+`processingGroup` runs in `default`, which also runs the sagas.
 
 From the service's own code, `app.sagaFailures.retry(id)` applies a parked saga event once and
 `app.processorControl.pause('projections')` pauses the processor on every instance, as the hub's dashboard pauses it. The dead

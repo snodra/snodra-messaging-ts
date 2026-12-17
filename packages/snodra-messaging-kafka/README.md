@@ -50,30 +50,43 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`kafkaConfigFromEnv()` reads `SNODRA_KAFKA_BOOTSTRAP` (a `host:port` list, `kafka:19092` when absent); a field passed to
-`kafka()` wins over the default. The store connects on its first call; it never creates or changes a topic.
+`kafkaConfigFromEnv()` reads the shared `SNODRA_KAFKA_*` variables every official library reads: `SNODRA_KAFKA_BOOTSTRAP_SERVERS`
+(a `host:port` list, `broker:19092` when absent; the old `SNODRA_KAFKA_BOOTSTRAP` is refused naming it), the security
+subset (`SNODRA_KAFKA_SECURITY_PROTOCOL`, `SNODRA_KAFKA_SASL_*`, `SNODRA_KAFKA_TLS_*`), `SNODRA_KAFKA_ADMIN_TIMEOUT_MS`
+and `SNODRA_KAFKA_STATUS_REFRESH_MS` (each also in its unit form, never both) and `SNODRA_KAFKA_MAX_POLL_RECORDS`. A
+field passed to `kafka()` wins over the default. The store connects on its first call; it never creates or changes a topic.
 
 ### Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `bootstrapServers` | `kafka:19092` (`SNODRA_KAFKA_BOOTSTRAP`) | the broker list, comma separated |
+| `bootstrapServers` | `broker:19092` (`SNODRA_KAFKA_BOOTSTRAP_SERVERS`) | the broker list, comma separated |
+| `securityProtocol` | none, the client's default (`SNODRA_KAFKA_SECURITY_PROTOCOL`) | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`, in any case |
+| `saslMechanism` | none, the client's default (`SNODRA_KAFKA_SASL_MECHANISM`) | `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`, in any case |
+| `saslUsername`, `saslPassword` | none (`SNODRA_KAFKA_SASL_USERNAME`, `SNODRA_KAFKA_SASL_PASSWORD`) | the SASL credentials; the user needs the password and the mechanism |
+| `saslPasswordFile` | none (`SNODRA_KAFKA_SASL_PASSWORD_FILE`) | a file holding the password, read once and trimmed; it wins over the password |
+| `tlsCaFile` | none (`SNODRA_KAFKA_TLS_CA_FILE`) | the PEM CA certificates of the brokers (`ssl.ca.location`) |
+| `tlsClientCertFile`, `tlsClientKeyFile` | none (`SNODRA_KAFKA_TLS_CLIENT_CERT_FILE`, `SNODRA_KAFKA_TLS_CLIENT_KEY_FILE`) | the client certificate and its key (`ssl.certificate.location`, `ssl.key.location`); they go together |
 | `clientId` | `snodra-messaging` | the client id every client starts from |
 | `requestTimeoutMs` | `30_000` | how long a broker has to answer a produce request |
 | `sessionTimeoutMs` | `10_000` | how long a crashed instance stays a group member |
-| `maxPollRecords` | `100` | the most records one subscription holds for its processor |
-| `statusRefreshMs` | `1_000` | how often `segments()`'s committed and end offsets are refreshed |
-| `adminTimeoutMs` | `10_000` | how long one acknowledgement's commit or one status refresh's admin reads may take |
+| `maxPollRecords` | `100` (`SNODRA_KAFKA_MAX_POLL_RECORDS`) | the most records one subscription holds for its processor |
+| `statusRefresh` | `1_000` (`SNODRA_KAFKA_STATUS_REFRESH_MS`, unit form `_STATUS_REFRESH`) | how often `segments()`'s committed and end offsets are refreshed |
+| `adminTimeout` | `10_000` (`SNODRA_KAFKA_ADMIN_TIMEOUT_MS`, unit form `_ADMIN_TIMEOUT`) | how long one acknowledgement's commit or one status refresh's admin reads may take |
 | `options` | none | extra client options in librdkafka's names, for every client the store builds: TLS, SASL (below) |
 
-`kafka()` refuses a blank bootstrap or client id, a client id over 255 bytes, a request timeout not longer than the
-session timeout, a non-positive bound and a refused option, with `EventStoreInvalidError`.
+The security subset has no defaults of its own: an unset variable sets nothing and the client's default applies. An
+incomplete pair (a user without its password or mechanism, a password without the user, a certificate without its
+key or the reverse) and a subset setting beside the same client setting in `options` (for example
+`SNODRA_KAFKA_SECURITY_PROTOCOL` with `options['security.protocol']`) are refused, naming both, even when the values
+agree. `kafka()` refuses a blank bootstrap or client id, a client id over 255 bytes, a request timeout not longer than
+the session timeout, a non-positive bound and a refused option, with `EventStoreInvalidError`.
 
 ### Client options: TLS and SASL
 
-Since 0.4.0. `options` are librdkafka's own settings (the keys of its `CONFIGURATION.md`), given to the producer, the
-subscriptions' consumers, the admin client and the reset's one-off consumer alike: the place for `security.protocol`,
-`sasl.*` and `ssl.*`. A cluster that takes SCRAM over TLS:
+`options` are librdkafka's own settings (the keys of its `CONFIGURATION.md`), given to the producer, the
+subscriptions' consumers, the admin client and the reset's one-off consumer alike: the pass-through for client settings
+beyond the shared security subset. A cluster that takes SCRAM over TLS:
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -131,7 +144,7 @@ app.externalSource(
 |---|---|---|
 | `topic` | required | the partner's topic; never created by the source |
 | `groupId` | `<service>.external.<name>` | the consumer group the source reads in |
-| `bootstrapServers` | the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP`) | the partner's cluster |
+| `bootstrapServers` | the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP_SERVERS`) | the partner's cluster |
 | `startAt` | `earliest` | where a group with no committed offset starts: `earliest` or `latest` |
 | `options` | none | extra client options for the partner's cluster (TLS, SASL), as the store's `options` |
 
@@ -156,7 +169,7 @@ position (`startAt`) and topic creation (never) are the source's own, and a refu
 
 The topic is read as a processor's subscription is: the partition in decimal is the segment, the offset in decimal the
 position, and the group commits an offset only after the core applied, ignored or gave up the record. The translator,
-the retries (`SNODRA_CONSUMER_MAX_ATTEMPTS`, one second apart), the dedupe id (`<name>:<partition>:<offset>` unless the
+the retries (`SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS`, one second apart), the dedupe id (`<name>:<partition>:<offset>` unless the
 translator gives a `dedupeKey`, then `<name>:<dedupeKey>`) and the local dispatch (the ordinary handlers of every
 processor, then the sagas; never the event store) are the core's. A record is never dead-lettered. The source's
 consumer runs with `allow.auto.create.topics=false`, so subscribing to a topic that does not exist yet creates none;

@@ -50,9 +50,10 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both required, and
-the seven retentions below (since 0.4.0); pass your own `MongoConfig` to `mongo()` instead of the
-environment reader when the settings come from somewhere else. The store
+`mongoConfigFromEnv()` reads `SNODRA_STORE_MONGO_URI` (required) and `SNODRA_STORE_MONGO_DATABASE` (optional when the
+URI names a database; set, it wins over the URI's), and the seven retentions below (each also in its unit form, never
+both); pass your own `MongoConfig` to `mongo()` instead of the environment reader when the settings come from
+somewhere else. The store
 connects on its first call. `App.start` creates or checks the indexes (`SNODRA_STORE_INIT_SCHEMA`, true by default),
 hands the store the application's clock and starts its background work.
 
@@ -61,7 +62,7 @@ hands the store the application's clock and starts its background work.
 | Setting | Default | Meaning |
 |---|---|---|
 | `uri` | `SNODRA_STORE_MONGO_URI`, required | the connection string: `mongodb://…` or `mongodb+srv://…` |
-| `database` | `SNODRA_STORE_MONGO_DATABASE`, required | the service's own database, which holds the shared collections |
+| `database` | the database `SNODRA_STORE_MONGO_URI` names; `SNODRA_STORE_MONGO_DATABASE` set wins | the service's own database, which holds the shared collections |
 | `maxPoolSize` | `100` (the driver's default) | the connection pool's size; TypeScript-only, no environment variable |
 
 The retentions (each a field of `MongoConfig` in milliseconds, and the variable `mongoConfigFromEnv()` reads
@@ -69,18 +70,20 @@ it from) and the TTL index each one sets:
 
 | Variable | `MongoConfig` field | Default | TTL index |
 |---|---|---|---|
-| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetentionMs` | `604800000` (7 days) | `outbox` `sentAt_ttl` |
-| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetentionMs` | `2592000000` (30 days) | `processed_events` `processedAt_ttl` |
-| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetentionMs` | `2592000000` (30 days) | `external_calls` `updatedAt_ttl` |
-| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetentionMs` | `2592000000` (30 days) | `sagas` `endedAt_ttl` |
-| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetentionMs` | `604800000` (7 days) | `saga_dispatch` `dispatchedAt_ttl` |
-| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetentionMs` | `2592000000` (30 days) | `saga_dispatch` `failedAt_ttl`, `saga_failures` `lastFailedAt_ttl` |
-| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetentionMs` | `604800000` (7 days) | `deadlines` `finishedAt_ttl` |
+| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetention` | `604800000` (7 days) | `outbox` `sentAt_ttl` |
+| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetention` | `2592000000` (30 days) | `processed_events` `processedAt_ttl` |
+| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetention` | `2592000000` (30 days) | `external_calls` `updatedAt_ttl` |
+| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetention` | `2592000000` (30 days) | `sagas` `endedAt_ttl` |
+| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetention` | `604800000` (7 days) | `saga_dispatch` `dispatchedAt_ttl` |
+| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetention` | `2592000000` (30 days) | `saga_dispatch` `failedAt_ttl`, `saga_failures` `lastFailedAt_ttl` |
+| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetention` | `604800000` (7 days) | `deadlines` `finishedAt_ttl` |
 
-Each retention is a positive whole number of milliseconds; a blank variable keeps the default, and a value
-`mongoConfigFromEnv()` cannot read is a `ConfigurationError` naming the variable. A TTL index takes whole seconds, so
+Each retention is a positive duration (milliseconds; the unit forms accept `ms`, `s`, `m`, `h`, `d`); a blank variable
+keeps the default, and a value `mongoConfigFromEnv()` cannot read is a `ConfigurationError` naming the variable and its
+value. A TTL index takes whole seconds, so
 the retention is rounded down (`90999` ms is a TTL of 90 s; below 1000 ms it is 0, which MongoDB's monitor may expire
-at once), and at most `2147483647` s. `mongo()` refuses a blank connection string, a blank database, a `maxPoolSize`
+at once), and at most `2147483647` s. `mongo()` refuses a blank connection string, a missing database (neither the field nor the URI names one), a
+`maxPoolSize`
 that is not a positive whole number and a retention it cannot use, with `ConfigurationError` naming the field — never a
 part of the connection string, which can hold a password.
 
@@ -109,7 +112,7 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
     transaction itself;
   - `app.acceptExternal` rejects to its caller with it;
   - a dead-letter retry returns `Failed` and keeps the letter;
-  - the event consumer counts it as one failed attempt of the record (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5 by default,
+  - the event consumer counts it as one failed attempt of the record (`SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS`, 5 by default,
     1 s apart) and dead-letters the record when the attempts run out;
   - the saga stage retries it with its own conflict backoff.
 

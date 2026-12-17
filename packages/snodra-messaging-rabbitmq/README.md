@@ -63,15 +63,15 @@ const app = new App(settingsFromEnv(), {
 | `tlsCaFile` | none (`SNODRA_RABBITMQ_TLS_CA_FILE`) | the PEM CA certificates; required with TLS, read and checked when the store is built |
 | `loadBalancer` | `false` (`SNODRA_RABBITMQ_LOAD_BALANCER`) | the hosts are a load balancer; connect through them until the needed node answers |
 | `offsetStoreMessages` | `10_000` (`SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES`) | store a position every so many acknowledgements |
-| `offsetStoreIntervalMs` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`) | or this often, whichever comes first |
-| `confirmTimeoutMs` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`) | the longest a publish waits for the broker's confirm |
+| `offsetStoreInterval` | `5_000` (`SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS`, unit form `_OFFSET_STORE_INTERVAL`) | or this often, whichever comes first |
+| `confirmTimeout` | `30_000` (`SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS`, unit form `_CONFIRM_TIMEOUT`) | the longest a publish waits for the broker's confirm |
 | `managementUrl` | none (`SNODRA_RABBITMQ_MANAGEMENT_URL`) | the management API's root without credentials; accepted but unread (no replay, SG-32) |
 | `managementUsername` / `managementPassword` | the stream user's (`SNODRA_RABBITMQ_MANAGEMENT_USERNAME`, `SNODRA_RABBITMQ_MANAGEMENT_PASSWORD`) | the management API's own login |
 | `managementPasswordFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE`) | a file holding the management password, read only when a URL is set; it wins |
 | `managementCaFile` | none (`SNODRA_RABBITMQ_MANAGEMENT_CA_FILE`) | the CA an `https` management API is verified against; no default |
-| `managementTimeoutMs` | `5_000` | how long one management call may take |
-| `requestTimeoutMs` | `10_000` | how long one request to a node may take |
-| `statusRefreshMs` | `2_000` | how often `segments()`'s committed offset is refreshed from the broker |
+| `managementTimeout` | `5_000` (`SNODRA_RABBITMQ_MANAGEMENT_TIMEOUT_MS`, unit form `_MANAGEMENT_TIMEOUT`) | how long one management call may take |
+| `requestTimeout` | `10_000` (`SNODRA_RABBITMQ_REQUEST_TIMEOUT_MS`, unit form `_REQUEST_TIMEOUT`) | how long one request to a node may take |
+| `statusRefresh` | `5_000` (`SNODRA_RABBITMQ_STATUS_REFRESH_MS`, unit form `_STATUS_REFRESH`) | how often `segments()`'s committed offset is refreshed from the broker |
 | `frameMax` | `1_048_576` | the largest frame a node accepts, the client's `connect` option |
 | `heartbeat` | `30` | the heartbeat in seconds, the client's `connect` option |
 
@@ -79,9 +79,10 @@ const app = new App(settingsFromEnv(), {
 read or holds no readable certificate, a password file that cannot be read or is empty, a non-positive bound, a
 negative heartbeat, and a management URL that is not `http(s)://host[:port]` or that carries credentials, with
 `EventStoreInvalidError` — all of them when the store is built, never as a raw error out of `publish` or `subscribe`.
-`rabbitmqConfigFromEnv()` refuses a `SNODRA_RABBITMQ_TLS` or `SNODRA_RABBITMQ_LOAD_BALANCER` value that is not a
-boolean (`1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` are), naming the variable, so a `maybe` never connects in
-plaintext. The management login is the stream user's unless it is given, as the other official add-ons default it; its
+`rabbitmqConfigFromEnv()` reads its variables by the shared rules: a blank value is unset, a boolean accepts
+`true`/`false`, `on`/`off`, `yes`/`no` and `1`/`0` in any case, and a duration takes its `_MS` form or its unit form
+(`_REQUEST_TIMEOUT=5s`), never both. A bad value is refused naming the variable and its value, so a `maybe` never
+connects in plaintext. The management login is the stream user's unless it is given, as the other official add-ons default it; its
 password file is read only with a management URL, so a service without a reset does not need one.
 
 ### Guarantees

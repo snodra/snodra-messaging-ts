@@ -52,9 +52,11 @@ const app = new App(settingsFromEnv(), {
 });
 ```
 
-`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`, `SNODRA_STORE_SQL_NOTIFY` and
-the purge interval and the seven retentions below (both since 0.4.0); a field passed to
-`sql()` wins over the default. The store connects on its first call. `App.start` applies the schema
+`sqlConfigFromEnv()` reads `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DIALECT` (`postgresql` or `mysql`;
+`postgres` and the old `SNODRA_STORE_SQL_DRIVER` are refused, the old name naming its replacement),
+`SNODRA_STORE_SQL_NOTIFY` (shared boolean rules; blank is unset, default true) and the purge interval and the seven
+retentions below (each also in its unit form, `SNODRA_OUTBOX_RETENTION=7d`, never both); a field passed to `sql()`
+wins over the default. The store connects on its first call. `App.start` applies the schema
 (`SNODRA_STORE_INIT_SCHEMA`, true by default) or checks it, hands the store the application's clock and starts its
 background work.
 
@@ -63,7 +65,7 @@ background work.
 | Setting | Default | Meaning |
 |---|---|---|
 | `url` | `SNODRA_STORE_SQL_URL`, required | `postgres://…`, `postgresql://…` or `mysql://…` |
-| `driver` | the URL's scheme (`SNODRA_STORE_SQL_DRIVER`) | `postgres` or `mysql`; set it only when the scheme does not say |
+| `dialect` | the URL's scheme (`SNODRA_STORE_SQL_DIALECT`) | `postgresql` or `mysql`; set it only when the scheme does not say |
 | `notify` | `true` (`SNODRA_STORE_SQL_NOTIFY`) | PostgreSQL: an append's transaction sends `NOTIFY snodra_outbox` and the store listens, so the relay claims at once; turn it off behind PgBouncer in transaction mode. MySQL always polls |
 | `maxConnections` | `10`, at least 2 | the pool: a write that commits on its own inside the service's transaction takes a second connection |
 
@@ -72,20 +74,20 @@ The purge and the retentions (each a field of `SqlConfig` in milliseconds, and t
 
 | Variable | `SqlConfig` field | Default | What it keeps |
 |---|---|---|---|
-| `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` | `purgeIntervalMs` | `60000` (1 min) | how often the background purge runs; the variable at `0` or negative turns it off, and so does a negative field (a field of `0` is the default, as in Go and Python) |
-| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetentionMs` | `604800000` (7 days) | sent outbox entries |
-| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetentionMs` | `2592000000` (30 days) | processed-event markers |
-| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetentionMs` | `2592000000` (30 days) | external calls, after their last update |
-| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetentionMs` | `2592000000` (30 days) | ended sagas (and their associations) |
-| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetentionMs` | `604800000` (7 days) | dispatched saga entries |
-| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetentionMs` | `2592000000` (30 days) | saga entries given up on and parked saga events |
-| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetentionMs` | `604800000` (7 days) | fired or cancelled deadlines |
+| `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` | `purgeInterval` | `60000` (1 min) | how often the background purge runs; `0` turns the purge off, and so does a negative field in code (a field of `0` is the default, as in Go and Python); a negative value in the variable is refused |
+| `SNODRA_OUTBOX_RETENTION_MS` | `outboxRetention` | `604800000` (7 days) | sent outbox entries |
+| `SNODRA_IDEMPOTENCY_RETENTION_MS` | `idempotencyRetention` | `2592000000` (30 days) | processed-event markers |
+| `SNODRA_EXTERNAL_CALLS_RETENTION_MS` | `externalCallsRetention` | `2592000000` (30 days) | external calls, after their last update |
+| `SNODRA_SAGAS_ENDED_RETENTION_MS` | `sagasEndedRetention` | `2592000000` (30 days) | ended sagas (and their associations) |
+| `SNODRA_SAGAS_DISPATCH_RETENTION_MS` | `sagasDispatchRetention` | `604800000` (7 days) | dispatched saga entries |
+| `SNODRA_SAGAS_FAILED_RETENTION_MS` | `sagasFailedRetention` | `2592000000` (30 days) | saga entries given up on and parked saga events |
+| `SNODRA_DEADLINES_RETENTION_MS` | `deadlinesRetention` | `604800000` (7 days) | fired or cancelled deadlines |
 
-Each retention is a positive whole number of milliseconds and the interval a whole number of at most `2147483647`; a
-blank variable keeps the default, and a value `sqlConfigFromEnv()` cannot read is a `ConfigurationError` naming the
-variable. `sql()` refuses a blank URL, a driver that is neither `postgres` nor `mysql`, a URL whose scheme names
-neither, a pool below two and a retention or interval it cannot use, with `ConfigurationError` naming the field —
-never a part of the URL, which can hold a password.
+Each retention is a positive duration (milliseconds; the unit forms accept `ms`, `s`, `m`, `h`, `d`) and the interval
+a duration of at most `2147483647` ms; a blank variable keeps the default, and a value `sqlConfigFromEnv()` cannot
+read is a `ConfigurationError` naming the variable and its value. `sql()` refuses a blank URL, a dialect that is
+neither `postgresql` nor `mysql`, a URL whose scheme names neither, a pool below two and a retention or interval it
+cannot use, with `ConfigurationError` naming the field — never a part of the URL, which can hold a password.
 
 A MySQL 8.4 server authenticates with `caching_sha2_password`; over a plaintext connection the driver then needs the
 server's public key, which `mysql2` refuses to fetch unless the URL says `?allowPublicKeyRetrieval=true` (or the
@@ -165,7 +167,7 @@ should use TLS instead.
   control state, `external` and `sagas` pass the kit's 28 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
   library's level-4 runtime. External-call writes are stricter than the layout (`SPEC-GAPS.md`, SG-40).
 - **Retention** (`SPEC-GAPS.md`, SG-24, settled). Since 0.4.0 `background(signal)` runs one loop that purges
-  everything the retentions above let go, once at the start and then every `purgeIntervalMs`, as the Go and Python
+  everything the retentions above let go, once at the start and then every `purgeInterval`, as the Go and Python
   add-ons do: sent outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever
   their status (`updated_at`, so a call still in progress past its retention goes too), ended sagas (`ended = TRUE AND ended_at`),
   dispatched and failed saga entries (`dispatched_at`, `failed_at`), expired dispatch leases (`lease_until < now`),
