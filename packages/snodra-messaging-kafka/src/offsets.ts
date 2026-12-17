@@ -15,11 +15,29 @@ import { EventStoreInvalidError } from 'snodra-messaging';
 /** The largest Kafka partition number (the protocol's int32). */
 const MAX_PARTITION = 2n ** 31n - 1n;
 
-/** The largest Kafka offset (the protocol's int64). */
+/** The largest Kafka offset (the protocol's int64 and every official add-on's position bound). */
 const MAX_OFFSET = 2n ** 63n - 1n;
 
-/** A decimal integer with an optional sign and leading zeros, as the Java client parses one. */
+/** A decimal integer with an optional sign and leading zeros, as the Java client parses a partition. */
 const DECIMAL = /^[+-]?[0-9]+$/;
+
+/** The largest position any official add-on accepts (2^63-1). */
+const MAX_POSITION = 2n ** 63n - 1n;
+
+/** A canonical decimal position: ASCII digits, no sign, no leading zero except `0`, at most 2^63-1. */
+function canonicalPosition(text: string): bigint | undefined {
+  if (text === '' || !/^(?:0|[1-9][0-9]*)$/.test(text)) {
+    return undefined;
+  }
+  const value = BigInt(text);
+  return value <= MAX_POSITION ? value : undefined;
+}
+
+function positionError(position: string): EventStoreInvalidError {
+  return new EventStoreInvalidError(
+    `position ${JSON.stringify(position)} is not an offset (a decimal number from 0 to ${MAX_POSITION}, no leading zero)`,
+  );
+}
 
 const encoder = new TextEncoder();
 
@@ -56,9 +74,9 @@ export function parseSegment(segment: string): number {
  * its value.
  */
 export function parsePosition(position: string): bigint {
-  const offset = decimal(position, MAX_OFFSET);
+  const offset = canonicalPosition(position);
   if (offset === undefined) {
-    throw new EventStoreInvalidError(`position ${JSON.stringify(position)} is not an offset`);
+    throw positionError(position);
   }
   return offset;
 }
@@ -101,24 +119,11 @@ function compareBytes(left: string, right: string): number {
   return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
 }
 
-/**
- * The order of two positions: decimal offsets by value, and any text that is not an offset after
- * every offset (by its UTF-8 bytes among themselves). The event store's `compare` has no error to
- * report for a position that is not an offset, so the comparison is total.
- */
+/** The order of two canonical offsets by value; a position that is not one is invalid. */
 export function comparePositions(a: string, b: string): number {
-  const first = decimal(a, MAX_OFFSET);
-  const second = decimal(b, MAX_OFFSET);
-  if (first !== undefined && second !== undefined) {
-    return first < second ? -1 : first > second ? 1 : 0;
-  }
-  if (first !== undefined) {
-    return -1;
-  }
-  if (second !== undefined) {
-    return 1;
-  }
-  return compareBytes(a, b);
+  const first = parsePosition(a);
+  const second = parsePosition(b);
+  return first < second ? -1 : first > second ? 1 : 0;
 }
 
 /**

@@ -42,6 +42,7 @@ import {
   segmentOrder,
 } from './eventstore.js';
 import { LogSegments, segmentOf } from './internal/log-segments.js';
+import { notAnOffset, parseDecimalPosition } from './internal/positions.js';
 
 /** Segments per source unless configured otherwise. */
 export const DEFAULT_SEGMENTS = 4;
@@ -182,7 +183,7 @@ export class MemoryEventStore implements EventStore {
    */
   async publish(event: OutgoingEvent): Promise<void> {
     if (event.source === '') {
-      throw new EventStoreRejectedError('an event needs a source');
+      throw new EventStoreInvalidError('the event has no source');
     }
     const shared = this.#shared;
     const segment = event.key === undefined ? this.#nextSpreadSegment() : segmentOf(event.key, shared.segments);
@@ -227,11 +228,15 @@ export class MemoryEventStore implements EventStore {
   }
 
   /**
-   * Positions by value (they are decimal indexes, so any length orders correctly); anything else
-   * after them, by its bytes, as `segmentOrder` does.
+   * Positions as canonical decimal indexes, ordered by value; a position that is not one is
+   * invalid.
    */
   compare(a: string, b: string): number {
-    return segmentOrder(a, b);
+    const first = parseDecimalPosition(a);
+    const second = parseDecimalPosition(b);
+    if (first === undefined) throw new EventStoreInvalidError(notAnOffset(a));
+    if (second === undefined) throw new EventStoreInvalidError(notAnOffset(b));
+    return first === second ? 0 : first < second ? -1 : 1;
   }
 
   #nextSpreadSegment(): number {
@@ -286,7 +291,7 @@ class MemorySubscription implements EventStoreSubscription {
     const index = this.#segment(segment);
     const at = this.#position(position);
     const head = this.#shared.logs.head(this.#spec.source, index);
-    if (at >= head) {
+    if (at >= BigInt(head)) {
       throw new EventStoreInvalidError(`segment ${index} holds no event at ${at} (head ${head})`);
     }
     if (!this.#cursors.has(index)) {
@@ -296,12 +301,13 @@ class MemorySubscription implements EventStoreSubscription {
     if (group === undefined) {
       return;
     }
-    if (at + 1 > (group.committed.get(index) ?? 0)) {
-      group.committed.set(index, at + 1);
+    const committed = at + 1n;
+    if (committed > BigInt(group.committed.get(index) ?? 0)) {
+      group.committed.set(index, Number(committed));
     }
   }
 
-  /** Hands the record and the segment's later events out again; never moves the cursor forward. */
+  /** Hands the record and the segment's later events out again; a redelivery only moves back. */
   async redeliver(segment: string, position: string): Promise<void> {
     if (this.#closed) {
       throw new EventStoreInvalidError('the subscription is closed');
@@ -309,14 +315,22 @@ class MemorySubscription implements EventStoreSubscription {
     const index = this.#segment(segment);
     const at = this.#position(position);
     const head = this.#shared.logs.head(this.#spec.source, index);
-    if (at >= head) {
+    if (at >= BigInt(head)) {
       throw new EventStoreInvalidError(`segment ${index} holds no event at ${at} (head ${head})`);
     }
     const cursor = this.#cursors.get(index);
-    if (cursor === undefined || at >= cursor) {
+    if (cursor === undefined) {
       return;
     }
-    this.#cursors.set(index, at);
+    if (at > BigInt(cursor)) {
+      throw new EventStoreInvalidError(
+        `position ${at} is ahead of the next position ${cursor} of segment ${index}: a redelivery only moves back`,
+      );
+    }
+    if (at === BigInt(cursor)) {
+      return;
+    }
+    this.#cursors.set(index, Number(at));
     wake(this.#shared);
   }
 
@@ -467,11 +481,11 @@ class MemorySubscription implements EventStoreSubscription {
     return index;
   }
 
-  /** A position as the store reads it: a canonical decimal event index. */
-  #position(text: string): number {
-    const at = canonicalIndex(text);
+  /** A position as the store reads it: a canonical decimal event index from 0 to 2^63-1. */
+  #position(text: string): bigint {
+    const at = parseDecimalPosition(text);
     if (at === undefined) {
-      throw new EventStoreInvalidError(`${JSON.stringify(text)} is not a position`);
+      throw new EventStoreInvalidError(notAnOffset(text));
     }
     return at;
   }
@@ -559,15 +573,15 @@ class MemoryAdmin implements EventStoreAdmin {
             );
           }
           seen.add(segment);
-          const at = canonicalIndex(listed.position);
+          const at = parseDecimalPosition(listed.position);
           if (at === undefined) {
-            throw new EventStoreInvalidError(`${JSON.stringify(listed.position)} is not a position`);
+            throw new EventStoreInvalidError(notAnOffset(listed.position));
           }
           const head = log?.head(segment) ?? 0;
-          if (at > head) {
+          if (at > BigInt(head)) {
             throw new EventStoreInvalidError(`segment ${segment} holds no event at ${listed.position} (head ${head})`);
           }
-          ranges.push(rangeOf(segment, at));
+          ranges.push(rangeOf(segment, Number(at)));
         }
         break;
       }
@@ -594,15 +608,15 @@ class MemoryAdmin implements EventStoreAdmin {
         );
       }
       const segment = segmentIndex(shared, replay.segment);
-      const at = canonicalIndex(replay.start);
+      const at = parseDecimalPosition(replay.start);
       if (at === undefined) {
-        throw new EventStoreInvalidError(`${JSON.stringify(replay.start)} is not a position`);
+        throw new EventStoreInvalidError(notAnOffset(replay.start));
       }
       const head = shared.logs.head(this.#spec.source, segment);
-      if (at > head) {
+      if (at > BigInt(head)) {
         throw new EventStoreInvalidError(`segment ${segment} holds no event at ${replay.start} (head ${head})`);
       }
-      moves.set(segment, at);
+      moves.set(segment, Number(at));
     }
     const own = group ?? groupFor(shared, this.#spec);
     for (const [segment, at] of moves) {

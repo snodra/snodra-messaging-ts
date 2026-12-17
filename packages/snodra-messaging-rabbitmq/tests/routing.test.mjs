@@ -79,10 +79,11 @@ test('a segment is the partition suffix, or 0 for a plain stream', () => {
   assert.equal(SINGLE_SEGMENT, '0');
 });
 
-test('a position is a decimal offset and the stored one is the next to read', () => {
+test('a position is a canonical decimal offset up to 2^63-1 and the stored one is the next to read', () => {
+  assert.equal(MAX_OFFSET, 2n ** 63n - 1n);
   assert.equal(parsePosition('0'), 0n);
-  assert.equal(parsePosition('18446744073709551615'), MAX_OFFSET);
-  for (const bad of ['', '-1', '1.0', ' 1', '0x10', '18446744073709551616', 'one']) {
+  assert.equal(parsePosition('9223372036854775807'), MAX_OFFSET);
+  for (const bad of ['', '-1', '007', '+5', '-0', '00', '1.0', ' 1', '0x10', '9223372036854775808', '18446744073709551615', 'one']) {
     assert.throws(() => parsePosition(bad), EventStoreInvalidError, JSON.stringify(bad));
   }
   assert.equal(committedOffset('0'), 1n);
@@ -91,14 +92,35 @@ test('a position is a decimal offset and the stored one is the next to read', ()
   assert.equal(positionOf(42n), '42');
 });
 
-test('compare orders decimal positions by value of any length, other text after them', () => {
+test('compare orders canonical offsets by value and refuses anything else', () => {
   assert.ok(comparePositions('9', '10') < 0);
   assert.equal(comparePositions('10', '10'), 0);
   assert.ok(comparePositions('10', '9') > 0);
-  assert.ok(comparePositions('18446744073709551615', '9') > 0);
-  assert.ok(comparePositions('1', 'one') < 0);
-  assert.ok(comparePositions('one', '1') > 0);
-  assert.ok(comparePositions('a', 'b') < 0);
-  assert.equal(comparePositions('', ''), 0);
-  assert.ok(comparePositions('', '0') > 0, 'an empty position is not an offset');
+  assert.ok(comparePositions('9223372036854775807', '9') > 0);
+  for (const bad of ['', 'one', '007', '+5', '9223372036854775808']) {
+    assert.throws(() => comparePositions(bad, '0'), EventStoreInvalidError, bad);
+    assert.throws(() => comparePositions('0', bad), EventStoreInvalidError, bad);
+  }
+});
+
+test('an empty source or subscription name is invalid', async () => {
+  const { rabbitmq } = await import('../dist/index.js');
+  const store = rabbitmq({});
+  try {
+    const event = { source: '', id: 'e-1', type: 'conformance.Happened', key: undefined, headers: {}, payload: new TextEncoder().encode('{}') };
+    await assert.rejects(store.publish(event), (error) => {
+      assert.ok(error instanceof EventStoreInvalidError);
+      assert.equal(error.message, 'invalid: the event has no source');
+      return true;
+    });
+    for (const spec of [
+      { name: '', source: 'snodra.events' },
+      { name: 'orders-service.p', source: '' },
+    ]) {
+      await assert.rejects(store.subscribe(spec), { message: 'invalid: a subscription needs a name and a source' });
+      assert.throws(() => store.admin(spec), { message: 'invalid: a subscription needs a name and a source' });
+    }
+  } finally {
+    await store.close();
+  }
 });

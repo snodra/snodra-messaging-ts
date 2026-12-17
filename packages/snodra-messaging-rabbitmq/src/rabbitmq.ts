@@ -319,8 +319,8 @@ export class RabbitMQEventStore implements EventStore {
     if (this.#closed) {
       throw new EventStoreFailedError('the event store is closed');
     }
-    if (event.source.trim() === '') {
-      throw new EventStoreRejectedError('an event needs a source');
+    if (event.source === '') {
+      throw new EventStoreInvalidError('the event has no source');
     }
     const layout = await this.#layout(event.source);
     const partition = partitionFor(routingKey(event.key, event.id), layout.streams.length);
@@ -739,10 +739,8 @@ class RabbitSubscription implements EventStoreSubscription {
     if (part === undefined || !part.active) {
       return;
     }
+    this.#belowHead(part, offset);
     if (part.acked !== undefined && part.acked >= next) {
-      return;
-    }
-    if (part.handed !== undefined && offset >= part.handed) {
       return;
     }
     if (part.stored !== undefined && offset < part.stored) {
@@ -774,12 +772,40 @@ class RabbitSubscription implements EventStoreSubscription {
     if (part === undefined || !part.active) {
       return;
     }
+    this.#belowHead(part, from);
+    const nextPosition =
+      part.ready.length > 0
+        ? parsePosition((part.ready[0] as Delivery).position)
+        : part.inflight.length > 0
+          ? parsePosition((part.inflight[0] as Delivery).position)
+          : part.next;
+    if (nextPosition !== undefined && from > nextPosition) {
+      throw new EventStoreInvalidError(
+        `position ${from} is ahead of the next position ${nextPosition} of segment ${segment}: a redelivery only moves back`,
+      );
+    }
+    if (nextPosition !== undefined && from === nextPosition) {
+      return;
+    }
     const again = part.inflight.filter((delivery) => parsePosition(delivery.position) >= from);
     part.inflight = part.inflight.filter((delivery) => parsePosition(delivery.position) < from);
     if (again.length > 0) {
       part.ready = [...again, ...part.ready];
     }
     this.#wake();
+  }
+
+  /** Refuses a position at or past the segment's head as far as this subscription knows it. */
+  #belowHead(part: Part, offset: bigint): void {
+    let known = 0n;
+    for (const value of [part.head, part.handed, part.next]) {
+      if (value !== undefined && value > known) known = value;
+    }
+    if (offset >= known) {
+      throw new EventStoreInvalidError(
+        `position ${offset} is at or past the head ${known} of segment ${part.segment}`,
+      );
+    }
   }
 
   /** Stops delivering without losing the place; assignment changes still come through. */

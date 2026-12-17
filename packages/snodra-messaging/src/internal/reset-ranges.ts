@@ -27,12 +27,19 @@ export function replaying(
     return [];
   }
   return moves
-    .filter((move) => move.until !== '' && compare(move.start, move.until) < 0)
+    .filter((move) => {
+      if (move.until === '') return false;
+      const order = tryOrder(compare, move.start, move.until);
+      return order !== undefined && order < 0;
+    })
     .map((move) => {
       let until = move.until;
       for (const range of open) {
-        if (range.source === move.source && range.segment === move.segment && compare(until, range.until) < 0) {
-          until = range.until;
+        if (range.source === move.source && range.segment === move.segment) {
+          const order = tryOrder(compare, until, range.until);
+          if (order !== undefined && order < 0) {
+            until = range.until;
+          }
         }
       }
       return { ...move, until };
@@ -60,6 +67,19 @@ export function merged(
     if (bySegment !== 0) {
       return bySegment;
     }
-    return compare(left.start, right.start);
+    const order = tryOrder(compare, left.start, right.start);
+    if (order !== undefined) {
+      return order;
+    }
+    return left.start < right.start ? -1 : left.start > right.start ? 1 : 0;
   });
+}
+
+/** `compare(a, b)`, or undefined when the store cannot order the positions (order unknown). */
+function tryOrder(compare: PositionOrder, a: string, b: string): number | undefined {
+  try {
+    return compare(a, b);
+  } catch {
+    return undefined;
+  }
 }

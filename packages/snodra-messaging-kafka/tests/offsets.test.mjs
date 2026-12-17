@@ -48,7 +48,7 @@ test('a key lands on the partition the wire rules pin, and an empty key is a key
   assert.throws(() => partitionFor('x', 1.5), EventStoreInvalidError);
 });
 
-test('segments and positions are decimal, and positions compare as strings of any length', () => {
+test('positions are canonical decimal offsets up to 2^63-1 and segments decimal partitions', () => {
   assert.equal(parseSegment('0'), 0);
   assert.equal(parseSegment('007'), 7);
   assert.equal(parseSegment('+7'), 7);
@@ -58,8 +58,10 @@ test('segments and positions are decimal, and positions compare as strings of an
     assert.throws(() => parseSegment(refused), EventStoreInvalidError, refused);
     assert.throws(() => parsePosition(refused), EventStoreInvalidError, refused);
   }
+  for (const refused of ['007', '+5', '-0', '00', '9223372036854775808', '1e3']) {
+    assert.throws(() => parsePosition(refused), EventStoreInvalidError, refused);
+  }
   assert.throws(() => parseSegment(String(2 ** 31)), EventStoreInvalidError);
-  assert.throws(() => parsePosition('9223372036854775808'), EventStoreInvalidError);
 
   assert.equal(committedOffset('0'), 1n);
   assert.equal(committedOffset('41'), 42n);
@@ -71,8 +73,10 @@ test('segments and positions are decimal, and positions compare as strings of an
   assert.ok(comparePositions('10', '9') > 0);
   assert.equal(comparePositions('10', '10'), 0);
   assert.ok(comparePositions('9223372036854775807', '9223372036854775806') > 0);
-  assert.ok(comparePositions('7', 'x') < 0, 'text after every offset');
-  assert.ok(comparePositions('x', 'y') < 0, 'text by its bytes among themselves');
+  for (const bad of ['', 'x', '007', '+5', '9223372036854775808']) {
+    assert.throws(() => comparePositions(bad, '7'), EventStoreInvalidError, bad);
+    assert.throws(() => comparePositions('7', bad), EventStoreInvalidError, bad);
+  }
 });
 
 test('the configuration defaults, comes from the environment and refuses a bad value', () => {
@@ -172,6 +176,8 @@ test('the configuration defaults, comes from the environment and refuses a bad v
   assert.equal(store.supports('browse'), false);
   assert.equal(store.supports('replay'), true);
   assert.equal(store.compare('9', '10'), -1);
+  assert.throws(() => store.compare('007', '7'), EventStoreInvalidError);
+  assert.throws(() => store.compare('9223372036854775808', '7'), EventStoreInvalidError);
 
   for (const config of [
     { bootstrapServers: ' ' },
@@ -251,3 +257,24 @@ function thrownConfig(config) {
   }
   throw new Error('expected a refusal');
 }
+
+test('an empty source or subscription name is invalid', async () => {
+  const store = kafka({});
+  try {
+    const event = { source: '', id: 'e-1', type: 'conformance.Happened', key: undefined, headers: {}, payload: new TextEncoder().encode('{}') };
+    await assert.rejects(store.publish(event), (error) => {
+      assert.ok(error instanceof EventStoreInvalidError);
+      assert.equal(error.message, 'invalid: the event has no source');
+      return true;
+    });
+    for (const spec of [
+      { name: '', source: 'snodra.events' },
+      { name: 'orders-service.p', source: '' },
+    ]) {
+      await assert.rejects(store.subscribe(spec), { message: 'invalid: a subscription needs a name and a source' });
+      assert.throws(() => store.admin(spec), { message: 'invalid: a subscription needs a name and a source' });
+    }
+  } finally {
+    await store.close();
+  }
+});

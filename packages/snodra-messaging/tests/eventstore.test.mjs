@@ -271,12 +271,16 @@ test('the store takes 1 to 1024 segments, four by default', () => {
   assert.equal(new MemoryEventStore({ segments: MAX_SEGMENTS }).name, 'memory');
 });
 
-test('positions of any length compare by value', () => {
+test('positions are canonical offsets up to 2^63-1 and compare refuses others', () => {
   const store = new MemoryEventStore();
   assert.ok(store.compare('9', '10') < 0);
   assert.ok(store.compare('10', '9') > 0);
   assert.equal(store.compare('10', '10'), 0);
-  assert.ok(store.compare('99999999999999999999999', '100000000000000000000000') < 0);
+  assert.ok(store.compare('9223372036854775806', '9223372036854775807') < 0);
+  for (const bad of ['007', '+5', '-1', '', 'x', '9223372036854775808', '18446744073709551615']) {
+    assert.throws(() => store.compare(bad, '7'), EventStoreInvalidError, bad);
+    assert.throws(() => store.compare('7', bad), EventStoreInvalidError, bad);
+  }
 });
 
 storeTest('a keyed event always lands on its key segment and an unkeyed one takes the next in turn', async () => {
@@ -467,7 +471,7 @@ storeTest("redeliver hands the record and the segment's later events out again",
   }
 });
 
-storeTest('redeliver never moves the read cursor forward', async () => {
+storeTest('a redelivery only moves back: ahead of the next position is invalid, the next itself a no-op', async () => {
   const store = new MemoryEventStore({ segments: 1 });
   for (let index = 0; index < 3; index += 1) {
     await store.publish(outgoing(`event-${index}`));
@@ -476,8 +480,15 @@ storeTest('redeliver never moves the read cursor forward', async () => {
   const subscription = await store.subscribe(SPEC);
   try {
     assert.equal((await nextDelivery(subscription)).position, '0');
-    await subscription.redeliver('0', '2');
+    await assert.rejects(subscription.redeliver('0', '2'), (error) => {
+      assert.ok(error instanceof EventStoreInvalidError);
+      assert.match(error.message, /ahead of the next position 1/);
+      return true;
+    });
+    await subscription.redeliver('0', '1');
     assert.equal((await nextDelivery(subscription)).position, '1');
+    await subscription.redeliver('0', '0');
+    assert.equal((await nextDelivery(subscription)).position, '0');
   } finally {
     await subscription.close();
   }
@@ -611,7 +622,7 @@ storeTest('ack and redeliver refuse a position at the head, an unknown segment a
     for (const call of [subscription.ack.bind(subscription), subscription.redeliver.bind(subscription)]) {
       await assert.rejects(call('0', '3'), { message: 'invalid: segment 0 holds no event at 3 (head 3)' });
       await assert.rejects(call('9', '0'), { message: /no segment "9"/ });
-      await assert.rejects(call('0', '07'), { message: /"07" is not a position/ });
+      await assert.rejects(call('0', '07'), { message: /not an offset/ });
     }
     assert.equal((await nextDelivery(subscription)).position, '0');
   } finally {
@@ -648,9 +659,9 @@ storeTest('a redelivery of a segment this subscription no longer holds is a no-o
 storeTest('publish refuses an event without a source and subscribe a spec without a name or source', async () => {
   const store = new MemoryEventStore({ segments: 1 });
   await assert.rejects(store.publish(outgoing('event-0', { source: '' })), {
-    name: 'EventStoreRejectedError',
-    code: 'EVENT_STORE_REJECTED',
-    message: 'rejected by the event store: an event needs a source',
+    name: 'EventStoreInvalidError',
+    code: 'EVENT_STORE_INVALID',
+    message: 'invalid: the event has no source',
   });
   for (const spec of [
     { name: '', source: 'orders.events' },

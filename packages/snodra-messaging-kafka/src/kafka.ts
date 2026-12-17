@@ -461,8 +461,8 @@ export class KafkaEventStore implements EventStore {
     if (this.#closed) {
       throw new EventStoreFailedError('the event store is closed');
     }
-    if (event.source.trim() === '') {
-      throw new EventStoreRejectedError('an event needs a source');
+    if (event.source === '') {
+      throw new EventStoreInvalidError('the event has no source');
     }
     if (!validTopic(event.source)) {
       throw new EventStoreRejectedError(`the topic ${JSON.stringify(event.source)} cannot exist`);
@@ -804,10 +804,12 @@ class KafkaSubscription implements EventStoreSubscription {
       throw new EventStoreInvalidError('the subscription is closed');
     }
     const partition = parseSegment(segment);
-    const next = committedOffset(position);
+    const offset = parsePosition(position);
     if (!this.#announced.has(partition)) {
       return;
     }
+    this.#belowHead(partition, offset);
+    const next = offset + 1n;
     const acked = this.#acked.get(partition);
     if (acked !== undefined && acked >= next) {
       return;
@@ -818,7 +820,8 @@ class KafkaSubscription implements EventStoreSubscription {
 
   /**
    * Hands the delivery at `position` of `segment` and the segment's later records out again. A
-   * position at or after the subscription's next one changes nothing.
+   * redelivery only moves back: the next position itself changes nothing, one ahead is invalid, and
+   * so is one at or past the partition's head.
    */
   async redeliver(segment: string, position: string): Promise<void> {
     if (this.#closed) {
@@ -829,8 +832,14 @@ class KafkaSubscription implements EventStoreSubscription {
     if (!this.#announced.has(partition)) {
       return;
     }
+    this.#belowHead(partition, offset);
     const next = this.#positions.get(partition);
-    if (next !== undefined && offset >= next) {
+    if (next !== undefined && offset > next) {
+      throw new EventStoreInvalidError(
+        `position ${offset} is ahead of the next position ${next} of partition ${partition}: a redelivery only moves back`,
+      );
+    }
+    if (next === undefined || offset === next) {
       return;
     }
     this.#rewind.set(partition, offset);
@@ -838,6 +847,19 @@ class KafkaSubscription implements EventStoreSubscription {
     this.#dropPending(partition);
     this.#seek(partition, offset);
     this.#wake();
+  }
+
+  /** Refuses a position at or past the partition's head as far as it is known. */
+  #belowHead(partition: number, offset: bigint): void {
+    const head = this.#heads.get(partition);
+    const delivered = this.#positions.get(partition);
+    if (head === undefined && delivered === undefined) {
+      return;
+    }
+    const known = head !== undefined && delivered !== undefined ? (head > delivered ? head : delivered) : (head ?? delivered ?? 0n);
+    if (offset >= known) {
+      throw new EventStoreInvalidError(`position ${offset} is at or past the head ${known} of partition ${partition}`);
+    }
   }
 
   /** Stops delivering without losing the place; assignment changes still come through. */

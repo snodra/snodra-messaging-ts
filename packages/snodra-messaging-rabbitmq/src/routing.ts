@@ -22,8 +22,8 @@ export const HASH_SEED = 104_729;
 /** The segment of a source that is one plain stream (a dead-letter stream). */
 export const SINGLE_SEGMENT = '0';
 
-/** The largest stream offset (the protocol's uint64). */
-export const MAX_OFFSET = 2n ** 64n - 1n;
+/** The largest position any official add-on accepts (2^63-1), though a stream offset is unsigned 64-bit. */
+export const MAX_OFFSET = 2n ** 63n - 1n;
 
 /**
  * Murmur3 x86_32 of `key` with {@link HASH_SEED}, as an unsigned 32-bit integer: the hash the
@@ -103,11 +103,13 @@ export function segmentOf(source: string, stream: string): string {
   return stream;
 }
 
-/** `position` as a stream offset: a decimal uint64, anything else refused as invalid. */
+/** `position` as a canonical decimal offset from 0 to 2^63-1; anything else refused as invalid. */
 export function parsePosition(position: string): bigint {
   const offset = offsetOrUndefined(position);
   if (offset === undefined) {
-    throw new EventStoreInvalidError(`position ${JSON.stringify(position)} is not an offset`);
+    throw new EventStoreInvalidError(
+      `position ${JSON.stringify(position)} is not an offset (a decimal number from 0 to ${MAX_OFFSET}, no leading zero)`,
+    );
   }
   return offset;
 }
@@ -126,44 +128,18 @@ export function positionOf(offset: bigint): string {
   return offset.toString();
 }
 
-/**
- * The order of two positions: decimal offsets by value of any length, text that is not an offset
- * after every offset (and by its UTF-8 bytes among themselves). The order is total, as
- * `EventStore.compare` needs.
- */
+/** The order of two canonical offsets by value; a position that is not one is invalid. */
 export function comparePositions(a: string, b: string): number {
-  const first = offsetOrUndefined(a);
-  const second = offsetOrUndefined(b);
-  if (first !== undefined && second !== undefined) {
-    return first === second ? 0 : first < second ? -1 : 1;
-  }
-  if (first !== undefined) {
-    return -1;
-  }
-  if (second !== undefined) {
-    return 1;
-  }
-  return compareBytes(new TextEncoder().encode(a), new TextEncoder().encode(b));
+  const first = parsePosition(a);
+  const second = parsePosition(b);
+  return first === second ? 0 : first < second ? -1 : 1;
 }
 
-/** `position` as an offset, or undefined when it is not one. */
+/** `position` as a canonical offset, or undefined when it is not one. */
 function offsetOrUndefined(position: string): bigint | undefined {
-  if (position === '' || !/^[0-9]+$/.test(position)) {
+  if (position === '' || !/^(?:0|[1-9][0-9]*)$/.test(position)) {
     return undefined;
   }
   const offset = BigInt(position);
   return offset <= MAX_OFFSET ? offset : undefined;
-}
-
-/** The UTF-8 byte order of two byte strings. */
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const shared = Math.min(a.length, b.length);
-  for (let index = 0; index < shared; index += 1) {
-    const x = a[index] as number;
-    const y = b[index] as number;
-    if (x !== y) {
-      return x < y ? -1 : 1;
-    }
-  }
-  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
 }
