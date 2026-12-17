@@ -21,10 +21,10 @@
 
 import type { HandlerContext } from '../context.js';
 import { ConfigurationError } from '../errors.js';
-import type { DeadLetterMode } from '../settings.js';
 import type { ProcessedMarker } from '../eventstore.js';
 import { type Delivery, deadLetterSource, EVENT_HEADERS, type EventStore, type OutgoingEvent } from '../eventstore.js';
 import type { MessageDefinition } from '../message.js';
+import type { DeadLetterMode } from '../settings.js';
 import {
   type DeadLetter,
   type DeadLetterError,

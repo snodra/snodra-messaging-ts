@@ -7,8 +7,8 @@ import {
   envMap,
   envNumber,
   envValue,
-  refuseOldNames,
   parseInteger,
+  refuseOldNames,
 } from './env.js';
 import { ConfigurationError } from './errors.js';
 import { OUTBOX_SEND_TIMEOUT_MS } from './internal/outbox.js';
@@ -115,10 +115,7 @@ type SagaDurationField = keyof typeof sagaDurationSettings;
 type SagaSettings = Readonly<Record<SagaIntegerField, number>> & Readonly<Record<SagaDurationField, number>>;
 const sagaEnabledVariable = 'SNODRA_SAGAS_ENABLED';
 
-function sagaNumbers(
-  input: AppSettingsInput,
-  env?: NodeJS.ProcessEnv,
-): SagaSettings {
+function sagaNumbers(input: AppSettingsInput, env?: NodeJS.ProcessEnv): SagaSettings {
   const values = {} as Record<SagaIntegerField | SagaDurationField, number>;
   for (const field of Object.keys(sagaIntegerSettings) as SagaIntegerField[]) {
     const [variable, fallback, min, max] = sagaIntegerSettings[field];
@@ -900,7 +897,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     hubAddress: envValue(env, 'SNODRA_SERVER_ADDRESS') ?? DEFAULT_HUB_ADDRESS,
     hubEnabled: envFlag(env, 'SNODRA_SERVER_ENABLED') ?? true,
     alwaysRouteThroughHub: envFlag(env, 'SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB') ?? false,
-    maxConcurrentHandlers: envInteger(env, 'SNODRA_SERVER_MAX_CONCURRENT_HANDLERS', 1, UINT32_MAX) ?? DEFAULT_MAX_CONCURRENT_HANDLERS,
+    maxConcurrentHandlers:
+      envInteger(env, 'SNODRA_SERVER_MAX_CONCURRENT_HANDLERS', 1, UINT32_MAX) ?? DEFAULT_MAX_CONCURRENT_HANDLERS,
     loadFactor: envInteger(env, 'SNODRA_SERVER_LOAD_FACTOR', 0, UINT32_MAX) ?? DEFAULT_LOAD_FACTOR,
     tags: envMap(env, 'SNODRA_SERVER_TAGS') ?? {},
     priorities: envIntegerMap(env, 'SNODRA_SERVER_PRIORITIES', INT32_MIN, INT32_MAX) ?? {},
@@ -910,8 +908,7 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     reconnectBackoffMax:
       envDuration(env, 'SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS', { min: 1, max: TIMER_MAX }) ??
       DEFAULT_RECONNECT_BACKOFF_MAX_MS,
-    requestTimeout:
-      envDuration(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS', { min: 0, max: TIMER_MAX }) || undefined,
+    requestTimeout: envDuration(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS', { min: 0, max: TIMER_MAX }) || undefined,
     retry: retryOn ? retryPolicy : false,
     statusInterval:
       envDuration(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS', { min: 1, max: TIMER_MAX }) ?? DEFAULT_STATUS_INTERVAL_MS,
@@ -946,7 +943,8 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     outboxLease: envDuration(env, 'SNODRA_OUTBOX_LEASE_MS', { min: 1, max: TIMER_MAX }) ?? DEFAULT_OUTBOX_LEASE_MS,
     storeInitSchema: envFlag(env, 'SNODRA_STORE_INIT_SCHEMA') ?? true,
     consumerEnabled: envFlag(env, 'SNODRA_EVENTS_CONSUMER_ENABLED') ?? true,
-    consumerMaxAttempts: envInteger(env, 'SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS', 1, UINT32_MAX) ?? DEFAULT_CONSUMER_MAX_ATTEMPTS,
+    consumerMaxAttempts:
+      envInteger(env, 'SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS', 1, UINT32_MAX) ?? DEFAULT_CONSUMER_MAX_ATTEMPTS,
     deadLetterMode:
       envValue(env, 'SNODRA_EVENTS_DEAD_LETTER_MODE') === undefined
         ? DEFAULT_DEAD_LETTER_MODE

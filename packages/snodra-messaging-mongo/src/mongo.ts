@@ -63,12 +63,12 @@ import {
 } from 'mongodb';
 import {
   ConfigurationError,
-  envDuration,
-  envValue,
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
   type ExternalCallStore,
+  envDuration,
+  envValue,
   type MessageStore,
   MessageStoreConflictError,
   MessageStoreError,
@@ -1134,8 +1134,7 @@ function resolveConfig(config: MongoConfig): Settings {
   if (uri === '') {
     throw configuration('needs a connection string (MongoConfig.uri, SNODRA_STORE_MONGO_URI)');
   }
-  const database =
-    (typeof config.database === 'string' ? config.database.trim() : '') || (databaseOfUri(uri) ?? '');
+  const database = (typeof config.database === 'string' ? config.database.trim() : '') || (databaseOfUri(uri) ?? '');
   if (database === '') {
     throw configuration(
       'needs a database (MongoConfig.database, SNODRA_STORE_MONGO_DATABASE): the URI names none either',

@@ -131,7 +131,9 @@ export function encodeObjectPayload(
     }
     const value = payload[field];
     if (typeof value !== 'bigint' || value < MIN_INT64 || value > MAX_INT64) {
-      throw new TypeError(`64-bit integer field ${JSON.stringify(field)} is not a signed 64-bit integer: ${describe(value)}`);
+      throw new TypeError(
+        `64-bit integer field ${JSON.stringify(field)} is not a signed 64-bit integer: ${describe(value)}`,
+      );
     }
   }
 

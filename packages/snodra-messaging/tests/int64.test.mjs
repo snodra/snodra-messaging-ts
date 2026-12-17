@@ -34,7 +34,7 @@ test('anInt64FieldKeepsEveryDigit', () => {
   }
 
   // A plain number is never accepted as an int64 field, and an int64 field needs a bigint.
-  assert.throws(() => Counter({ count: 9007199254740993 }), /count must be a 64-bit integer/);
+  assert.throws(() => Counter({ count: Number.MAX_SAFE_INTEGER + 1 }), /count must be a 64-bit integer/);
   assert.throws(() => Counter({ count: 42 }), /count must be a 64-bit integer/);
   assert.throws(() => Counter({ count: 2n ** 63n }), /count must be within the signed 64-bit range/);
   assert.throws(() => Counter({ count: -(2n ** 63n) - 1n }), /count must be within the signed 64-bit range/);
@@ -55,7 +55,7 @@ test('anInt64FieldKeepsEveryDigit', () => {
   assert.equal(mixed.count, 3);
   assert.equal(mixed.big, 9007199254740993n);
   assert.equal(decoder.decode(encodeMessageValue(Plain, mixed)), '{"count":3,"big":9007199254740993}');
-  assert.throws(() => Plain({ count: 9007199254740993, big: 1n }), /count must be a safe integer/);
+  assert.throws(() => Plain({ count: Number.MAX_SAFE_INTEGER + 1, big: 1n }), /count must be a safe integer/);
 
   // Nested fields of an array or object keep every digit too.
   const Nested = message('fixtures.Nested', {
@@ -65,4 +65,3 @@ test('anInt64FieldKeepsEveryDigit', () => {
   assert.equal(decoder.decode(encodeMessageValue(Nested, nested)), '{"lines":[{"amount":9007199254740993}]}');
   assert.equal(decodeMessageValue(Nested, encodeMessageValue(Nested, nested)).lines[0].amount, 9007199254740993n);
 });
-

@@ -52,12 +52,7 @@ export function parseFlag(name: string, value: string): boolean {
 }
 
 /** A base-10 integer of `name` within `[min, max]`, or undefined when unset. */
-export function envInteger(
-  env: NodeJS.ProcessEnv,
-  name: string,
-  min: number,
-  max: number,
-): number | undefined {
+export function envInteger(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {
   const value = envValue(env, name);
   if (value === undefined) return undefined;
   return parseInteger(name, value, min, max);
@@ -108,18 +103,12 @@ export interface DurationBounds {
  * The duration of the row whose canonical name is `msName` (ending `_MS`), read from it or from
  * its unit form; undefined when neither is set. The result is in milliseconds.
  */
-export function envDuration(
-  env: NodeJS.ProcessEnv,
-  msName: string,
-  bounds: DurationBounds = {},
-): number | undefined {
+export function envDuration(env: NodeJS.ProcessEnv, msName: string, bounds: DurationBounds = {}): number | undefined {
   const unitName = unitFormOf(msName);
   const canonical = envValue(env, msName);
   const unit = envValue(env, unitName);
   if (canonical !== undefined && unit !== undefined) {
-    throw new ConfigurationError(
-      `${msName} and ${unitName} are both set: a duration is set once, in one of its forms`,
-    );
+    throw new ConfigurationError(`${msName} and ${unitName} are both set: a duration is set once, in one of its forms`);
   }
   if (canonical !== undefined) {
     if (!/^[0-9]+$/.test(canonical)) {
@@ -130,9 +119,7 @@ export function envDuration(
     const value = BigInt(canonical);
     const max = bounds.max ?? Number.MAX_SAFE_INTEGER;
     if (value > BigInt(max)) {
-      throw new ConfigurationError(
-        durationOutOfBounds(msName, canonical, max, bounds),
-      );
+      throw new ConfigurationError(durationOutOfBounds(msName, canonical, max, bounds));
     }
     return checkDurationName(msName, canonical, Number(value), bounds);
   }
@@ -180,12 +167,7 @@ function durationOutOfBounds(name: string, raw: string, max: number, bounds: Dur
   return `${name} must be at most ${max} milliseconds, got ${JSON.stringify(raw)}`;
 }
 
-function checkDurationName(
-  name: string,
-  raw: string,
-  value: number,
-  bounds: DurationBounds,
-): number {
+function checkDurationName(name: string, raw: string, value: number, bounds: DurationBounds): number {
   const min = bounds.min ?? 0;
   const max = bounds.max ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(value) || value < min || value > max) {
@@ -260,10 +242,7 @@ export function envIntegerMap(
  * Refuses every `(old, replacement)` whose old name is set (not blank), naming each and its
  * replacement in one text.
  */
-export function refuseOldNames(
-  env: NodeJS.ProcessEnv,
-  oldNames: readonly (readonly [string, string])[],
-): void {
+export function refuseOldNames(env: NodeJS.ProcessEnv, oldNames: readonly (readonly [string, string])[]): void {
   const set: string[] = [];
   for (const [old, replacement] of oldNames) {
     if (envValue(env, old) !== undefined) {

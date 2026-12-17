@@ -235,7 +235,10 @@ appTest('a kind the type is not served in, and an unknown type, are NO_HANDLER',
     app.queries.send(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt),
     (error) => error instanceof NoHandlerError,
   );
-  await assert.rejects(app.commands.send(GetOrder({ orderId: 'o-1' }), Order), (error) => error instanceof NoHandlerError);
+  await assert.rejects(
+    app.commands.send(GetOrder({ orderId: 'o-1' }), Order),
+    (error) => error instanceof NoHandlerError,
+  );
   await app.shutdown();
 });
 

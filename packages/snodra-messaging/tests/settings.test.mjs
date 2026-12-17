@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigurationError, settingsFromEnv } from '../dist/index.js';
-import { resolveSettings } from '../dist/settings.js';
-import { OLD_NAMES } from '../dist/settings.js';
+import { OLD_NAMES, resolveSettings } from '../dist/settings.js';
 
 const sagaNumbers = [
   ['sagasMaxAttempts', 'SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, 0xffffffff],
@@ -192,9 +191,7 @@ test('every old name is refused alone and beside its new name, naming the replac
       assert.throws(
         () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', ...environment }),
         (error) =>
-          error instanceof ConfigurationError &&
-          error.message.includes(oldName) &&
-          error.message.includes(replacement),
+          error instanceof ConfigurationError && error.message.includes(oldName) && error.message.includes(replacement),
         oldName,
       );
     }
@@ -232,11 +229,7 @@ test('a duration takes its _MS form or its unit form, never both even when they 
       SNODRA_SAGAS_RELAY_INITIAL_BACKOFF: 'sagasRelayInitialBackoff',
     }[unitName];
     assert.equal(parsed[field], ms, `${unitName}=${value}`);
-    assert.equal(
-      settingsFromEnv({ ...base, [`${unitName}_MS`]: String(ms) })[field],
-      ms,
-      `${unitName}_MS=${ms}`,
-    );
+    assert.equal(settingsFromEnv({ ...base, [`${unitName}_MS`]: String(ms) })[field], ms, `${unitName}_MS=${ms}`);
   }
   for (const [msName, unitName] of [
     ['SNODRA_OUTBOX_POLL_INTERVAL_MS', 'SNODRA_OUTBOX_POLL_INTERVAL'],
@@ -248,9 +241,7 @@ test('a duration takes its _MS form or its unit form, never both even when they 
     assert.throws(
       () => settingsFromEnv({ ...base, [msName]: '1000', [unitName]: '1s' }),
       (error) =>
-        error instanceof ConfigurationError &&
-        error.message.includes(msName) &&
-        error.message.includes(unitName),
+        error instanceof ConfigurationError && error.message.includes(msName) && error.message.includes(unitName),
       `${msName} and ${unitName}`,
     );
   }
@@ -264,7 +255,10 @@ test('a duration takes its _MS form or its unit form, never both even when they 
   ]) {
     assert.throws(
       () => settingsFromEnv({ ...base, [name]: value }),
-      (error) => error instanceof ConfigurationError && error.message.includes(name) && error.message.includes(value.replaceAll('"', '')),
+      (error) =>
+        error instanceof ConfigurationError &&
+        error.message.includes(name) &&
+        error.message.includes(value.replaceAll('"', '')),
       `${name}=${value}`,
     );
   }
@@ -350,14 +344,13 @@ test('the dead-letter mode accepts collection, event-store and log only, and the
     (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_MODE/.test(error.message),
   );
   // The retention is a whole number of milliseconds with a 1000 ms floor, the references' 1 s.
-  assert.equal(
-    settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '1000' }).deadLetterRetention,
-    1000,
-  );
+  assert.equal(settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '1000' }).deadLetterRetention, 1000);
   assert.throws(
     () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '999' }),
     (error) =>
-      error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message) && /999/.test(error.message),
+      error instanceof ConfigurationError &&
+      /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message) &&
+      /999/.test(error.message),
   );
   assert.throws(
     () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: 'soon' }),

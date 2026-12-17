@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ErrorCode,
+  Reply,
+  ReplyEnd,
+  ReplyPart,
+  RequestMode,
+  ServerMessage,
+  Error as WireError,
+} from '../dist/hubpb/hub.js';
+import {
   App,
   CommandBus,
   DeadLetterAdmin,
@@ -12,12 +21,9 @@ import {
   settingsFromEnv,
   t,
 } from '../dist/index.js';
-import { Error as WireError, ErrorCode, Reply, ReplyEnd, ReplyPart, RequestMode, ServerMessage } from '../dist/hubpb/hub.js';
-import { decodeMessageValue, encodeMessageValue } from '../dist/message.js';
 import { scriptedHub } from './scripted-hub.mjs';
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 const OrderPlaced = message('orders.OrderPlaced', { shape: t.object({ orderId: t.string() }) });
 const Charge = message('orders.Charge', { shape: t.object({ amount: t.integer() }) });
@@ -28,9 +34,7 @@ const Item = message('orders.Item', { shape: t.object({ id: t.string() }) });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function requests(hub) {
-  return hub.received
-    .filter((entry) => entry.message?.$case === 'request')
-    .map((entry) => entry.message.request);
+  return hub.received.filter((entry) => entry.message?.$case === 'request').map((entry) => entry.message.request);
 }
 
 async function startApp(t, app, hub) {

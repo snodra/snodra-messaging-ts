@@ -53,14 +53,13 @@ import {
 import { type PoolClient as PgConnection, Client as PgListener, Pool as PgPool, TypeOverrides } from 'pg';
 import {
   ConfigurationError,
-  envDuration,
-  envFlag,
-  envValue,
-  refuseOldNames,
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
   type ExternalCallStore,
+  envDuration,
+  envFlag,
+  envValue,
   type MessageStore,
   MessageStoreConflictError,
   MessageStoreFailedError,
@@ -71,6 +70,7 @@ import {
   type ProcessedStore,
   type ProcessorControlStore,
   type ReplayRange,
+  refuseOldNames,
   runInTransaction,
   type SagaStores,
   type StoreLifecycle,
@@ -1509,9 +1509,7 @@ function resolveConfig(config: SqlConfig): Settings {
   }
   // As in Go and Python, an interval of 0 set in code is the default; only a negative one turns the purge off.
   const purgeInterval =
-    config.purgeInterval === undefined || config.purgeInterval === 0
-      ? DEFAULT_PURGE_INTERVAL_MS
-      : config.purgeInterval;
+    config.purgeInterval === undefined || config.purgeInterval === 0 ? DEFAULT_PURGE_INTERVAL_MS : config.purgeInterval;
   const purgeOff = purgeInterval < 0;
   if (!purgeOff && !(Number.isInteger(purgeInterval) && purgeInterval <= MAX_PURGE_INTERVAL_MS)) {
     throw configuration(

@@ -258,7 +258,6 @@ test('the port of a host without one follows TLS, and the documented bounds are 
   assert.equal(settings().managementTimeout, 5_000, 'the management timeout default is 5 s');
 });
 
-
 test('the shared reading rules apply: blank is unset, unit forms, on/off and bad values name the variable', () => {
   assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_TLS: '' }).tls, false);
   assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_TLS: ' ON ' }).tls, true);
@@ -277,12 +276,17 @@ test('the shared reading rules apply: blank is unset, unit forms, on/off and bad
   ]) {
     assert.throws(
       () => rabbitmqConfigFromEnv({ [name]: value }),
-      (error) => error instanceof EventStoreInvalidError && error.message.includes(name) && error.message.includes(value),
+      (error) =>
+        error instanceof EventStoreInvalidError && error.message.includes(name) && error.message.includes(value),
       `${name}=${value}`,
     );
   }
   assert.throws(
-    () => rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS: '100', SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL: '100ms' }),
+    () =>
+      rabbitmqConfigFromEnv({
+        SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS: '100',
+        SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL: '100ms',
+      }),
     (error) => error instanceof EventStoreInvalidError && /both set/.test(error.message),
   );
 });

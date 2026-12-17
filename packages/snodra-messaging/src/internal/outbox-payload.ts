@@ -15,7 +15,6 @@ import { MessageStoreInvalidMessageError } from '../store.js';
 // `9007199254740993e0` is a double to an outbox payload and is accepted (an outbox keeps what the other
 // libraries' publishers accept), while `payload.ts` reads it as an integer field and refuses it (SG-2).
 
-
 /**
  * The deepest outbox payload, as MySQL's `JSON_DEPTH` counts it: a scalar or an empty object or
  * array is 1, a non-empty one 1 + its deepest member (`{}` 1, `{"a":1}` 2, `{"a":[1]}` 3). MySQL

@@ -88,7 +88,9 @@ check('replays the encoded command reply, preserves the key verbatim and shares 
   await app.start();
   assert.deepEqual(await call(app, ' order '), { number: 1 });
   assert.deepEqual(await call(app, ' order ', 'other-order'), { number: 1 });
-  assert.deepEqual(await app.commands.send(Refund({ id: 'order' }), Receipt, { headers: { 'key-prefix': ' ' } }), { number: 1 });
+  assert.deepEqual(await app.commands.send(Refund({ id: 'order' }), Receipt, { headers: { 'key-prefix': ' ' } }), {
+    number: 1,
+  });
   assert.equal((await store.external.find(' order ')).reply, '{"number":1}');
   assert.deepEqual(await call(app, 'order'), { number: 2 });
   assert.deepEqual(outcomes, [
@@ -114,10 +116,13 @@ check('refuses missing, blank and invalid keys before inserting or running the h
     await assert.rejects(call(app, key), { code: 'HANDLER_ERROR', message: /billing\.Charge.*key/ });
   }
   for (const id of ['blank', 'missing', 'throws']) {
-    await assert.rejects(app.commands.send(Refund({ id }), Receipt, { headers: { 'idempotency-key': 'no-fallback' } }), {
-      code: 'HANDLER_ERROR',
-      message: /billing\.Refund.*key/,
-    });
+    await assert.rejects(
+      app.commands.send(Refund({ id }), Receipt, { headers: { 'idempotency-key': 'no-fallback' } }),
+      {
+        code: 'HANDLER_ERROR',
+        message: /billing\.Refund.*key/,
+      },
+    );
   }
   assert.deepEqual(outcomes, []);
 });

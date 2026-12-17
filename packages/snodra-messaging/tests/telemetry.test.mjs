@@ -301,8 +301,14 @@ telemetryTest('a call whose options refuse records nothing', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
 
-  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { headers: { traceparent: 'x' } }), InvalidRequestError);
-  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1.5 }), /timeoutMs must be an integer/);
+  await assert.rejects(
+    app.commands.send(placeOrder(), OrderReceipt, { headers: { traceparent: 'x' } }),
+    InvalidRequestError,
+  );
+  await assert.rejects(
+    app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1.5 }),
+    /timeoutMs must be an integer/,
+  );
   assert.deepEqual(requests(hub), []);
   assert.deepEqual(telemetry.calls, []);
 

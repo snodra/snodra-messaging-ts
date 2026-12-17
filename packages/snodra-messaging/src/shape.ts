@@ -246,31 +246,31 @@ export namespace t {
         ? bigint
         : ShapeType extends NumberShape
           ? number
-        : ShapeType extends BooleanShape
-          ? boolean
-          : ShapeType extends TimestampShape
-            ? Date
-            : ShapeType extends UuidShape
-              ? string
-              : ShapeType extends BytesShape
-                ? Uint8Array
-                : ShapeType extends ArrayShape<infer Item>
-                  ? InferShape<Item>[]
-                  : ShapeType extends SetShape<infer Item>
-                    ? Set<InferShape<Item>>
-                    : ShapeType extends MapShape<infer Value>
-                      ? Record<string, InferShape<Value>>
-                      : ShapeType extends EnumShape<infer Values>
-                        ? Values[number]
-                        : ShapeType extends ObjectShape<infer Fields>
-                          ? ObjectValue<Fields>
-                          : ShapeType extends AnyJsonShape
-                            ? JsonValue
-                            : ShapeType extends NullableShape<infer Inner>
-                              ? InferShape<Inner> | null
-                              : ShapeType extends OptionalShape<infer Inner>
-                                ? InferShape<Inner> | undefined
-                                : never;
+          : ShapeType extends BooleanShape
+            ? boolean
+            : ShapeType extends TimestampShape
+              ? Date
+              : ShapeType extends UuidShape
+                ? string
+                : ShapeType extends BytesShape
+                  ? Uint8Array
+                  : ShapeType extends ArrayShape<infer Item>
+                    ? InferShape<Item>[]
+                    : ShapeType extends SetShape<infer Item>
+                      ? Set<InferShape<Item>>
+                      : ShapeType extends MapShape<infer Value>
+                        ? Record<string, InferShape<Value>>
+                        : ShapeType extends EnumShape<infer Values>
+                          ? Values[number]
+                          : ShapeType extends ObjectShape<infer Fields>
+                            ? ObjectValue<Fields>
+                            : ShapeType extends AnyJsonShape
+                              ? JsonValue
+                              : ShapeType extends NullableShape<infer Inner>
+                                ? InferShape<Inner> | null
+                                : ShapeType extends OptionalShape<infer Inner>
+                                  ? InferShape<Inner> | undefined
+                                  : never;
 
   /**
    * The TypeScript type of a message definition (`t.Infer<typeof PlaceOrder>`) or of a shape

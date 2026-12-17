@@ -32,10 +32,11 @@
  * CommonJS without named exports, so the module is reached through its default export.
  */
 
-import * as kafkaClient from '@confluentinc/kafka-javascript';
 import { readFileSync } from 'node:fs';
+import * as kafkaClient from '@confluentinc/kafka-javascript';
 import {
   type Capability,
+  ConfigurationError,
   type Delivery,
   EVENT_HEADERS,
   type EventStore,
@@ -44,16 +45,15 @@ import {
   EventStoreInvalidError,
   EventStoreRejectedError,
   type EventStoreSubscription,
+  envDuration,
+  envInteger,
+  envValue,
   type OutgoingEvent,
+  refuseOldNames,
   type SegmentStatus,
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
-  ConfigurationError,
-  envDuration,
-  envInteger,
-  envValue,
-  refuseOldNames,
 } from 'snodra-messaging';
 import { KafkaAdmin } from './admin.js';
 import { committedOffset, comparePositions, parsePosition, parseSegment, positionOf, segmentOf } from './offsets.js';
@@ -1234,11 +1234,7 @@ function resolve(config: KafkaConfig): ResolvedConfig {
     'securityProtocol (SNODRA_KAFKA_SECURITY_PROTOCOL)',
     SECURITY_PROTOCOLS,
   );
-  const saslMechanism = enumValue(
-    config.saslMechanism,
-    'saslMechanism (SNODRA_KAFKA_SASL_MECHANISM)',
-    SASL_MECHANISMS,
-  );
+  const saslMechanism = enumValue(config.saslMechanism, 'saslMechanism (SNODRA_KAFKA_SASL_MECHANISM)', SASL_MECHANISMS);
   const saslUsername = nonBlank(config.saslUsername);
   const saslPassword = nonBlank(config.saslPassword);
   const saslPasswordFile = nonBlank(config.saslPasswordFile);
@@ -1287,11 +1283,9 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   clash('SNODRA_KAFKA_SECURITY_PROTOCOL', securityProtocol, ['security.protocol']);
   clash('SNODRA_KAFKA_SASL_MECHANISM', saslMechanism, ['sasl.mechanism', 'sasl.mechanisms']);
   clash('SNODRA_KAFKA_SASL_USERNAME', saslUsername, ['sasl.username']);
-  clash(
-    saslPasswordFile !== undefined ? 'SNODRA_KAFKA_SASL_PASSWORD_FILE' : 'SNODRA_KAFKA_SASL_PASSWORD',
-    password,
-    ['sasl.password'],
-  );
+  clash(saslPasswordFile !== undefined ? 'SNODRA_KAFKA_SASL_PASSWORD_FILE' : 'SNODRA_KAFKA_SASL_PASSWORD', password, [
+    'sasl.password',
+  ]);
   clash('SNODRA_KAFKA_TLS_CA_FILE', tlsCaFile, ['ssl.ca.location', 'ssl.ca.pem']);
   const certificateKeys = ['ssl.certificate.location', 'ssl.certificate.pem', 'ssl.key.location', 'ssl.key.pem'];
   clash('SNODRA_KAFKA_TLS_CLIENT_CERT_FILE', tlsClientCertFile, certificateKeys);
@@ -1349,9 +1343,7 @@ function readPasswordFile(path: string): string {
   try {
     content = readFileSync(path, 'utf8').trim();
   } catch (error) {
-    throw new EventStoreInvalidError(
-      `SNODRA_KAFKA_SASL_PASSWORD_FILE ${path} cannot be read: ${messageOf(error)}`,
-    );
+    throw new EventStoreInvalidError(`SNODRA_KAFKA_SASL_PASSWORD_FILE ${path} cannot be read: ${messageOf(error)}`);
   }
   if (content === '') {
     throw new EventStoreInvalidError(`SNODRA_KAFKA_SASL_PASSWORD_FILE ${path} is empty: it must hold the password`);

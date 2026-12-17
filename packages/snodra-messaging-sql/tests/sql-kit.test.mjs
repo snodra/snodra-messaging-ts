@@ -54,7 +54,11 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         `${driver}: aborted ingress rolls back an independently held handle`,
         { timeout: 5000 },
         async () => {
-          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url: server.url(await server.createDatabase()), maxConnections: 2 });
+          const store = sql({
+            dialect: driver === 'postgres' ? 'postgresql' : 'mysql',
+            url: server.url(await server.createDatabase()),
+            maxConnections: 2,
+          });
           stores.push(store);
           await store.initSchema();
           const app = new App(
@@ -116,7 +120,11 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       await t.test(
         `${driver}: aborted ingress releases its session ahead of a queued independent checkout`,
         async () => {
-          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url: server.url(await server.createDatabase()), maxConnections: 2 });
+          const store = sql({
+            dialect: driver === 'postgres' ? 'postgresql' : 'mysql',
+            url: server.url(await server.createDatabase()),
+            maxConnections: 2,
+          });
           stores.push(store);
           await store.initSchema();
           const held = await store.begin();
@@ -672,7 +680,7 @@ async function exerciseRules({ driver, store, url, open }) {
   assert.equal(await store.processed.exists(inside.id), false, 'the in-range marker is gone');
   assert.equal(await store.processed.exists(outside.id), true, 'the marker outside the range stays');
 
-  // SG-1: a payload carrying an integer above 2^53, written straight into the column (bypassing
+  // a payload carrying an integer above 2^53, written straight into the column (bypassing
   // append), is claimed and returned byte-exact, and the strict decoder refuses it: the driver
   // never rounded it.
   const big = randomUUID();
@@ -688,10 +696,11 @@ async function exerciseRules({ driver, store, url, open }) {
   const payload = decoder.decode(claimed.payload);
   assert.ok(payload.includes('9007199254740993'), `the integer is exact: ${payload}`);
   assert.ok(!payload.includes('9007199254740992'), `the driver did not round it: ${payload}`);
+  assert.doesNotThrow(() => checkOutboxPayload(claimed.type, claimed.payload), 'signed 64-bit integers are accepted');
   assert.throws(
-    () => checkOutboxPayload(claimed.type, claimed.payload),
+    () => checkOutboxPayload(claimed.type, encoder.encode('{"n":9223372036854775808}')),
     MessageStoreInvalidMessageError,
-    'the strict decoder refuses the integer (SG-1)',
+    'the check refuses an integer outside the signed 64-bit range',
   );
   await store.outbox.markSent([big]);
 

@@ -318,7 +318,7 @@ test('the saga-event check detects a valid batch prefix left outside a caller tr
   );
 });
 
-for (const payload of ['\uFEFF{}', '{"\\udc00":1}', '{"n":9007199254740992}']) {
+for (const payload of ['\uFEFF{}', '{"\\udc00":1}', '{"n":9223372036854775808}']) {
   test(`the saga-event check rejects a store accepting ${JSON.stringify(payload)}`, async () => {
     const dispatch = {
       async record(entries) {

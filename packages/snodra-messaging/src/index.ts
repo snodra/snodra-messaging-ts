@@ -19,6 +19,21 @@ export {
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';
 export type { Contracts, EventContract, MessageContract } from './contracts.js';
+export type { DurationBounds } from './env.js';
+export {
+  envDuration,
+  envFlag,
+  envInteger,
+  envIntegerMap,
+  envMap,
+  envNumber,
+  envValue,
+  parseFlag,
+  parseInteger,
+  parseNumber,
+  refuseOldNames,
+  unitFormOf,
+} from './env.js';
 export type { ErrorCode, HandlerErrorCode, HandlerErrorOptions, Rejection, StableCode } from './errors.js';
 export {
   CancelledError,
@@ -43,21 +58,6 @@ export {
   UnauthenticatedError,
 } from './errors.js';
 export type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
-export {
-  envDuration,
-  envFlag,
-  envInteger,
-  envIntegerMap,
-  envMap,
-  envNumber,
-  envValue,
-  parseFlag,
-  parseInteger,
-  parseNumber,
-  refuseOldNames,
-  unitFormOf,
-} from './env.js';
-export type { DurationBounds } from './env.js';
 export type {
   Assigned,
   Capability,
@@ -114,9 +114,9 @@ export {
 export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
 export { INGRESS_MARKER_PREFIX } from './internal/ingress.js';
-export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
-export { DeadLetterAdmin } from './internal/letters.js';
 export type { RetryAllResult, RetryResult, RetryResultKind } from './internal/letters.js';
+export { DeadLetterAdmin } from './internal/letters.js';
+export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
 export type { SagaFailures } from './internal/saga-failures.js';
 export type { StoreWorkOwner } from './internal/transaction.js';
 export { selfTrackingStorePort, storeAdmission, trackStoreOperation, trackStorePort } from './internal/transaction.js';

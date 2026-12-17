@@ -20,11 +20,11 @@ export {
   FIXED_OPTIONS,
   type KafkaConfig,
   KafkaEventStore,
+  type KafkaSaslMechanism,
+  type KafkaSecurityProtocol,
   kafka,
   kafkaConfigFromEnv,
   SASL_MECHANISMS,
   SECURITY_PROTOCOLS,
-  type KafkaSaslMechanism,
-  type KafkaSecurityProtocol,
 } from './kafka.js';
 export { murmur2, partitionFor } from './offsets.js';

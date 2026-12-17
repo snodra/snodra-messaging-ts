@@ -20,8 +20,8 @@ import {
 } from 'snodra-messaging';
 import {
   checkClientOptions,
-  type KafkaConfig,
   defaultBootstrapServers,
+  type KafkaConfig,
   KafkaEventStore,
   messageOf,
   validTopic,

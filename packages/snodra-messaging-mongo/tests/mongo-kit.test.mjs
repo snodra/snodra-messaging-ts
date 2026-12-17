@@ -234,7 +234,7 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
       }
     });
 
-    await t.test('the SG-1 read path: a Long above 2^53 comes back exact and is refused on decode', async () => {
+    await t.test('a Long above 2^53 comes back exact and passes the outbox check', async () => {
       const database = server.database();
       const store = await open(database);
       const client = await server.client();
@@ -262,10 +262,14 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
         const payload = decoder.decode(claimed.payload);
         assert.ok(payload.includes('9007199254740993'), `the integer is exact: ${payload}`);
         assert.ok(!payload.includes('9007199254740992'), `the store did not round it: ${payload}`);
-        assert.throws(
+        assert.doesNotThrow(
           () => checkOutboxPayload(claimed.type, claimed.payload),
+          'signed 64-bit integers are accepted',
+        );
+        assert.throws(
+          () => checkOutboxPayload(claimed.type, encoder.encode('{"n":9223372036854775808}')),
           MessageStoreInvalidMessageError,
-          'the strict decoder refuses the integer (SG-1)',
+          'the check refuses an integer outside the signed 64-bit range',
         );
         await store.outbox.markSent([big]);
       } finally {

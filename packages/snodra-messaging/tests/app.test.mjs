@@ -1770,7 +1770,9 @@ appTest('an abort after the gather was written sends Cancel and answers CANCELLE
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, {
+    signal: controller.signal,
+  });
   await flush();
   const request = requests(hub)[0];
   controller.abort();
@@ -3306,21 +3308,25 @@ appTest('pauseProcessor before start and after stop refuses naming the state, as
   const { app } = eventApp();
   await assert.rejects(
     app.processorControl.pause('default'),
-    (error) => error instanceof InvalidRequestError && /processorControl.pause: the app is not started/.test(error.message),
+    (error) =>
+      error instanceof InvalidRequestError && /processorControl.pause: the app is not started/.test(error.message),
   );
   await assert.rejects(
     app.processorControl.resume('default'),
-    (error) => error instanceof InvalidRequestError && /processorControl.resume: the app is not started/.test(error.message),
+    (error) =>
+      error instanceof InvalidRequestError && /processorControl.resume: the app is not started/.test(error.message),
   );
   await app.start();
   await app.shutdown();
   await assert.rejects(
     app.processorControl.pause('default'),
-    (error) => error instanceof InvalidRequestError && /processorControl.pause: the app was shut down/.test(error.message),
+    (error) =>
+      error instanceof InvalidRequestError && /processorControl.pause: the app was shut down/.test(error.message),
   );
   await assert.rejects(
     app.processorControl.resume('default'),
-    (error) => error instanceof InvalidRequestError && /processorControl.resume: the app was shut down/.test(error.message),
+    (error) =>
+      error instanceof InvalidRequestError && /processorControl.resume: the app was shut down/.test(error.message),
   );
 });
 

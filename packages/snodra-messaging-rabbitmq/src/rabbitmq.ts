@@ -56,6 +56,7 @@ import { FrameSizeException } from 'rabbitmq-stream-js-client/dist/requests/fram
 import type { SuperStreamConsumer } from 'rabbitmq-stream-js-client/dist/super_stream_consumer.js';
 import {
   type Capability,
+  ConfigurationError,
   type Delivery,
   type EventStore,
   type EventStoreAdmin,
@@ -64,16 +65,15 @@ import {
   EventStoreRejectedError,
   type EventStoreSubscription,
   EventStoreUnsupportedError,
+  envDuration,
+  envFlag,
+  envInteger,
+  envValue,
   type OutgoingEvent,
   type SegmentStatus,
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
-  ConfigurationError,
-  envDuration,
-  envFlag,
-  envInteger,
-  envValue,
 } from 'snodra-messaging';
 import {
   type ConsumerUpdate,
@@ -1324,7 +1324,8 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
   }
   const username = blankToUndefined(config.username) ?? DEFAULT_USERNAME;
   const password =
-    readPassword(blankToUndefined(config.password), config.passwordFile, 'SNODRA_RABBITMQ_PASSWORD_FILE') ?? DEFAULT_PASSWORD;
+    readPassword(blankToUndefined(config.password), config.passwordFile, 'SNODRA_RABBITMQ_PASSWORD_FILE') ??
+    DEFAULT_PASSWORD;
   return {
     hosts,
     port,

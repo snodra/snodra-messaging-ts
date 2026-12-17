@@ -63,7 +63,7 @@ import { IdempotentWork, idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { ExternalIngress, validateIngressKey } from './internal/ingress.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
-import { DeadLetterAdmin, type RetryAllResult, type RetryResult } from './internal/letters.js';
+import { DeadLetterAdmin } from './internal/letters.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
@@ -1383,15 +1383,12 @@ export class App {
       deadLetterMode: this.settings.deadLetterMode,
       requireStarted: () => {
         if (this.state !== 'started') {
-          throw new InvalidRequestError(
-            `dead letter administration requires a started app; the app is ${this.state}`,
-          );
+          throw new InvalidRequestError(`dead letter administration requires a started app; the app is ${this.state}`);
         }
       },
     });
     this.processorControl = {
-      pause: (processor, options = {}) =>
-        this.setProcessorPaused('processorControl.pause', processor, true, options),
+      pause: (processor, options = {}) => this.setProcessorPaused('processorControl.pause', processor, true, options),
       resume: (processor, options = {}) =>
         this.setProcessorPaused('processorControl.resume', processor, false, options),
     };
@@ -1959,7 +1956,11 @@ export class App {
           parts.push(part);
         },
         end: (end) =>
-          resolve(assembleGather(definition.type, reply as unknown as MessageDefinition, parts, end) as Gathered<t.InferShape<ReplyShape>>),
+          resolve(
+            assembleGather(definition.type, reply as unknown as MessageDefinition, parts, end) as Gathered<
+              t.InferShape<ReplyShape>
+            >,
+          ),
         fail: reject,
       };
       this.gathers.set(id, gather);
@@ -3687,9 +3688,7 @@ export class App {
       return this.settings.priorities[type] ?? 0;
     }
     if (!Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
-      throw new ConfigurationError(
-        `priority must be an integer from -2147483648 to 2147483647, got ${String(value)}`,
-      );
+      throw new ConfigurationError(`priority must be an integer from -2147483648 to 2147483647, got ${String(value)}`);
     }
     return value;
   }
@@ -4635,9 +4634,7 @@ class GatherStream<T> implements AsyncIterableIterator<GatherPart<T>> {
   private started = false;
   private abandon: (() => void) | undefined;
 
-  constructor(
-    private readonly open: (stream: GatherStream<T>) => Promise<() => void>,
-  ) {}
+  constructor(private readonly open: (stream: GatherStream<T>) => Promise<() => void>) {}
 
   [Symbol.asyncIterator](): AsyncIterableIterator<GatherPart<T>> {
     return this;

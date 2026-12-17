@@ -60,7 +60,7 @@ async function startBroker() {
   });
   return {
     container,
-    hubAddress: `127.0.0.1:${hostPort}`,
+    address: `127.0.0.1:${hostPort}`,
     port: hostPort,
     management: `http://127.0.0.1:${container.port('management')}`,
   };

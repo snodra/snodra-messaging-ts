@@ -145,10 +145,7 @@ test('the configuration defaults, comes from the environment and refuses a bad v
   }
   // A mechanism alone and a CA file alone are complete; a user needs the mechanism, password and a
   // complete pair; the password file wins and is read trimmed.
-  assert.equal(
-    kafka({ saslMechanism: 'PLAIN' }).clientConfig()['sasl.mechanism'],
-    'PLAIN',
-  );
+  assert.equal(kafka({ saslMechanism: 'PLAIN' }).clientConfig()['sasl.mechanism'], 'PLAIN');
   assert.equal(kafka({ tlsCaFile: import.meta.filename }).clientConfig()['security.protocol'], undefined);
   const passwordFile = `${process.env.TMPDIR ?? '/tmp'}/snodra-kafka-password-${process.pid}`;
   writeFileSync(passwordFile, '  from-file  \n');
@@ -194,7 +191,6 @@ test('the configuration defaults, comes from the environment and refuses a bad v
   }
 });
 
-
 test('a subset setting and the same client setting in options are both refused, naming both', () => {
   const cases = [
     [
@@ -227,11 +223,7 @@ test('a subset setting and the same client setting in options are both refused, 
       'SNODRA_KAFKA_SASL_PASSWORD',
       'sasl.password',
     ],
-    [
-      { tlsCaFile: import.meta.filename, options: { 'ssl.ca.pem': 'x' } },
-      'SNODRA_KAFKA_TLS_CA_FILE',
-      'ssl.ca.pem',
-    ],
+    [{ tlsCaFile: import.meta.filename, options: { 'ssl.ca.pem': 'x' } }, 'SNODRA_KAFKA_TLS_CA_FILE', 'ssl.ca.pem'],
     [
       {
         tlsClientCertFile: import.meta.filename,
@@ -252,9 +244,9 @@ test('a subset setting and the same client setting in options are both refused, 
 
 function thrownConfig(config) {
   try {
-    return kafka(config);
+    kafka(config);
   } catch (error) {
     return error;
   }
-  assert.fail('expected a refusal');
+  throw new Error('expected a refusal');
 }

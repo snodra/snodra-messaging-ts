@@ -278,7 +278,7 @@ function decodeJsonWithNumberTokens(bytes: Uint8Array): unknown {
   }
   type Reviver = (this: object, key: string, value: unknown, context?: { source?: string }) => unknown;
   try {
-    return (JSON.parse as (text: string, reviver: Reviver) => unknown)(text, function (_key, value, context) {
+    return (JSON.parse as (text: string, reviver: Reviver) => unknown)(text, (_key, value, context) => {
       if (typeof value === 'number' && context?.source !== undefined) {
         return new NumberToken(context.source);
       }
@@ -328,7 +328,7 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
         if (integer === undefined) refuse(path, 'must be a 64-bit integer (a bigint)', value.source);
         return integer;
       }
-      refuse(path, 'must be a 64-bit integer (a bigint)', value);
+      return refuse(path, 'must be a 64-bit integer (a bigint)', value);
     }
     case 'number':
       if (value instanceof NumberToken) return Number(value.source);

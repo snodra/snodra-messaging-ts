@@ -117,11 +117,7 @@ test('the seven retentions are read from the environment with the released rules
       );
     }
     const unit = variable.replace(/_MS$/, '');
-    assert.equal(
-      mongoConfigFromEnv({ ...base, [unit]: '1h' })[field],
-      3_600_000,
-      'the unit form works',
-    );
+    assert.equal(mongoConfigFromEnv({ ...base, [unit]: '1h' })[field], 3_600_000, 'the unit form works');
     assert.throws(
       () => mongoConfigFromEnv({ ...base, [variable]: '3600000', [unit]: '1h' }),
       (error) => error instanceof ConfigurationError && /both set/.test(error.message),

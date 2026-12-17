@@ -87,8 +87,14 @@ test('the config reader and the factory refuse what they cannot read', () => {
         /SNODRA_STORE_SQL_DIALECT/.test(error.message),
     );
   }
-  assert.equal(sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: 'on' }).notify, true);
-  assert.equal(sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: '   ' }).notify, undefined);
+  assert.equal(
+    sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: 'on' }).notify,
+    true,
+  );
+  assert.equal(
+    sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: '   ' }).notify,
+    undefined,
+  );
   assert.equal(sql({ url: 'postgres://db/service', dialect: 'postgresql' }).name, 'postgres');
   assert.throws(() => sql({ url: 'postgres://db/service', dialect: 'postgres' }), /dialect/);
   // The refusals name the field and never a part of the URL: a password can be in one.
@@ -166,10 +172,14 @@ test('the config reader reads the purge interval and the seven retentions with t
     'the unit form works',
   );
   for (const bad of ['1.5', 'soon', '2147483648', '-1', '+250']) {
-    assert.throws(() => interval(bad), (error) => error instanceof ConfigurationError && /SNODRA_STORE_SQL_PURGE_INTERVAL_MS/.test(error.message));
+    assert.throws(
+      () => interval(bad),
+      (error) => error instanceof ConfigurationError && /SNODRA_STORE_SQL_PURGE_INTERVAL_MS/.test(error.message),
+    );
   }
   assert.throws(
-    () => sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: '60000', SNODRA_STORE_SQL_PURGE_INTERVAL: '1m' }),
+    () =>
+      sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: '60000', SNODRA_STORE_SQL_PURGE_INTERVAL: '1m' }),
     /both set/,
   );
   // The factory takes the same fields in code and refuses one it cannot use, naming it.

@@ -545,7 +545,10 @@ probeTest('a Poison event is rejected until Allow and parks a letter in collecti
     assert.equal(state.dltTotal, 0);
 
     const [letter] = await probe.store.deadLetters.list(processor);
-    const allowed = await probe.app.commands.send(Allow({ family: 'kafka', run: 'run1', ids: ['poison-1'] }), AllowReply);
+    const allowed = await probe.app.commands.send(
+      Allow({ family: 'kafka', run: 'run1', ids: ['poison-1'] }),
+      AllowReply,
+    );
     assert.deepEqual(allowed, { instance: 'typescript-kafka', allowed: 1 });
 
     const connection = controlSink();
@@ -724,7 +727,10 @@ const STATE_FIELDS = [
 
 /** Publishes one saga event through the probe's `SagaPublish`. */
 async function sagaPublish(probe, fields) {
-  return probe.app.commands.send(SagaPublish({ family: 'kafka', run: 'run1', mode: 'continue', ...fields }), SagaPublishReply);
+  return probe.app.commands.send(
+    SagaPublish({ family: 'kafka', run: 'run1', mode: 'continue', ...fields }),
+    SagaPublishReply,
+  );
 }
 
 /** The live saga of `order`, read by its association as the driver reads it. */
@@ -867,7 +873,10 @@ probeTest('the saga commands refuse what Go and Python refuse', async () => {
       /sagaId is required/,
     );
     await assert.rejects(
-      probe.app.commands.send(SagaLease({ family: 'kafka', run: 'run1', sagaId: 's', owner: 'o', untilMs: 0 }), SagaLeaseReply),
+      probe.app.commands.send(
+        SagaLease({ family: 'kafka', run: 'run1', sagaId: 's', owner: 'o', untilMs: 0 }),
+        SagaLeaseReply,
+      ),
       /sagaId, owner and untilMs are required/,
     );
     await assert.rejects(
@@ -904,7 +913,10 @@ probeTest('a notice-mode advance records SagaFail, whose INVALID notice stays lo
     assert.match(noticed.state.noticeMessage, /fails on purpose/);
     assert.equal(noticed.state.advancedBy, 'typescript');
 
-    const dispatch = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    const dispatch = await probe.app.commands.send(
+      SagaDispatch({ family: 'kafka', run: 'run1', sagaId }),
+      SagaDispatchReply,
+    );
     assert.deepEqual(dispatch, {
       instance: 'typescript-kafka',
       pending: false,
@@ -917,7 +929,10 @@ probeTest('a notice-mode advance records SagaFail, whose INVALID notice stays lo
     });
 
     await waitUntil(async () => {
-      const notice = await probe.app.commands.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
+      const notice = await probe.app.commands.send(
+        SagaNotice({ family: 'kafka', run: 'run1', sagaId }),
+        SagaNoticeReply,
+      );
       return notice.ordinary === 1;
     }, 'the ordinary notice handler');
     const notice = await probe.app.commands.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
@@ -993,7 +1008,10 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
     await waitFor(() => slowStarted.length === 1, 'the slow handler to tell the driver');
     assert.deepEqual(slowStarted[0], { sagaId, orderId: 'order-l', language: 'typescript' });
 
-    const dispatch = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    const dispatch = await probe.app.commands.send(
+      SagaDispatch({ family: 'kafka', run: 'run1', sagaId }),
+      SagaDispatchReply,
+    );
     assert.equal(dispatch.instance, 'typescript-kafka');
     assert.equal(dispatch.pending, true);
     assert.equal(dispatch.pendingCount, 1);
@@ -1012,12 +1030,18 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
 
     answer();
     await waitUntil(async () => {
-      const now = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+      const now = await probe.app.commands.send(
+        SagaDispatch({ family: 'kafka', run: 'run1', sagaId }),
+        SagaDispatchReply,
+      );
       return !now.pending;
     }, 'the slow entry to be sent');
     let released;
     await waitUntil(async () => {
-      released = await probe.app.commands.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+      released = await probe.app.commands.send(
+        SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }),
+        SagaReleaseReply,
+      );
       return released.released;
     }, 'the relay to let go of the lease');
     assert.deepEqual(released, { instance: 'typescript-kafka', released: true });
@@ -1028,7 +1052,10 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
       SagaLeaseReply,
     );
     assert.equal(taken.taken, true);
-    const freed = await probe.app.commands.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+    const freed = await probe.app.commands.send(
+      SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }),
+      SagaReleaseReply,
+    );
     assert.equal(freed.released, true);
     assert.equal(slowStarted.length, 1, 'the slow handler ran once');
   } finally {
