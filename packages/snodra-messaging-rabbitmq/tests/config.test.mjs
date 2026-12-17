@@ -59,13 +59,16 @@ test('the configuration from the environment reads every variable with its defau
     tlsCaFile: undefined,
     loadBalancer: false,
     offsetStoreMessages: undefined,
-    offsetStoreIntervalMs: undefined,
-    confirmTimeoutMs: undefined,
+    offsetStoreInterval: undefined,
+    confirmTimeout: undefined,
+    requestTimeout: undefined,
+    statusRefresh: undefined,
     managementUrl: undefined,
     managementUsername: undefined,
     managementPassword: undefined,
     managementPasswordFile: undefined,
     managementCaFile: undefined,
+    managementTimeout: undefined,
   });
 
   const full = rabbitmqConfigFromEnv({
@@ -84,6 +87,9 @@ test('the configuration from the environment reads every variable with its defau
     SNODRA_RABBITMQ_MANAGEMENT_USERNAME: 'admin',
     SNODRA_RABBITMQ_MANAGEMENT_PASSWORD: 'management-secret',
     SNODRA_RABBITMQ_MANAGEMENT_CA_FILE: '/etc/management-ca.pem',
+    SNODRA_RABBITMQ_REQUEST_TIMEOUT: '2s',
+    SNODRA_RABBITMQ_STATUS_REFRESH_MS: '4000',
+    SNODRA_RABBITMQ_MANAGEMENT_TIMEOUT: '1500ms',
   });
   assert.deepEqual(full.hosts, ['node-1', 'node-2:5673']);
   assert.equal(full.port, 5672);
@@ -94,8 +100,11 @@ test('the configuration from the environment reads every variable with its defau
   assert.equal(full.tlsCaFile, '/etc/ca.pem');
   assert.equal(full.loadBalancer, true);
   assert.equal(full.offsetStoreMessages, 500);
-  assert.equal(full.offsetStoreIntervalMs, 2500);
-  assert.equal(full.confirmTimeoutMs, 9000);
+  assert.equal(full.offsetStoreInterval, 2500);
+  assert.equal(full.confirmTimeout, 9000);
+  assert.equal(full.requestTimeout, 2000);
+  assert.equal(full.statusRefresh, 4000);
+  assert.equal(full.managementTimeout, 1500);
   assert.equal(full.managementUrl, 'https://rabbitmq:15672/');
   assert.equal(full.managementUsername, 'admin');
   assert.equal(full.managementPassword, 'management-secret');
@@ -133,10 +142,11 @@ test('the store refuses a configuration it cannot use', () => {
   refused({ port: 70_000 });
   refused({ tls: true });
   refused({ offsetStoreMessages: 0 });
-  refused({ offsetStoreIntervalMs: 0 });
-  refused({ confirmTimeoutMs: 0 });
-  refused({ requestTimeoutMs: 0 });
-  refused({ statusRefreshMs: 0 });
+  refused({ offsetStoreInterval: 0 });
+  refused({ confirmTimeout: 0 });
+  refused({ requestTimeout: 0 });
+  refused({ statusRefresh: 0 });
+  refused({ managementTimeout: 0 });
   refused({ frameMax: 0 });
   refused({ heartbeat: -1 });
   refused({ managementUrl: 'rabbitmq:15672' });
@@ -241,6 +251,38 @@ test('the port of a host without one follows TLS, and the documented bounds are 
   assert.equal(settings({ hosts: ['node-1'] }).port, 5552);
   assert.equal(settings({ hosts: ['[::1]:5673'] }).port, 5552);
   assert.equal(settings().offsetStoreMessages, 10_000, 'a position every 10 000 acknowledgements');
-  assert.equal(settings().offsetStoreIntervalMs, 5_000, 'or every 5 s');
-  assert.equal(settings().confirmTimeoutMs, 30_000, 'the publish confirm bound');
+  assert.equal(settings().offsetStoreInterval, 5_000, 'or every 5 s');
+  assert.equal(settings().confirmTimeout, 30_000, 'the publish confirm bound');
+  assert.equal(settings().statusRefresh, 5_000, 'the status refresh default is 5 s');
+  assert.equal(settings().requestTimeout, 10_000, 'the request timeout default is 10 s');
+  assert.equal(settings().managementTimeout, 5_000, 'the management timeout default is 5 s');
+});
+
+
+test('the shared reading rules apply: blank is unset, unit forms, on/off and bad values name the variable', () => {
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_TLS: '' }).tls, false);
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_TLS: ' ON ' }).tls, true);
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_LOAD_BALANCER: 'off' }).loadBalancer, false);
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_PASSWORD: '   ' }).password, 'guest');
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_MANAGEMENT_PASSWORD: '  ' }).managementPassword, undefined);
+  assert.equal(rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL: '2s' }).offsetStoreInterval, 2000);
+  for (const [name, value] of [
+    ['SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS', '1s'],
+    ['SNODRA_RABBITMQ_REQUEST_TIMEOUT', 'PT5S'],
+    ['SNODRA_RABBITMQ_REQUEST_TIMEOUT_MS', '0'],
+    ['SNODRA_RABBITMQ_STATUS_REFRESH', '1.5s'],
+    ['SNODRA_RABBITMQ_MANAGEMENT_TIMEOUT_MS', 'soon'],
+    ['SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES', '0'],
+    ['SNODRA_RABBITMQ_PORT', '0'],
+  ]) {
+    assert.throws(
+      () => rabbitmqConfigFromEnv({ [name]: value }),
+      (error) => error instanceof EventStoreInvalidError && error.message.includes(name) && error.message.includes(value),
+      `${name}=${value}`,
+    );
+  }
+  assert.throws(
+    () => rabbitmqConfigFromEnv({ SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS: '100', SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL: '100ms' }),
+    (error) => error instanceof EventStoreInvalidError && /both set/.test(error.message),
+  );
 });

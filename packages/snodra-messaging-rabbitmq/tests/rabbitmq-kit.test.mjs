@@ -332,7 +332,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
     await t.test('a position is stored every 5 s, without a close', async () => {
       const source = await create(1);
       const name = `orders.interval.${suffix}`;
-      const events = store({ offsetStoreIntervalMs: 5_000 });
+      const events = store({ offsetStoreInterval: 5_000 });
       await events.publish(event(source, 'order-7'));
       const subscription = await events.subscribe({ name, source });
       try {
@@ -354,7 +354,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
       const source = await create(1);
       const name = `orders.count.${suffix}`;
       // The interval is ten minutes away, so only the acknowledgement count can write the offset.
-      const events = store({ offsetStoreMessages: 2, offsetStoreIntervalMs: 600_000 });
+      const events = store({ offsetStoreMessages: 2, offsetStoreInterval: 600_000 });
       const sent = [event(source, 'order-1'), event(source, 'order-1'), event(source, 'order-1')];
       for (const outgoing of sent) {
         await events.publish(outgoing);

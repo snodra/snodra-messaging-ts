@@ -69,6 +69,11 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
+  ConfigurationError,
+  envDuration,
+  envFlag,
+  envInteger,
+  envValue,
 } from 'snodra-messaging';
 import {
   type ConsumerUpdate,
@@ -113,7 +118,7 @@ const DEFAULT_OFFSET_STORE_MESSAGES = 10_000;
 const DEFAULT_OFFSET_STORE_INTERVAL_MS = 5_000;
 const DEFAULT_CONFIRM_TIMEOUT_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
-const DEFAULT_STATUS_REFRESH_MS = 2_000;
+const DEFAULT_STATUS_REFRESH_MS = 5_000;
 const DEFAULT_MANAGEMENT_TIMEOUT_MS = 5_000;
 const DEFAULT_FRAME_MAX = 1_048_576;
 const DEFAULT_HEARTBEAT = 30;
@@ -157,9 +162,9 @@ export interface RabbitMQConfig {
   /** Store a position every so many acknowledgements (10 000). */
   readonly offsetStoreMessages?: number;
   /** Or this often, whichever comes first (5 000 ms). */
-  readonly offsetStoreIntervalMs?: number;
+  readonly offsetStoreInterval?: number;
   /** The longest a publish waits for the broker's confirm (30 000 ms). */
-  readonly confirmTimeoutMs?: number;
+  readonly confirmTimeout?: number;
   /** The management API's root without credentials, read for the level-3 reset only. */
   readonly managementUrl?: string;
   readonly managementUsername?: string;
@@ -167,11 +172,11 @@ export interface RabbitMQConfig {
   readonly managementPasswordFile?: string;
   readonly managementCaFile?: string;
   /** How long one management call may take (5 000 ms). */
-  readonly managementTimeoutMs?: number;
+  readonly managementTimeout?: number;
   /** How long one request to a node may take (10 000 ms). */
-  readonly requestTimeoutMs?: number;
-  /** How often `segments()`'s committed offset is refreshed from the broker (2 000 ms). */
-  readonly statusRefreshMs?: number;
+  readonly requestTimeout?: number;
+  /** How often `segments()`'s committed offset is refreshed from the broker (5 000 ms). */
+  readonly statusRefresh?: number;
   /** The largest frame a node accepts (1 048 576), the client's `connect` option. */
   readonly frameMax?: number;
   /** The heartbeat in seconds (30), the client's `connect` option. */
@@ -190,15 +195,15 @@ interface ResolvedConfig {
   readonly tlsCa: string | undefined;
   readonly loadBalancer: boolean;
   readonly offsetStoreMessages: number;
-  readonly offsetStoreIntervalMs: number;
-  readonly confirmTimeoutMs: number;
+  readonly offsetStoreInterval: number;
+  readonly confirmTimeout: number;
   readonly managementUrl: string | undefined;
   readonly managementUsername: string | undefined;
   readonly managementPassword: string | undefined;
   readonly managementCaFile: string | undefined;
-  readonly managementTimeoutMs: number;
-  readonly requestTimeoutMs: number;
-  readonly statusRefreshMs: number;
+  readonly managementTimeout: number;
+  readonly requestTimeout: number;
+  readonly statusRefresh: number;
   readonly frameMax: number;
   readonly heartbeat: number;
 }
@@ -213,29 +218,62 @@ interface Layout {
 
 /** The configuration from the environment: the `SNODRA_RABBITMQ_*` variables every add-on reads. */
 export function rabbitmqConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RabbitMQConfig {
-  const hosts = (env.SNODRA_RABBITMQ_HOSTS ?? '')
+  try {
+    return readRabbitMQConfigFromEnv(env);
+  } catch (error) {
+    if (error instanceof ConfigurationError) {
+      throw new EventStoreInvalidError(error.message);
+    }
+    throw error;
+  }
+}
+
+function readRabbitMQConfigFromEnv(env: NodeJS.ProcessEnv): RabbitMQConfig {
+  const hosts = (envValue(env, 'SNODRA_RABBITMQ_HOSTS') ?? '')
     .split(',')
     .map((host) => host.trim())
     .filter((host) => host !== '');
-  const port = env.SNODRA_RABBITMQ_PORT ?? '';
   return {
     hosts: hosts.length === 0 ? [DEFAULT_HOST] : hosts,
-    port: port.trim() === '' ? undefined : Number(port.trim()),
-    virtualHost: (env.SNODRA_RABBITMQ_VIRTUAL_HOST ?? '').trim() || DEFAULT_VIRTUAL_HOST,
-    username: (env.SNODRA_RABBITMQ_USERNAME ?? '').trim() || DEFAULT_USERNAME,
-    password: env.SNODRA_RABBITMQ_PASSWORD ?? DEFAULT_PASSWORD,
-    passwordFile: blankToUndefined(env.SNODRA_RABBITMQ_PASSWORD_FILE),
-    tls: booleanFromEnv(env.SNODRA_RABBITMQ_TLS, 'SNODRA_RABBITMQ_TLS'),
-    tlsCaFile: blankToUndefined(env.SNODRA_RABBITMQ_TLS_CA_FILE),
-    loadBalancer: booleanFromEnv(env.SNODRA_RABBITMQ_LOAD_BALANCER, 'SNODRA_RABBITMQ_LOAD_BALANCER'),
-    offsetStoreMessages: numberFromEnv(env.SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES),
-    offsetStoreIntervalMs: numberFromEnv(env.SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS),
-    confirmTimeoutMs: numberFromEnv(env.SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS),
-    managementUrl: blankToUndefined(env.SNODRA_RABBITMQ_MANAGEMENT_URL),
-    managementUsername: blankToUndefined(env.SNODRA_RABBITMQ_MANAGEMENT_USERNAME),
-    managementPassword: env.SNODRA_RABBITMQ_MANAGEMENT_PASSWORD,
-    managementPasswordFile: blankToUndefined(env.SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE),
-    managementCaFile: blankToUndefined(env.SNODRA_RABBITMQ_MANAGEMENT_CA_FILE),
+    port: envInteger(env, 'SNODRA_RABBITMQ_PORT', 1, 65535),
+    virtualHost: envValue(env, 'SNODRA_RABBITMQ_VIRTUAL_HOST') ?? DEFAULT_VIRTUAL_HOST,
+    username: envValue(env, 'SNODRA_RABBITMQ_USERNAME') ?? DEFAULT_USERNAME,
+    password: envValue(env, 'SNODRA_RABBITMQ_PASSWORD') ?? DEFAULT_PASSWORD,
+    passwordFile: envValue(env, 'SNODRA_RABBITMQ_PASSWORD_FILE'),
+    tls: envFlag(env, 'SNODRA_RABBITMQ_TLS') ?? false,
+    tlsCaFile: envValue(env, 'SNODRA_RABBITMQ_TLS_CA_FILE'),
+    loadBalancer: envFlag(env, 'SNODRA_RABBITMQ_LOAD_BALANCER') ?? false,
+    offsetStoreMessages: envInteger(env, 'SNODRA_RABBITMQ_OFFSET_STORE_MESSAGES', 1, 0x7fffffff),
+    offsetStoreInterval: envDuration(env, 'SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS', {
+      min: 1,
+      max: 0x7fffffff,
+      what: 'must be positive',
+    }),
+    confirmTimeout: envDuration(env, 'SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS', {
+      min: 1,
+      max: 0x7fffffff,
+      what: 'must be positive',
+    }),
+    requestTimeout: envDuration(env, 'SNODRA_RABBITMQ_REQUEST_TIMEOUT_MS', {
+      min: 1,
+      max: 0x7fffffff,
+      what: 'must be positive',
+    }),
+    statusRefresh: envDuration(env, 'SNODRA_RABBITMQ_STATUS_REFRESH_MS', {
+      min: 1,
+      max: 0x7fffffff,
+      what: 'must be positive',
+    }),
+    managementUrl: envValue(env, 'SNODRA_RABBITMQ_MANAGEMENT_URL'),
+    managementUsername: envValue(env, 'SNODRA_RABBITMQ_MANAGEMENT_USERNAME'),
+    managementPassword: envValue(env, 'SNODRA_RABBITMQ_MANAGEMENT_PASSWORD'),
+    managementPasswordFile: envValue(env, 'SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE'),
+    managementCaFile: envValue(env, 'SNODRA_RABBITMQ_MANAGEMENT_CA_FILE'),
+    managementTimeout: envDuration(env, 'SNODRA_RABBITMQ_MANAGEMENT_TIMEOUT_MS', {
+      min: 1,
+      max: 0x7fffffff,
+      what: 'must be positive',
+    }),
   };
 }
 
@@ -304,7 +342,7 @@ export class RabbitMQEventStore implements EventStore {
     const confirmed = deferred<void>();
     this.#confirms.set(key, confirmed);
     try {
-      await bounded(confirmed.promise, this.#config.confirmTimeoutMs, 'the publish confirm');
+      await bounded(confirmed.promise, this.#config.confirmTimeout, 'the publish confirm');
     } catch (error) {
       this.#confirms.delete(key);
       throw error instanceof EventStoreFailedError ? error : publishError(error);
@@ -384,7 +422,7 @@ export class RabbitMQEventStore implements EventStore {
     try {
       partitions = await bounded(
         client.queryPartitions({ superStream: source }),
-        this.#config.requestTimeoutMs,
+        this.#config.requestTimeout,
         `the partitions of ${source}`,
       );
     } catch {
@@ -401,7 +439,7 @@ export class RabbitMQEventStore implements EventStore {
     }
     const [metadata] = await bounded(
       client.queryMetadata({ streams: [source] }),
-      this.#config.requestTimeoutMs,
+      this.#config.requestTimeout,
       `the metadata of ${source}`,
     );
     if (metadata === undefined || metadata.responseCode === STREAM_DOES_NOT_EXIST) {
@@ -482,7 +520,7 @@ export class RabbitMQEventStore implements EventStore {
     const client = await this.#connected();
     const publisher = await bounded(
       client.declarePublisher({ stream }),
-      this.#config.requestTimeoutMs,
+      this.#config.requestTimeout,
       `the publisher of ${stream}`,
     );
     publisher.on('publish_confirm', (code, publishingIds) => {
@@ -551,7 +589,7 @@ export class RabbitMQEventStore implements EventStore {
     try {
       return await bounded(
         client.queryOffset({ stream, reference }),
-        this.#config.requestTimeoutMs,
+        this.#config.requestTimeout,
         `the stored offset of ${stream}`,
       );
     } catch (error) {
@@ -633,7 +671,7 @@ class RabbitSubscription implements EventStoreSubscription {
               ? ({ superStream: this.#spec.source } as unknown as SuperStreamConsumer)
               : undefined,
           ),
-          this.#config.requestTimeoutMs,
+          this.#config.requestTimeout,
           `the consumer of ${stream}`,
         );
         part.attach(consumer, consumer.getConnectionInfo().id);
@@ -657,9 +695,9 @@ class RabbitSubscription implements EventStoreSubscription {
     }
     this.#settle = setTimeout(() => this.#settleFirst(), FIRST_SETTLE_MS);
     this.#settle.unref();
-    this.#status = setInterval(() => void this.#refreshStatus(), this.#config.statusRefreshMs);
+    this.#status = setInterval(() => void this.#refreshStatus(), this.#config.statusRefresh);
     this.#status.unref();
-    this.#offsetTimer = setInterval(() => void this.#storePending(), this.#config.offsetStoreIntervalMs);
+    this.#offsetTimer = setInterval(() => void this.#storePending(), this.#config.offsetStoreInterval);
     this.#offsetTimer.unref();
   }
 
@@ -714,7 +752,7 @@ class RabbitSubscription implements EventStoreSubscription {
     part.unstored += 1;
     const due =
       part.unstored >= this.#config.offsetStoreMessages ||
-      Date.now() - part.lastStoreMs >= this.#config.offsetStoreIntervalMs;
+      Date.now() - part.lastStoreMs >= this.#config.offsetStoreInterval;
     if (due) {
       part.unstored = 0;
       part.lastStoreMs = Date.now();
@@ -815,7 +853,7 @@ class RabbitSubscription implements EventStoreSubscription {
       const consumer = part.consumer;
       if (consumer !== undefined) {
         try {
-          await bounded(consumer.close(), this.#config.requestTimeoutMs, 'closing the consumer');
+          await bounded(consumer.close(), this.#config.requestTimeout, 'closing the consumer');
         } catch (error) {
           this.#recordError(`rabbitmq: the consumer of ${part.stream} did not close: ${messageOf(error)}`);
         }
@@ -1026,7 +1064,7 @@ class RabbitSubscription implements EventStoreSubscription {
       return;
     }
     try {
-      await bounded(consumer.storeOffset(next), this.#config.requestTimeoutMs, `storing the offset of ${part.stream}`);
+      await bounded(consumer.storeOffset(next), this.#config.requestTimeout, `storing the offset of ${part.stream}`);
       part.lastStored = next;
       part.stored = next;
     } catch (error) {
@@ -1286,7 +1324,7 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
   }
   const username = blankToUndefined(config.username) ?? DEFAULT_USERNAME;
   const password =
-    readPassword(config.password, config.passwordFile, 'SNODRA_RABBITMQ_PASSWORD_FILE') ?? DEFAULT_PASSWORD;
+    readPassword(blankToUndefined(config.password), config.passwordFile, 'SNODRA_RABBITMQ_PASSWORD_FILE') ?? DEFAULT_PASSWORD;
   return {
     hosts,
     port,
@@ -1297,13 +1335,13 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
     tlsCa,
     loadBalancer: config.loadBalancer ?? false,
     offsetStoreMessages,
-    offsetStoreIntervalMs: positive(
-      config.offsetStoreIntervalMs,
+    offsetStoreInterval: positive(
+      config.offsetStoreInterval,
       DEFAULT_OFFSET_STORE_INTERVAL_MS,
       'offset store interval (SNODRA_RABBITMQ_OFFSET_STORE_INTERVAL_MS)',
     ),
-    confirmTimeoutMs: positive(
-      config.confirmTimeoutMs,
+    confirmTimeout: positive(
+      config.confirmTimeout,
       DEFAULT_CONFIRM_TIMEOUT_MS,
       'confirm timeout (SNODRA_RABBITMQ_CONFIRM_TIMEOUT_MS)',
     ),
@@ -1314,14 +1352,26 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
     managementUsername: blankToUndefined(config.managementUsername) ?? username,
     managementPassword:
       readPassword(
-        config.managementPassword,
+        blankToUndefined(config.managementPassword),
         managementUrl === undefined ? undefined : config.managementPasswordFile,
         'SNODRA_RABBITMQ_MANAGEMENT_PASSWORD_FILE',
       ) ?? password,
     managementCaFile: blankToUndefined(config.managementCaFile),
-    managementTimeoutMs: positive(config.managementTimeoutMs, DEFAULT_MANAGEMENT_TIMEOUT_MS, 'management timeout'),
-    requestTimeoutMs: positive(config.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 'request timeout'),
-    statusRefreshMs: positive(config.statusRefreshMs, DEFAULT_STATUS_REFRESH_MS, 'status refresh'),
+    managementTimeout: positive(
+      config.managementTimeout,
+      DEFAULT_MANAGEMENT_TIMEOUT_MS,
+      'management timeout (SNODRA_RABBITMQ_MANAGEMENT_TIMEOUT_MS)',
+    ),
+    requestTimeout: positive(
+      config.requestTimeout,
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      'request timeout (SNODRA_RABBITMQ_REQUEST_TIMEOUT_MS)',
+    ),
+    statusRefresh: positive(
+      config.statusRefresh,
+      DEFAULT_STATUS_REFRESH_MS,
+      'status refresh (SNODRA_RABBITMQ_STATUS_REFRESH_MS)',
+    ),
     frameMax: positive(config.frameMax, DEFAULT_FRAME_MAX, 'frame max'),
     heartbeat,
   };
@@ -1413,28 +1463,6 @@ function readFile(file: string, setting: string): string {
   } catch {
     throw new EventStoreInvalidError(`the RabbitMQ file of ${setting} could not be read: ${file}`);
   }
-}
-
-/** A variable read as a positive integer, or undefined when absent. */
-function numberFromEnv(text: string | undefined): number | undefined {
-  const trimmed = (text ?? '').trim();
-  return trimmed === '' ? undefined : Number(trimmed);
-}
-
-/**
- * A variable read as a boolean: `1`, `true`, `yes` and `on` are true; absent, `0`, `false`, `no`
- * and `off` are false; anything else is refused, naming the variable (a `maybe` must never connect
- * in plaintext).
- */
-function booleanFromEnv(text: string | undefined, name: string): boolean {
-  const value = (text ?? '').trim().toLowerCase();
-  if (value === '' || value === '0' || value === 'false' || value === 'no' || value === 'off') {
-    return false;
-  }
-  if (value === '1' || value === 'true' || value === 'yes' || value === 'on') {
-    return true;
-  }
-  throw new EventStoreInvalidError(`${name} must be a boolean (true/false), was ${JSON.stringify(value)}`);
 }
 
 /** `text` without its surrounding space, or undefined when it is blank. */
