@@ -1791,7 +1791,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<t.InferShape<ReplyShape>> {
-    refuseInSaga('send', 'send');
+    refuseInSaga('app.commands.send', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1812,7 +1812,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<t.InferShape<ReplyShape>> {
-    refuseInSaga('query', 'send');
+    refuseInSaga('app.queries.send', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1841,7 +1841,7 @@ export class App {
    */
   /** @internal */
   async publishEvent(value: unknown, options: PublishOptions = {}): Promise<void> {
-    refuseInSaga('publish', 'publish');
+    refuseInSaga('app.events.publish', 'publish');
     if (this.store === undefined) {
       throw new ConfigurationError(
         'publishing an event needs a message store: pass store in AppOptions (MemoryStore runs the in-memory one, not durable: tests and local runs)',
@@ -1910,7 +1910,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<Gathered<t.InferShape<ReplyShape>>> {
-    refuseInSaga('scatterGather', 'send');
+    refuseInSaga('app.queries.scatterGather', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1991,7 +1991,7 @@ export class App {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): AsyncIterableIterator<GatherPart<t.InferShape<ReplyShape>>> {
-    refuseInSaga('scatterGather', 'send');
+    refuseInSaga('app.queries.scatterGatherStream', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -2060,7 +2060,7 @@ export class App {
     item: MessageDefinition<ItemShape>,
     options: SendOptions = {},
   ): AsyncIterableIterator<t.InferShape<ItemShape>> {
-    refuseInSaga('stream', 'send');
+    refuseInSaga('app.queries.stream', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -2084,7 +2084,7 @@ export class App {
     update: MessageDefinition<UpdateShape>,
     options: SendOptions = {},
   ): Promise<Subscription<t.InferShape<InitialShape>, t.InferShape<UpdateShape>>> {
-    refuseInSaga('subscribe', 'send');
+    refuseInSaga('app.queries.subscribe', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -5101,10 +5101,20 @@ function processorStateOf(state: ProcessorState): ProcessorGauges['state'] {
   }
 }
 
-function refuseInSaga(operation: string, contextMethod: 'send' | 'publish'): void {
+function refuseInSaga(
+  operation:
+    | 'app.commands.send'
+    | 'app.queries.send'
+    | 'app.events.publish'
+    | 'app.queries.scatterGather'
+    | 'app.queries.scatterGatherStream'
+    | 'app.queries.stream'
+    | 'app.queries.subscribe',
+  contextMethod: 'send' | 'publish',
+): void {
   if (inSagaHandler()) {
     throw new SagaError(
-      `app.${operation} cannot be used in a saga handler; use SagaContext.${contextMethod} to record an effect`,
+      `${operation} cannot be used in a saga handler; use SagaContext.${contextMethod} to record an effect`,
     );
   }
 }

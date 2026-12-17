@@ -97,12 +97,23 @@ consumerTest(
     app.saga(
       shippingSaga(async (_state, value) => {
         await Promise.resolve();
-        assert.throws(() => app.commands.send(value, OrderShipped), SagaError);
-        assert.throws(() => app.queries.send(value, OrderShipped), SagaError);
-        assert.throws(() => app.queries.stream(value, OrderShipped), SagaError);
-        await assert.rejects(app.events.publish(value), SagaError);
-        await assert.rejects(app.queries.scatterGather(value, OrderShipped), SagaError);
-        await assert.rejects(app.queries.subscribe(value, OrderShipped, OrderShipped), SagaError);
+        const refusal = (path, contextMethod) => (error) =>
+          error instanceof SagaError &&
+          error.message ===
+            `app.${path} cannot be used in a saga handler; use SagaContext.${contextMethod} to record an effect`;
+        assert.throws(() => app.commands.send(value, OrderShipped), refusal('commands.send', 'send'));
+        assert.throws(() => app.queries.send(value, OrderShipped), refusal('queries.send', 'send'));
+        assert.throws(() => app.queries.stream(value, OrderShipped), refusal('queries.stream', 'send'));
+        assert.throws(
+          () => app.queries.scatterGatherStream(value, OrderShipped),
+          refusal('queries.scatterGatherStream', 'send'),
+        );
+        await assert.rejects(app.events.publish(value), refusal('events.publish', 'publish'));
+        await assert.rejects(app.queries.scatterGather(value, OrderShipped), refusal('queries.scatterGather', 'send'));
+        await assert.rejects(
+          app.queries.subscribe(value, OrderShipped, OrderShipped),
+          refusal('queries.subscribe', 'send'),
+        );
         ran += 1;
       }),
     );
