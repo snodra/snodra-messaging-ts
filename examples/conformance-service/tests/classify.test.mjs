@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  LostPartsError,
+  InvalidRequestError,
   NeverSentError,
   NoHandlerError,
   OutcomeUnknownError,
@@ -14,7 +14,7 @@ test('the contract kinds come from the library typed errors', () => {
   assert.equal(classify(new ReservedHeaderError('authorization is set by the library')).kind, 'refused');
   assert.equal(classify(new NeverSentError()).kind, 'never-sent');
   assert.equal(classify(new OutcomeUnknownError()).kind, 'outcome-unknown');
-  assert.equal(classify(new LostPartsError('a gap')).kind, 'lost-parts');
+  assert.equal(classify(new InvalidRequestError('a gap')).code, 'INVALID_REQUEST');
   assert.equal(classify(new Error('cannot decode')).kind, 'local');
 });
 

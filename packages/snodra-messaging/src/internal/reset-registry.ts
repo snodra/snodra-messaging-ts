@@ -48,16 +48,26 @@ export class ResetRegistry {
         `the reset handler names the processor ${JSON.stringify(processor)}: a processor name matches [a-z0-9][a-z0-9-]{0,47}`,
       );
     }
-    if (!this.events.hasHandlers(processor)) {
-      throw new ConfigurationError(
-        `the reset handler of processor '${processor}' needs an event handler in it: a reset handler clears what a replay rebuilds`,
-      );
-    }
     const handlers = this.byProcessor.get(processor);
     if (handlers === undefined) {
       this.byProcessor.set(processor, [handler]);
     } else {
       handlers.push(handler);
+    }
+  }
+
+  /**
+   * Refuses a reset handler whose processor runs nothing: a reset handler exists to clear what a
+   * replay rebuilds, so its processor needs a handler (for `default`, an event handler or a saga).
+   */
+  validate(hasHandlers: (processor: string) => boolean, hasSagas: boolean): void {
+    for (const processor of this.byProcessor.keys()) {
+      const runs = hasHandlers(processor) || (processor === 'default' && hasSagas);
+      if (!runs) {
+        throw new ConfigurationError(
+          `the reset handler of processor '${processor}' needs an event handler in it: a reset handler clears what a replay rebuilds`,
+        );
+      }
     }
   }
 

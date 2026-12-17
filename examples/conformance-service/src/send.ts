@@ -8,7 +8,6 @@ import {
   type App,
   CancelledError,
   type Gathered,
-  LostPartsError,
   NeverSentError,
   OutcomeUnknownError,
   ReservedHeaderError,
@@ -148,8 +147,6 @@ export function classify(error: unknown): Record<string, unknown> {
     out.kind = 'never-sent';
   } else if (error instanceof OutcomeUnknownError) {
     out.kind = 'outcome-unknown';
-  } else if (error instanceof LostPartsError) {
-    out.kind = 'lost-parts';
   } else if (
     error !== null &&
     typeof error === 'object' &&

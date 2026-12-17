@@ -13,7 +13,6 @@ import {
   HandlerDisconnectedError,
   HandlerError,
   InvalidRequestError,
-  LostPartsError,
   MessageTimeoutError,
   NeverSentError,
   NoHandlerError,
@@ -99,7 +98,7 @@ import {
   retryPolicyOf,
 } from './retry.js';
 import { type SagaDefinition, SagaError } from './saga.js';
-import { type AppSettingsInput, type ResolvedSettings, resolveSettings } from './settings.js';
+import { type AppSettingsInput, type ResolvedSettings, checkStoreRetentions, resolveSettings } from './settings.js';
 import type { t } from './shape.js';
 import { type ExternalCallStore, isStoreLifecycle, type MessageStore, MessageStoreUnsupportedError } from './store.js';
 import {
@@ -855,7 +854,7 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
                   ? `stream ${this.type} lost ${seq - expected} part(s)`
                   : `stream ${this.type} part seq ${seq} out of order (expected ${expected})`;
               handle.stream.cancel(reason);
-              throw new LostPartsError(reason);
+              throw new InvalidRequestError(reason);
             }
             if (event.part.error !== undefined) {
               throw errorFromWire(this.type, event.part.error);
@@ -879,7 +878,7 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
             if (event.end.parts > this.received) {
               // The stream ended cleanly short of the parts it counts: a loss the seq check could
               // not see. The hub already ended it, so no Cancel is written (as Go and Python).
-              throw new LostPartsError(`stream ${this.type} lost ${event.end.parts - this.received} part(s)`);
+              throw new InvalidRequestError(`stream ${this.type} lost ${event.end.parts - this.received} part(s)`);
             }
             this.finish();
             return { done: true, value: undefined };
@@ -992,7 +991,7 @@ class UpdateSubscription<Initial, Update> implements Subscription<Initial, Updat
                   ? `subscription ${this.type} lost ${seq - expected} part(s)`
                   : `subscription ${this.type} part seq ${seq} out of order (expected ${expected})`;
               this.stream.cancel(reason);
-              throw new LostPartsError(reason);
+              throw new InvalidRequestError(reason);
             }
             if (event.part.error !== undefined) {
               throw errorFromWire(this.type, event.part.error);
@@ -1015,7 +1014,7 @@ class UpdateSubscription<Initial, Update> implements Subscription<Initial, Updat
             }
             if (event.end.parts > this.received) {
               // A clean end short of the parts it counts: a loss, and no Cancel (the hub ended it).
-              throw new LostPartsError(`subscription ${this.type} lost ${event.end.parts - this.received} part(s)`);
+              throw new InvalidRequestError(`subscription ${this.type} lost ${event.end.parts - this.received} part(s)`);
             }
             this.finish();
             return { done: true, value: undefined };
@@ -1326,6 +1325,9 @@ export class App {
   constructor(settings: AppSettingsInput, options: AppOptions);
   constructor(settings: AppSettingsInput, options: AppOptions | InternalAppOptions = {}) {
     this.settings = resolveSettings(settings);
+    if (options.store !== undefined) {
+      checkStoreRetentions(this.settings, options.store);
+    }
     this.sagas = new SagaRegistry(this.settings.sagasEnabled);
     this.eventRegistry = new EventRegistry(this.sagas);
     this.resets = new ResetRegistry(this.eventRegistry);
@@ -2050,8 +2052,8 @@ export class App {
    * as `item`. Nothing is sent until the first `next()`; the parts come under the credit this
    * library grants (`initialCredit`, 64 by default, refilled by half the window as the caller
    * consumes), and a break, `return()` or abort sends the hub a `Cancel`. A gap in the parts'
-   * numbers cancels the stream and is `LOST_PARTS`; a clean `ReplyEnd` that counts more parts than
-   * arrived is `LOST_PARTS` too but writes no `Cancel` (the hub already ended it). The local guard
+   * numbers cancels the stream and is `INVALID_REQUEST`; a clean `ReplyEnd` that counts more parts than
+   * arrived is `INVALID_REQUEST` too but writes no `Cancel` (the hub already ended it). The local guard
    * waits the hub's bound plus 1 s between parts (twice that for the first), then answers `TIMEOUT`
    * and cancels.
    */
@@ -2076,7 +2078,7 @@ export class App {
    * it with an async iterator of the updates. The initial result takes one credit; the library
    * refills half the window as the caller consumes (the initial part included), and a break,
    * `cancel()`, `return()` or abort sends the hub a `Cancel`. There is no idle timeout after the
-   * initial result; a lost stream is `OUTCOME_UNKNOWN`, and a gap in the parts is `LOST_PARTS`.
+   * initial result; a lost stream is `OUTCOME_UNKNOWN`, and a gap in the parts is `INVALID_REQUEST`.
    */
   /** @internal */
   async subscribeQuery<InitialShape extends t.Shape, UpdateShape extends t.Shape>(
@@ -2158,7 +2160,7 @@ export class App {
                 : `subscription ${definition.type} part seq ${seq} out of order (expected 1)`;
             stream.cancel(reason);
             cleanup();
-            throw new LostPartsError(reason);
+            throw new InvalidRequestError(reason);
           }
           if (event.part.error !== undefined) {
             stream.cancel('initial result unusable');
@@ -2227,59 +2229,54 @@ export class App {
    * `shutdown()` nothing can acknowledge it), and with `NeverSentError` after `timeoutMs` without an
    * ack.
    */
-  async ready(timeoutMs?: number): Promise<void> {
+  async ready(timeoutMs?: number): Promise<boolean> {
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {
       throw new ConfigurationError(
         `ready(timeoutMs) must be an integer from 1 to 2147483647, got ${String(timeoutMs)}`,
       );
     }
-    if (this.hubless()) {
-      throw new RegistrationClosedError(
-        'the app has no hub (hubEnabled false): nothing can acknowledge the registration',
-      );
-    }
-    if (this.state !== 'starting' && this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not running: call start() before ready()');
-    }
-    const pool = this.pool;
-    if (pool === undefined) {
-      throw new RegistrationClosedError('the app is not running: call start() before ready()');
-    }
-    // A refusal kept from an attempt the hub has since answered no longer describes it.
-    const current = pool.currentRejection;
-    if (current !== undefined) {
-      throw refusalError(current.hub, current.rejection, current.hubId);
-    }
+    const bound = timeoutMs ?? READY_TIMEOUT_MS;
     let timer: ClockTimer | undefined;
-    const timedOut = new Promise<'timeout'>((resolve) => {
-      if (timeoutMs !== undefined) {
-        timer = this.clock.setTimeout(() => resolve('timeout'), timeoutMs);
-      }
+    const timedOut = new Promise<false>((resolve) => {
+      timer = this.clock.setTimeout(() => resolve(false), bound);
     });
-    const refusal = pool.waitForRejection();
     try {
-      const outcome = await Promise.race([
-        pool.ready.then((connection): 'ready' | 'stopped' => (connection === undefined ? 'stopped' : 'ready')),
-        refusal.promise,
-        pool.done.then((): 'stopped' => 'stopped'),
-        timedOut,
-      ]);
-      if (outcome === 'timeout') {
-        throw new NeverSentError(`the hub did not acknowledge the registration within ${timeoutMs} ms`);
+      const pool = this.pool;
+      if ((this.state !== 'starting' && this.state !== 'started') || this.hubless() || pool === undefined) {
+        return await timedOut;
       }
-      if (outcome === 'ready') {
-        return;
+      for (;;) {
+        const refusal = pool.currentRejection;
+        if (refusal !== undefined) {
+          throw refusalError(refusal.hub, refusal.rejection, refusal.hubId);
+        }
+        if (pool.allRegistered()) {
+          return true;
+        }
+        if (this.state !== 'starting' && this.state !== 'started') {
+          return await timedOut;
+        }
+        const live = pool.waitForLive();
+        const refused = pool.waitForRejection();
+        const outcome = await Promise.race([
+          live.promise.then(() => ({ kind: 'changed' as const })),
+          refused.promise.then((rejection) => ({ kind: 'refused' as const, rejection })),
+          timedOut.then((ready) => ({ kind: 'timeout' as const, ready })),
+        ]);
+        live.cancel();
+        refused.cancel();
+        if (outcome.kind === 'timeout') {
+          return outcome.ready;
+        }
+        if (outcome.kind === 'changed') {
+          continue;
+        }
+        if ((this.state !== 'starting' && this.state !== 'started') || pool.currentRejection === undefined) {
+          continue;
+        }
+        throw refusalError(outcome.rejection.hub, outcome.rejection.rejection, outcome.rejection.hubId);
       }
-      if (outcome === 'stopped') {
-        throw new RegistrationClosedError('the app stopped before a hub acknowledged the registration');
-      }
-      // A refusal arrived. If an ack came with it, the hub has answered since: ready.
-      if (pool.currentRejection === undefined) {
-        return;
-      }
-      throw refusalError(outcome.hub, outcome.rejection, outcome.hubId);
     } finally {
-      refusal.cancel();
       if (timer !== undefined) {
         this.clock.clearTimeout(timer);
       }
@@ -2392,8 +2389,16 @@ export class App {
       }
     }
     if (this.hasIdempotentHandlers) this.prepareExternalCalls();
+    // B12: a reset handler whose processor runs nothing would never run, named at startup.
+    this.resets.validate(
+      (processor) => this.eventRegistry.hasHandlers(processor),
+      this.sagas.size > 0,
+    );
     // L2-NO-ADD-ON: an event handler needs the two stores it runs on, named before anything dials.
     this.checkEventStores();
+    // C4: a store without the processor-control port, or without the dead-letter port in mode
+    // collection, fails the startup naming the port and the store.
+    this.checkStorePorts();
     // The contracts are built and checked before anything connects: a bad version or schema fails
     // start locally, naming the type, rather than as a hub refusal after the stream opened.
     const declared = this.declared();
@@ -2538,6 +2543,48 @@ export class App {
     ) {
       throw new ConfigurationError(
         `the dead-letter mode event-store (SNODRA_EVENTS_DEAD_LETTER_MODE) needs an event store with the capability native-dead-letter: ${this.eventStore.name} does not declare it`,
+      );
+    }
+  }
+
+  /**
+   * C4: a service running event processors needs the store's processor-control port, and in
+   * dead-letter mode `collection` its dead-letter port: a store whose port is missing or throws
+   * fails the startup naming the port and the store, never falling back.
+   */
+  private checkStorePorts(): void {
+    const store = this.store;
+    if (store === undefined || !this.settings.consumerEnabled) {
+      return;
+    }
+    const runsProcessors = this.eventRegistry
+      .processors()
+      .some((processor) => this.eventRegistry.types(processor).length > 0);
+    if (!runsProcessors) {
+      return;
+    }
+    const probe = (port: string, read: () => unknown, why: string): void => {
+      try {
+        if (read() === undefined || read() === null) {
+          throw new Error('the port is absent');
+        }
+      } catch (error) {
+        throw new ConfigurationError(
+          `the message store '${store.name}' has no ${port} port (${messageOf(error)}); ${why}`,
+          { cause: error },
+        );
+      }
+    };
+    probe(
+      'processor-control',
+      () => store.control,
+      "the event processors' pause, resume and reset need it: use a store that has it",
+    );
+    if (this.settings.deadLetterMode === 'collection') {
+      probe(
+        'dead-letter',
+        () => store.deadLetters,
+        'SNODRA_EVENTS_DEAD_LETTER_MODE=collection (the default) needs it: use a store that has it, or the mode event-store or log',
       );
     }
   }
@@ -4959,7 +5006,7 @@ function correlationOf(request: Request): string {
     return request.id;
   }
   const value = request.headers.correlationId;
-  return typeof value === 'string' ? value : request.id;
+  return typeof value === 'string' && value !== '' ? value : request.id;
 }
 
 /** The `kind` label of a call (`requestDone`): `command` or `query`. */

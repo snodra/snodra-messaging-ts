@@ -554,23 +554,29 @@ appTest('ready resolves once the hub acknowledged the registration', async () =>
   await stopApp(app, farm.hubs[0]);
 });
 
-appTest('ready is refused before start, after stop and without a hub', async () => {
+appTest('ready waits to its timeout and reports false before start, after stop and without a hub', async () => {
   const clock = fakeClock(0);
   const farm = hubFarm();
   const app = newApp({}, farm, clock);
-  await assert.rejects(app.ready(1000), (error) => error instanceof RegistrationClosedError);
+  const before = app.ready(1000);
+  clock.advance(1000);
+  assert.equal(await before, false);
 
   await app.start();
   await flush();
   await stopApp(app, farm.hubs[0]);
-  await assert.rejects(app.ready(1000), (error) => error instanceof RegistrationClosedError);
+  const after = app.ready(1000);
+  clock.advance(1000);
+  assert.equal(await after, false);
 
   const hubless = new App(
     { serviceName: 'orders-service', hubEnabled: false },
     { dial: () => scriptedHub().client, clock },
   );
   await hubless.start();
-  await assert.rejects(hubless.ready(1000), (error) => error instanceof RegistrationClosedError);
+  const noHub = hubless.ready(1000);
+  clock.advance(1000);
+  assert.equal(await noHub, false);
   await hubless.shutdown();
 
   await assert.rejects(app.ready(0), (error) => error instanceof ConfigurationError);
@@ -595,7 +601,7 @@ appTest('ready times out while no ack arrives', async () => {
   await flush();
   const waiting = holding.ready(100);
   clock.advance(100);
-  await assert.rejects(waiting, (error) => error instanceof NeverSentError && /within 100 ms/.test(error.message));
+  assert.equal(await waiting, false);
   assert.equal(hubs.length, 1);
   await holding.shutdown();
 });

@@ -164,16 +164,15 @@ startupTest('a hubless app with event handlers starts, consumes and relays', asy
   }
 });
 
-startupTest('ready() stays refused on a hubless app (SG-6)', async () => {
-  const app = hubless({}, { store: new MemoryStore(), eventStore: new MemoryEventStore() });
+startupTest('ready() waits to its timeout and reports not ready on a hubless app', async () => {
+  const clock = fakeClock(0);
+  const app = hubless({}, { clock, store: new MemoryStore(), eventStore: new MemoryEventStore() });
   app.eventHandler(OrderPlaced, () => {});
   try {
     await app.start();
-    await assert.rejects(app.ready(), (error) => {
-      assert.ok(error instanceof RegistrationClosedError);
-      assert.match(error.message, /no hub/);
-      return true;
-    });
+    const waiting = app.ready(100);
+    clock.advance(100);
+    assert.equal(await waiting, false);
   } finally {
     await app.shutdown();
   }

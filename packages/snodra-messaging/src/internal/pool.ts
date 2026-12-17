@@ -208,6 +208,15 @@ export class HubPool {
     return ranked;
   }
 
+  /**
+   * True when every kept (active) hub has an acknowledged stream: parked duplicates and drained
+   * targets are not kept, so `ready()` does not wait for them.
+   */
+  allRegistered(): boolean {
+    const active = this.entries.filter((entry) => entry.role === 'active');
+    return active.length > 0 && active.every((entry) => entry.connection !== undefined);
+  }
+
   /** Every acknowledged stream, in target order, without taking a round-robin turn. */
   connections(): readonly RegisteredConnection[] {
     return this.live().map((entry) => entry.connection as RegisteredConnection);

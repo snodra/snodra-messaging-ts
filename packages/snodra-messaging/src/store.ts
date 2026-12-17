@@ -624,11 +624,27 @@ export interface SagaStores {
 }
 
 /**
+ * The retentions of a message store that guard a lease of the core: a record purged while its
+ * lease still holds it is lost to its holder. Both are in milliseconds.
+ */
+export interface StoreRetentions {
+  /** `SNODRA_EXTERNAL_CALLS_RETENTION_MS`: longer than `SNODRA_EXTERNAL_CALLS_LEASE_MS`. */
+  readonly externalCalls: number;
+  /** `SNODRA_SAGAS_DISPATCH_RETENTION_MS`: longer than `SNODRA_SAGAS_RELAY_LEASE_MS`. */
+  readonly sagasDispatch: number;
+}
+
+/**
  * A message-store add-on: every store the library uses in the service's own database, sharing one
  * transaction. `App.start` hands the store the application's clock, prepares its schema or checks
  * it, and then starts what it runs in the background, when it also implements `StoreLifecycle`.
  */
 export interface MessageStore<Inner = unknown> extends Transactions<Inner> {
+  /**
+   * The retentions that guard leases of the core, when the store reports them: the app refuses a
+   * retention not longer than the lease it guards, naming both settings.
+   */
+  retentions?(): StoreRetentions;
   /** The add-on's name (`mongo`, `postgres`, `mysql`, `memory` or a third party's), for logs and errors. */
   readonly name: string;
   /** The events appended in the service's transaction and relayed afterwards. */

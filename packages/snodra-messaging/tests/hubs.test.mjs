@@ -1055,7 +1055,7 @@ appTest('a parked address is connected again when its owner re-acks another hub 
   await stopApp(app, hubs, clock);
 });
 
-appTest('ready() reports a stop before any ack as RegistrationClosedError', async () => {
+appTest('ready() reports a stop before any ack as not ready at its timeout', async () => {
   const clock = fakeClock(0);
   const made = [];
   const dial = () => {
@@ -1070,14 +1070,14 @@ appTest('ready() reports a stop before any ack as RegistrationClosedError', asyn
   );
   await app.start();
   await flush();
-  const rejected = assert.rejects(app.ready(), (error) => error instanceof RegistrationClosedError);
+  const waited = app.ready(5000);
   await flush();
   const stopping = app.shutdown();
   for (const hub of made) {
     void hub.halfClosed.then(() => hub.end());
   }
   clock.advance(10_000);
-  await rejected;
+  assert.equal(await waited, false);
   await flush();
   await stopping;
 });

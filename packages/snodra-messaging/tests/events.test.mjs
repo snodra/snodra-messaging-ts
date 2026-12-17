@@ -473,29 +473,35 @@ async function controlReply(connection, controlId) {
 }
 
 eventsTest(
-  'resetHandler registers before start; after it is RegistrationClosedError, and its rules are the registry rules',
+  'resetHandler registers before start; after it is RegistrationClosedError, and an orphan fails startup',
   async () => {
     const { app } = runtimeApp();
     app.eventHandler(OrderPlaced, () => {}, { processingGroup: 'projections' });
     // A processor with an event handler takes one; the default processor has none here.
     app.resetHandler(() => {}, { processingGroup: 'projections' });
-    assert.throws(
-      () => app.resetHandler(() => {}),
-      (error) => error instanceof ConfigurationError && /'default' needs an event handler/.test(error.message),
-    );
+    app.resetHandler(() => {});
+    app.resetHandler(() => {}, { processingGroup: 'notifications' });
     assert.throws(
       () => app.resetHandler(() => {}, { processingGroup: 'Projections!' }),
       (error) => error instanceof ConfigurationError && /processor name/.test(error.message),
     );
-    assert.throws(
-      () => app.resetHandler(() => {}, { processingGroup: 'notifications' }),
-      (error) => error instanceof ConfigurationError && /'notifications' needs an event handler/.test(error.message),
+    await assert.rejects(
+      app.start(),
+      (error) =>
+        error instanceof ConfigurationError &&
+        (/'notifications' needs an event handler/.test(error.message) ||
+          /'default' needs an event handler/.test(error.message)),
     );
-    await app.start();
+    await app.shutdown();
+
+    const { app: good } = runtimeApp();
+    good.eventHandler(OrderPlaced, () => {});
+    good.resetHandler(() => {});
+    await good.start();
     try {
-      assert.throws(() => app.resetHandler(() => {}, { processingGroup: 'projections' }), RegistrationClosedError);
+      assert.throws(() => good.resetHandler(() => {}, { processingGroup: 'projections' }), RegistrationClosedError);
     } finally {
-      await app.shutdown();
+      await good.shutdown();
     }
   },
 );

@@ -24,7 +24,6 @@ import {
   HandlerBusyError,
   HandlerError,
   InvalidRequestError,
-  LostPartsError,
   MemoryEventStore,
   MemoryStore,
   MessageTimeoutError,
@@ -1937,7 +1936,7 @@ appTest('an abort before the first next answers NEVER_SENT and sends nothing', a
   await stopApp(app, hub);
 });
 
-appTest('a gap in a stream is LOST_PARTS and cancels it', async () => {
+appTest('a gap in a stream is INVALID_REQUEST and cancels it', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
@@ -1948,7 +1947,7 @@ appTest('a gap in a stream is LOST_PARTS and cancels it', async () => {
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
 
-  await assert.rejects(first, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  await assert.rejects(first, (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message));
   assert.deepEqual(
     cancels(hub).map((cancel) => cancel.requestId),
     [request.id],
@@ -1956,7 +1955,7 @@ appTest('a gap in a stream is LOST_PARTS and cancels it', async () => {
   await stopApp(app, hub);
 });
 
-appTest('a clean end that counts more parts than arrived is LOST_PARTS', async () => {
+appTest('a clean end that counts more parts than arrived is INVALID_REQUEST', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
@@ -1971,7 +1970,7 @@ appTest('a clean end that counts more parts than arrived is LOST_PARTS', async (
   const second = items.next();
   await flush();
   hub.send(streamEnd(request.id, 3));
-  await assert.rejects(second, (error) => error instanceof LostPartsError && /lost 2 part/.test(error.message));
+  await assert.rejects(second, (error) => error instanceof InvalidRequestError && /lost 2 part/.test(error.message));
   await stopApp(app, hub);
 });
 
@@ -2159,7 +2158,7 @@ appTest('a subscription with no initial result is TIMEOUT and cancels it', async
   await stopApp(app, hub);
 });
 
-appTest('a gap in the updates is LOST_PARTS and cancels the subscription', async () => {
+appTest('a gap in the updates is INVALID_REQUEST and cancels the subscription', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
@@ -2173,7 +2172,7 @@ appTest('a gap in the updates is LOST_PARTS and cancels the subscription', async
   const update = sub.next();
   await flush();
   hub.send(gatherPart(request.id, 3, { item: 'sku-1', level: 3 }, 'stock-a', 'a1'));
-  await assert.rejects(update, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  await assert.rejects(update, (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message));
   assert.deepEqual(
     cancels(hub).map((cancel) => cancel.requestId),
     [request.id],
@@ -2777,7 +2776,7 @@ appTest('a gather, a stream or a subscription without a hub answers NEVER_SENT',
   await app.shutdown();
 });
 
-appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async () => {
+appTest('a subscription whose initial part is not seq 1 is INVALID_REQUEST', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
@@ -2787,7 +2786,7 @@ appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async ()
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
 
-  await assert.rejects(opening, (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  await assert.rejects(opening, (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message));
   assert.deepEqual(
     cancels(hub).map((cancel) => cancel.requestId),
     [request.id],
@@ -2967,7 +2966,7 @@ appTest('a short clean end fails the reader without a Cancel and finishes it', a
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
   assert.deepEqual((await first).value, { item: 'sku-1', level: 1 });
   hub.send(streamEnd(request.id, 2));
-  await assert.rejects(items.next(), (error) => error instanceof LostPartsError && /lost 1 part/.test(error.message));
+  await assert.rejects(items.next(), (error) => error instanceof InvalidRequestError && /lost 1 part/.test(error.message));
 
   assert.deepEqual(cancels(hub), []);
   assert.equal(app.outboundStreams.size, 0);

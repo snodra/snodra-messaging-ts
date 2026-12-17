@@ -11,6 +11,7 @@ import {
   refuseOldNames,
 } from './env.js';
 import { ConfigurationError } from './errors.js';
+import { durationText } from './internal/duration.js';
 import { OUTBOX_SEND_TIMEOUT_MS } from './internal/outbox.js';
 import { setOwn } from './internal/record.js';
 import { RetryPolicy, type RetryPolicyOptions, retryPolicyOf } from './retry.js';
@@ -139,6 +140,12 @@ function sagaNumbers(input: AppSettingsInput, env?: NodeJS.ProcessEnv): SagaSett
     } else {
       values[field] = checkedInt(`${field} (${variable})`, input[field] ?? fallback, min, max);
     }
+  }
+  const relayLease = values.sagasRelayLease;
+  if (relayLease <= 10) {
+    throw new ConfigurationError(
+      `sagasRelayLease (SNODRA_SAGAS_RELAY_LEASE_MS) must be longer than the heartbeat floor (10ms), was ${durationText(relayLease)}: the heartbeat renews it every max(lease / 3, 10ms), so a shorter lease would lapse before its first renewal`,
+    );
   }
   return values;
 }
@@ -466,7 +473,14 @@ export function hubAddresses(address: string): HubAddresses {
     }
     return { targets: [], dns: entry };
   }
-  return { targets: entries.map(fixedTarget), dns: undefined };
+  const targets: string[] = [];
+  for (const entry of entries) {
+    const target = fixedTarget(entry);
+    if (!targets.includes(target)) {
+      targets.push(target);
+    }
+  }
+  return { targets, dns: undefined };
 }
 
 function tagsOf(name: string, value: unknown): Readonly<Record<string, string>> {
@@ -721,7 +735,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   );
   if (outboxLease <= OUTBOX_SEND_TIMEOUT_MS) {
     throw new ConfigurationError(
-      `outboxLease (SNODRA_OUTBOX_LEASE_MS) must be longer than a send (${OUTBOX_SEND_TIMEOUT_MS / 1000} s), got ${outboxLease} ms`,
+      `outboxLease (SNODRA_OUTBOX_LEASE_MS) must be longer than a send (${durationText(OUTBOX_SEND_TIMEOUT_MS)}), got ${durationText(outboxLease)}`,
     );
   }
   const storeInitSchema = input.storeInitSchema ?? true;
@@ -1012,3 +1026,34 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
 }
 
 export { parseInteger };
+
+/** Refuses a store retention that does not outlive the lease it guards (`writing-a-library.md`, Leases and retentions). */
+export function checkStoreRetentions(
+  settings: ResolvedSettings,
+  store: { readonly name: string; retentions?(): import('./store.js').StoreRetentions },
+): void {
+  const retentions = store.retentions?.();
+  if (retentions === undefined) {
+    return;
+  }
+  for (const [retention, lease, retentionName, leaseName] of [
+    [
+      retentions.externalCalls,
+      settings.externalCallsLease,
+      'SNODRA_EXTERNAL_CALLS_RETENTION_MS',
+      'SNODRA_EXTERNAL_CALLS_LEASE_MS',
+    ],
+    [
+      retentions.sagasDispatch,
+      settings.sagasRelayLease,
+      'SNODRA_SAGAS_DISPATCH_RETENTION_MS',
+      'SNODRA_SAGAS_RELAY_LEASE_MS',
+    ],
+  ] as const) {
+    if (retention > 0 && retention <= lease) {
+      throw new ConfigurationError(
+        `${retentionName} must be longer than ${leaseName}: ${durationText(retention)} is not longer than ${durationText(lease)}`,
+      );
+    }
+  }
+}

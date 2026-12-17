@@ -6,7 +6,7 @@ import { OLD_NAMES, resolveSettings } from '../dist/settings.js';
 const sagaNumbers = [
   ['sagasMaxAttempts', 'SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, 0xffffffff],
   ['sagasRelayPollInterval', 'SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, 0x7fffffff],
-  ['sagasRelayLease', 'SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  ['sagasRelayLease', 'SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 11, Number.MAX_SAFE_INTEGER],
   ['sagasRelayMaxAttempts', 'SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, 0xffffffff],
   ['sagasRelayInitialBackoff', 'SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
   ['sagasRelayMaxBackoff', 'SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
@@ -399,8 +399,8 @@ test('the retry variables are checked even while retry is off, naming the variab
   }
 });
 
-test('the retry multiplier is a decimal number, not a JavaScript numeric literal', () => {
-  for (const value of ['0x2', '0b11', '0o7', '1e3', '+2', '2_0', '.5', '2.']) {
+test('the retry multiplier takes a decimal number, not a JavaScript numeric literal', () => {
+  for (const value of ['0x2', '0b11', '0o7', '2_0', '.5', 'Infinity', 'NaN', '1e']) {
     assert.throws(
       () =>
         settingsFromEnv({
@@ -415,15 +415,31 @@ test('the retry multiplier is a decimal number, not a JavaScript numeric literal
       value,
     );
   }
+  for (const [value, expected] of [
+    ['2.0', 2],
+    ['+2', 2],
+    ['2.', 2],
+    ['1e3', 1000],
+  ]) {
+    assert.equal(
+      settingsFromEnv({
+        SNODRA_SERVICE_NAME: 'svc',
+        SNODRA_SERVER_RETRY_ENABLED: 'true',
+        SNODRA_SERVER_RETRY_MULTIPLIER: value,
+      }).retry.multiplier,
+      expected,
+      value,
+    );
+  }
   assert.equal(
     settingsFromEnv({
       SNODRA_SERVICE_NAME: 'svc',
       SNODRA_SERVER_RETRY_ENABLED: 'true',
-      SNODRA_SERVER_RETRY_MULTIPLIER: '2.0',
+      SNODRA_SERVER_RETRY_MULTIPLIER: '   ',
     }).retry.multiplier,
     2,
   );
-  for (const value of ['', '   ', '0x2', '1e3']) {
+  for (const value of ['', '0x2', '1e']) {
     assert.throws(
       () => parseNumber('SNODRA_SERVER_RETRY_MULTIPLIER', value, 1),
       (error) => error instanceof ConfigurationError && error.message.includes('SNODRA_SERVER_RETRY_MULTIPLIER'),

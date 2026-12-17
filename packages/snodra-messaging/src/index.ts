@@ -44,7 +44,6 @@ export {
   HandlerError,
   InvalidContractError,
   InvalidRequestError,
-  LostPartsError,
   MessageTimeoutError,
   NeverSentError,
   NoHandlerError,
@@ -116,6 +115,7 @@ export { authenticated, callerMatches, messageMatches, role } from './guards.js'
 export { INGRESS_MARKER_PREFIX } from './internal/ingress.js';
 export type { RetryAllResult, RetryResult, RetryResultKind } from './internal/letters.js';
 export { DeadLetterAdmin } from './internal/letters.js';
+export { durationText } from './internal/duration.js';
 export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
 export type { SagaFailures } from './internal/saga-failures.js';
 export type { StoreWorkOwner } from './internal/transaction.js';

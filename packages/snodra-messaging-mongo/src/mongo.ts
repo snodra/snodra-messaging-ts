@@ -626,6 +626,14 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
     return NO_TRANSACTION;
   }
 
+  /** The retentions that guard the core's leases (the app refuses one not longer than its lease). */
+  retentions(): { readonly externalCalls: number; readonly sagasDispatch: number } {
+    return {
+      externalCalls: this.#retentions.externalCallsRetention,
+      sagasDispatch: this.#retentions.sagasDispatchRetention,
+    };
+  }
+
   useClock(clock: () => number): void {
     this.#clock = clock;
   }

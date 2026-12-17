@@ -518,6 +518,14 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     return NO_TRANSACTION;
   }
 
+  /** The retentions that guard the core's leases (the app refuses one not longer than its lease). */
+  retentions(): { readonly externalCalls: number; readonly sagasDispatch: number } {
+    return {
+      externalCalls: this.#retention.externalCallsRetention,
+      sagasDispatch: this.#retention.sagasDispatchRetention,
+    };
+  }
+
   useClock(clock: () => number): void {
     this.#clock = clock;
   }
