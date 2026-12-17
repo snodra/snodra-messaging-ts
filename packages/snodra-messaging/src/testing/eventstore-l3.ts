@@ -24,9 +24,8 @@
  *   (`EventStoreSubscribersActiveError`, naming the members); with none, a reset to `earliest`
  *   replays what the subscription acknowledged, and each target's plan moves the segments as
  *   `EventStoreAdmin.plan` documents.
- * - **No event browser.** This kit has no browser at any level: a store that declares `browse`
- *   makes `no_browser_without_capability` say so on stderr (Go's kit skips it) rather than pass
- *   silently.
+ * - **No event browser.** This kit has no browser interface at any level: a store that declares
+ *   `browse` skips the `no_browser_without_capability` check (every official add-on declares it).
  *
  * The kit uses only `node:assert/strict`, `node:crypto` and the package's public modules: it
  * imports no store client, so a third-party store runs it as is.
@@ -337,17 +336,15 @@ async function deadLetterSourceReceives(kit: EventStoreKit): Promise<void> {
 }
 
 /**
- * Without `browse`: no browser. This kit has no event browser at any level, so a store that
- * declares `browse` cannot be verified: the check says so on stderr rather than passing silently
- * (Go's kit skips it).
+ * Without `browse`: no browser. The runner skips this check for a store declaring `browse`; a
+ * store without it proves the absence.
  */
 async function noBrowserWithoutCapability(kit: EventStoreKit): Promise<void> {
-  if (kit.open().supports('browse')) {
-    process.stderr.write(
-      'event store conformance check `no_browser_without_capability`: the store declares browse; ' +
-        'this kit has no event browser, so the check cannot be verified (a kit difference)\n',
-    );
-  }
+  assert.equal(
+    kit.open().supports('browse'),
+    false,
+    'a store declaring browse is skipped, not run through the no-browser check',
+  );
 }
 
 // ---- the kit's own material --------------------------------------------------------------------

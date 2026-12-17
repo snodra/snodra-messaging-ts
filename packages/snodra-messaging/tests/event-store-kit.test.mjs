@@ -137,13 +137,13 @@ class NoCapStore extends MemoryEventStore {
   }
 }
 
-// A store that declares `browse`: this kit has no event browser, so the no-browser check cannot
-// verify it and says so on stderr rather than passing silently (Go's kit skips it).
+// A store that declares `browse`: this kit has no event browser interface, so the level-3 run
+// skips the no-browser check for it instead of running it.
 class BrowsingStore extends MemoryEventStore {
   name = 'browsing';
-  capabilities = new Set(['browse']);
+  capabilities = new Set(['replay', 'browse', 'lag']);
   supports(capability) {
-    return capability === 'browse';
+    return this.capabilities.has(capability);
   }
 }
 
@@ -154,29 +154,13 @@ test('a store without replay and lag runs the unsupported and unknown forms of e
   await runEventStoreConformance(kit, { level: 3 });
 });
 
-test('a store that declares browse makes the no-browser check say the kit cannot verify it', async () => {
+test('a store that declares browse skips the no-browser check, and the check refuses to run for it', async () => {
   const events = new BrowsingStore();
   const kit = { source: 'conformance.events', open: () => events, markers: new MemoryStore().processed };
-  // `write` on the check's own stderr writes, read back once the check ran.
-  const written = [];
-  const target = process.stderr;
-  const write = target.write.bind(target);
-  target.write = (chunk) => {
-    written.push(typeof chunk === 'string' ? chunk : chunk.toString());
-    return write(chunk);
-  };
-  try {
-    const check = EVENT_STORE_L3_CHECKS.find((one) => one.id === 'no_browser_without_capability');
-    assert.ok(check, 'the kit exposes no_browser_without_capability');
-    await check.run(kit);
-  } finally {
-    target.write = write;
-  }
-  assert.match(
-    written.join(''),
-    /the store declares browse; this kit has no event browser, so the check cannot be verified/,
-    'the check reports the kit difference',
-  );
+  await runEventStoreConformance(kit, { level: 3 });
+  const check = EVENT_STORE_L3_CHECKS.find((one) => one.id === 'no_browser_without_capability');
+  assert.ok(check, 'the kit exposes no_browser_without_capability');
+  await assert.rejects(check.run(kit), /a store declaring browse is skipped/);
 });
 
 test('the package subpath exports the kit, and the core entry point does not', async () => {

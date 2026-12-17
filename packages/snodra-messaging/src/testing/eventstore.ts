@@ -111,8 +111,8 @@ export const EVENT_STORE_CHECKS: readonly EventStoreCheck[] = Object.freeze([
  * Runs every check in order; the first failing one rejects naming itself and the event store, with
  * the check's own failure as the cause. `level` is 2 (the nine level-2 checks, the default) or 3
  * (those nine, then the level-3 checks the store's declared capabilities pick: one of each of the
- * replay and lag pairs, `dead_letter_source_receives` with `native-dead-letter`, and always
- * `no_browser_without_capability`).
+ * replay and lag pairs, `dead_letter_source_receives` with `native-dead-letter`, and
+ * `no_browser_without_capability` only for a store without `browse`).
  */
 export async function runEventStoreConformance(
   kit: EventStoreKit,
@@ -140,7 +140,8 @@ export async function runEventStoreConformance(
 
 /**
  * The level-3 checks a store's declared capabilities pick: exactly one of the replay and lag pairs,
- * then the dead-letter check when the store declares `native-dead-letter`, and the no-browser one.
+ * then the dead-letter check when the store declares `native-dead-letter`, and the no-browser one
+ * only when the store does not declare `browse` (a store declaring it skips the browser checks).
  */
 function capabilityChecks(events: EventStore): readonly EventStoreCheck[] {
   const checks: EventStoreCheck[] = [
@@ -152,7 +153,9 @@ function capabilityChecks(events: EventStore): readonly EventStoreCheck[] {
   if (events.supports('native-dead-letter')) {
     checks.push(levelThree('dead_letter_source_receives'));
   }
-  checks.push(levelThree('no_browser_without_capability'));
+  if (!events.supports('browse')) {
+    checks.push(levelThree('no_browser_without_capability'));
+  }
   return checks;
 }
 

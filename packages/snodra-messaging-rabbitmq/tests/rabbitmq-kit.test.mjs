@@ -182,17 +182,17 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
       });
     });
 
-    await t.test('the level-3 kit runs the four capability checks this store picks, and passes them', async () => {
+    await t.test('the level-3 kit runs the three capability checks this store picks, and passes them', async () => {
       const events = store();
-      // The store declares lag and native-dead-letter and neither replay nor browse, so the kit
-      // picks one of each pair: admin_without_replay_is_unsupported, lag_counts_unacked,
-      // dead_letter_source_receives (the .dlt stream exists) and no_browser_without_capability.
-      assert.deepEqual([...events.capabilities].sort(), ['lag', 'native-dead-letter']);
+      // The store declares browse, lag and native-dead-letter and not replay, so the kit picks
+      // admin_without_replay_is_unsupported, lag_counts_unacked and dead_letter_source_receives
+      // (the .dlt stream exists); browse skips the no-browser check.
+      assert.deepEqual([...events.capabilities].sort(), ['browse', 'lag', 'native-dead-letter']);
       assert.equal(events.supports('replay'), false);
-      assert.equal(events.supports('browse'), false);
+      assert.equal(events.supports('browse'), true);
       assert.equal(EVENT_STORE_L3_CHECKS.length, 6, 'the kit’s six level-3 checks');
-      // Nine level-2 checks plus the four the capabilities pick (not replay_… nor lag_unknown_…).
-      assert.equal(EVENT_STORE_CHECKS.length + 4, 13, 'the level-3 run is thirteen checks');
+      // Nine level-2 checks plus the three the capabilities pick (not replay_…, lag_unknown_… or no_browser_…).
+      assert.equal(EVENT_STORE_CHECKS.length + 3, 12, 'the level-3 run is twelve checks');
       await runEventStoreConformance(
         { source: await create(PARTITIONS), open: () => store(), markers: new MemoryStore().processed },
         { level: 3 },
@@ -513,8 +513,8 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
 
     await t.test('the store declares lag and native-dead-letter, and admin is unsupported without replay', () => {
       const events = store();
-      assert.deepEqual([...events.capabilities].sort(), ['lag', 'native-dead-letter']);
-      assert.equal(events.supports('browse'), false);
+      assert.deepEqual([...events.capabilities].sort(), ['browse', 'lag', 'native-dead-letter']);
+      assert.equal(events.supports('browse'), true);
       assert.equal(events.supports('replay'), false);
       assert.throws(
         () => events.admin({ name: `orders.admin.${suffix}`, source: `snodra.events.${suffix}.1` }),

@@ -233,13 +233,13 @@ test('the event-store errors carry their stable codes and messages', () => {
   }
 });
 
-test('the memory store declares lag and replay, and refuses an admin without a name or source', () => {
+test('the memory store declares replay, browse and lag, and refuses an admin without a name or source', () => {
   const store = new MemoryEventStore();
   assert.equal(store.name, 'memory');
-  assert.deepEqual([...store.capabilities], ['lag', 'replay']);
+  assert.deepEqual([...store.capabilities].sort(), ['browse', 'lag', 'replay']);
   assert.equal(store.supports('lag'), true);
   assert.equal(store.supports('replay'), true);
-  assert.equal(store.supports('browse'), false);
+  assert.equal(store.supports('browse'), true);
   assert.equal(store.supports('native-dead-letter'), false);
   const admin = store.admin(SPEC);
   assert.equal(typeof admin.members, 'function');

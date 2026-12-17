@@ -122,17 +122,16 @@ test('the Kafka event store passes the kit and the pinned wire rules against a r
     };
   };
   try {
-    await t.test('the event-store kit passes all thirteen checks at level 3', async () => {
+    await t.test('the event-store kit passes all twelve checks at level 3', async () => {
       const source = await topic();
-      // The store declares lag, the native dead-letter source and replay: the nine, then the
-      // replay, lag and dead-letter forms and the no-browser check, thirteen in all.
-      assert.deepEqual([...store().capabilities].sort(), ['lag', 'native-dead-letter', 'replay']);
+      // The store declares replay, browse, lag and the native dead-letter source: the nine, then
+      // the replay, lag and dead-letter forms, twelve in all; browse skips the no-browser check.
+      assert.deepEqual([...store().capabilities].sort(), ['browse', 'lag', 'native-dead-letter', 'replay']);
       assert.equal(EVENT_STORE_CHECKS.length, 9, 'the kit’s nine level-2 checks');
       const picked = [
         'replay_from_earliest_redelivers_history',
         'lag_counts_unacked',
         'dead_letter_source_receives',
-        'no_browser_without_capability',
       ];
       for (const id of picked) {
         assert.ok(

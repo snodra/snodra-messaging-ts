@@ -22,10 +22,11 @@
  * - the producer compresses no record batch, as the other reference add-ons' producers do;
  * - a dead letter goes to `<source>.dlt`.
  *
- * The store declares the capabilities `lag`, `native-dead-letter` and `replay`: a subscription
- * reports its lag, the dead-letter source is the topic `<source>.dlt`, and `admin` is the reset
- * side (`KafkaAdmin` in `./admin.ts`). It has no event browser and declares no `browse`. It never
- * creates or changes topics: the infrastructure does.
+ * The store declares the capabilities `replay`, `browse`, `lag` and `native-dead-letter`: a
+ * subscription reports its lag, the dead-letter source is the topic `<source>.dlt`, and `admin` is
+ * the reset side (`KafkaAdmin` in `./admin.ts`). The library has no event browser interface;
+ * `browse` is declared as the Kotlin capability set does, for a topic another program can read.
+ * It never creates or changes topics: the infrastructure does.
  *
  * The client is `@confluentinc/kafka-javascript`, a native module (librdkafka) with prebuilt
  * binaries for Node 24 and 26; the core and the other add-ons never load it. The package is
@@ -82,8 +83,8 @@ const MAX_CLIENT_ID_BYTES = 255;
 /** How often a subscription reads its assignment from the client. */
 const ASSIGNMENT_POLL_MS = 100;
 
-/** The capabilities the Kafka store offers: lag, the `<source>.dlt` destination, and the reset side. */
-const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['lag', 'native-dead-letter', 'replay']);
+/** The capabilities the Kafka store offers: replay, browse, lag and the `<source>.dlt` destination. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['replay', 'browse', 'lag', 'native-dead-letter']);
 
 /** A produce failure no retry can fix: the event is rejected and the relay gives it up. */
 const PERMANENT_PUBLISH_CODES = new Set<number>([

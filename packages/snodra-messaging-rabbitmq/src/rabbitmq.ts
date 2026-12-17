@@ -30,10 +30,10 @@
  * - a dead letter goes to the plain stream `<source>.dlt`;
  * - every connection of the store is named `snodra-messaging`.
  *
- * The store declares `lag` and `native-dead-letter`; it has no event browser and declares no
- * `browse`, and the reset side (`replay`) arrives with the level-3 phase, so `admin` throws
- * `EventStoreUnsupportedError('replay')`. It never creates or changes streams: the infrastructure
- * does.
+ * The store declares `browse`, `lag` and `native-dead-letter` (the library has no event browser
+ * interface; `browse` is declared as the Kotlin capability set does, for streams another program
+ * can read), and no `replay` yet, so `admin` throws `EventStoreUnsupportedError('replay')`. It
+ * never creates or changes streams: the infrastructure does.
  *
  * The client is `rabbitmq-stream-js-client` 1.1.0, pure JavaScript, with the one patch
  * `src/client-patch.ts` carries: the client has no parameter for the `snodra-member` subscribe
@@ -138,8 +138,8 @@ const FRAME_TOO_LARGE = 14;
 const STREAM_DOES_NOT_EXIST = 2;
 const NO_OFFSET = 19;
 
-/** The capabilities the level-2 store offers: lag, and the `<source>.dlt` destination. */
-const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['lag', 'native-dead-letter']);
+/** The capabilities the level-2 store offers: browse, lag and the `<source>.dlt` destination. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['browse', 'lag', 'native-dead-letter']);
 
 /** How the store reaches RabbitMQ, and the add-on's own bounds. */
 export interface RabbitMQConfig {

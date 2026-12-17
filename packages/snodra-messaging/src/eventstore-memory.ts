@@ -11,9 +11,10 @@
  *   member only after the one holding it saw it revoked or closed. There is no drop notification: an
  *   instance that stops calling `next` keeps its segments until it closes. The committed positions
  *   are kept per name in memory.
- * - **Capabilities** `lag` and `replay`: `segments()` reports a lag and `admin` moves the committed
- *   positions; the store declares no `browse` and no `native-dead-letter` (the dead letters stay in
- *   the message store).
+ * - **Capabilities** `replay`, `browse` and `lag`: `segments()` reports a lag, `admin` moves the
+ *   committed positions, and `browse` is declared as the Kotlin capability set does (the library
+ *   has no event browser interface); no `native-dead-letter` (the dead letters stay in the message
+ *   store).
  * - **Not durable**: it keeps every event it is given until the process ends, and loses them all
  *   then. Bounding what it holds is the caller's concern (a test, a demo); the constructor warns
  *   that it is not durable.
@@ -53,8 +54,8 @@ export const MAX_SEGMENTS = 1024;
 /** The store's name, reported to the hub as the processors' event store. */
 const NAME = 'memory';
 
-/** What the store offers: `lag`, because `segments()` reports a lag, and `replay`, its `admin`. */
-const CAPABILITIES: ReadonlySet<Capability> = new Set(['lag', 'replay']);
+/** What the store offers: replay, browse (as the Kotlin capability set does) and lag. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set(['replay', 'browse', 'lag']);
 
 /** One subscription name's committed positions, its members (in joining order) and which member holds each segment. */
 class Group {
