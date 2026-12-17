@@ -40,6 +40,73 @@ test('an optional field given null reads as absent, for every field type includi
   assert.deepEqual(Optional({ count: null, big: null, text: null }), {});
 });
 
+test('an optional field without a value is written as null, nested fields and collections included', () => {
+  const Optional = message('fixtures.OptionalWritten', {
+    shape: t.object({
+      count: t.optional(t.integer()),
+      big: t.optional(t.int64()),
+      text: t.optional(t.string()),
+      nested: t.optional(t.object({ id: t.string() })),
+      tags: t.optional(t.set(t.string())),
+      labels: t.optional(t.map(t.integer())),
+      note: t.optional(t.nullable(t.string())),
+    }),
+  });
+  assert.equal(
+    encode(Optional, {}),
+    '{"count":null,"big":null,"text":null,"nested":null,"tags":null,"labels":null,"note":null}',
+  );
+  assert.equal(
+    encode(Optional, Optional({})),
+    '{"count":null,"big":null,"text":null,"nested":null,"tags":null,"labels":null,"note":null}',
+    'a value the definition built writes the absent optionals as null too',
+  );
+  assert.equal(
+    encode(Optional, {
+      count: 1,
+      big: 9007199254740993n,
+      nested: { id: 'i' },
+      tags: new Set(['a']),
+      labels: { x: 2 },
+      note: null,
+    }),
+    '{"count":1,"big":9007199254740993,"text":null,"nested":{"id":"i"},"tags":["a"],"labels":{"x":2},"note":null}',
+  );
+  const Outer = message('fixtures.OptionalOuter', {
+    shape: t.object({
+      inner: t.object({
+        count: t.optional(t.integer()),
+        big: t.optional(t.int64()),
+        items: t.array(t.object({ n: t.optional(t.integer()) })),
+      }),
+    }),
+  });
+  assert.equal(encode(Outer, { inner: { items: [{}] } }), '{"inner":{"count":null,"big":null,"items":[{"n":null}]}}');
+  const InMap = message('fixtures.OptionalMap', {
+    shape: t.object({ entries: t.map(t.object({ n: t.optional(t.integer()) })) }),
+  });
+  assert.equal(encode(InMap, { entries: { a: {} } }), '{"entries":{"a":{"n":null}}}');
+});
+
+test('nested object and array integers validate their exact source token, never a rounded number', () => {
+  const Nested = message('fixtures.NestedInteger', {
+    shape: t.object({ n: t.object({ j: t.integer() }), values: t.array(t.integer()) }),
+  });
+  assert.deepEqual(decode(Nested, '{"n":{"j":3},"values":[1,2]}'), { n: { j: 3 }, values: [1, 2] });
+  assert.deepEqual(decode(Nested, '{"n":{"j":1.5e1},"values":[2.0,1e1]}'), {
+    n: { j: 15 },
+    values: [2, 10],
+  });
+  for (const bad of [
+    '{"n":{"j":4503599627370496.5},"values":[]}',
+    '{"n":{"j":1},"values":[4503599627370496.5]}',
+    '{"n":{"j":-4503599627370496.5},"values":[]}',
+    '{"n":{"j":4503599627370497.5},"values":[]}',
+  ]) {
+    assert.throws(() => decode(Nested, bad), InvalidRequestError, bad);
+  }
+});
+
 test('a timestamp follows the table: zones, at most nine fraction digits, no comma, no bare dates', () => {
   const Event = message('fixtures.Event', { shape: t.object({ at: t.timestamp() }) });
   for (const bad of [

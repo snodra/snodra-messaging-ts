@@ -1,14 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { InvalidRequestError } from './internal/errors.js';
-import {
-  decodeObjectPayloadOptional,
-  encodeObjectPayload,
-  int64FromToken,
-  integerFromToken,
-  MAX_INT64,
-  MIN_INT64,
-} from './internal/payload.js';
+import { encodeObjectPayload, int64FromToken, integerFromToken, MAX_INT64, MIN_INT64 } from './internal/payload.js';
 import { setOwn } from './internal/record.js';
 import { canonicalJson, checkSchemaDocument, generateSchema, type Json } from './schema.js';
 import type { t } from './shape.js';
@@ -195,15 +188,9 @@ export function decodeMessageValue(definition: MessageDefinitionLike, bytes: Uin
 }
 
 export function decodeShapeValue(shape: t.Shape, bytes: Uint8Array): unknown {
-  const base = unwrap(shape);
   let wire: unknown;
   try {
-    const hasInt64 = containsInt64(shape);
-    wire = hasInt64
-      ? decodeJsonWithNumberTokens(bytes)
-      : base.kind === 'object'
-        ? decodeObjectPayloadOptional(bytes, topLevelIntegerNames(shape))
-        : decodeJsonValue(bytes);
+    wire = decodeJsonWithNumberTokens(bytes);
   } catch (error) {
     if (error instanceof InvalidRequestError) {
       throw error;
@@ -216,56 +203,6 @@ export function decodeShapeValue(shape: t.Shape, bytes: Uint8Array): unknown {
     throw new InvalidRequestError('the payload is undefined');
   }
   return normalized;
-}
-
-function topLevelIntegerNames(shape: t.Shape): string[] {
-  const base = unwrap(shape);
-  if (base.kind !== 'object') {
-    return [];
-  }
-  const names: string[] = [];
-  for (const [name, field] of Object.entries(base.fields)) {
-    if (unwrap(field).kind === 'integer') {
-      names.push(name);
-    }
-  }
-  return names;
-}
-
-function decodeJsonValue(bytes: Uint8Array): unknown {
-  let text: string;
-  try {
-    text = decoder.decode(bytes);
-  } catch {
-    throw new InvalidRequestError('the payload is not valid UTF-8');
-  }
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    throw new InvalidRequestError(`the payload is not valid JSON: ${(error as Error).message}`);
-  }
-}
-
-/** True when any field of `shape` is a `t.int64()`. */
-function containsInt64(shape: t.Shape, seen: Set<t.Shape> = new Set()): boolean {
-  if (seen.has(shape)) return false;
-  seen.add(shape);
-  switch (shape.kind) {
-    case 'int64':
-      return true;
-    case 'optional':
-    case 'nullable':
-      return containsInt64(shape.inner, seen);
-    case 'array':
-    case 'set':
-      return containsInt64(shape.item, seen);
-    case 'map':
-      return containsInt64(shape.value, seen);
-    case 'object':
-      return Object.values(shape.fields).some((field) => containsInt64(field, seen));
-    default:
-      return false;
-  }
 }
 
 /** Parses JSON keeping every number as its exact token under a `NumberToken`. */
@@ -637,10 +574,13 @@ function toWire(shape: t.Shape, value: unknown): WireValue | undefined {
     case 'object': {
       const fields: Record<string, WireValue> = {};
       for (const [name, field] of Object.entries(shape.fields)) {
-        if (!Object.hasOwn(value as object, name)) continue;
         const item = (value as Record<string, unknown>)[name];
-        if (item === undefined) continue;
-        setOwn(fields, name, toWire(field, item) as WireValue);
+        if (Object.hasOwn(value as object, name) && item !== undefined) {
+          setOwn(fields, name, toWire(field, item) as WireValue);
+        } else if (isOptionalField(field)) {
+          // `library-authors/messages.md`: an optional field without a value is written as null.
+          setOwn(fields, name, null);
+        }
       }
       return fields;
     }
