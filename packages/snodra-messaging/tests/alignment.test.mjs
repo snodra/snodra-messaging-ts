@@ -30,6 +30,7 @@ const Charge = message('orders.Charge', { shape: t.object({ amount: t.integer() 
 const Receipt = message('orders.Receipt', { shape: t.object({ ok: t.boolean() }) });
 const ListItems = message('orders.ListItems', { shape: t.object({ prefix: t.string() }) });
 const Item = message('orders.Item', { shape: t.object({ id: t.string() }) });
+const ConstructorMessage = message('constructor', { shape: t.object({ value: t.string() }) });
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -59,6 +60,8 @@ test('the public API exposes the shared buses, processor control and shutdown', 
   assert.equal(app.send, undefined);
   assert.equal(app.query, undefined);
   assert.equal(app.gather, undefined);
+  assert.equal(app.scatterGather, undefined);
+  assert.equal(app.scatterGatherStream, undefined);
   assert.equal(app.stream, undefined);
   assert.equal(app.subscribe, undefined);
   assert.equal(app.publish, undefined);
@@ -142,6 +145,36 @@ test('aPriorityPerCallReachesTheRequest', async (t) => {
   assert.equal(fourth.priority, 4);
   replyTo(fourth);
   await defaultedQuery;
+});
+
+test('a priority default reads only own entries of settings.priorities', async (t) => {
+  const hub = scriptedHub();
+  const app = new App(
+    {
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
+      alwaysRouteThroughHub: true,
+    },
+    { dial: () => hub.client },
+  );
+  await startApp(t, app, hub);
+  const call = app.commands.send(ConstructorMessage({ value: 'x' }), Receipt);
+  await flush();
+  const request = requests(hub)[0];
+  assert.equal(request.priority, 0);
+  hub.send(
+    ServerMessage.create({
+      message: {
+        $case: 'reply',
+        reply: Reply.create({
+          requestId: request.id,
+          result: { $case: 'payload', payload: encoder.encode('{"ok":true}') },
+        }),
+      },
+    }),
+  );
+  await call;
 });
 
 test('scatterGatherStream yields each part as it arrives, then the failure after it', async (t) => {

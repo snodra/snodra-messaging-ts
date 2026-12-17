@@ -1906,7 +1906,7 @@ export class App {
    * the request was written sends the hub a `Cancel`.
    */
   /** @internal */
-  async scatterGather<ReplyShape extends t.Shape>(
+  async scatterGatherQuery<ReplyShape extends t.Shape>(
     request: unknown,
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
@@ -1987,7 +1987,7 @@ export class App {
    * the later parts without sending a `Cancel`.
    */
   /** @internal */
-  scatterGatherStream<ReplyShape extends t.Shape>(
+  scatterGatherStreamQuery<ReplyShape extends t.Shape>(
     request: unknown,
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
@@ -3686,6 +3686,9 @@ export class App {
   private priorityOf(type: string, options: SendOptions): number {
     const value = options.priority;
     if (value === undefined) {
+      if (!Object.hasOwn(this.settings.priorities, type)) {
+        return 0;
+      }
       return this.settings.priorities[type] ?? 0;
     }
     if (!Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
@@ -4530,7 +4533,7 @@ export class QueryBus {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<Gathered<t.InferShape<ReplyShape>>> {
-    return this.app.scatterGather(request, reply, options);
+    return this.app.scatterGatherQuery(request, reply, options);
   }
 
   /** A scatter-gather read as the parts arrive. */
@@ -4539,7 +4542,7 @@ export class QueryBus {
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): AsyncIterableIterator<GatherPart<t.InferShape<ReplyShape>>> {
-    return this.app.scatterGatherStream(request, reply, options);
+    return this.app.scatterGatherStreamQuery(request, reply, options);
   }
 
   /** A streaming query: an async iterable of the handler's items. */
