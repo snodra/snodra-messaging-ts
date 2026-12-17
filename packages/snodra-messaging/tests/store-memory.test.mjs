@@ -121,7 +121,7 @@ test('external-call changes survive rollback and a stale snapshot or owner canno
   await assert.rejects(
     store.transaction(async () => {
       assert.equal(await calls.insert(call), true);
-      const stale = { ...call, attempts: 0 };
+      const stale = { ...call, leaseUntilMs: BASE + 9, attempts: 0 };
       assert.equal(await calls.expire(stale, BASE + 11), false);
       assert.equal(await calls.takeOver(stale, 'second', BASE + 20, BASE + 11), undefined);
       const taken = await calls.takeOver({ ...call }, 'second', BASE + 20, BASE + 11);
@@ -144,6 +144,22 @@ test('external-call changes survive rollback and a stale snapshot or owner canno
     leaseUntilMs: undefined,
   });
   assert.equal(await calls.insert(call), false);
+});
+
+test('an external call as read compares its owner and lease, never its attempts or update time', async () => {
+  const store = new MemoryStore();
+  const calls = store.external;
+  const call = {
+    key: 'legacy',
+    status: 'IN_PROGRESS',
+    attempts: 1,
+    updatedAtMs: BASE,
+    leaseUntilMs: BASE + 10,
+    owner: 'first',
+  };
+  await calls.insert(call);
+  assert.equal(await calls.expire({ ...call, attempts: 7, updatedAtMs: BASE + 123 }, BASE + 11), true);
+  assert.equal((await calls.find('legacy')).status, 'UNKNOWN');
 });
 
 function saga(id, startKey) {

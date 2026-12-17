@@ -2097,7 +2097,7 @@ consumerTest('status() reports the processor from memory, and FAILING lasts its 
     assert.equal(status.replaying, false);
     assert.equal(status.operationId, '');
     assert.equal(status.eventStore, 'memory');
-    assert.deepEqual(status.capabilities, ['lag', 'replay']);
+    assert.deepEqual(status.capabilities, ['browse', 'lag', 'replay']);
     assert.equal(status.segments.length, 1);
     assert.equal(status.segments[0].segment, '0');
     assert.equal(status.segments[0].committed, '1');
