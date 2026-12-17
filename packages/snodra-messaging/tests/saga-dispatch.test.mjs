@@ -72,9 +72,9 @@ function appHarness(
   };
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'orders-1',
-      ...(hub ? { address: 'static://hub:7000' } : { hubEnabled: false }),
+      serviceName: 'orders-service',
+      instanceId: 'orders-1',
+      ...(hub ? { hubAddress: 'static://hub:7000' } : { hubEnabled: false }),
       consumerEnabled: false,
       outboxEnabled: false,
       ...settings,
@@ -115,15 +115,15 @@ async function relayHarness(
     telemetry,
     random,
     settings: {
-      sagaRelayPollIntervalMs: 500,
-      sagaRelayLeaseMs: 30_000,
-      sagaRelaySendTimeoutMs: 60_000,
-      sagaRelayMaxAttempts: 10,
-      sagaRelayInitialBackoffMs: 1000,
-      sagaRelayMaxBackoffMs: 300_000,
+      sagasRelayPollInterval: 500,
+      sagasRelayLease: 30_000,
+      sagasRelaySendTimeout: 60_000,
+      sagasRelayMaxAttempts: 10,
+      sagasRelayInitialBackoff: 1000,
+      sagasRelayMaxBackoff: 300_000,
       ...settings,
     },
-    command: () => ({ send, timeoutMs: settings.sagaRelaySendTimeoutMs ?? 60_000, throughHub: false }),
+    command: () => ({ send, timeoutMs: settings.sagasRelaySendTimeout ?? 60_000, throughHub: false }),
     local: { dispatch },
     nextOutboxSeq: () => ++seq,
   });
@@ -276,7 +276,7 @@ for (const [label, code, details, reason] of wireCases) {
     const hub = scriptedHub();
     const { app, queue, counts, clock } = appHarness(t, {
       hub,
-      settings: { sagaRelayMaxAttempts: 1, retry: { maxAttempts: 3, initialBackoffMs: 1, maxBackoffMs: 1 } },
+      settings: { sagasRelayMaxAttempts: 1, retry: { maxAttempts: 3, initialBackoffMs: 1, maxBackoffMs: 1 } },
     });
     await queue.record([entry('a', 0)]);
     await app.start();
@@ -292,7 +292,7 @@ for (const [label, code, details, reason] of wireCases) {
 }
 
 relayTest('a local adapter marker is transient, and a short relay timeout abandons a hung local adapter', async (t) => {
-  const { app, queue, clock } = appHarness(t, { settings: { sagaRelaySendTimeoutMs: 20 } });
+  const { app, queue, clock } = appHarness(t, { settings: { sagasRelaySendTimeout: 20 } });
   const calls = [];
   app.commandHandler(Charge, Reply, (_value, context) => {
     calls.push(context);
@@ -361,7 +361,7 @@ relayTest('positive jitter is capped and huge backoffs persist a representable d
       throw new Error('again');
     },
     random: () => 1,
-    settings: { sagaRelayInitialBackoffMs: 275_000 },
+    settings: { sagasRelayInitialBackoff: 275_000 },
   });
   await queue.record([entry('a', 0)]);
   await relay.runOnce();
@@ -373,9 +373,9 @@ relayTest('positive jitter is capped and huge backoffs persist a representable d
       throw new Error('again');
     },
     settings: {
-      sagaRelayLeaseMs: Number.MAX_SAFE_INTEGER,
-      sagaRelayInitialBackoffMs: Number.MAX_SAFE_INTEGER,
-      sagaRelayMaxBackoffMs: Number.MAX_SAFE_INTEGER,
+      sagasRelayLease: Number.MAX_SAFE_INTEGER,
+      sagasRelayInitialBackoff: Number.MAX_SAFE_INTEGER,
+      sagasRelayMaxBackoff: Number.MAX_SAFE_INTEGER,
     },
   });
   const claimLease = huge.queue.claimLease.bind(huge.queue);
@@ -445,7 +445,7 @@ for (const lease of [60, 1]) {
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
     t.after(release.resolve);
-    const settings = { sagaRelayLeaseMs: lease };
+    const settings = { sagasRelayLease: lease };
     const owner = await relayHarness(t, {
       settings,
       send: () => {
@@ -487,7 +487,7 @@ for (const lease of [60, 1]) {
 relayTest('loss of a lease aborts the send and leaves its result and the later entry untouched', async (t) => {
   const started = Promise.withResolvers();
   const { relay, queue, clock } = await relayHarness(t, {
-    settings: { sagaRelayLeaseMs: 60 },
+    settings: { sagasRelayLease: 60 },
     send: (_request, signal) => {
       started.resolve(signal);
       return new Promise(() => {});
@@ -511,7 +511,7 @@ relayTest('a reply arriving after a lease takeover cannot mark the old entry sen
   const started = Promise.withResolvers();
   const reply = Promise.withResolvers();
   const { relay, queue, clock } = await relayHarness(t, {
-    settings: { sagaRelayLeaseMs: 60 },
+    settings: { sagasRelayLease: 60 },
     send: () => {
       started.resolve();
       return reply.promise;
@@ -534,7 +534,7 @@ for (const outcome of ['success', 'retry', 'permanent']) {
     const renewed = Promise.withResolvers();
     const acknowledge = Promise.withResolvers();
     const { relay, queue, clock } = await relayHarness(t, {
-      settings: { sagaRelayLeaseMs: 60 },
+      settings: { sagasRelayLease: 60 },
       send: (_request, signal) => {
         entered.resolve(signal);
         return reply.promise;
@@ -575,7 +575,7 @@ for (const refused of [false, true]) {
   relayTest(`a late outbox ${refused ? 'refusal' : 'append'} cannot settle the event after takeover`, async (t) => {
     const entered = Promise.withResolvers();
     const reply = Promise.withResolvers();
-    const { relay, queue, store, clock, counts } = await relayHarness(t, { settings: { sagaRelayLeaseMs: 60 } });
+    const { relay, queue, store, clock, counts } = await relayHarness(t, { settings: { sagasRelayLease: 60 } });
     const append = store.outbox.append.bind(store.outbox);
     store.outbox.append = async (record, tx) => {
       if (!refused) await append(record, tx);
@@ -796,7 +796,7 @@ for (const mode of ['no-handler', 'ended']) {
 relayTest(
   'a failing notice retries independently with backoff and gives up without sending the command again',
   async (t) => {
-    const { app, store, clock, queue, counts, published } = appHarness(t, { settings: { sagaRelayMaxAttempts: 3 } });
+    const { app, store, clock, queue, counts, published } = appHarness(t, { settings: { sagasRelayMaxAttempts: 3 } });
     const attempts = [];
     const succeeded = [];
     app.eventHandler(SagaCommandFailed, () => {
@@ -873,8 +873,8 @@ relayTest(
     const store = new MemoryStore();
     const staleHandler = Promise.withResolvers();
     const resumeStale = Promise.withResolvers();
-    const old = appHarness(t, { clock, store, settings: { sagaRelayLeaseMs: 60 } });
-    const peer = appHarness(t, { clock, store, settings: { sagaRelayLeaseMs: 60 } });
+    const old = appHarness(t, { clock, store, settings: { sagasRelayLease: 60 } });
+    const peer = appHarness(t, { clock, store, settings: { sagasRelayLease: 60 } });
     const effects = [];
     for (const { app } of [old, peer]) {
       app.eventHandler(SagaCommandFailed, async () => {
@@ -927,10 +927,10 @@ for (const lease of [60, 1]) {
   relayTest(`a slow notice consumes both attempts and gives up under a ${lease} ms configured lease`, async (t) => {
     const { app, store, queue, clock, counts } = appHarness(t, {
       settings: {
-        sagaRelayLeaseMs: lease,
-        sagaRelayPollIntervalMs: 1,
-        sagaRelayMaxAttempts: 2,
-        sagaRelayInitialBackoffMs: 10,
+        sagasRelayLease: lease,
+        sagasRelayPollInterval: 1,
+        sagasRelayMaxAttempts: 2,
+        sagasRelayInitialBackoff: 10,
       },
     });
     const budget = lease === 1 ? 15 : 30;
@@ -993,7 +993,7 @@ relayTest('a stalled clock does not redeliver the same expired notice within one
   let deliveries = 0;
   const { relay, queue, counts } = await relayHarness(t, {
     clock,
-    settings: { sagaRelayLeaseMs: 60, sagaRelayMaxAttempts: 2 },
+    settings: { sagasRelayLease: 60, sagasRelayMaxAttempts: 2 },
     dispatch: async () => {
       deliveries += 1;
       clock.jump(61);
@@ -1040,7 +1040,7 @@ for (const [path, lateAt] of [
     const ordinary = path === 'ordinary';
     const { app, store, queue, clock, counts } = appHarness(testContext, {
       sagaDefinition: ordinary ? payment() : def,
-      settings: { sagaRelayLeaseMs: 1, sagaMaxAttempts: 1 },
+      settings: { sagasRelayLease: 1, sagasMaxAttempts: 1 },
     });
     const claim = queue.claimDueNotice.bind(queue);
     queue.claimDueNotice = async (...args) => {
@@ -1128,7 +1128,7 @@ relayTest('the relay waits beyond the hub guard even when the derived wait excee
   const { app, queue } = appHarness(t, {
     hub,
     clock,
-    settings: { sagaRelaySendTimeoutMs: 1, sagaRelayLeaseMs: Number.MAX_SAFE_INTEGER },
+    settings: { sagasRelaySendTimeout: 1, sagasRelayLease: Number.MAX_SAFE_INTEGER },
   });
   await queue.record([entry('a', 0)]);
   await app.start();

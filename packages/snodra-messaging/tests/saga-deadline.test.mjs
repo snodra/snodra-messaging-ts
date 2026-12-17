@@ -64,7 +64,7 @@ async function harness(t, def, { counts = true, lease = 20, now = 0 } = {}) {
       stage,
       clock: workerClock,
       telemetry,
-      settings: { deadlineLeaseMs: lease, deadlinePollIntervalMs: 100 },
+      settings: { deadlinesLease: lease, deadlinesPollInterval: 100 },
     });
     t.after(() => worker.stop());
     return worker;
@@ -82,7 +82,7 @@ function appHarness(t, def, { store = new MemoryStore(), clock = fakeClock(), se
   };
   const app = new App(
     {
-      service: 'orders-service',
+      serviceName: 'orders-service',
       hubEnabled: false,
       consumerEnabled: false,
       outboxEnabled: false,
@@ -140,7 +140,7 @@ for (const hubEnabled of [false, true]) {
     let stopping;
     let dials = 0;
     const { app, store, deadlines, clock } = appHarness(t, payment(), {
-      settings: { hubEnabled, ...(hubEnabled ? { address: 'static://hub:7000' } : {}), outboxEnabled: true },
+      settings: { hubEnabled, ...(hubEnabled ? { hubAddress: 'static://hub:7000' } : {}), outboxEnabled: true },
       observe: (started) => {
         stopping = started.stop();
       },
@@ -555,7 +555,7 @@ deadlineTest('the app exposes deadline samples and uses its configured poll inte
   const def = payment().deadline('timeout', {}, () => {});
   const { app, store, deadlines, gauges } = appHarness(t, def, {
     clock,
-    settings: { deadlinePollIntervalMs: interval },
+    settings: { deadlinesPollInterval: interval },
   });
   await seed(store);
   await deadlines.insert(deadline('due', { claimedUntilMs: 1, claimedBy: 'other-scheduler' }));

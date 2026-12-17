@@ -71,7 +71,7 @@ test('App guards and forwards every saga hook with its receiver', () => {
       if (hook === 'sagaEvent') throw new Error('metrics offline');
     };
   }
-  const app = new App({ service: 'orders-service', hubEnabled: false }, { telemetry });
+  const app = new App({ serviceName: 'orders-service', hubEnabled: false }, { telemetry });
   const { warnings, restore } = captureWarnings();
   try {
     for (const [hook, ...args] of sagaHooks) {
@@ -86,7 +86,7 @@ test('App guards and forwards every saga hook with its receiver', () => {
 });
 
 test('a telemetry implementation without the new hooks remains usable', () => {
-  const app = new App({ service: 'orders-service', hubEnabled: false }, { telemetry: {} });
+  const app = new App({ serviceName: 'orders-service', hubEnabled: false }, { telemetry: {} });
   for (const [hook, ...args] of sagaHooks) {
     app.telemetry[hook](...args);
   }
@@ -139,7 +139,7 @@ function placeOrder() {
 function newApp(hub, telemetry, overrides = {}, options = {}) {
   return track(
     new App(
-      { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+      { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
       { dial: () => hub.client, telemetry, ...options },
     ),
     hub,
@@ -527,9 +527,9 @@ telemetryTest('an invalid traceparent from inject is ignored', async () => {
 // ---- credentials -----------------------------------------------------------------------------
 
 const credentialSettings = resolveSettings({
-  service: 'orders-service',
-  instance: 'instance-1',
-  address: 'static://hub:7000',
+  serviceName: 'orders-service',
+  instanceId: 'instance-1',
+  hubAddress: 'static://hub:7000',
   oauth2TokenUrl: 'https://idp.test/token',
   oauth2ClientSecret: 's3cret',
 });
@@ -608,14 +608,14 @@ telemetryTest('a renewed client certificate is a rotation', async () => {
   const telemetry = new RecordingTelemetry();
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: '127.0.0.1:1',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: '127.0.0.1:1',
       tls: true,
       clientCert: liveCert,
       clientKey: liveKey,
-      reconnectBackoffMinMs: 1,
-      reconnectBackoffMaxMs: 1,
+      reconnectBackoffMin: 1,
+      reconnectBackoffMax: 1,
     },
     { tlsSeams: seams, telemetry },
   );
@@ -778,7 +778,7 @@ telemetryTest('an in-process call runs in its own handling context inside the ca
 telemetryTest('a hubless call records no_handler', async () => {
   const telemetry = new RecordingTelemetry();
   const app = track(
-    new App({ service: 'orders-service', instance: 'instance-1', hubEnabled: false }, { telemetry }),
+    new App({ serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false }, { telemetry }),
     undefined,
     undefined,
   );
@@ -1260,7 +1260,7 @@ telemetryTest('a pre-aborted call of a hubless, stopped or not-started app repor
   };
 
   const hubless = track(
-    new App({ service: 'orders-service', instance: 'instance-1', hubEnabled: false }, { telemetry }),
+    new App({ serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false }, { telemetry }),
     undefined,
     undefined,
   );

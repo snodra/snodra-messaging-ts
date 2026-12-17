@@ -1187,7 +1187,7 @@ export function sagaFixtureStage(
   clock: Clock,
 ): SagaStage {
   const app = new App(
-    { service: 'saga-fixture', address: '', sagasEnabled: true, sagaMaxAttempts: 1 },
+    { serviceName: 'saga-fixture', hubAddress: '', sagasEnabled: true, sagasMaxAttempts: 1 },
     { store: stores.store, eventStore: stores.eventStore, clock },
   );
   app.saga(definition);
@@ -1581,7 +1581,7 @@ export class App {
           return this.externalCalls;
         },
         clock: this.clock,
-        leaseMs: this.settings.externalCallLeaseMs,
+        leaseMs: this.settings.externalCallsLease,
         telemetry: this.telemetry,
         work: this.idempotentWork,
       },
@@ -2308,8 +2308,8 @@ export class App {
       return;
     }
     const input: RegisterInput = {
-      serviceName: this.settings.service,
-      instanceId: this.settings.instance,
+      serviceName: this.settings.serviceName,
+      instanceId: this.settings.instanceId,
       commandTypes: [...this.commandTypes].sort(),
       queryTypes: [...this.queryTypes].sort(),
       sharedQueryTypes: [...this.sharedQueryTypes].sort(),
@@ -2317,9 +2317,11 @@ export class App {
       clientVersion: this.clientVersion,
       contracts: declared.declared.contracts,
       eventContracts: declared.declared.eventContracts,
+      loadFactor: this.settings.loadFactor,
+      tags: this.settings.tags,
     };
     this.pool = new HubPool({
-      address: this.settings.address,
+      address: this.settings.hubAddress,
       targets: this.settings.hubs,
       ...(this.settings.dnsTarget === undefined ? {} : { dnsTarget: this.settings.dnsTarget }),
       dial: this.dial,
@@ -2327,9 +2329,9 @@ export class App {
       credentials: this.credentials,
       presentsCertificate: this.settings.clientCert !== undefined,
       ...(this.random === undefined ? {} : { random: this.random }),
-      backoffMinMs: this.settings.reconnectBackoffMinMs,
-      backoffMaxMs: this.settings.reconnectBackoffMaxMs,
-      statusIntervalMs: this.settings.statusIntervalMs,
+      backoffMinMs: this.settings.reconnectBackoffMin,
+      backoffMaxMs: this.settings.reconnectBackoffMax,
+      statusIntervalMs: this.settings.statusInterval,
       maxConcurrentHandlers: this.settings.maxConcurrentHandlers,
       register: (initialPermits) => ({ ...input, initialPermits }),
       onMessage: (message, connection) => this.route(message, connection),
@@ -2436,7 +2438,7 @@ export class App {
         registry: this.sagas,
         clock: this.clock,
         telemetry: this.telemetry,
-        maxAttempts: this.settings.sagaMaxAttempts,
+        maxAttempts: this.settings.sagasMaxAttempts,
         signal: this.sagaStop.signal,
         ...(this.random === undefined ? {} : { random: this.random }),
         replyVersion: (type) => {
@@ -2539,7 +2541,7 @@ export class App {
     }
     return new EventConsumer({
       processor,
-      prefix: this.settings.subscriptionPrefix ?? this.settings.service,
+      prefix: this.settings.subscriptionPrefix ?? this.settings.serviceName,
       source: this.settings.eventsSource,
       store,
       events: eventStore,
@@ -2547,7 +2549,7 @@ export class App {
       ...(this.sagaStage === undefined ? {} : { sagaStage: this.sagaStage }),
       maxAttempts: this.settings.consumerMaxAttempts,
       deadLetterMode: this.settings.deadLetterMode,
-      deadLetterRetentionMs: this.settings.deadLetterRetentionMs,
+      deadLetterRetentionMs: this.settings.deadLetterRetention,
       backoff: DEFAULT_EVENT_BACKOFF,
       clock: this.clock,
       telemetry: this.telemetry,
@@ -2743,11 +2745,11 @@ export class App {
         eventStore,
         {
           source: this.settings.eventsSource,
-          service: this.settings.service,
-          pollIntervalMs: this.settings.outboxPollIntervalMs,
+          service: this.settings.serviceName,
+          pollIntervalMs: this.settings.outboxPollInterval,
           batchSize: this.settings.outboxBatchSize,
           maxAttempts: this.settings.outboxMaxAttempts,
-          leaseMs: this.settings.outboxLeaseMs,
+          leaseMs: this.settings.outboxLease,
         },
         { clock: this.clock, telemetry: this.telemetry },
       );
@@ -3221,13 +3223,13 @@ export class App {
           failure = new HandlerError(messageOf(error), { cause: error });
           break;
         }
-        const outcome = await served.credit.take(controller.signal, this.settings.streamCreditTimeoutMs, this.clock);
+        const outcome = await served.credit.take(controller.signal, this.settings.streamCreditTimeout, this.clock);
         if (outcome === 'closed') {
           await closeIterator(iterator);
           return;
         }
         if (outcome === 'timeout') {
-          const message = `no credit within ${this.settings.streamCreditTimeoutMs} ms`;
+          const message = `no credit within ${this.settings.streamCreditTimeout} ms`;
           served.end(WireError.create({ requestId: served.id, code: WireErrorCode.TIMEOUT, message }));
           controller.abort();
           await closeIterator(iterator);
@@ -3539,7 +3541,7 @@ export class App {
         );
       }
     }
-    const timeoutMs = options.timeoutMs ?? this.settings.requestTimeoutMs ?? 0;
+    const timeoutMs = options.timeoutMs ?? this.settings.requestTimeout ?? 0;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
       throw new ConfigurationError(
         `timeoutMs must be an integer from 0 to 4294967295, got ${String(options.timeoutMs)}`,
@@ -3793,7 +3795,7 @@ export class App {
   /** One command attempt by wire type, without inheriting the caller or the app's retry policy. */
   private rawSagaRoute(type: string): RawSagaRoute {
     const local = this.localEntry(RequestKind.COMMAND, type);
-    const configured = this.settings.sagaRelaySendTimeoutMs;
+    const configured = this.settings.sagasRelaySendTimeout;
     if (local !== undefined) {
       return {
         throughHub: false,
@@ -3813,7 +3815,7 @@ export class App {
         },
       };
     }
-    const timeoutMs = this.settings.requestTimeoutMs ?? 0;
+    const timeoutMs = this.settings.requestTimeout ?? 0;
     // A hop can start just before the failover deadline. A newly acknowledged hub can name
     // any uint32 bound, so allow that full guard; the call's actual per-hop guard still ends it.
     const guard = (timeoutMs || 0xffffffff) + LOCAL_GUARD_MARGIN_MS;

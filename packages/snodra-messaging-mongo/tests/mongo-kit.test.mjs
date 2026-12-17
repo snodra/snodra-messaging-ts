@@ -366,7 +366,7 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
         if (outcome === 'conflict') conflicts += 1;
       };
       const app = new App(
-        { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+        { serviceName: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
         { store, eventStore: new MemoryEventStore(), telemetry },
       );
       app.saga(

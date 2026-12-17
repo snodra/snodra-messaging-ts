@@ -14,7 +14,7 @@ test('the required variables map onto the library settings', () => {
   assert.equal(env.service, 'conformance-typescript');
   assert.equal(env.instance, 'instance-7');
   assert.equal(env.retry, undefined);
-  assert.equal(env.settings.address, '127.0.0.1:7000,127.0.0.1:7100');
+  assert.equal(env.settings.hubAddress, '127.0.0.1:7000,127.0.0.1:7100');
   assert.equal(env.settings.maxConcurrentHandlers, 64);
   assert.equal(env.settings.alwaysRouteThroughHub, true);
 });
@@ -39,7 +39,7 @@ test('capacity, subscriptions and the credit timeout are positive integers', () 
   });
   assert.equal(env.settings.maxConcurrentHandlers, 4);
   assert.equal(env.settings.maxSubscriptions, 2);
-  assert.equal(env.settings.streamCreditTimeoutMs, 2000);
+  assert.equal(env.settings.streamCreditTimeout, 2000);
   for (const [name, value] of [
     ['CONFORMANCE_CAPACITY', '0'],
     ['CONFORMANCE_MAX_SUBSCRIPTIONS', '-1'],

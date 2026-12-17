@@ -74,7 +74,7 @@ function farm({ hubId = (target) => target, overrides = () => ({}) } = {}) {
 
 function newApp(address, hubs, overrides = {}, options = {}) {
   return new App(
-    { service: 'orders-service', instance: 'instance-1', address, ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: address, ...overrides },
     { dial: hubs.dial, ...options },
   );
 }
@@ -247,7 +247,7 @@ appTest('a request the hub routes before its ack is served before the ack', asyn
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'hub-a:7000,hub-b:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'hub-a:7000,hub-b:7000' },
     { dial },
   );
   let served = 0;
@@ -434,7 +434,7 @@ appTest('every live stream gets an InstanceStatus every status interval', async 
   const app = newApp(
     'hub-a:7000,hub-b:7000',
     hubs,
-    { maxConcurrentHandlers: 5, statusIntervalMs: 200 },
+    { maxConcurrentHandlers: 5, statusInterval: 200 },
     { clock, random: () => 0.5 },
   );
   let release;
@@ -522,7 +522,7 @@ appTest('every status tick carries one ProcessorStatus per started processor, th
   const app = newApp(
     'hub-a:7000',
     hubs,
-    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false },
+    { maxConcurrentHandlers: 5, statusInterval: 200, outboxEnabled: false },
     { clock, store, eventStore, random: () => 0.5 },
   );
   app.eventHandler(PlaceOrder, () => {});
@@ -589,7 +589,7 @@ appTest('the status after a reset reports the rebuilt consumer, not the stopped 
   const app = newApp(
     'hub-a:7000',
     hubs,
-    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false },
+    { maxConcurrentHandlers: 5, statusInterval: 200, outboxEnabled: false },
     { clock, store, eventStore, random: () => 0.5 },
   );
   app.eventHandler(PlaceOrder, () => {});
@@ -672,7 +672,7 @@ appTest('the status cuts a long subscription name at a UTF-8 boundary', async ()
   const app = newApp(
     'hub-a:7000',
     hubs,
-    { maxConcurrentHandlers: 5, statusIntervalMs: 200, outboxEnabled: false, subscriptionPrefix: prefix },
+    { maxConcurrentHandlers: 5, statusInterval: 200, outboxEnabled: false, subscriptionPrefix: prefix },
     { clock, store, eventStore, random: () => 0.5 },
   );
   app.eventHandler(PlaceOrder, () => {});
@@ -860,14 +860,14 @@ appTest('a renewed client certificate is presented at the next connection', asyn
   };
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: '127.0.0.1:1',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: '127.0.0.1:1',
       tls: true,
       clientCert: liveCert,
       clientKey: liveKey,
-      reconnectBackoffMinMs: 1,
-      reconnectBackoffMaxMs: 1,
+      reconnectBackoffMin: 1,
+      reconnectBackoffMax: 1,
     },
     { tlsSeams: seams },
   );
@@ -1065,7 +1065,7 @@ appTest('ready() reports a stop before any ack as RegistrationClosedError', asyn
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial, clock },
   );
   await app.start();

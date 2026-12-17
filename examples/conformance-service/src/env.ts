@@ -91,9 +91,9 @@ export function envFrom(environ: Readonly<Record<string, string | undefined>> = 
   const tls = tlsCa !== undefined || tlsServerName !== undefined || clientCert !== undefined || clientKey !== undefined;
 
   const settings: AppSettings = {
-    service,
-    instance,
-    address: hubs,
+    serviceName: service,
+    instanceId: instance,
+    hubAddress: hubs,
     maxConcurrentHandlers: capacity === undefined ? DEFAULT_CAPACITY : positive('CONFORMANCE_CAPACITY', capacity),
     alwaysRouteThroughHub: true,
     ...(retry === undefined ? {} : { retry }),
@@ -102,7 +102,7 @@ export function envFrom(environ: Readonly<Record<string, string | undefined>> = 
       : { maxSubscriptions: positive('CONFORMANCE_MAX_SUBSCRIPTIONS', maxSubscriptions) }),
     ...(creditTimeout === undefined
       ? {}
-      : { streamCreditTimeoutMs: positive('CONFORMANCE_STREAM_CREDIT_TIMEOUT_MS', creditTimeout) }),
+      : { streamCreditTimeout: positive('CONFORMANCE_STREAM_CREDIT_TIMEOUT_MS', creditTimeout) }),
     ...(token === undefined ? {} : { token }),
     ...(oauth2Url === undefined
       ? {}

@@ -1,12 +1,24 @@
 import { randomUUID } from 'node:crypto';
+import {
+  envDuration,
+  envFlag,
+  envInteger,
+  envIntegerMap,
+  envMap,
+  envNumber,
+  envValue,
+  refuseOldNames,
+  parseInteger,
+} from './env.js';
 import { ConfigurationError } from './errors.js';
 import { OUTBOX_SEND_TIMEOUT_MS } from './internal/outbox.js';
+import { setOwn } from './internal/record.js';
 import { RetryPolicy, type RetryPolicyOptions, retryPolicyOf } from './retry.js';
 
 /** The hub a service dials when `SNODRA_SERVER_ADDRESS` is not set. */
 export const DEFAULT_HUB_ADDRESS = 'static://snodra-server:7000';
 
-/** `Register.initial_permits` when `SNODRA_MAX_CONCURRENT_HANDLERS` is not set. */
+/** `Register.initial_permits` when `SNODRA_SERVER_MAX_CONCURRENT_HANDLERS` is not set. */
 export const DEFAULT_MAX_CONCURRENT_HANDLERS = 256;
 
 /** The reconnect floor, in milliseconds (protocol.md, "Reconnect and backoff"). */
@@ -27,7 +39,6 @@ export const DEFAULT_MAX_SUBSCRIPTIONS = 1024;
 /** The source a service's events go to unless `SNODRA_EVENTS_SOURCE` names another. */
 export const DEFAULT_EVENTS_SOURCE = 'snodra.events';
 
-// TODO(spec-gap): SG-20
 /** The longest wait between two outbox claims unless `SNODRA_OUTBOX_POLL_INTERVAL_MS` says otherwise. */
 export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 200;
 
@@ -40,8 +51,7 @@ export const DEFAULT_OUTBOX_MAX_ATTEMPTS = 10;
 /** How long a claimed outbox batch stays the relay's unless `SNODRA_OUTBOX_LEASE_MS` says otherwise. */
 export const DEFAULT_OUTBOX_LEASE_MS = 120_000;
 
-// TODO(spec-gap): SG-23
-/** The attempts one record's event handlers get in all unless `SNODRA_CONSUMER_MAX_ATTEMPTS` says otherwise. */
+/** The attempts one record's event handlers get in all unless `SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS` says otherwise. */
 export const DEFAULT_CONSUMER_MAX_ATTEMPTS = 5;
 
 /** Where a record its processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`). */
@@ -56,33 +66,82 @@ export const DEFAULT_DEAD_LETTER_RETENTION_MS = 2_592_000_000;
 /** The shortest dead-letter retention, as the references require (`snodra-dlt-*` letters stay parked at least 1 s). */
 export const MIN_DEAD_LETTER_RETENTION_MS = 1000;
 
+/** `SNODRA_SERVER_LOAD_FACTOR` when it is not set. */
+export const DEFAULT_LOAD_FACTOR = 100;
+
+const INT32_MIN = -2_147_483_648;
+const INT32_MAX = 2_147_483_647;
 const UINT32_MAX = 0xffffffff;
 const TIMER_MAX = 0x7fffffff;
 
-const sagaNumberSettings = {
-  sagaMaxAttempts: ['SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, UINT32_MAX],
-  sagaRelayPollIntervalMs: ['SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, TIMER_MAX],
-  sagaRelayLeaseMs: ['SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
-  sagaRelayMaxAttempts: ['SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, UINT32_MAX],
-  sagaRelayInitialBackoffMs: ['SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
-  sagaRelayMaxBackoffMs: ['SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
-  sagaRelaySendTimeoutMs: ['SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, TIMER_MAX],
-  deadlinePollIntervalMs: ['SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, TIMER_MAX],
-  deadlineLeaseMs: ['SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
-  externalCallLeaseMs: ['SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
+/** The old names every library refuses, each with its replacement (`configuration.md`, Old names). */
+export const OLD_NAMES: readonly (readonly [string, string])[] = Object.freeze([
+  ['SNODRA_RECONNECT_BACKOFF_MIN_MS', 'SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS'],
+  ['SNODRA_RECONNECT_BACKOFF_MAX_MS', 'SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS'],
+  ['SNODRA_MAX_CONCURRENT_HANDLERS', 'SNODRA_SERVER_MAX_CONCURRENT_HANDLERS'],
+  ['SNODRA_SERVER_TLS', 'SNODRA_SERVER_TLS_ENABLED'],
+  ['SNODRA_SERVER_TLS_CA', 'SNODRA_SERVER_TLS_CA_FILE'],
+  ['SNODRA_SERVER_TLS_CLIENT_CERT', 'SNODRA_SERVER_TLS_CLIENT_CERT_FILE'],
+  ['SNODRA_SERVER_TLS_CLIENT_KEY', 'SNODRA_SERVER_TLS_CLIENT_KEY_FILE'],
+  ['SNODRA_SERVER_OAUTH2_CA', 'SNODRA_SERVER_OAUTH2_CA_FILE'],
+  ['SNODRA_CONSUMER_ENABLED', 'SNODRA_EVENTS_CONSUMER_ENABLED'],
+  ['SNODRA_CONSUMER_MAX_ATTEMPTS', 'SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS'],
+  ['SNODRA_FORWARD_JWT', 'SNODRA_SECURITY_FORWARD_JWT'],
+  ['SNODRA_KAFKA_BOOTSTRAP', 'SNODRA_KAFKA_BOOTSTRAP_SERVERS'],
+  ['SNODRA_STORE_SQL_DRIVER', 'SNODRA_STORE_SQL_DIALECT'],
+  ['SNODRA_KAFKA_TOPIC', 'SNODRA_EVENTS_SOURCE'],
+  ['SNODRA_KAFKA_DEAD_LETTER_MODE', 'SNODRA_EVENTS_DEAD_LETTER_MODE'],
+  ['SNODRA_KAFKA_DEAD_LETTER_RETENTION_MS', 'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS'],
+]);
+
+const sagaIntegerSettings = {
+  sagasMaxAttempts: ['SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, UINT32_MAX],
+  sagasRelayMaxAttempts: ['SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, UINT32_MAX],
 } as const;
 
-type SagaNumberField = keyof typeof sagaNumberSettings;
-type SagaNumberSettings = Readonly<Record<SagaNumberField, number>>;
+const sagaDurationSettings = {
+  sagasRelayPollInterval: ['SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, TIMER_MAX],
+  sagasRelayLease: ['SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  sagasRelayInitialBackoff: ['SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
+  sagasRelayMaxBackoff: ['SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
+  sagasRelaySendTimeout: ['SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, TIMER_MAX],
+  deadlinesPollInterval: ['SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, TIMER_MAX],
+  deadlinesLease: ['SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  externalCallsLease: ['SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
+} as const;
+
+type SagaIntegerField = keyof typeof sagaIntegerSettings;
+type SagaDurationField = keyof typeof sagaDurationSettings;
+type SagaSettings = Readonly<Record<SagaIntegerField, number>> & Readonly<Record<SagaDurationField, number>>;
 const sagaEnabledVariable = 'SNODRA_SAGAS_ENABLED';
 
 function sagaNumbers(
-  resolveNumber: (field: SagaNumberField, variable: string, fallback: number, min: number, max: number) => number,
-): SagaNumberSettings {
-  const values = {} as Record<SagaNumberField, number>;
-  for (const field of Object.keys(sagaNumberSettings) as SagaNumberField[]) {
-    const [variable, fallback, min, max] = sagaNumberSettings[field];
-    values[field] = resolveNumber(field, variable, fallback, min, max);
+  input: AppSettingsInput,
+  env?: NodeJS.ProcessEnv,
+): SagaSettings {
+  const values = {} as Record<SagaIntegerField | SagaDurationField, number>;
+  for (const field of Object.keys(sagaIntegerSettings) as SagaIntegerField[]) {
+    const [variable, fallback, min, max] = sagaIntegerSettings[field];
+    const fromEnv = env === undefined ? undefined : envInteger(env, variable, min, max);
+    values[field] = checkedInt(
+      `${field} (${variable})`,
+      env !== undefined ? (fromEnv ?? fallback) : (input[field] ?? fallback),
+      min,
+      max,
+    );
+  }
+  for (const field of Object.keys(sagaDurationSettings) as SagaDurationField[]) {
+    const [variable, fallback, min, max] = sagaDurationSettings[field];
+    if (env !== undefined) {
+      values[field] =
+        envDuration(env, variable, {
+          min,
+          max,
+          what: `${field} (${variable}) must be an integer from ${min} to ${max}`,
+        }) ?? fallback;
+    } else {
+      values[field] = checkedInt(`${field} (${variable})`, input[field] ?? fallback, min, max);
+    }
   }
   return values;
 }
@@ -91,20 +150,20 @@ function sagaNumbers(
  * What an `App` registers as and where it connects. A field left out is its default; a field
  * passed to `new App` wins over the value `settingsFromEnv()` read.
  *
- * The field names are the library's; the `SNODRA_*` variables that feed them are the released
- * libraries' names, so one deployment configures a service of any language the same way.
+ * The field names follow Kotlin's camelCase property names; the `SNODRA_*` variables that feed
+ * them are the names every official library reads.
  */
-export interface AppSettings extends Partial<SagaNumberSettings> {
+export interface AppSettings extends Partial<SagaSettings> {
   /** `Register.service_name` (`SNODRA_SERVICE_NAME`); required. */
-  readonly service: string;
+  readonly serviceName: string;
   /** `Register.instance_id` (`SNODRA_INSTANCE_ID`); a fresh UUID by default. */
-  readonly instance?: string;
+  readonly instanceId?: string;
   /**
    * The hubs (`SNODRA_SERVER_ADDRESS`): a comma-separated list of `host:port` targets (a
    * `static://` prefix optional), or one `dns:///name:port` resolved again every 30 s. Absent is
    * the default hub; an explicitly blank value means no hub at all.
    */
-  readonly address?: string;
+  readonly hubAddress?: string;
   /** Connect to the hubs (`SNODRA_SERVER_ENABLED`, true by default). Off opens no stream. */
   readonly hubEnabled?: boolean;
   /**
@@ -113,17 +172,26 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
    * `hubEnabled: false` it is refused when the app is built.
    */
   readonly alwaysRouteThroughHub?: boolean;
-  /** Handlers run at once (`SNODRA_MAX_CONCURRENT_HANDLERS`, 256 by default): `initial_permits`. */
+  /** Handlers run at once (`SNODRA_SERVER_MAX_CONCURRENT_HANDLERS`, 256 by default): `initial_permits`. */
   readonly maxConcurrentHandlers?: number;
-  /** The first reconnect wait (`SNODRA_RECONNECT_BACKOFF_MIN_MS`, 500 by default). */
-  readonly reconnectBackoffMinMs?: number;
-  /** The longest reconnect wait (`SNODRA_RECONNECT_BACKOFF_MAX_MS`, 5000 by default). */
-  readonly reconnectBackoffMaxMs?: number;
+  /** `Register.load_factor` (`SNODRA_SERVER_LOAD_FACTOR`, 100 by default): not negative. */
+  readonly loadFactor?: number;
+  /** `Register.tags` (`SNODRA_SERVER_TAGS`, `key=value,key=value`). */
+  readonly tags?: Readonly<Record<string, string>>;
+  /**
+   * Default `Request.priority` per message type (`SNODRA_SERVER_PRIORITIES`,
+   * `type=n,type=n`); unlisted types send 0. A per-call `priority` wins.
+   */
+  readonly priorities?: Readonly<Record<string, number>>;
+  /** The first reconnect wait (`SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS`, 500 by default). */
+  readonly reconnectBackoffMin?: number;
+  /** The longest reconnect wait (`SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS`, 5000 by default). */
+  readonly reconnectBackoffMax?: number;
   /**
    * The timeout of a call that chose none (`SNODRA_SERVER_REQUEST_TIMEOUT_MS`); 0 or absent
    * leaves the hub's own default.
    */
-  readonly requestTimeoutMs?: number;
+  readonly requestTimeout?: number;
   /**
    * The retry policy of every call that takes none (`SNODRA_SERVER_RETRY_*`): a `RetryPolicy` (or
    * its options), or `false` for no retry. Retries are opt-in, so the default is none; a call may
@@ -132,15 +200,15 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
   readonly retry?: RetryPolicy | RetryPolicyOptions | false;
   /**
    * How often every hub stream gets an `InstanceStatus` (`SNODRA_SERVER_STATUS_INTERVAL_MS`,
-   * 5000 by default). Read and validated now; status reporting lands in a later slice.
+   * 5000 by default).
    */
-  readonly statusIntervalMs?: number;
+  readonly statusInterval?: number;
   /**
    * How long a streaming handler waits for the caller's credit
    * (`SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS`, 600000 by default). After it the stream ends with
    * `TIMEOUT` `no credit within <ms> ms`, so a hub that forgot the stream cannot hold the handler.
    */
-  readonly streamCreditTimeoutMs?: number;
+  readonly streamCreditTimeout?: number;
   /**
    * How many subscriptions this instance serves at once (`SNODRA_SERVER_MAX_SUBSCRIPTIONS`, 1024 by
    * default): one more is answered `ReplyEnd{RESOURCE_EXHAUSTED "subscription limit (n) reached"}`.
@@ -170,17 +238,17 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
   readonly oauth2ClientSecretFile?: string;
   /** The scope sent with the grant (`SNODRA_SERVER_OAUTH2_SCOPE`), space-separated. */
   readonly oauth2Scope?: string;
-  /** PEM CA certificates trusted for the token endpoint, beside the system's (`SNODRA_SERVER_OAUTH2_CA`). */
+  /** PEM CA certificates trusted for the token endpoint, beside the system's (`SNODRA_SERVER_OAUTH2_CA_FILE`). */
   readonly oauth2Ca?: string;
-  /** TLS towards the hub (`SNODRA_SERVER_TLS`); false by default, and a client certificate implies it. */
+  /** TLS towards the hub (`SNODRA_SERVER_TLS_ENABLED`); false by default, and a client certificate implies it. */
   readonly tls?: boolean;
-  /** PEM CA certificates that sign the hub's certificate (`SNODRA_SERVER_TLS_CA`); needs `tls`. */
+  /** PEM CA certificates that sign the hub's certificate (`SNODRA_SERVER_TLS_CA_FILE`); needs `tls`. */
   readonly tlsCa?: string;
   /** The name the hub's certificate must carry, also sent as SNI (`SNODRA_SERVER_TLS_SERVER_NAME`); needs `tls`. */
   readonly tlsServerName?: string;
-  /** A client certificate (mutual TLS, `SNODRA_SERVER_TLS_CLIENT_CERT`): it is the credential, so no token is sent. */
+  /** A client certificate (mutual TLS, `SNODRA_SERVER_TLS_CLIENT_CERT_FILE`): it is the credential, so no token is sent. */
   readonly clientCert?: string;
-  /** The client certificate's private key (`SNODRA_SERVER_TLS_CLIENT_KEY`). */
+  /** The client certificate's private key (`SNODRA_SERVER_TLS_CLIENT_KEY_FILE`). */
   readonly clientKey?: string;
   /**
    * The issuer's signing keys (`SNODRA_JWKS_URL`): every forwarded token is verified against them
@@ -197,7 +265,7 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
   readonly rolesClaim?: string;
   /**
    * Whether a request sent while another is handled carries that request's `authorization` header
-   * on (`SNODRA_FORWARD_JWT`, true by default), so a downstream handler acts for the same user.
+   * on (`SNODRA_SECURITY_FORWARD_JWT`, true by default), so a downstream handler acts for the same user.
    */
   readonly forwardJwt?: boolean;
   /** The event store's source a service's events go to (`SNODRA_EVENTS_SOURCE`, `snodra.events`). */
@@ -210,7 +278,7 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
   /** Run this instance's outbox relay (`SNODRA_OUTBOX_ENABLED`, true by default). */
   readonly outboxEnabled?: boolean;
   /** The longest wait between two outbox claims (`SNODRA_OUTBOX_POLL_INTERVAL_MS`, 200). */
-  readonly outboxPollIntervalMs?: number;
+  readonly outboxPollInterval?: number;
   /** The most outbox entries one claim returns (`SNODRA_OUTBOX_BATCH_SIZE`, 100). */
   readonly outboxBatchSize?: number;
   /** The sends of one outbox entry in all before it is given up (`SNODRA_OUTBOX_MAX_ATTEMPTS`, 10). */
@@ -219,15 +287,15 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
    * How long a claimed outbox batch stays this instance's (`SNODRA_OUTBOX_LEASE_MS`, 120000); it
    * must be longer than the 45 s send timeout.
    */
-  readonly outboxLeaseMs?: number;
+  readonly outboxLease?: number;
   /**
    * Prepare the message store's schema at start (`SNODRA_STORE_INIT_SCHEMA`, true by default); off
    * checks it instead.
    */
   readonly storeInitSchema?: boolean;
-  /** Read this instance's event processors' subscriptions (`SNODRA_CONSUMER_ENABLED`, true by default). */
+  /** Read this instance's event processors' subscriptions (`SNODRA_EVENTS_CONSUMER_ENABLED`, true by default). */
   readonly consumerEnabled?: boolean;
-  /** The attempts one record's event handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
+  /** The attempts one record's event handlers get in all (`SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS`, 5). */
   readonly consumerMaxAttempts?: number;
   /**
    * Where a record its processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`): its
@@ -239,7 +307,7 @@ export interface AppSettings extends Partial<SagaNumberSettings> {
    * How long a letter parked in the message store's dead letters is kept
    * (`SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS`, 30 days = 2592000000 ms); at least 1000 ms.
    */
-  readonly deadLetterRetentionMs?: number;
+  readonly deadLetterRetention?: number;
   /** Enable registered sagas (`SNODRA_SAGAS_ENABLED`, true by default). */
   readonly sagasEnabled?: boolean;
 }
@@ -258,10 +326,10 @@ export interface OAuth2Settings {
 export type AppSettingsInput = Partial<AppSettings>;
 
 /** The settings after defaults and validation, with the gRPC targets the pool dials. */
-export interface ResolvedSettings extends SagaNumberSettings {
-  readonly service: string;
-  readonly instance: string;
-  readonly address: string;
+export interface ResolvedSettings extends SagaSettings {
+  readonly serviceName: string;
+  readonly instanceId: string;
+  readonly hubAddress: string;
   /** The fixed hub targets, as `host:port`; empty for a `dns:///` target or no hub. */
   readonly hubs: readonly string[];
   /** The one `dns:///name:port` target, resolved again every 30 s. */
@@ -269,12 +337,15 @@ export interface ResolvedSettings extends SagaNumberSettings {
   readonly hubEnabled: boolean;
   readonly alwaysRouteThroughHub: boolean;
   readonly maxConcurrentHandlers: number;
-  readonly reconnectBackoffMinMs: number;
-  readonly reconnectBackoffMaxMs: number;
-  readonly requestTimeoutMs: number | undefined;
+  readonly loadFactor: number;
+  readonly tags: Readonly<Record<string, string>>;
+  readonly priorities: Readonly<Record<string, number>>;
+  readonly reconnectBackoffMin: number;
+  readonly reconnectBackoffMax: number;
+  readonly requestTimeout: number | undefined;
   readonly retry: RetryPolicy | undefined;
-  readonly statusIntervalMs: number;
-  readonly streamCreditTimeoutMs: number;
+  readonly statusInterval: number;
+  readonly streamCreditTimeout: number;
   readonly maxSubscriptions: number;
   readonly token: string | undefined;
   readonly tokenFile: string | undefined;
@@ -291,15 +362,15 @@ export interface ResolvedSettings extends SagaNumberSettings {
   readonly eventsSource: string;
   readonly subscriptionPrefix: string | undefined;
   readonly outboxEnabled: boolean;
-  readonly outboxPollIntervalMs: number;
+  readonly outboxPollInterval: number;
   readonly outboxBatchSize: number;
   readonly outboxMaxAttempts: number;
-  readonly outboxLeaseMs: number;
+  readonly outboxLease: number;
   readonly storeInitSchema: boolean;
   readonly consumerEnabled: boolean;
   readonly consumerMaxAttempts: number;
   readonly deadLetterMode: DeadLetterMode;
-  readonly deadLetterRetentionMs: number;
+  readonly deadLetterRetention: number;
   readonly sagasEnabled: boolean;
 }
 
@@ -309,46 +380,6 @@ export interface ResolvedSettings extends SagaNumberSettings {
  */
 function redactedUrl(value: string): string {
   return value.replace(/(\/\/)[^/?#]*@/, '$1').replace(/[?#].*$/, '');
-}
-
-function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  const value = env[name]?.trim();
-  return value === undefined || value === '' ? undefined : value;
-}
-
-function envFlag(name: string, value: string): boolean {
-  switch (value.toLowerCase()) {
-    case 'true':
-    case '1':
-    case 'yes':
-      return true;
-    case 'false':
-    case '0':
-    case 'no':
-      return false;
-    default:
-      throw new ConfigurationError(`${name} must be true or false, got ${JSON.stringify(value)}`);
-  }
-}
-
-function envUint(name: string, value: string, min: number, max: number): number {
-  if (!/^[0-9]+$/.test(value)) {
-    throw new ConfigurationError(`${name} must be an integer from ${min} to ${max}, got ${JSON.stringify(value)}`);
-  }
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < min || number > max) {
-    throw new ConfigurationError(`${name} must be an integer from ${min} to ${max}, got ${JSON.stringify(value)}`);
-  }
-  return number;
-}
-
-/** A decimal number (a float for the retry multiplier), finite and at least `min`. */
-function envNumber(name: string, value: string, min: number): number {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number < min) {
-    throw new ConfigurationError(`${name} must be a finite number of at least ${min}, got ${JSON.stringify(value)}`);
-  }
-  return number;
 }
 
 function checkedInt(name: string, value: number, min: number, max: number): number {
@@ -366,6 +397,10 @@ function deadLetterModeOf(name: string, value: string): DeadLetterMode {
     case 'event-store':
     case 'log':
       return mode;
+    case 'topic':
+      throw new ConfigurationError(
+        `${name} is ${JSON.stringify(value)}: the old value topic is no longer read, use event-store`,
+      );
     default:
       throw new ConfigurationError(`${name} must be collection, event-store or log, got ${JSON.stringify(value)}`);
   }
@@ -437,20 +472,62 @@ export function hubAddresses(address: string): HubAddresses {
   return { targets: entries.map(fixedTarget), dns: undefined };
 }
 
+function tagsOf(name: string, value: unknown): Readonly<Record<string, string>> {
+  if (value === undefined) return Object.freeze({});
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ConfigurationError(`${name} must be a record of string values, got ${String(value)}`);
+  }
+  const entries: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key.trim() === '') {
+      throw new ConfigurationError(`${name} has an entry without a key`);
+    }
+    if (typeof entry !== 'string') {
+      throw new ConfigurationError(`${name} entry ${JSON.stringify(key)} must be a string, got ${String(entry)}`);
+    }
+    setOwn(entries, key, entry);
+  }
+  return Object.freeze(entries);
+}
+
+function prioritiesOf(name: string, value: unknown): Readonly<Record<string, number>> {
+  if (value === undefined) return Object.freeze({});
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ConfigurationError(`${name} must be a record of integers, got ${String(value)}`);
+  }
+  const entries: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key.trim() === '') {
+      throw new ConfigurationError(`${name} has an entry without a key`);
+    }
+    if (typeof entry !== 'number' || !Number.isInteger(entry) || entry < INT32_MIN || entry > INT32_MAX) {
+      throw new ConfigurationError(
+        `${name} entry ${JSON.stringify(key)} must be an integer from ${INT32_MIN} to ${INT32_MAX}, got ${String(entry)}`,
+      );
+    }
+    setOwn(entries, key, entry);
+  }
+  return Object.freeze(entries);
+}
+
 /** Applies the defaults and validates every field; a bad value names the field and its variable. */
 export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
-  const service = input.service?.trim();
-  if (service === undefined || service === '') {
-    throw new ConfigurationError('the service name (service, SNODRA_SERVICE_NAME) is required');
+  const serviceName = input.serviceName?.trim();
+  if (serviceName === undefined || serviceName === '') {
+    throw new ConfigurationError('the service name (serviceName, SNODRA_SERVICE_NAME) is required');
   }
-  const instance = input.instance?.trim();
-  if (input.instance !== undefined && (instance === undefined || instance === '')) {
-    throw new ConfigurationError('the instance id (instance, SNODRA_INSTANCE_ID) must not be empty');
+  const instanceId = input.instanceId?.trim();
+  if (input.instanceId !== undefined && (instanceId === undefined || instanceId === '')) {
+    throw new ConfigurationError('the instance id (instanceId, SNODRA_INSTANCE_ID) must not be empty');
   }
-  const address = input.address?.trim();
+  const hubAddress = input.hubAddress?.trim();
   // An absent address is the default hub; an explicitly blank one is a service with no hub.
-  const hubless = input.address !== undefined && address === '';
-  const resolvedAddress = hubless ? '' : address === undefined || address === '' ? DEFAULT_HUB_ADDRESS : address;
+  const hubless = input.hubAddress !== undefined && hubAddress === '';
+  const resolvedAddress = hubless
+    ? ''
+    : hubAddress === undefined || hubAddress === ''
+      ? DEFAULT_HUB_ADDRESS
+      : hubAddress;
   const addresses = hubless ? { targets: [] as string[], dns: undefined } : hubAddresses(resolvedAddress);
   const hasHub = addresses.targets.length > 0 || addresses.dns !== undefined;
 
@@ -475,43 +552,51 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   }
 
   const maxConcurrentHandlers = checkedInt(
-    'maxConcurrentHandlers (SNODRA_MAX_CONCURRENT_HANDLERS)',
+    'maxConcurrentHandlers (SNODRA_SERVER_MAX_CONCURRENT_HANDLERS)',
     input.maxConcurrentHandlers ?? DEFAULT_MAX_CONCURRENT_HANDLERS,
     1,
     UINT32_MAX,
   );
-  const reconnectBackoffMinMs = checkedInt(
-    'reconnectBackoffMinMs (SNODRA_RECONNECT_BACKOFF_MIN_MS)',
-    input.reconnectBackoffMinMs ?? DEFAULT_RECONNECT_BACKOFF_MIN_MS,
+  const loadFactor = checkedInt(
+    'loadFactor (SNODRA_SERVER_LOAD_FACTOR)',
+    input.loadFactor ?? DEFAULT_LOAD_FACTOR,
+    0,
+    UINT32_MAX,
+  );
+  const tags = tagsOf('tags (SNODRA_SERVER_TAGS)', input.tags);
+  const priorities = prioritiesOf('priorities (SNODRA_SERVER_PRIORITIES)', input.priorities);
+  const reconnectBackoffMin = checkedInt(
+    'reconnectBackoffMin (SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS)',
+    input.reconnectBackoffMin ?? DEFAULT_RECONNECT_BACKOFF_MIN_MS,
     1,
     TIMER_MAX,
   );
-  const reconnectBackoffMaxMs = checkedInt(
-    'reconnectBackoffMaxMs (SNODRA_RECONNECT_BACKOFF_MAX_MS)',
-    input.reconnectBackoffMaxMs ?? DEFAULT_RECONNECT_BACKOFF_MAX_MS,
+  const reconnectBackoffMax = checkedInt(
+    'reconnectBackoffMax (SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS)',
+    input.reconnectBackoffMax ?? DEFAULT_RECONNECT_BACKOFF_MAX_MS,
     1,
     TIMER_MAX,
   );
-  if (reconnectBackoffMinMs > reconnectBackoffMaxMs) {
+  if (reconnectBackoffMin > reconnectBackoffMax) {
     throw new ConfigurationError(
-      `reconnectBackoffMaxMs (SNODRA_RECONNECT_BACKOFF_MAX_MS) must not be below the minimum ${reconnectBackoffMinMs}`,
+      `reconnectBackoffMax (SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS) must not be below the minimum ${reconnectBackoffMin}`,
     );
   }
 
-  const requestTimeoutMs =
-    input.requestTimeoutMs === undefined || input.requestTimeoutMs === 0
+  const requestTimeout =
+    input.requestTimeout === undefined || input.requestTimeout === 0
       ? undefined
-      : checkedInt('requestTimeoutMs (SNODRA_SERVER_REQUEST_TIMEOUT_MS)', input.requestTimeoutMs, 1, TIMER_MAX);
+      : checkedInt('requestTimeout (SNODRA_SERVER_REQUEST_TIMEOUT_MS)', input.requestTimeout, 1, TIMER_MAX);
   const retry = retryPolicyOf(input.retry, undefined);
-  const statusIntervalMs = checkedInt(
-    'statusIntervalMs (SNODRA_SERVER_STATUS_INTERVAL_MS)',
-    input.statusIntervalMs ?? DEFAULT_STATUS_INTERVAL_MS,
+  const statusInterval = checkedInt(
+    'statusInterval (SNODRA_SERVER_STATUS_INTERVAL_MS)',
+    input.statusInterval ?? DEFAULT_STATUS_INTERVAL_MS,
     1,
     TIMER_MAX,
   );
-  const streamCreditTimeoutMs = checkedInt(
-    'streamCreditTimeoutMs (SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS)',
-    input.streamCreditTimeoutMs ?? DEFAULT_STREAM_CREDIT_TIMEOUT_MS,
+  const streamCreditTimeout = checkedInt(
+    'streamCreditTimeout (SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS)',
+    input.streamCreditTimeout ?? DEFAULT_STREAM_CREDIT_TIMEOUT_MS,
     1,
     TIMER_MAX,
   );
@@ -524,17 +609,17 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
 
   const token = input.token?.trim() || undefined;
   const tokenFile = input.tokenFile?.trim() || undefined;
-  const oauth2 = resolveOAuth2(input, service);
+  const oauth2 = resolveOAuth2(input, serviceName);
   const clientCert = input.clientCert?.trim() || undefined;
   const clientKey = input.clientKey?.trim() || undefined;
   if ((clientCert === undefined) !== (clientKey === undefined)) {
     throw new ConfigurationError(
-      'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT) and clientKey (SNODRA_SERVER_TLS_CLIENT_KEY) go together',
+      'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT_FILE) and clientKey (SNODRA_SERVER_TLS_CLIENT_KEY_FILE) go together',
     );
   }
   if (clientCert !== undefined && (token !== undefined || tokenFile !== undefined || oauth2 !== undefined)) {
     throw new ConfigurationError(
-      'a client certificate (SNODRA_SERVER_TLS_CLIENT_CERT) is the credential: it cannot be combined with a token or an OAuth2 grant',
+      'a client certificate (SNODRA_SERVER_TLS_CLIENT_CERT_FILE) is the credential: it cannot be combined with a token or an OAuth2 grant',
     );
   }
   if (oauth2 !== undefined && (token !== undefined || tokenFile !== undefined)) {
@@ -544,12 +629,12 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   }
   let tls = input.tls ?? false;
   if (typeof tls !== 'boolean') {
-    throw new ConfigurationError(`tls (SNODRA_SERVER_TLS) must be true or false, got ${String(input.tls)}`);
+    throw new ConfigurationError(`tls (SNODRA_SERVER_TLS_ENABLED) must be true or false, got ${String(input.tls)}`);
   }
   if (clientCert !== undefined) {
     if (input.tls === false) {
       throw new ConfigurationError(
-        'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT) needs TLS, but tls (SNODRA_SERVER_TLS) is false',
+        'clientCert (SNODRA_SERVER_TLS_CLIENT_CERT_FILE) needs TLS, but tls (SNODRA_SERVER_TLS_ENABLED) is false',
       );
     }
     tls = true;
@@ -558,7 +643,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   const tlsServerName = input.tlsServerName?.trim() || undefined;
   if ((tlsCa !== undefined || tlsServerName !== undefined) && !tls) {
     throw new ConfigurationError(
-      'tlsCa (SNODRA_SERVER_TLS_CA) and tlsServerName (SNODRA_SERVER_TLS_SERVER_NAME) need tls (SNODRA_SERVER_TLS=true)',
+      'tlsCa (SNODRA_SERVER_TLS_CA_FILE) and tlsServerName (SNODRA_SERVER_TLS_SERVER_NAME) need tls (SNODRA_SERVER_TLS_ENABLED=true)',
     );
   }
 
@@ -593,7 +678,7 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   const forwardJwt = input.forwardJwt ?? true;
   if (typeof forwardJwt !== 'boolean') {
     throw new ConfigurationError(
-      `forwardJwt (SNODRA_FORWARD_JWT) must be true or false, got ${String(input.forwardJwt)}`,
+      `forwardJwt (SNODRA_SECURITY_FORWARD_JWT) must be true or false, got ${String(input.forwardJwt)}`,
     );
   }
 
@@ -613,9 +698,9 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
       `outboxEnabled (SNODRA_OUTBOX_ENABLED) must be true or false, got ${String(input.outboxEnabled)}`,
     );
   }
-  const outboxPollIntervalMs = checkedInt(
-    'outboxPollIntervalMs (SNODRA_OUTBOX_POLL_INTERVAL_MS)',
-    input.outboxPollIntervalMs ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS,
+  const outboxPollInterval = checkedInt(
+    'outboxPollInterval (SNODRA_OUTBOX_POLL_INTERVAL_MS)',
+    input.outboxPollInterval ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS,
     1,
     TIMER_MAX,
   );
@@ -631,15 +716,15 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     1,
     UINT32_MAX,
   );
-  const outboxLeaseMs = checkedInt(
-    'outboxLeaseMs (SNODRA_OUTBOX_LEASE_MS)',
-    input.outboxLeaseMs ?? DEFAULT_OUTBOX_LEASE_MS,
+  const outboxLease = checkedInt(
+    'outboxLease (SNODRA_OUTBOX_LEASE_MS)',
+    input.outboxLease ?? DEFAULT_OUTBOX_LEASE_MS,
     1,
     TIMER_MAX,
   );
-  if (outboxLeaseMs <= OUTBOX_SEND_TIMEOUT_MS) {
+  if (outboxLease <= OUTBOX_SEND_TIMEOUT_MS) {
     throw new ConfigurationError(
-      `outboxLeaseMs (SNODRA_OUTBOX_LEASE_MS) must be longer than a send (${OUTBOX_SEND_TIMEOUT_MS / 1000} s), got ${outboxLeaseMs} ms`,
+      `outboxLease (SNODRA_OUTBOX_LEASE_MS) must be longer than a send (${OUTBOX_SEND_TIMEOUT_MS / 1000} s), got ${outboxLease} ms`,
     );
   }
   const storeInitSchema = input.storeInitSchema ?? true;
@@ -651,11 +736,11 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
   const consumerEnabled = input.consumerEnabled ?? true;
   if (typeof consumerEnabled !== 'boolean') {
     throw new ConfigurationError(
-      `consumerEnabled (SNODRA_CONSUMER_ENABLED) must be true or false, got ${String(input.consumerEnabled)}`,
+      `consumerEnabled (SNODRA_EVENTS_CONSUMER_ENABLED) must be true or false, got ${String(input.consumerEnabled)}`,
     );
   }
   const consumerMaxAttempts = checkedInt(
-    'consumerMaxAttempts (SNODRA_CONSUMER_MAX_ATTEMPTS)',
+    'consumerMaxAttempts (SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS)',
     input.consumerMaxAttempts ?? DEFAULT_CONSUMER_MAX_ATTEMPTS,
     1,
     UINT32_MAX,
@@ -670,28 +755,31 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
       `sagasEnabled (${sagaEnabledVariable}) must be true or false, got ${String(sagasEnabled)}`,
     );
   }
-  const deadLetterRetentionMs = input.deadLetterRetentionMs ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
-  if (!Number.isSafeInteger(deadLetterRetentionMs) || deadLetterRetentionMs < MIN_DEAD_LETTER_RETENTION_MS) {
+  const deadLetterRetention = input.deadLetterRetention ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
+  if (!Number.isSafeInteger(deadLetterRetention) || deadLetterRetention < MIN_DEAD_LETTER_RETENTION_MS) {
     throw new ConfigurationError(
-      `deadLetterRetentionMs (SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS) must be a whole number of milliseconds of at least ${MIN_DEAD_LETTER_RETENTION_MS}, got ${String(input.deadLetterRetentionMs)}`,
+      `deadLetterRetention (SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS) must be a whole number of milliseconds of at least ${MIN_DEAD_LETTER_RETENTION_MS}, got ${String(input.deadLetterRetention)}`,
     );
   }
 
   return {
-    service,
-    instance: instance === undefined ? randomUUID() : instance,
-    address: resolvedAddress,
+    serviceName,
+    instanceId: instanceId === undefined ? randomUUID() : instanceId,
+    hubAddress: resolvedAddress,
     hubs: addresses.targets,
     dnsTarget: addresses.dns,
     hubEnabled,
     alwaysRouteThroughHub,
     maxConcurrentHandlers,
-    reconnectBackoffMinMs,
-    reconnectBackoffMaxMs,
-    requestTimeoutMs,
+    loadFactor,
+    tags,
+    priorities,
+    reconnectBackoffMin,
+    reconnectBackoffMax,
+    requestTimeout,
     retry,
-    statusIntervalMs,
-    streamCreditTimeoutMs,
+    statusInterval,
+    streamCreditTimeout,
     maxSubscriptions,
     token,
     tokenFile,
@@ -708,19 +796,17 @@ export function resolveSettings(input: AppSettingsInput): ResolvedSettings {
     eventsSource: eventsSource ?? DEFAULT_EVENTS_SOURCE,
     subscriptionPrefix,
     outboxEnabled,
-    outboxPollIntervalMs,
+    outboxPollInterval,
     outboxBatchSize,
     outboxMaxAttempts,
-    outboxLeaseMs,
+    outboxLease,
     storeInitSchema,
     consumerEnabled,
     consumerMaxAttempts,
     deadLetterMode,
-    deadLetterRetentionMs,
+    deadLetterRetention,
     sagasEnabled,
-    ...sagaNumbers((field, variable, fallback, min, max) =>
-      checkedInt(`${field} (${variable})`, input[field] ?? fallback, min, max),
-    ),
+    ...sagaNumbers(input),
   };
 }
 
@@ -778,178 +864,120 @@ function resolveOAuth2(input: AppSettingsInput, service: string): OAuth2Settings
 /**
  * Reads the `SNODRA_*` settings the released libraries read for one hub. A blank variable
  * changes nothing; the returned object has every default materialised, and a field passed to
- * `new App` wins over it. The materialised `instance` is one id, so two `new App(settingsFromEnv())`
+ * `new App` wins over it. The materialised `instanceId` is one id, so two `new App(settingsFromEnv())`
  * calls from the same object register as one instance and the hub replaces the first session;
- * call it once per app, or give each app its own `instance`.
+ * call it once per app, or give each app its own `instanceId`.
  */
 export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettings {
-  const service = read(env, 'SNODRA_SERVICE_NAME');
-  const sagasEnabled = read(env, sagaEnabledVariable);
-  if (service === undefined) {
-    throw new ConfigurationError('the service name (service, SNODRA_SERVICE_NAME) is required');
+  refuseOldNames(env, OLD_NAMES);
+  const serviceName = envValue(env, 'SNODRA_SERVICE_NAME');
+  if (serviceName === undefined) {
+    throw new ConfigurationError('the service name (serviceName, SNODRA_SERVICE_NAME) is required');
   }
-  const address = read(env, 'SNODRA_SERVER_ADDRESS');
-  const enabled = read(env, 'SNODRA_SERVER_ENABLED');
-  const alwaysRoute = read(env, 'SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB');
-  const maxConcurrent = read(env, 'SNODRA_MAX_CONCURRENT_HANDLERS');
-  const backoffMin = read(env, 'SNODRA_RECONNECT_BACKOFF_MIN_MS');
-  const backoffMax = read(env, 'SNODRA_RECONNECT_BACKOFF_MAX_MS');
-  const requestTimeout = read(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS');
-  const retryEnabled = read(env, 'SNODRA_SERVER_RETRY_ENABLED');
-  const retryMaxAttempts = read(env, 'SNODRA_SERVER_RETRY_MAX_ATTEMPTS');
-  const retryInitialBackoff = read(env, 'SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS');
-  const retryMultiplier = read(env, 'SNODRA_SERVER_RETRY_MULTIPLIER');
-  const retryMaxBackoff = read(env, 'SNODRA_SERVER_RETRY_MAX_BACKOFF_MS');
-  const statusInterval = read(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS');
-  const streamCreditTimeout = read(env, 'SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS');
-  const maxSubscriptions = read(env, 'SNODRA_SERVER_MAX_SUBSCRIPTIONS');
-  const tls = read(env, 'SNODRA_SERVER_TLS');
-  const forwardJwt = read(env, 'SNODRA_FORWARD_JWT');
-  const eventsSource = read(env, 'SNODRA_EVENTS_SOURCE');
-  const subscriptionPrefix = read(env, 'SNODRA_EVENTS_SUBSCRIPTION_PREFIX');
-  const outboxEnabled = read(env, 'SNODRA_OUTBOX_ENABLED');
-  const outboxPollInterval = read(env, 'SNODRA_OUTBOX_POLL_INTERVAL_MS');
-  const outboxBatchSize = read(env, 'SNODRA_OUTBOX_BATCH_SIZE');
-  const outboxMaxAttempts = read(env, 'SNODRA_OUTBOX_MAX_ATTEMPTS');
-  const outboxLease = read(env, 'SNODRA_OUTBOX_LEASE_MS');
-  const storeInitSchema = read(env, 'SNODRA_STORE_INIT_SCHEMA');
-  const consumerEnabled = read(env, 'SNODRA_CONSUMER_ENABLED');
-  const consumerMaxAttempts = read(env, 'SNODRA_CONSUMER_MAX_ATTEMPTS');
-  const deadLetterMode = read(env, 'SNODRA_EVENTS_DEAD_LETTER_MODE');
-  const deadLetterRetention = read(env, 'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS');
+  const sagasEnabled = envFlag(env, sagaEnabledVariable);
 
   // The policy's variables are checked even while retry is off, as the references do; retry
   // itself is opt-in, so an absent or false SNODRA_SERVER_RETRY_ENABLED is no policy at all.
   const retryPolicy = new RetryPolicy({
-    ...(retryMaxAttempts === undefined
+    ...(envInteger(env, 'SNODRA_SERVER_RETRY_MAX_ATTEMPTS', 1, UINT32_MAX) === undefined
       ? {}
-      : { maxAttempts: envUint('SNODRA_SERVER_RETRY_MAX_ATTEMPTS', retryMaxAttempts, 1, UINT32_MAX) }),
-    ...(retryInitialBackoff === undefined
+      : { maxAttempts: envInteger(env, 'SNODRA_SERVER_RETRY_MAX_ATTEMPTS', 1, UINT32_MAX) }),
+    ...(envDuration(env, 'SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', { min: 0, max: TIMER_MAX }) === undefined
       ? {}
-      : {
-          initialBackoffMs: envUint('SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', retryInitialBackoff, 0, TIMER_MAX),
-        }),
-    ...(retryMultiplier === undefined
+      : { initialBackoffMs: envDuration(env, 'SNODRA_SERVER_RETRY_INITIAL_BACKOFF_MS', { min: 0, max: TIMER_MAX }) }),
+    ...(envNumber(env, 'SNODRA_SERVER_RETRY_MULTIPLIER', 1) === undefined
       ? {}
-      : { multiplier: envNumber('SNODRA_SERVER_RETRY_MULTIPLIER', retryMultiplier, 1) }),
-    ...(retryMaxBackoff === undefined
+      : { multiplier: envNumber(env, 'SNODRA_SERVER_RETRY_MULTIPLIER', 1) }),
+    ...(envDuration(env, 'SNODRA_SERVER_RETRY_MAX_BACKOFF_MS', { min: 0, max: TIMER_MAX }) === undefined
       ? {}
-      : { maxBackoffMs: envUint('SNODRA_SERVER_RETRY_MAX_BACKOFF_MS', retryMaxBackoff, 0, TIMER_MAX) }),
+      : { maxBackoffMs: envDuration(env, 'SNODRA_SERVER_RETRY_MAX_BACKOFF_MS', { min: 0, max: TIMER_MAX }) }),
   });
-  const retryOn = retryEnabled === undefined ? false : envFlag('SNODRA_SERVER_RETRY_ENABLED', retryEnabled);
+  const retryOn = envFlag(env, 'SNODRA_SERVER_RETRY_ENABLED') ?? false;
 
   const input: AppSettingsInput = {
-    service,
-    instance: read(env, 'SNODRA_INSTANCE_ID'),
-    address: address ?? DEFAULT_HUB_ADDRESS,
-    hubEnabled: enabled === undefined ? true : envFlag('SNODRA_SERVER_ENABLED', enabled),
-    alwaysRouteThroughHub:
-      alwaysRoute === undefined ? false : envFlag('SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB', alwaysRoute),
-    maxConcurrentHandlers:
-      maxConcurrent === undefined
-        ? DEFAULT_MAX_CONCURRENT_HANDLERS
-        : envUint('SNODRA_MAX_CONCURRENT_HANDLERS', maxConcurrent, 1, UINT32_MAX),
-    reconnectBackoffMinMs:
-      backoffMin === undefined
-        ? DEFAULT_RECONNECT_BACKOFF_MIN_MS
-        : envUint('SNODRA_RECONNECT_BACKOFF_MIN_MS', backoffMin, 1, TIMER_MAX),
-    reconnectBackoffMaxMs:
-      backoffMax === undefined
-        ? DEFAULT_RECONNECT_BACKOFF_MAX_MS
-        : envUint('SNODRA_RECONNECT_BACKOFF_MAX_MS', backoffMax, 1, TIMER_MAX),
-    requestTimeoutMs:
-      requestTimeout === undefined
-        ? undefined
-        : envUint('SNODRA_SERVER_REQUEST_TIMEOUT_MS', requestTimeout, 0, TIMER_MAX) || undefined,
+    serviceName,
+    instanceId: envValue(env, 'SNODRA_INSTANCE_ID'),
+    hubAddress: envValue(env, 'SNODRA_SERVER_ADDRESS') ?? DEFAULT_HUB_ADDRESS,
+    hubEnabled: envFlag(env, 'SNODRA_SERVER_ENABLED') ?? true,
+    alwaysRouteThroughHub: envFlag(env, 'SNODRA_SERVER_ALWAYS_ROUTE_THROUGH_HUB') ?? false,
+    maxConcurrentHandlers: envInteger(env, 'SNODRA_SERVER_MAX_CONCURRENT_HANDLERS', 1, UINT32_MAX) ?? DEFAULT_MAX_CONCURRENT_HANDLERS,
+    loadFactor: envInteger(env, 'SNODRA_SERVER_LOAD_FACTOR', 0, UINT32_MAX) ?? DEFAULT_LOAD_FACTOR,
+    tags: envMap(env, 'SNODRA_SERVER_TAGS') ?? {},
+    priorities: envIntegerMap(env, 'SNODRA_SERVER_PRIORITIES', INT32_MIN, INT32_MAX) ?? {},
+    reconnectBackoffMin:
+      envDuration(env, 'SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS', { min: 1, max: TIMER_MAX }) ??
+      DEFAULT_RECONNECT_BACKOFF_MIN_MS,
+    reconnectBackoffMax:
+      envDuration(env, 'SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS', { min: 1, max: TIMER_MAX }) ??
+      DEFAULT_RECONNECT_BACKOFF_MAX_MS,
+    requestTimeout:
+      envDuration(env, 'SNODRA_SERVER_REQUEST_TIMEOUT_MS', { min: 0, max: TIMER_MAX }) || undefined,
     retry: retryOn ? retryPolicy : false,
-    statusIntervalMs:
-      statusInterval === undefined
-        ? DEFAULT_STATUS_INTERVAL_MS
-        : envUint('SNODRA_SERVER_STATUS_INTERVAL_MS', statusInterval, 1, TIMER_MAX),
-    streamCreditTimeoutMs:
-      streamCreditTimeout === undefined
-        ? DEFAULT_STREAM_CREDIT_TIMEOUT_MS
-        : envUint('SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS', streamCreditTimeout, 1, TIMER_MAX),
-    maxSubscriptions:
-      maxSubscriptions === undefined
-        ? DEFAULT_MAX_SUBSCRIPTIONS
-        : envUint('SNODRA_SERVER_MAX_SUBSCRIPTIONS', maxSubscriptions, 1, UINT32_MAX),
-    token: read(env, 'SNODRA_SERVER_TOKEN'),
-    tokenFile: read(env, 'SNODRA_SERVER_TOKEN_FILE'),
-    oauth2TokenUrl: read(env, 'SNODRA_SERVER_OAUTH2_TOKEN_URI'),
-    oauth2ClientId: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_ID'),
-    oauth2ClientSecret: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET'),
-    oauth2ClientSecretFile: read(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE'),
-    oauth2Scope: read(env, 'SNODRA_SERVER_OAUTH2_SCOPE'),
-    oauth2Ca: read(env, 'SNODRA_SERVER_OAUTH2_CA'),
-    tls: tls === undefined ? undefined : envFlag('SNODRA_SERVER_TLS', tls),
-    tlsCa: read(env, 'SNODRA_SERVER_TLS_CA'),
-    tlsServerName: read(env, 'SNODRA_SERVER_TLS_SERVER_NAME'),
-    clientCert: read(env, 'SNODRA_SERVER_TLS_CLIENT_CERT'),
-    clientKey: read(env, 'SNODRA_SERVER_TLS_CLIENT_KEY'),
-    jwksUrl: read(env, 'SNODRA_JWKS_URL'),
-    issuer: read(env, 'SNODRA_ISSUER'),
-    rolesClaim: read(env, 'SNODRA_SECURITY_ROLES_CLAIM'),
-    forwardJwt: forwardJwt === undefined ? true : envFlag('SNODRA_FORWARD_JWT', forwardJwt),
-    eventsSource,
-    subscriptionPrefix,
-    outboxEnabled: outboxEnabled === undefined ? true : envFlag('SNODRA_OUTBOX_ENABLED', outboxEnabled),
-    outboxPollIntervalMs:
-      outboxPollInterval === undefined
-        ? DEFAULT_OUTBOX_POLL_INTERVAL_MS
-        : envUint('SNODRA_OUTBOX_POLL_INTERVAL_MS', outboxPollInterval, 1, TIMER_MAX),
-    outboxBatchSize:
-      outboxBatchSize === undefined
-        ? DEFAULT_OUTBOX_BATCH_SIZE
-        : envUint('SNODRA_OUTBOX_BATCH_SIZE', outboxBatchSize, 1, UINT32_MAX),
-    outboxMaxAttempts:
-      outboxMaxAttempts === undefined
-        ? DEFAULT_OUTBOX_MAX_ATTEMPTS
-        : envUint('SNODRA_OUTBOX_MAX_ATTEMPTS', outboxMaxAttempts, 1, UINT32_MAX),
-    outboxLeaseMs:
-      outboxLease === undefined
-        ? DEFAULT_OUTBOX_LEASE_MS
-        : envUint('SNODRA_OUTBOX_LEASE_MS', outboxLease, 1, TIMER_MAX),
-    storeInitSchema: storeInitSchema === undefined ? true : envFlag('SNODRA_STORE_INIT_SCHEMA', storeInitSchema),
-    consumerEnabled: consumerEnabled === undefined ? true : envFlag('SNODRA_CONSUMER_ENABLED', consumerEnabled),
-    consumerMaxAttempts:
-      consumerMaxAttempts === undefined
-        ? DEFAULT_CONSUMER_MAX_ATTEMPTS
-        : envUint('SNODRA_CONSUMER_MAX_ATTEMPTS', consumerMaxAttempts, 1, UINT32_MAX),
+    statusInterval:
+      envDuration(env, 'SNODRA_SERVER_STATUS_INTERVAL_MS', { min: 1, max: TIMER_MAX }) ?? DEFAULT_STATUS_INTERVAL_MS,
+    streamCreditTimeout:
+      envDuration(env, 'SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS', { min: 1, max: TIMER_MAX }) ??
+      DEFAULT_STREAM_CREDIT_TIMEOUT_MS,
+    maxSubscriptions: envInteger(env, 'SNODRA_SERVER_MAX_SUBSCRIPTIONS', 1, UINT32_MAX) ?? DEFAULT_MAX_SUBSCRIPTIONS,
+    token: envValue(env, 'SNODRA_SERVER_TOKEN'),
+    tokenFile: envValue(env, 'SNODRA_SERVER_TOKEN_FILE'),
+    oauth2TokenUrl: envValue(env, 'SNODRA_SERVER_OAUTH2_TOKEN_URI'),
+    oauth2ClientId: envValue(env, 'SNODRA_SERVER_OAUTH2_CLIENT_ID'),
+    oauth2ClientSecret: envValue(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET'),
+    oauth2ClientSecretFile: envValue(env, 'SNODRA_SERVER_OAUTH2_CLIENT_SECRET_FILE'),
+    oauth2Scope: envValue(env, 'SNODRA_SERVER_OAUTH2_SCOPE'),
+    oauth2Ca: envValue(env, 'SNODRA_SERVER_OAUTH2_CA_FILE'),
+    tls: envFlag(env, 'SNODRA_SERVER_TLS_ENABLED'),
+    tlsCa: envValue(env, 'SNODRA_SERVER_TLS_CA_FILE'),
+    tlsServerName: envValue(env, 'SNODRA_SERVER_TLS_SERVER_NAME'),
+    clientCert: envValue(env, 'SNODRA_SERVER_TLS_CLIENT_CERT_FILE'),
+    clientKey: envValue(env, 'SNODRA_SERVER_TLS_CLIENT_KEY_FILE'),
+    jwksUrl: envValue(env, 'SNODRA_JWKS_URL'),
+    issuer: envValue(env, 'SNODRA_ISSUER'),
+    rolesClaim: envValue(env, 'SNODRA_SECURITY_ROLES_CLAIM') ?? 'roles',
+    forwardJwt: envFlag(env, 'SNODRA_SECURITY_FORWARD_JWT') ?? true,
+    eventsSource: envValue(env, 'SNODRA_EVENTS_SOURCE'),
+    subscriptionPrefix: envValue(env, 'SNODRA_EVENTS_SUBSCRIPTION_PREFIX'),
+    outboxEnabled: envFlag(env, 'SNODRA_OUTBOX_ENABLED') ?? true,
+    outboxPollInterval:
+      envDuration(env, 'SNODRA_OUTBOX_POLL_INTERVAL_MS', { min: 1, max: TIMER_MAX }) ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS,
+    outboxBatchSize: envInteger(env, 'SNODRA_OUTBOX_BATCH_SIZE', 1, UINT32_MAX) ?? DEFAULT_OUTBOX_BATCH_SIZE,
+    outboxMaxAttempts: envInteger(env, 'SNODRA_OUTBOX_MAX_ATTEMPTS', 1, UINT32_MAX) ?? DEFAULT_OUTBOX_MAX_ATTEMPTS,
+    outboxLease: envDuration(env, 'SNODRA_OUTBOX_LEASE_MS', { min: 1, max: TIMER_MAX }) ?? DEFAULT_OUTBOX_LEASE_MS,
+    storeInitSchema: envFlag(env, 'SNODRA_STORE_INIT_SCHEMA') ?? true,
+    consumerEnabled: envFlag(env, 'SNODRA_EVENTS_CONSUMER_ENABLED') ?? true,
+    consumerMaxAttempts: envInteger(env, 'SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS', 1, UINT32_MAX) ?? DEFAULT_CONSUMER_MAX_ATTEMPTS,
     deadLetterMode:
-      deadLetterMode === undefined
+      envValue(env, 'SNODRA_EVENTS_DEAD_LETTER_MODE') === undefined
         ? DEFAULT_DEAD_LETTER_MODE
-        : deadLetterModeOf('SNODRA_EVENTS_DEAD_LETTER_MODE', deadLetterMode),
-    deadLetterRetentionMs:
-      deadLetterRetention === undefined
-        ? DEFAULT_DEAD_LETTER_RETENTION_MS
-        : envUint(
-            'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS',
-            deadLetterRetention,
-            MIN_DEAD_LETTER_RETENTION_MS,
-            Number.MAX_SAFE_INTEGER,
-          ),
-    sagasEnabled: sagasEnabled === undefined ? true : envFlag(sagaEnabledVariable, sagasEnabled),
-    ...sagaNumbers((_field, variable, fallback, min, max) => {
-      const value = read(env, variable);
-      return value === undefined ? fallback : envUint(variable, value, min, max);
-    }),
+        : deadLetterModeOf('SNODRA_EVENTS_DEAD_LETTER_MODE', envValue(env, 'SNODRA_EVENTS_DEAD_LETTER_MODE') as string),
+    deadLetterRetention:
+      envDuration(env, 'SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS', {
+        min: MIN_DEAD_LETTER_RETENTION_MS,
+        max: Number.MAX_SAFE_INTEGER,
+      }) ?? DEFAULT_DEAD_LETTER_RETENTION_MS,
+    sagasEnabled: sagasEnabled ?? true,
   };
 
-  const resolved = resolveSettings(input);
+  // The saga settings are read from the environment here, not passed through resolveSettings.
+  const sagaValues = sagaNumbers({}, env);
+  const resolved = resolveSettings({ ...input, ...sagaValues });
   return {
-    service: resolved.service,
-    instance: resolved.instance,
-    address: resolved.address,
+    serviceName: resolved.serviceName,
+    instanceId: resolved.instanceId,
+    hubAddress: resolved.hubAddress,
     hubEnabled: resolved.hubEnabled,
     alwaysRouteThroughHub: resolved.alwaysRouteThroughHub,
     maxConcurrentHandlers: resolved.maxConcurrentHandlers,
-    reconnectBackoffMinMs: resolved.reconnectBackoffMinMs,
-    reconnectBackoffMaxMs: resolved.reconnectBackoffMaxMs,
-    requestTimeoutMs: resolved.requestTimeoutMs,
+    loadFactor: resolved.loadFactor,
+    tags: resolved.tags,
+    priorities: resolved.priorities,
+    reconnectBackoffMin: resolved.reconnectBackoffMin,
+    reconnectBackoffMax: resolved.reconnectBackoffMax,
+    requestTimeout: resolved.requestTimeout,
     retry: resolved.retry,
-    statusIntervalMs: resolved.statusIntervalMs,
-    streamCreditTimeoutMs: resolved.streamCreditTimeoutMs,
+    statusInterval: resolved.statusInterval,
+    streamCreditTimeout: resolved.streamCreditTimeout,
     maxSubscriptions: resolved.maxSubscriptions,
     token: resolved.token,
     tokenFile: resolved.tokenFile,
@@ -971,16 +999,18 @@ export function settingsFromEnv(env: NodeJS.ProcessEnv = process.env): AppSettin
     eventsSource: resolved.eventsSource,
     subscriptionPrefix: resolved.subscriptionPrefix,
     outboxEnabled: resolved.outboxEnabled,
-    outboxPollIntervalMs: resolved.outboxPollIntervalMs,
+    outboxPollInterval: resolved.outboxPollInterval,
     outboxBatchSize: resolved.outboxBatchSize,
     outboxMaxAttempts: resolved.outboxMaxAttempts,
-    outboxLeaseMs: resolved.outboxLeaseMs,
+    outboxLease: resolved.outboxLease,
     storeInitSchema: resolved.storeInitSchema,
     consumerEnabled: resolved.consumerEnabled,
     consumerMaxAttempts: resolved.consumerMaxAttempts,
     deadLetterMode: resolved.deadLetterMode,
-    deadLetterRetentionMs: resolved.deadLetterRetentionMs,
+    deadLetterRetention: resolved.deadLetterRetention,
     sagasEnabled: resolved.sagasEnabled,
-    ...sagaNumbers((field) => resolved[field]),
+    ...sagaValues,
   };
 }
+
+export { parseInteger };

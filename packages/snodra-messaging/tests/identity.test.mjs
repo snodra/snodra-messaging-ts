@@ -32,7 +32,7 @@ function signedToken(claims = { sub: 'u-1' }) {
 const resources = [];
 function newApp(hub, overrides = {}, options = {}) {
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
     { dial: () => hub.client, ...options },
   );
   resources.push({ app, hub });

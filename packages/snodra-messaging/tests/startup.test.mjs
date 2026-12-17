@@ -46,7 +46,7 @@ async function nextDelivery(subscription) {
 
 function hubless(overrides = {}, options = {}) {
   return new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, ...overrides },
     {
       dial: () => {
         throw new Error('a hubless app must not dial');
@@ -119,13 +119,13 @@ startupTest('an event handler without an event store fails start naming eventSto
 startupTest('a first publish without the stores fails naming the missing one', async () => {
   const clock = fakeClock(0);
   const withoutStore = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false },
     { clock, eventStore: new MemoryEventStore() },
   );
   await assert.rejects(withoutStore.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /message store/);
 
   const withoutEventStore = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false },
     { clock, store: new MemoryStore({ clock: () => clock.now() }) },
   );
   await assert.rejects(withoutEventStore.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /event store/);
@@ -146,7 +146,7 @@ startupTest('a hubless app with event handlers starts, consumes and relays', asy
   const clock = fakeClock(0);
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore();
-  const app = hubless({ outboxPollIntervalMs: 20 }, { clock, store, eventStore });
+  const app = hubless({ outboxPollInterval: 20 }, { clock, store, eventStore });
   let handled = 0;
   app.eventHandler(OrderPlaced, () => {
     handled += 1;
@@ -183,7 +183,7 @@ startupTest('consumerEnabled=false relays but reads nothing and records no marke
   const clock = fakeClock(0);
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore();
-  const app = hubless({ consumerEnabled: false, outboxPollIntervalMs: 20 }, { clock, store, eventStore });
+  const app = hubless({ consumerEnabled: false, outboxPollInterval: 20 }, { clock, store, eventStore });
   let handled = 0;
   app.eventHandler(OrderPlaced, () => {
     handled += 1;

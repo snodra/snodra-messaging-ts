@@ -133,7 +133,7 @@ const oldTelemetry: Telemetry = {
   eventConsumed() {},
   eventHandled() {},
 };
-const oldSettings: AppSettings = { service: 'orders-service' };
+const oldSettings: AppSettings = { serviceName: 'orders-service' };
 new App(oldSettings, { telemetry: oldTelemetry });
 const sagaOutcome: SagaEventOutcome = 'no_match';
 const externalOutcome: ExternalCallOutcome = 'replayed';
@@ -280,7 +280,7 @@ const OrderReceipt = message('orders.OrderReceipt', {
   shape: t.object({ orderId: t.string(), total: t.integer() }),
 });
 
-const app = new App({ service: 'orders-service' });
+const app = new App({ serviceName: 'orders-service' });
 
 const adapterOptions: IdempotencyOptions<{ orderId: string }> = {
   key: (value, context) => `${value.orderId}:${context.headers['idempotency-key']}`,
@@ -325,7 +325,7 @@ const refusedReply = OrderReceipt({ orderId: 'o-1' });
 const sent: Promise<{ orderId: string; total: number }> = app.send(PlaceOrder(minimal), OrderReceipt);
 const queried: Promise<{ orderId: string; total: number }> = app.query(PlaceOrder(minimal), OrderReceipt);
 const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
-const instance: string | undefined = settings.instance;
+const instance: string | undefined = settings.instanceId;
 const failure = new HandlerError('out of stock', { details: { orderId: 'o-1' } });
 const noHandler = new NoHandlerError('orders.PlaceOrder');
 const code: 'NO_HANDLER' = noHandler.code;

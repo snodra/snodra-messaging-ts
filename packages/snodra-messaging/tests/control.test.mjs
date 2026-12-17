@@ -871,7 +871,7 @@ controlTest('route dispatches a control frame to the plane', async () => {
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore({ segments: 1 });
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, outboxEnabled: false },
     { clock, store, eventStore },
   );
   app.eventHandler(OrderPlaced, () => {});
@@ -1077,7 +1077,7 @@ controlTest('the app wires the plane: start builds it, stop detaches it before t
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore({ segments: 1 });
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, outboxEnabled: false },
     { clock, store, eventStore },
   );
   app.eventHandler(OrderPlaced, () => {});

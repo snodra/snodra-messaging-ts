@@ -168,7 +168,7 @@ test('a partner topic is read in the service group and committed only after the 
       const { kafkaExternalSource } = addOn;
       const store = new MemoryStore();
       const app = new App(
-        { service: 'orders-service', hubEnabled: false, outboxEnabled: false, consumerEnabled: false },
+        { serviceName: 'orders-service', hubEnabled: false, outboxEnabled: false, consumerEnabled: false },
         { store, eventStore: new MemoryEventStore() },
       );
       apps.push(app);

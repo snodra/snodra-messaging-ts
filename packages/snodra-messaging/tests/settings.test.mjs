@@ -2,24 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigurationError, settingsFromEnv } from '../dist/index.js';
 import { resolveSettings } from '../dist/settings.js';
+import { OLD_NAMES } from '../dist/settings.js';
 
 const sagaNumbers = [
-  ['sagaMaxAttempts', 'SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, 0xffffffff],
-  ['sagaRelayPollIntervalMs', 'SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, 0x7fffffff],
-  ['sagaRelayLeaseMs', 'SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
-  ['sagaRelayMaxAttempts', 'SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, 0xffffffff],
-  ['sagaRelayInitialBackoffMs', 'SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
-  ['sagaRelayMaxBackoffMs', 'SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
-  ['sagaRelaySendTimeoutMs', 'SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, 0x7fffffff],
-  ['deadlinePollIntervalMs', 'SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, 0x7fffffff],
-  ['deadlineLeaseMs', 'SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
-  ['externalCallLeaseMs', 'SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
+  ['sagasMaxAttempts', 'SNODRA_SAGAS_MAX_ATTEMPTS', 5, 1, 0xffffffff],
+  ['sagasRelayPollInterval', 'SNODRA_SAGAS_RELAY_POLL_INTERVAL_MS', 500, 1, 0x7fffffff],
+  ['sagasRelayLease', 'SNODRA_SAGAS_RELAY_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  ['sagasRelayMaxAttempts', 'SNODRA_SAGAS_RELAY_MAX_ATTEMPTS', 10, 1, 0xffffffff],
+  ['sagasRelayInitialBackoff', 'SNODRA_SAGAS_RELAY_INITIAL_BACKOFF_MS', 1000, 0, Number.MAX_SAFE_INTEGER],
+  ['sagasRelayMaxBackoff', 'SNODRA_SAGAS_RELAY_MAX_BACKOFF_MS', 300_000, 0, Number.MAX_SAFE_INTEGER],
+  ['sagasRelaySendTimeout', 'SNODRA_SAGAS_RELAY_SEND_TIMEOUT_MS', 60_000, 1, 0x7fffffff],
+  ['deadlinesPollInterval', 'SNODRA_DEADLINES_POLL_INTERVAL_MS', 1000, 1, 0x7fffffff],
+  ['deadlinesLease', 'SNODRA_DEADLINES_LEASE_MS', 30_000, 1, Number.MAX_SAFE_INTEGER],
+  ['externalCallsLease', 'SNODRA_EXTERNAL_CALLS_LEASE_MS', 300_000, 1, Number.MAX_SAFE_INTEGER],
 ];
 
 for (const [field, variable, fallback, min, max] of sagaNumbers) {
   test(`${field} defaults and validates its setting and variable`, () => {
     const fromEnv = (value) => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [variable]: value })[field];
-    const fromInput = (value) => resolveSettings({ service: 'svc', [field]: value })[field];
+    const fromInput = (value) => resolveSettings({ serviceName: 'svc', [field]: value })[field];
     assert.equal(fromEnv(undefined), fallback);
     assert.equal(fromEnv('  '), fallback);
     assert.equal(fromInput(undefined), fallback);
@@ -38,7 +39,7 @@ for (const [field, variable, fallback, min, max] of sagaNumbers) {
 test('sagasEnabled defaults to true and accepts only a boolean or the usual flag values', () => {
   const flag = 'SNODRA_SAGAS_ENABLED';
   const fromEnv = (value) => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', [flag]: value }).sagasEnabled;
-  const fromInput = (value) => resolveSettings({ service: 'svc', sagasEnabled: value }).sagasEnabled;
+  const fromInput = (value) => resolveSettings({ serviceName: 'svc', sagasEnabled: value }).sagasEnabled;
   assert.equal(fromEnv(undefined), true);
   assert.equal(fromEnv(' YES '), true);
   assert.equal(fromEnv('0'), false);
@@ -49,17 +50,21 @@ test('sagasEnabled defaults to true and accepts only a boolean or the usual flag
   assert.throws(() => fromInput('false'), namesFlag);
 });
 
-test('reads the released libraries SNODRA_* names with their defaults', () => {
+test('reads the shared SNODRA_* names with their defaults', () => {
   const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
-  assert.equal(settings.service, 'orders-service');
-  assert.match(settings.instance ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-  assert.equal(settings.address, 'static://snodra-server:7000');
+  assert.equal(settings.serviceName, 'orders-service');
+  assert.match(settings.instanceId ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(settings.hubAddress, 'static://snodra-server:7000');
   assert.equal(settings.hubEnabled, true);
   assert.equal(settings.maxConcurrentHandlers, 256);
-  assert.equal(settings.reconnectBackoffMinMs, 500);
-  assert.equal(settings.reconnectBackoffMaxMs, 5000);
-  assert.equal(settings.requestTimeoutMs, undefined);
-  assert.equal(settings.statusIntervalMs, 5000);
+  assert.equal(settings.loadFactor, 100);
+  assert.deepEqual(settings.tags, {});
+  assert.deepEqual(settings.priorities, {});
+  assert.equal(settings.reconnectBackoffMin, 500);
+  assert.equal(settings.reconnectBackoffMax, 5000);
+  assert.equal(settings.requestTimeout, undefined);
+  assert.equal(settings.statusInterval, 5000);
+  assert.equal(settings.streamCreditTimeout, 600_000);
   assert.equal(settings.token, undefined);
   assert.equal(settings.tokenFile, undefined);
   assert.equal(settings.jwksUrl, undefined);
@@ -69,18 +74,21 @@ test('reads the released libraries SNODRA_* names with their defaults', () => {
   assert.equal(settings.consumerEnabled, true);
   assert.equal(settings.consumerMaxAttempts, 5);
   assert.equal(settings.deadLetterMode, 'collection');
-  assert.equal(settings.deadLetterRetentionMs, 2_592_000_000);
+  assert.equal(settings.deadLetterRetention, 2_592_000_000);
 });
 
-test('reads every variable this slice knows', () => {
+test('reads every shared variable with its new name', () => {
   const settings = settingsFromEnv({
     SNODRA_SERVICE_NAME: 'orders-service',
     SNODRA_INSTANCE_ID: 'instance-1',
     SNODRA_SERVER_ADDRESS: 'static://hub.example:7000',
     SNODRA_SERVER_ENABLED: 'false',
-    SNODRA_MAX_CONCURRENT_HANDLERS: '8',
-    SNODRA_RECONNECT_BACKOFF_MIN_MS: '100',
-    SNODRA_RECONNECT_BACKOFF_MAX_MS: '2000',
+    SNODRA_SERVER_MAX_CONCURRENT_HANDLERS: '8',
+    SNODRA_SERVER_LOAD_FACTOR: '150',
+    SNODRA_SERVER_TAGS: ' zone = eu-1 , tier=gold , ',
+    SNODRA_SERVER_PRIORITIES: 'orders.PlaceOrder=5,orders.Cancel=1',
+    SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS: '100',
+    SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS: '2000',
     SNODRA_SERVER_REQUEST_TIMEOUT_MS: '1500',
     SNODRA_SERVER_STATUS_INTERVAL_MS: '2500',
     SNODRA_SERVER_STREAM_CREDIT_TIMEOUT_MS: '9000',
@@ -90,27 +98,30 @@ test('reads every variable this slice knows', () => {
     SNODRA_JWKS_URL: 'https://issuer.example/keys',
     SNODRA_ISSUER: 'https://issuer.example/',
     SNODRA_SECURITY_ROLES_CLAIM: 'realm_access.roles',
-    SNODRA_FORWARD_JWT: 'false',
-    SNODRA_CONSUMER_ENABLED: 'false',
-    SNODRA_CONSUMER_MAX_ATTEMPTS: '7',
+    SNODRA_SECURITY_FORWARD_JWT: 'false',
+    SNODRA_EVENTS_CONSUMER_ENABLED: 'false',
+    SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS: '7',
     SNODRA_EVENTS_DEAD_LETTER_MODE: 'event-store',
     SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '3600000',
   });
   assert.deepEqual(
     { ...settings },
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub.example:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub.example:7000',
       hubEnabled: false,
       alwaysRouteThroughHub: false,
       maxConcurrentHandlers: 8,
-      reconnectBackoffMinMs: 100,
-      reconnectBackoffMaxMs: 2000,
-      requestTimeoutMs: 1500,
+      loadFactor: 150,
+      tags: { zone: 'eu-1', tier: 'gold' },
+      priorities: { 'orders.PlaceOrder': 5, 'orders.Cancel': 1 },
+      reconnectBackoffMin: 100,
+      reconnectBackoffMax: 2000,
+      requestTimeout: 1500,
       retry: undefined,
-      statusIntervalMs: 2500,
-      streamCreditTimeoutMs: 9000,
+      statusInterval: 2500,
+      streamCreditTimeout: 9000,
       maxSubscriptions: 16,
       token: 'static-token',
       tokenFile: '/run/secrets/snodra-token',
@@ -132,26 +143,26 @@ test('reads every variable this slice knows', () => {
       eventsSource: 'snodra.events',
       subscriptionPrefix: undefined,
       outboxEnabled: true,
-      outboxPollIntervalMs: 200,
+      outboxPollInterval: 200,
       outboxBatchSize: 100,
       outboxMaxAttempts: 10,
-      outboxLeaseMs: 120_000,
+      outboxLease: 120_000,
       storeInitSchema: true,
       consumerEnabled: false,
       consumerMaxAttempts: 7,
       deadLetterMode: 'event-store',
-      deadLetterRetentionMs: 3_600_000,
+      deadLetterRetention: 3_600_000,
       sagasEnabled: true,
-      sagaMaxAttempts: 5,
-      sagaRelayPollIntervalMs: 500,
-      sagaRelayLeaseMs: 30_000,
-      sagaRelayMaxAttempts: 10,
-      sagaRelayInitialBackoffMs: 1000,
-      sagaRelayMaxBackoffMs: 300_000,
-      sagaRelaySendTimeoutMs: 60_000,
-      deadlinePollIntervalMs: 1000,
-      deadlineLeaseMs: 30_000,
-      externalCallLeaseMs: 300_000,
+      sagasMaxAttempts: 5,
+      sagasRelayPollInterval: 500,
+      sagasRelayLease: 30_000,
+      sagasRelayMaxAttempts: 10,
+      sagasRelayInitialBackoff: 1000,
+      sagasRelayMaxBackoff: 300_000,
+      sagasRelaySendTimeout: 60_000,
+      deadlinesPollInterval: 1000,
+      deadlinesLease: 30_000,
+      externalCallsLease: 300_000,
     },
   );
 });
@@ -163,12 +174,166 @@ test('a blank variable changes nothing and a zero request timeout means none', (
     SNODRA_SERVER_ADDRESS: '',
     SNODRA_SERVER_REQUEST_TIMEOUT_MS: '0',
     SNODRA_SERVER_ENABLED: 'YES',
+    SNODRA_SERVER_TAGS: '  ',
+    SNODRA_SERVER_PRIORITIES: ' ',
   });
-  assert.equal(settings.service, 'orders-service');
-  assert.match(settings.instance ?? '', /^[0-9a-f]{8}-/);
-  assert.equal(settings.address, 'static://snodra-server:7000');
-  assert.equal(settings.requestTimeoutMs, undefined);
+  assert.equal(settings.serviceName, 'orders-service');
+  assert.match(settings.instanceId ?? '', /^[0-9a-f]{8}-/);
+  assert.equal(settings.hubAddress, 'static://snodra-server:7000');
+  assert.equal(settings.requestTimeout, undefined);
   assert.equal(settings.hubEnabled, true);
+  assert.deepEqual(settings.tags, {});
+  assert.deepEqual(settings.priorities, {});
+});
+
+test('every old name is refused alone and beside its new name, naming the replacement', () => {
+  for (const [oldName, replacement] of OLD_NAMES) {
+    for (const environment of [{ [oldName]: 'x' }, { [oldName]: 'x', [replacement]: 'y' }]) {
+      assert.throws(
+        () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', ...environment }),
+        (error) =>
+          error instanceof ConfigurationError &&
+          error.message.includes(oldName) &&
+          error.message.includes(replacement),
+        oldName,
+      );
+    }
+  }
+  assert.ok(OLD_NAMES.length >= 16);
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_DEAD_LETTER_MODE: 'topic' }),
+    (error) =>
+      error instanceof ConfigurationError &&
+      /SNODRA_EVENTS_DEAD_LETTER_MODE/.test(error.message) &&
+      /event-store/.test(error.message),
+  );
+});
+
+test('a duration takes its _MS form or its unit form, never both even when they agree', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  for (const [unitName, value, ms] of [
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '200ms', 200],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '2s', 2000],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '2m', 120_000],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '2h', 7_200_000],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '2d', 172_800_000],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '250', 250],
+    ['SNODRA_SERVER_STATUS_INTERVAL', '5s', 5000],
+    ['SNODRA_OUTBOX_LEASE', '2m', 120_000],
+    ['SNODRA_EVENTS_DEAD_LETTER_RETENTION', '30d', 2_592_000_000],
+    ['SNODRA_SAGAS_RELAY_INITIAL_BACKOFF', '0', 0],
+  ]) {
+    const parsed = settingsFromEnv({ ...base, [unitName]: value });
+    const field = {
+      SNODRA_OUTBOX_POLL_INTERVAL: 'outboxPollInterval',
+      SNODRA_SERVER_STATUS_INTERVAL: 'statusInterval',
+      SNODRA_OUTBOX_LEASE: 'outboxLease',
+      SNODRA_EVENTS_DEAD_LETTER_RETENTION: 'deadLetterRetention',
+      SNODRA_SAGAS_RELAY_INITIAL_BACKOFF: 'sagasRelayInitialBackoff',
+    }[unitName];
+    assert.equal(parsed[field], ms, `${unitName}=${value}`);
+    assert.equal(
+      settingsFromEnv({ ...base, [`${unitName}_MS`]: String(ms) })[field],
+      ms,
+      `${unitName}_MS=${ms}`,
+    );
+  }
+  for (const [msName, unitName] of [
+    ['SNODRA_OUTBOX_POLL_INTERVAL_MS', 'SNODRA_OUTBOX_POLL_INTERVAL'],
+    ['SNODRA_OUTBOX_LEASE_MS', 'SNODRA_OUTBOX_LEASE'],
+    ['SNODRA_SERVER_REQUEST_TIMEOUT_MS', 'SNODRA_SERVER_REQUEST_TIMEOUT'],
+    ['SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS', 'SNODRA_EVENTS_DEAD_LETTER_RETENTION'],
+    ['SNODRA_SAGAS_RELAY_LEASE_MS', 'SNODRA_SAGAS_RELAY_LEASE'],
+  ]) {
+    assert.throws(
+      () => settingsFromEnv({ ...base, [msName]: '1000', [unitName]: '1s' }),
+      (error) =>
+        error instanceof ConfigurationError &&
+        error.message.includes(msName) &&
+        error.message.includes(unitName),
+      `${msName} and ${unitName}`,
+    );
+  }
+  for (const [name, value] of [
+    ['SNODRA_OUTBOX_POLL_INTERVAL_MS', '200ms'],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '1.5s'],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', 'PT5S'],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '5 s'],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', 'soon'],
+    ['SNODRA_OUTBOX_POLL_INTERVAL', '99999999999999999999d'],
+  ]) {
+    assert.throws(
+      () => settingsFromEnv({ ...base, [name]: value }),
+      (error) => error instanceof ConfigurationError && error.message.includes(name) && error.message.includes(value.replaceAll('"', '')),
+      `${name}=${value}`,
+    );
+  }
+});
+
+test('booleans take every shared form in any case, and blank is unset', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  for (const value of ['true', 'TRUE', 'on', 'ON', 'yes', 'Yes', '1']) {
+    assert.equal(settingsFromEnv({ ...base, SNODRA_OUTBOX_ENABLED: value }).outboxEnabled, true, value);
+  }
+  for (const value of ['false', 'FALSE', 'off', 'OFF', 'no', 'No', '0']) {
+    assert.equal(settingsFromEnv({ ...base, SNODRA_OUTBOX_ENABLED: value }).outboxEnabled, false, value);
+  }
+  assert.equal(settingsFromEnv({ ...base, SNODRA_OUTBOX_ENABLED: '' }).outboxEnabled, true);
+  assert.equal(settingsFromEnv({ ...base, SNODRA_SERVER_TLS_ENABLED: '   ' }).tls, false);
+  for (const value of ['maybe', '2', 'sure']) {
+    assert.throws(
+      () => settingsFromEnv({ ...base, SNODRA_OUTBOX_ENABLED: value }),
+      (error) =>
+        error instanceof ConfigurationError &&
+        error.message.includes('SNODRA_OUTBOX_ENABLED') &&
+        error.message.includes(value),
+    );
+  }
+});
+
+test('maps keep key case, skip empty entries and refuse bad entries naming the variable', () => {
+  const base = { SNODRA_SERVICE_NAME: 'svc' };
+  const settings = settingsFromEnv({
+    ...base,
+    SNODRA_SERVER_TAGS: 'Zone=eu-1,Tier=gold,',
+    SNODRA_SERVER_PRIORITIES: 'orders.PlaceOrder=5,orders.Cancel=-1,orders.Pay=0',
+  });
+  assert.deepEqual(settings.tags, { Zone: 'eu-1', Tier: 'gold' });
+  assert.deepEqual(settings.priorities, { 'orders.PlaceOrder': 5, 'orders.Cancel': -1, 'orders.Pay': 0 });
+  for (const tags of ['zone', 'zone=a,=b', '=a']) {
+    assert.throws(
+      () => settingsFromEnv({ ...base, SNODRA_SERVER_TAGS: tags }),
+      (error) => error instanceof ConfigurationError && error.message.includes('SNODRA_SERVER_TAGS'),
+      tags,
+    );
+  }
+  for (const priorities of ['orders.PlaceOrder=x', 'orders.PlaceOrder=1.5', 'orders.PlaceOrder=2147483648']) {
+    assert.throws(
+      () => settingsFromEnv({ ...base, SNODRA_SERVER_PRIORITIES: priorities }),
+      (error) => error instanceof ConfigurationError && error.message.includes('SNODRA_SERVER_PRIORITIES'),
+      priorities,
+    );
+  }
+});
+
+test('loadFactor is not negative and tags and priorities validate in code', () => {
+  assert.equal(settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_LOAD_FACTOR: '0' }).loadFactor, 0);
+  assert.throws(
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_LOAD_FACTOR: '-1' }),
+    (error) => error instanceof ConfigurationError && error.message.includes('SNODRA_SERVER_LOAD_FACTOR'),
+  );
+  assert.throws(
+    () => resolveSettings({ serviceName: 'svc', loadFactor: -1 }),
+    (error) => error instanceof ConfigurationError && error.message.includes('loadFactor'),
+  );
+  assert.throws(
+    () => resolveSettings({ serviceName: 'svc', priorities: { 'orders.PlaceOrder': 1.5 } }),
+    (error) => error instanceof ConfigurationError && error.message.includes('priorities'),
+  );
+  assert.throws(
+    () => resolveSettings({ serviceName: 'svc', tags: { '': 'x' } }),
+    (error) => error instanceof ConfigurationError && error.message.includes('tags'),
+  );
 });
 
 test('the dead-letter mode accepts collection, event-store and log only, and the retention has a floor', () => {
@@ -186,12 +351,13 @@ test('the dead-letter mode accepts collection, event-store and log only, and the
   );
   // The retention is a whole number of milliseconds with a 1000 ms floor, the references' 1 s.
   assert.equal(
-    settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '1000' }).deadLetterRetentionMs,
+    settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '1000' }).deadLetterRetention,
     1000,
   );
   assert.throws(
     () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '999' }),
-    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message),
+    (error) =>
+      error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message) && /999/.test(error.message),
   );
   assert.throws(
     () => settingsFromEnv({ ...base, SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: 'soon' }),
@@ -214,6 +380,13 @@ test('retries are opt-in: SNODRA_SERVER_RETRY_ENABLED builds the policy of SNODR
     SNODRA_SERVER_RETRY_MAX_BACKOFF_MS: '400',
   });
   assert.deepEqual({ ...tuned.retry }, { maxAttempts: 5, initialBackoffMs: 50, multiplier: 1.5, maxBackoffMs: 400 });
+  const unit = settingsFromEnv({
+    SNODRA_SERVICE_NAME: 'svc',
+    SNODRA_SERVER_RETRY_ENABLED: 'on',
+    SNODRA_SERVER_RETRY_INITIAL_BACKOFF: '50ms',
+    SNODRA_SERVER_RETRY_MAX_BACKOFF: '2s',
+  });
+  assert.deepEqual({ ...unit.retry }, { maxAttempts: 3, initialBackoffMs: 50, multiplier: 2, maxBackoffMs: 2000 });
 });
 
 test('the retry variables are checked even while retry is off, naming the variable', () => {
@@ -243,16 +416,16 @@ test('refuses a missing service name, a bad flag and a bad number, naming the va
     (error) => error instanceof ConfigurationError && /SNODRA_SERVER_ENABLED/.test(error.message),
   );
   assert.throws(
-    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_MAX_CONCURRENT_HANDLERS: '0' }),
-    (error) => error instanceof ConfigurationError && /SNODRA_MAX_CONCURRENT_HANDLERS/.test(error.message),
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_MAX_CONCURRENT_HANDLERS: '0' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVER_MAX_CONCURRENT_HANDLERS/.test(error.message),
   );
   assert.throws(
-    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_CONSUMER_ENABLED: 'maybe' }),
-    (error) => error instanceof ConfigurationError && /SNODRA_CONSUMER_ENABLED/.test(error.message),
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_CONSUMER_ENABLED: 'maybe' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_CONSUMER_ENABLED/.test(error.message),
   );
   assert.throws(
-    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_CONSUMER_MAX_ATTEMPTS: '0' }),
-    (error) => error instanceof ConfigurationError && /SNODRA_CONSUMER_MAX_ATTEMPTS/.test(error.message),
+    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS: '0' }),
+    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS/.test(error.message),
   );
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_STATUS_INTERVAL_MS: 'soon' }),
@@ -266,17 +439,13 @@ test('refuses a missing service name, a bad flag and a bad number, naming the va
       /collection, event-store or log/.test(error.message),
   );
   assert.throws(
-    () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS: '999' }),
-    (error) => error instanceof ConfigurationError && /SNODRA_EVENTS_DEAD_LETTER_RETENTION_MS/.test(error.message),
-  );
-  assert.throws(
     () =>
       settingsFromEnv({
         SNODRA_SERVICE_NAME: 'svc',
-        SNODRA_RECONNECT_BACKOFF_MIN_MS: '2000',
-        SNODRA_RECONNECT_BACKOFF_MAX_MS: '1000',
+        SNODRA_SERVER_RECONNECT_BACKOFF_MIN_MS: '2000',
+        SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS: '1000',
       }),
-    (error) => error instanceof ConfigurationError && /SNODRA_RECONNECT_BACKOFF_MAX_MS/.test(error.message),
+    (error) => error instanceof ConfigurationError && /SNODRA_SERVER_RECONNECT_BACKOFF_MAX_MS/.test(error.message),
   );
 });
 
@@ -285,7 +454,7 @@ test('accepts a list of hubs and one dns target, and refuses a bad address', () 
     SNODRA_SERVICE_NAME: 'svc',
     SNODRA_SERVER_ADDRESS: 'one:7000, static://two:7001,[::1]:7002',
   });
-  assert.equal(listed.address, 'one:7000, static://two:7001,[::1]:7002');
+  assert.equal(listed.hubAddress, 'one:7000, static://two:7001,[::1]:7002');
   assert.equal(listed.alwaysRouteThroughHub, false);
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000,other:7000' }),
@@ -304,7 +473,7 @@ test('accepts a list of hubs and one dns target, and refuses a bad address', () 
     (error) => error instanceof ConfigurationError && /valid port/.test(error.message),
   );
   assert.equal(
-    settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000' }).address,
+    settingsFromEnv({ SNODRA_SERVICE_NAME: 'svc', SNODRA_SERVER_ADDRESS: 'dns:///hub:7000' }).hubAddress,
     'dns:///hub:7000',
   );
 });
@@ -343,8 +512,8 @@ test('reads the OAuth2, TLS and client-certificate settings', () => {
     SNODRA_SERVER_OAUTH2_TOKEN_URI: 'https://idp.test/token',
     SNODRA_SERVER_OAUTH2_CLIENT_SECRET: 's3cret',
     SNODRA_SERVER_OAUTH2_SCOPE: 'hub',
-    SNODRA_SERVER_TLS: 'true',
-    SNODRA_SERVER_TLS_CA: '/run/ca.pem',
+    SNODRA_SERVER_TLS_ENABLED: 'true',
+    SNODRA_SERVER_TLS_CA_FILE: '/run/ca.pem',
     SNODRA_SERVER_TLS_SERVER_NAME: 'hub.test',
   });
   assert.equal(settings.oauth2TokenUrl, 'https://idp.test/token');
@@ -357,8 +526,8 @@ test('reads the OAuth2, TLS and client-certificate settings', () => {
 
   const mutual = settingsFromEnv({
     SNODRA_SERVICE_NAME: 'orders-service',
-    SNODRA_SERVER_TLS_CLIENT_CERT: '/run/client.pem',
-    SNODRA_SERVER_TLS_CLIENT_KEY: '/run/client.key',
+    SNODRA_SERVER_TLS_CLIENT_CERT_FILE: '/run/client.pem',
+    SNODRA_SERVER_TLS_CLIENT_KEY_FILE: '/run/client.key',
   });
   assert.equal(mutual.tls, true); // a client certificate implies TLS
   assert.equal(mutual.clientCert, '/run/client.pem');
@@ -388,18 +557,26 @@ test('refuses the credential and TLS combinations the references refuse', () => 
     /cannot be combined/,
   );
   refused(
-    { SNODRA_SERVER_TOKEN: 't', SNODRA_SERVER_TLS_CLIENT_CERT: 'c', SNODRA_SERVER_TLS_CLIENT_KEY: 'k' },
+    {
+      SNODRA_SERVER_TOKEN: 't',
+      SNODRA_SERVER_TLS_CLIENT_CERT_FILE: 'c',
+      SNODRA_SERVER_TLS_CLIENT_KEY_FILE: 'k',
+    },
     /cannot be combined/,
   );
-  refused({ SNODRA_SERVER_TLS_CLIENT_CERT: 'c' }, /go together/);
-  refused({ SNODRA_SERVER_TLS_CLIENT_KEY: 'k' }, /go together/);
+  refused({ SNODRA_SERVER_TLS_CLIENT_CERT_FILE: 'c' }, /go together/);
+  refused({ SNODRA_SERVER_TLS_CLIENT_KEY_FILE: 'k' }, /go together/);
   refused(
-    { SNODRA_SERVER_TLS: 'false', SNODRA_SERVER_TLS_CLIENT_CERT: 'c', SNODRA_SERVER_TLS_CLIENT_KEY: 'k' },
+    {
+      SNODRA_SERVER_TLS_ENABLED: 'false',
+      SNODRA_SERVER_TLS_CLIENT_CERT_FILE: 'c',
+      SNODRA_SERVER_TLS_CLIENT_KEY_FILE: 'k',
+    },
     /needs TLS/,
   );
-  refused({ SNODRA_SERVER_TLS_CA: '/run/ca.pem' }, /SNODRA_SERVER_TLS=true/);
-  refused({ SNODRA_SERVER_TLS_SERVER_NAME: 'hub' }, /SNODRA_SERVER_TLS=true/);
-  refused({ SNODRA_SERVER_TLS: 'yes please' }, /SNODRA_SERVER_TLS/);
+  refused({ SNODRA_SERVER_TLS_CA_FILE: '/run/ca.pem' }, /SNODRA_SERVER_TLS_ENABLED=true/);
+  refused({ SNODRA_SERVER_TLS_SERVER_NAME: 'hub' }, /SNODRA_SERVER_TLS_ENABLED=true/);
+  refused({ SNODRA_SERVER_TLS_ENABLED: 'yes please' }, /SNODRA_SERVER_TLS_ENABLED/);
 });
 
 test('reads the identity settings and refuses a JWKS without an issuer or with a bad URL', () => {
@@ -414,7 +591,7 @@ test('reads the identity settings and refuses a JWKS without an issuer or with a
   refused({ SNODRA_JWKS_URL: 'issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /SNODRA_JWKS_URL/);
   refused({ SNODRA_JWKS_URL: 'ftp://issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /SNODRA_JWKS_URL/);
   refused({ SNODRA_JWKS_URL: 'https://user:secret@issuer.test/keys', SNODRA_ISSUER: 'issuer.test' }, /userinfo/);
-  refused({ SNODRA_FORWARD_JWT: 'sometimes' }, /SNODRA_FORWARD_JWT/);
+  refused({ SNODRA_SECURITY_FORWARD_JWT: 'sometimes' }, /SNODRA_SECURITY_FORWARD_JWT/);
 
   // A blank roles claim is the default, and an issuer alone is harmless.
   const settings = settingsFromEnv({

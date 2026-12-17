@@ -7,7 +7,7 @@ const { App, ConfigurationError, InvalidRequestError, MemoryEventStore, MemorySt
 const shape = t.object({ id: t.string() });
 const Order = message('orders.OrderPlaced', { shape });
 const order = Order({ id: 'one' });
-const settings = { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false };
+const settings = { serviceName: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false };
 
 function fixture(testContext, overrides = {}) {
   const store = new MemoryStore();
@@ -441,7 +441,7 @@ test('an ingress handler cannot stop the app that is delivering it', async (tc) 
 });
 
 test('a saga cannot commit nested ingress before its own transaction is parked', async (tc) => {
-  const { app, store } = fixture(tc, { sagaMaxAttempts: 1 });
+  const { app, store } = fixture(tc, { sagasMaxAttempts: 1 });
   const Nested = message('orders.Nested', { shape });
   const failed = new Error('saga needs parking');
   let nestedRuns = 0;

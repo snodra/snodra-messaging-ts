@@ -6,7 +6,7 @@ import { ConfigurationError } from '../errors.js';
 import type { ResolvedSettings } from '../settings.js';
 
 /**
- * The TLS settings of the hub connection: `SNODRA_SERVER_TLS` with a CA file and a server name, and
+ * The TLS settings of the hub connection: `SNODRA_SERVER_TLS_ENABLED` with a CA file and a server name, and
  * a client certificate pair for mutual TLS. Plain text is the default; a client certificate implies
  * TLS, and it is the instance's credential (no token is sent beside it).
  *
@@ -67,9 +67,9 @@ const SERVICE_SAN_PREFIX = 'snodra://service/';
 
 /** The CA file's certificates; a file that holds none is a configuration error naming the setting. */
 function readCa(path: string): Buffer {
-  const pem = readPem(path, 'CA file (tlsCa, SNODRA_SERVER_TLS_CA)');
+  const pem = readPem(path, 'CA file (tlsCa, SNODRA_SERVER_TLS_CA_FILE)');
   if (!hasPem(pem, (type) => type === 'CERTIFICATE')) {
-    throw new ConfigurationError(`the CA file (tlsCa, SNODRA_SERVER_TLS_CA) ${path} holds no PEM certificate`);
+    throw new ConfigurationError(`the CA file (tlsCa, SNODRA_SERVER_TLS_CA_FILE) ${path} holds no PEM certificate`);
   }
   return pem;
 }
@@ -109,16 +109,16 @@ function readClientCertificate(
   service: string,
   now: number,
 ): { readonly certPem: Buffer; readonly keyPem: Buffer; readonly info: ClientCertificateInfo } {
-  const certPem = readPem(certPath, 'client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT)');
-  const keyPem = readPem(keyPath, 'client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY)');
+  const certPem = readPem(certPath, 'client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE)');
+  const keyPem = readPem(keyPath, 'client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE)');
   if (!hasPem(certPem, (type) => type === 'CERTIFICATE')) {
     throw new ConfigurationError(
-      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT) ${certPath} holds no PEM certificate`,
+      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE) ${certPath} holds no PEM certificate`,
     );
   }
   if (!hasPem(keyPem, (type) => type.endsWith('PRIVATE KEY'))) {
     throw new ConfigurationError(
-      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} holds no PEM private key`,
+      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE) ${keyPath} holds no PEM private key`,
     );
   }
   let leaf: X509Certificate;
@@ -126,7 +126,7 @@ function readClientCertificate(
     leaf = new X509Certificate(certPem);
   } catch (error) {
     throw new ConfigurationError(
-      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT) ${certPath} cannot be parsed`,
+      `the client certificate file (clientCert, SNODRA_SERVER_TLS_CLIENT_CERT_FILE) ${certPath} cannot be parsed`,
       { cause: error },
     );
   }
@@ -136,7 +136,7 @@ function readClientCertificate(
     const fromCert = leaf.publicKey.export({ type: 'spki', format: 'der' });
     if (!fromKey.equals(fromCert)) {
       throw new ConfigurationError(
-        `the client key (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} does not match the first certificate in ${certPath} (the leaf goes first)`,
+        `the client key (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE) ${keyPath} does not match the first certificate in ${certPath} (the leaf goes first)`,
       );
     }
   } catch (error) {
@@ -144,7 +144,7 @@ function readClientCertificate(
       throw error;
     }
     throw new ConfigurationError(
-      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY) ${keyPath} cannot be used: it must be a PEM private key`,
+      `the client key file (clientKey, SNODRA_SERVER_TLS_CLIENT_KEY_FILE) ${keyPath} cannot be used: it must be a PEM private key`,
       { cause: error },
     );
   }
@@ -238,7 +238,7 @@ class TlsTransport implements HubTransport {
     this.now = now;
     this.seams = seams;
     this.onRotated = onRotated;
-    this.service = settings.service;
+    this.service = settings.serviceName;
     this.serverName = settings.tlsServerName;
     this.caPath = settings.tlsCa;
     this.certPath = settings.clientCert;

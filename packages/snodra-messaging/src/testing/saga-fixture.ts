@@ -4,7 +4,7 @@
  *
  * It runs the production saga stage an app would run (`sagaFixtureStage`: the same routing,
  * association lookup, exactly-once markers, version checks, state encoding and deadline firing)
- * over a `MemoryStore`, with `sagaMaxAttempts: 1`. Every step is asynchronous and must be awaited;
+ * over a `MemoryStore`, with `sagasMaxAttempts: 1`. Every step is asynchronous and must be awaited;
  * a step called while another has not settled is refused, so a forgotten `await` fails the next
  * step instead of passing silently. A step fails with an `Error` naming the saga when the saga
  * does (a handler threw, or its state does not round-trip through the shape); an expectation

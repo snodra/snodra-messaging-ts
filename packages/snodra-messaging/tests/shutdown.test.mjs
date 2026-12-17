@@ -86,9 +86,9 @@ function hubApp({ clock, store, eventStore, telemetry, settings = {} }) {
   const hub = scriptedHub();
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
       ...settings,
     },
     { dial: () => hub.client, clock, store, eventStore, ...(telemetry === undefined ? {} : { telemetry }) },
@@ -108,7 +108,7 @@ shutdownTest('after the hub leave the consumer closes and the relay stops, leavi
   const store = new MemoryStore({ clock: () => clock.now() });
   const state = { subscribes: 0, closes: 0, closed: false, acks: [] };
   const eventStore = watchingEventStore(new MemoryEventStore(), state);
-  const { app, hub } = hubApp({ clock, store, eventStore, settings: { outboxPollIntervalMs: 20 } });
+  const { app, hub } = hubApp({ clock, store, eventStore, settings: { outboxPollInterval: 20 } });
   let handled = 0;
   app.eventHandler(OrderPlaced, () => {
     handled += 1;
@@ -238,7 +238,7 @@ shutdownTest('a second stop returns the same promise', async () => {
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, outboxEnabled: false },
     { clock, store, eventStore },
   );
   app.eventHandler(OrderPlaced, () => {});

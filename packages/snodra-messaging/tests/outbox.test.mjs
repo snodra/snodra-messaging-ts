@@ -19,7 +19,7 @@ const encoder = new TextEncoder();
 
 const SETTINGS = {
   source: 'orders.events',
-  service: 'orders-service',
+  serviceName: 'orders-service',
   pollIntervalMs: 200,
   batchSize: 100,
   maxAttempts: 10,
@@ -421,7 +421,7 @@ outboxTest('the outbox gauges are counted only when the telemetry asks for them'
   counting.countsOutbox = true;
   const countingStore = new MemoryStore({ clock: () => countingClock.now() });
   const countingApp = new App(
-    { service: 'orders-service', instance: 'instance-1', address: '', outboxPollIntervalMs: 60_000 },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: '', outboxPollInterval: 60_000 },
     {
       clock: countingClock,
       store: countingStore,
@@ -448,7 +448,7 @@ outboxTest('the outbox gauges are counted only when the telemetry asks for them'
   const plain = new RecordingTelemetry();
   const plainStore = new MemoryStore({ clock: () => plainClock.now() });
   const plainApp = new App(
-    { service: 'orders-service', instance: 'instance-1', address: '', outboxPollIntervalMs: 60_000 },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: '', outboxPollInterval: 60_000 },
     {
       clock: plainClock,
       store: plainStore,

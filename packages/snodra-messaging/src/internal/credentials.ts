@@ -659,13 +659,13 @@ function readCa(path: string): Buffer {
     pem = readFileSync(path);
   } catch (error) {
     throw new ConfigurationError(
-      `the OAuth2 CA file (oauth2Ca, SNODRA_SERVER_OAUTH2_CA) ${path} cannot be read: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
+      `the OAuth2 CA file (oauth2Ca, SNODRA_SERVER_OAUTH2_CA_FILE) ${path} cannot be read: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
       { cause: error },
     );
   }
   if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
     throw new ConfigurationError(
-      `the OAuth2 CA file (oauth2Ca, SNODRA_SERVER_OAUTH2_CA) ${path} holds no PEM certificate`,
+      `the OAuth2 CA file (oauth2Ca, SNODRA_SERVER_OAUTH2_CA_FILE) ${path} holds no PEM certificate`,
     );
   }
   return pem;

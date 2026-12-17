@@ -58,7 +58,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
           stores.push(store);
           await store.initSchema();
           const app = new App(
-            { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+            { serviceName: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
             {
               store,
               eventStore: new MemoryEventStore(),
@@ -121,7 +121,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
           await store.initSchema();
           const held = await store.begin();
           const app = new App(
-            { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+            { serviceName: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
             {
               store,
               eventStore: new MemoryEventStore(),
@@ -1621,7 +1621,7 @@ async function exercisePurgeLockTimeout({ driver, url, open }) {
 /** A started-later app delivering ingress locally on `store`, with no hub, consumers or relay. */
 function ingressApp(store) {
   return new App(
-    { service: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', hubEnabled: false, consumerEnabled: false, outboxEnabled: false },
     { store, eventStore: new MemoryEventStore() },
   );
 }

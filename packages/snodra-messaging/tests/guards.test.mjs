@@ -40,9 +40,9 @@ const resources = [];
 function newApp(hub, endpoint, overrides = {}, options = {}) {
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
       jwksUrl: 'https://issuer.test/keys',
       issuer: ISSUER,
       ...overrides,
@@ -459,7 +459,7 @@ appTest('an unguarded handler still serves an anonymous caller', async () => {
 appTest('a guarded handler without a JWKS fails start with a ConfigurationError', async () => {
   const hub = scriptedHub();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial: () => hub.client },
   );
   resources.push({ app, hub });
@@ -480,7 +480,7 @@ appTest('a guarded handler without a JWKS fails start with a ConfigurationError'
 appTest('a guard that is not a guard is refused at registration', () => {
   const hub = scriptedHub();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial: () => hub.client },
   );
   assert.throws(() => app.commandHandler(PlaceOrder, OrderReceipt, () => ({}), { guard: { allows: 1 } }), TypeError);

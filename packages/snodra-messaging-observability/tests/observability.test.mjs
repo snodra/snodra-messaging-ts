@@ -593,12 +593,12 @@ function sagaApp(context, telemetry, { store = new MemoryStore(), settings = {},
   const eventStore = new MemoryEventStore();
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'orders-1',
+      serviceName: 'orders-service',
+      instanceId: 'orders-1',
       hubEnabled: false,
       outboxEnabled: false,
       consumerEnabled: true,
-      sagaMaxAttempts: 1,
+      sagasMaxAttempts: 1,
       ...settings,
     },
     { clock, store, eventStore, telemetry, random: () => 0.5 },

@@ -9,7 +9,7 @@ function close(actual, expected) {
 
 test('an App refuses an impossible policy given in its settings', () => {
   assert.throws(
-    () => new App({ service: 'orders-service', retry: { maxAttempts: 0 } }),
+    () => new App({ serviceName: 'orders-service', retry: { maxAttempts: 0 } }),
     (error) => error instanceof ConfigurationError && error.message.includes('maxAttempts'),
   );
 });

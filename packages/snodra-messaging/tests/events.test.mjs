@@ -71,7 +71,7 @@ function newApp({ clock = fakeClock(Date.parse('2026-12-07T10:00:00.000Z')), set
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new RecordingEventStore();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: '', ...settings },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: '', ...settings },
     { clock, store, eventStore, ...(telemetry === undefined ? {} : { telemetry }) },
   );
   return { app, store, eventStore, clock };
@@ -289,11 +289,11 @@ eventsTest('a payload that is not a JSON object, or is too deep, is refused befo
 
 eventsTest('publishing without a store or an event store names the missing add-on', async () => {
   const clock = fakeClock(0);
-  const withoutStore = new App({ service: 'orders-service', address: '' }, { clock });
+  const withoutStore = new App({ serviceName: 'orders-service', hubAddress: '' }, { clock });
   await assert.rejects(withoutStore.publish(placed()), /message store/);
 
   const withoutEventStore = new App(
-    { service: 'orders-service', address: '' },
+    { serviceName: 'orders-service', hubAddress: '' },
     { clock, store: new MemoryStore({ clock: () => clock.now() }) },
   );
   await assert.rejects(withoutEventStore.publish(placed()), /event store/);
@@ -304,7 +304,7 @@ eventsTest('the relay publishes a committed entry to the event store', async () 
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: '', outboxPollIntervalMs: 60_000 },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: '', outboxPollInterval: 60_000 },
     { clock, store, eventStore },
   );
   const subscription = await eventStore.subscribe({ name: 'orders.projector', source: 'snodra.events' });
@@ -333,7 +333,7 @@ eventsTest('SNODRA_OUTBOX_ENABLED=false starts no relay', async () => {
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new RecordingEventStore();
   const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_OUTBOX_ENABLED: 'false' });
-  const app = new App({ ...settings, address: '' }, { clock, store, eventStore });
+  const app = new App({ ...settings, hubAddress: '' }, { clock, store, eventStore });
   try {
     await app.start();
     await app.publish(placed());
@@ -350,10 +350,10 @@ eventsTest('the outbox settings have their documented defaults and refuse a leas
   assert.equal(defaults.eventsSource, 'snodra.events');
   assert.equal(defaults.subscriptionPrefix, undefined);
   assert.equal(defaults.outboxEnabled, true);
-  assert.equal(defaults.outboxPollIntervalMs, 200);
+  assert.equal(defaults.outboxPollInterval, 200);
   assert.equal(defaults.outboxBatchSize, 100);
   assert.equal(defaults.outboxMaxAttempts, 10);
-  assert.equal(defaults.outboxLeaseMs, 120_000);
+  assert.equal(defaults.outboxLease, 120_000);
   assert.equal(defaults.storeInitSchema, true);
 
   const configured = settingsFromEnv({
@@ -370,17 +370,17 @@ eventsTest('the outbox settings have their documented defaults and refuse a leas
   assert.equal(configured.eventsSource, 'orders.events');
   assert.equal(configured.subscriptionPrefix, 'orders');
   assert.equal(configured.outboxEnabled, false);
-  assert.equal(configured.outboxPollIntervalMs, 50);
+  assert.equal(configured.outboxPollInterval, 50);
   assert.equal(configured.outboxBatchSize, 7);
   assert.equal(configured.outboxMaxAttempts, 3);
-  assert.equal(configured.outboxLeaseMs, 90_000);
+  assert.equal(configured.outboxLease, 90_000);
   assert.equal(configured.storeInitSchema, false);
 
   assert.throws(
     () => settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_OUTBOX_LEASE_MS: '45000' }),
     ConfigurationError,
   );
-  assert.throws(() => new App({ service: 'orders-service', eventsSource: '   ' }), ConfigurationError);
+  assert.throws(() => new App({ serviceName: 'orders-service', eventsSource: '   ' }), ConfigurationError);
 });
 
 eventsTest('the version header grammar is one parser for requests and events', () => {
@@ -436,7 +436,7 @@ function runtimeApp({ clock = fakeClock(0) } = {}) {
   const store = new MemoryStore({ clock: () => clock.now() });
   const eventStore = new MemoryEventStore({ segments: 1 });
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, outboxEnabled: false },
     { clock, store, eventStore },
   );
   return { app, store, eventStore, clock };

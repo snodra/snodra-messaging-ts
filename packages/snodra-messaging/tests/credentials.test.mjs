@@ -45,7 +45,7 @@ function hubFarm(options = {}, prepare) {
 
 function newApp(settings, farm, clock, extra = {}) {
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...settings },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...settings },
     { dial: farm.dial, clock, random: () => 0.5, ...extra },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
@@ -135,7 +135,7 @@ appTest('an unreadable or empty token file is a ConfigurationError before anythi
     dials += 1;
     return scriptedHub().client;
   };
-  const settings = { service: 'orders-service', address: 'static://hub:7000' };
+  const settings = { serviceName: 'orders-service', hubAddress: 'static://hub:7000' };
 
   assert.throws(
     () => new App({ ...settings, tokenFile: join(tmpdir(), 'snodra-missing-token-file') }, { dial }),
@@ -493,9 +493,9 @@ appTest('authStatus reports the client certificate it presents', async () => {
   const hub = scriptedHub();
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
       clientCert: cert.pathname,
       clientKey: key.pathname,
     },
@@ -566,7 +566,7 @@ appTest('ready is refused before start, after stop and without a hub', async () 
   await assert.rejects(app.ready(1000), (error) => error instanceof RegistrationClosedError);
 
   const hubless = new App(
-    { service: 'orders-service', hubEnabled: false },
+    { serviceName: 'orders-service', hubEnabled: false },
     { dial: () => scriptedHub().client, clock },
   );
   await hubless.start();
@@ -580,7 +580,7 @@ appTest('ready times out while no ack arrives', async () => {
   const clock = fakeClock(0);
   const hubs = [];
   const holding = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     {
       dial: () => {
         const hub = scriptedHub();
@@ -666,7 +666,7 @@ appTest('an OAuth2 CA file with no certificate is refused before any fetch', () 
     () =>
       new App(
         {
-          service: 'orders-service',
+          serviceName: 'orders-service',
           oauth2TokenUrl: 'https://idp.test/token',
           oauth2ClientSecret: 's',
           oauth2Ca: notPem,

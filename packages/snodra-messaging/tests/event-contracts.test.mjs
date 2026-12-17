@@ -75,7 +75,7 @@ contractsTest('a saga contract cannot disagree with an ordinary handler’s docu
 
 function newApp(hub, overrides = {}) {
   return new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
     { dial: () => hub.client, store: new MemoryStore(), eventStore: new MemoryEventStore() },
   );
 }

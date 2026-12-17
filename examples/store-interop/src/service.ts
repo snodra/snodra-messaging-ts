@@ -371,7 +371,7 @@ export interface ProbeOptions {
   /** Whether the app dials the hub; true by default, false for a hubless test. */
   readonly hubEnabled?: boolean;
   /** Saga timing overrides (poll intervals, leases); the library's defaults otherwise. A test shortens them. */
-  readonly sagaSettings?: Pick<AppSettings, 'sagaRelayPollIntervalMs' | 'deadlinePollIntervalMs'>;
+  readonly sagaSettings?: Pick<AppSettings, 'sagasRelayPollInterval' | 'deadlinesPollInterval'>;
   /**
    * Registers more handlers on the app before it starts: a hubless test answers the slow command's
    * `store.runner.SlowStarted` send here, which the driver answers in a run.
@@ -417,14 +417,14 @@ export class Probe {
     this.language = settings.language;
     this.source = sourceName(settings.run, family.name);
     const appSettings: AppSettings = {
-      service: SERVICE,
-      instance: this.instance,
-      address: settings.hub,
+      serviceName: SERVICE,
+      instanceId: this.instance,
+      hubAddress: settings.hub,
       ...(options.hubEnabled === false ? { hubEnabled: false } : {}),
       eventsSource: this.source,
       deadLetterMode: deadLetterModeOf(family.name),
-      outboxPollIntervalMs: settings.outboxPollIntervalMs,
-      statusIntervalMs: settings.statusIntervalMs,
+      outboxPollInterval: settings.outboxPollIntervalMs,
+      statusInterval: settings.statusIntervalMs,
       ...options.sagaSettings,
     };
     this.app = new App(appSettings, { store: this.store, eventStore: this.eventStore });

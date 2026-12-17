@@ -49,12 +49,12 @@ interface RelayDeps {
   readonly random?: () => number;
   readonly settings: Pick<
     ResolvedSettings,
-    | 'sagaRelayPollIntervalMs'
-    | 'sagaRelayLeaseMs'
-    | 'sagaRelaySendTimeoutMs'
-    | 'sagaRelayMaxAttempts'
-    | 'sagaRelayInitialBackoffMs'
-    | 'sagaRelayMaxBackoffMs'
+    | 'sagasRelayPollInterval'
+    | 'sagasRelayLease'
+    | 'sagasRelaySendTimeout'
+    | 'sagasRelayMaxAttempts'
+    | 'sagasRelayInitialBackoff'
+    | 'sagasRelayMaxBackoff'
   >;
   readonly local: Pick<LocalDispatcher, 'dispatch'>;
   readonly command: (type: string) => RawSagaRoute;
@@ -126,7 +126,7 @@ export class SagaDispatchRelay {
     this.clock = deps.clock;
     // TODO(spec-gap): SG-39. A 1 ms lease expires before the 10 ms heartbeat floor.
     // Keep at least three heartbeat ticks in the effective lease, without refusing small settings.
-    this.leaseMs = Math.max(deps.settings.sagaRelayLeaseMs, 3 * MIN_HEARTBEAT_MS);
+    this.leaseMs = Math.max(deps.settings.sagasRelayLease, 3 * MIN_HEARTBEAT_MS);
   }
 
   start(): void {
@@ -162,7 +162,7 @@ export class SagaDispatchRelay {
     // Polls don't await active sends: a slow adapter leaves the other worker slots available.
     void this.pollOnce().then(() => {
       if (this.running)
-        this.nextPoll = scheduleDelay(this.clock, this.deps.settings.sagaRelayPollIntervalMs, () => this.tick());
+        this.nextPoll = scheduleDelay(this.clock, this.deps.settings.sagasRelayPollInterval, () => this.tick());
     });
   }
 
@@ -385,7 +385,7 @@ export class SagaDispatchRelay {
         return true;
       }
       const attempts = entry.attempts + 1;
-      if (attempts >= this.deps.settings.sagaRelayMaxAttempts) {
+      if (attempts >= this.deps.settings.sagasRelayMaxAttempts) {
         await this.failCommand(entry, 'EXHAUSTED', `gave up after ${attempts} attempts: ${message}`, attempts);
         return true;
       }
@@ -479,7 +479,7 @@ export class SagaDispatchRelay {
         } catch (error) {
           if (!canSettle()) return;
           const attempts = (entry.noticeAttempts ?? 0) + 1;
-          if (attempts < this.deps.settings.sagaRelayMaxAttempts) {
+          if (attempts < this.deps.settings.sagasRelayMaxAttempts) {
             await this.queue.scheduleNoticeRetry(entry.id, attempts, this.retryAt(attempts));
             return;
           }
@@ -524,7 +524,7 @@ export class SagaDispatchRelay {
   }
 
   private retryAt(attempts: number): number {
-    const { sagaRelayInitialBackoffMs: initial, sagaRelayMaxBackoffMs: max } = this.deps.settings;
+    const { sagasRelayInitialBackoff: initial, sagasRelayMaxBackoff: max } = this.deps.settings;
     // Beyond 53 doublings even the smallest positive setting has reached the largest cap.
     const base = Math.min(initial * 2 ** Math.min(attempts - 1, 53), max);
     return this.at(this.clock.now(), Math.round(jitterMs(base, max, (this.deps.random ?? Math.random)())));

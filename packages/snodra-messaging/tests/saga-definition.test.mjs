@@ -33,7 +33,7 @@ test('rejects a non-object state shape and a non-function initial factory', () =
 });
 
 test('reserved notice routes must use commandFailed, even when sagas are disabled', () => {
-  const app = new snodra.App({ service: 'orders-service', hubEnabled: false, sagasEnabled: false });
+  const app = new snodra.App({ serviceName: 'orders-service', hubEnabled: false, sagasEnabled: false });
   const NoticeV2 = message(snodra.SagaCommandFailed.type, { version: 2, shape: t.object({ id: t.string() }) });
   for (const method of ['start', 'on']) {
     assert.throws(

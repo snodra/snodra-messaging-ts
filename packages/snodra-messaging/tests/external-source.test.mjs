@@ -114,7 +114,7 @@ function fixture(tc, settings = {}, options = {}) {
   };
   const app = new App(
     {
-      service: 'orders-service',
+      serviceName: 'orders-service',
       hubEnabled: false,
       outboxEnabled: false,
       consumerEnabled: false,
@@ -173,7 +173,7 @@ sourceTest('a source name is validated at registration, and registration closes 
 });
 
 sourceTest('a source needs a message store', (tc) => {
-  const app = new App({ service: 'orders-service', hubEnabled: false });
+  const app = new App({ serviceName: 'orders-service', hubEnabled: false });
   tc.after(() => app.stop());
   assert.throws(() => app.externalSource('partner', partner().provider, translate), {
     name: ConfigurationError.name,

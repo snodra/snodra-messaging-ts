@@ -52,7 +52,7 @@ async function setup(settings = {}, appOptions = {}) {
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'hub:7000', ...settings },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'hub:7000', ...settings },
     { dial, clock, random: () => 0.5, ...appOptions },
   );
   await app.start();
@@ -342,7 +342,7 @@ appTest('an abort during the retry wait ends the call and writes nothing more', 
 appTest('a hubless app does not retry its NO_HANDLER: no hub will bring an owner', async () => {
   const clock = fakeClock();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, retry: new RetryPolicy() },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, retry: new RetryPolicy() },
     {
       dial: () => {
         throw new Error('a hubless app must not dial');

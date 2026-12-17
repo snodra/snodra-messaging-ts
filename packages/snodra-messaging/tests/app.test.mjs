@@ -100,7 +100,7 @@ function placeOrder(overrides = {}) {
 function newApp(hub, overrides = {}, options = {}) {
   return track(
     new App(
-      { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+      { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
       { dial: () => hub.client, ...options },
     ),
     hub,
@@ -994,9 +994,9 @@ appTest('start and stop are idempotent', async () => {
 
 appTest('an explicit setting wins over the environment', async () => {
   const hub = scriptedHub();
-  const env = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_MAX_CONCURRENT_HANDLERS: '9' });
+  const env = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service', SNODRA_SERVER_MAX_CONCURRENT_HANDLERS: '9' });
   const app = track(
-    new App({ ...env, instance: 'instance-1', maxConcurrentHandlers: 3 }, { dial: () => hub.client }),
+    new App({ ...env, instanceId: 'instance-1', maxConcurrentHandlers: 3 }, { dial: () => hub.client }),
     hub,
   );
 
@@ -1032,7 +1032,7 @@ appTest('a refused registration is retried at the cap and stays readable', async
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial, clock, random: () => 0.5 },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
@@ -1076,7 +1076,7 @@ appTest('a refusal after an acknowledged attempt names the hub by its id', async
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial, clock, random: () => 0.5 },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
@@ -1114,7 +1114,7 @@ appTest('a contract conflict is retried at the cap and ready() reports ContractR
     return hub.client;
   };
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000' },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000' },
     { dial, clock, random: () => 0.5 },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 1 }));
@@ -2344,7 +2344,7 @@ appTest('a streaming handler that throws ends the stream with its stable code', 
 appTest('a streaming handler that runs out of credit ends TIMEOUT and aborts it', async () => {
   const clock = fakeClock(0);
   const hub = scriptedHub();
-  const app = newApp(hub, { streamCreditTimeoutMs: 50 }, { clock });
+  const app = newApp(hub, { streamCreditTimeout: 50 }, { clock });
   let aborted = false;
   app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
     ctx.signal.addEventListener('abort', () => {
@@ -3216,7 +3216,7 @@ function eventApp({ clock = fakeClock(0), store, eventStore, processors = ['defa
   const memory = store ?? new MemoryStore({ clock: () => clock.now() });
   const events = eventStore ?? new MemoryEventStore({ segments: 1 });
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, outboxEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, outboxEnabled: false },
     { clock, store: memory, eventStore: events },
   );
   for (const processor of processors) {

@@ -182,10 +182,10 @@ serviceTest('an event delivered twice is projected once, and reaches both proces
   const telemetry = new Consumed();
   const eventStore = redelivering(new MemoryEventStore(), state);
   const settings = {
-    service: SERVICE,
-    instance: 'instance-1',
+    serviceName: SERVICE,
+    instanceId: 'instance-1',
     hubEnabled: false,
-    outboxPollIntervalMs: 10,
+    outboxPollInterval: 10,
   };
   const { app, projection, notifications } = build(settings, undefined, { eventStore, telemetry });
   await app.start();
@@ -224,10 +224,10 @@ serviceTest('stop() leaves no timer behind', async () => {
 serviceTest('the scripted hub carries a command and its query', async () => {
   const hub = scriptedHub();
   const settings = {
-    service: SERVICE,
-    instance: 'instance-1',
-    address: 'static://hub:7000',
-    outboxPollIntervalMs: 10,
+    serviceName: SERVICE,
+    instanceId: 'instance-1',
+    hubAddress: 'static://hub:7000',
+    outboxPollInterval: 10,
   };
   const { app, projection } = build(settings, undefined, { dial: () => hub.client });
   await app.start();

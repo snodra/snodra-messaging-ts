@@ -49,7 +49,7 @@ sagaTest('an exhausted delete conflict surfaces and records only the earlier exe
         throw new Error('actual application failure');
       }),
     ],
-    settings: { sagaMaxAttempts: 2 },
+    settings: { sagasMaxAttempts: 2 },
   });
   const row = await park(store, 'admission');
   await app.start();
@@ -111,7 +111,7 @@ sagaTest(
           throw new Error('older execution');
         }),
       ],
-      settings: { sagaMaxAttempts: 2 },
+      settings: { sagasMaxAttempts: 2 },
     });
     const competing = Promise.withResolvers();
     const releasePeer = Promise.withResolvers();
@@ -541,11 +541,11 @@ function harness(
   };
   const app = new App(
     {
-      service: 'orders-service',
+      serviceName: 'orders-service',
       hubEnabled: false,
       consumerEnabled: false,
       outboxEnabled: false,
-      sagaMaxAttempts: 1,
+      sagasMaxAttempts: 1,
       ...settings,
     },
     { store, clock, eventStore: new MemoryEventStore(), telemetry },
@@ -682,7 +682,7 @@ for (const maxAttempts of [1, 2])
           state.count += 1;
         }),
       ],
-      settings: { sagaMaxAttempts: maxAttempts },
+      settings: { sagasMaxAttempts: maxAttempts },
     });
     const second = harness(t, {
       defs: [
@@ -691,7 +691,7 @@ for (const maxAttempts of [1, 2])
         }),
       ],
       store: first.store,
-      settings: { sagaMaxAttempts: maxAttempts },
+      settings: { sagasMaxAttempts: maxAttempts },
     });
     assert.ok(first.app.sagaFailures);
     const row = await park(first.store, 'race');
@@ -769,7 +769,7 @@ sagaTest(
     const { app, store, clock, gauges } = harness(t, {
       telemetry,
       defs: [definition(payment), definition(shipping)],
-      settings: { deadlinePollIntervalMs: 120_000, sagaRelayPollIntervalMs: 120_000 },
+      settings: { deadlinesPollInterval: 120_000, sagasRelayPollInterval: 120_000 },
       observe: () => {
         initial = gauges();
       },

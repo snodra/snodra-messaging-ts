@@ -31,7 +31,7 @@ test.afterEach(async () => {
 function newApp(hub, overrides = {}) {
   return track(
     new App(
-      { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+      { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
       { dial: () => hub.client },
     ),
     hub,

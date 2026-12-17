@@ -25,7 +25,7 @@ async function main(): Promise<void> {
   try {
     await app.start();
     started = true;
-    console.log(`${settings.service}: serving${settings.hubEnabled ? '' : ' without a hub'}; stop with SIGTERM`);
+    console.log(`${settings.serviceName}: serving${settings.hubEnabled ? '' : ' without a hub'}; stop with SIGTERM`);
     await stopped;
   } finally {
     process.off('SIGTERM', onSignal);

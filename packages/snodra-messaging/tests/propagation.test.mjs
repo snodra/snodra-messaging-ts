@@ -29,9 +29,9 @@ const resources = [];
 function newApp(hub, endpoint, overrides = {}) {
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
       jwksUrl: 'https://issuer.test/keys',
       issuer: ISSUER,
       ...overrides,

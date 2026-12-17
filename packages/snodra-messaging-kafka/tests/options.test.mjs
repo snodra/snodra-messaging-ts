@@ -373,7 +373,7 @@ test('the options reach every client: a SASL/PLAIN listener is read and written 
       await producer.send({ topic: partner, messages: [{ key: 'a', value: JSON.stringify({ id: 'p-0' }) }] });
       await producer.disconnect();
       const app = new App(
-        { service: 'orders-service', hubEnabled: false, outboxEnabled: false, consumerEnabled: false },
+        { serviceName: 'orders-service', hubEnabled: false, outboxEnabled: false, consumerEnabled: false },
         { store: new MemoryStore(), eventStore: new MemoryEventStore() },
       );
       apps.push(app);

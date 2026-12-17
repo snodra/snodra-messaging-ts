@@ -124,7 +124,7 @@ consumerTest(
 consumerTest(
   'a registered saga requires both add-ons; disabling it still validates and reserves its name',
   async () => {
-    const settings = { service: 'orders-service', hubEnabled: false };
+    const settings = { serviceName: 'orders-service', hubEnabled: false };
     const def = shippingSaga(() => assert.fail('disabled saga ran'));
     for (const [options, missing] of [
       [{ eventStore: new MemoryEventStore() }, /message store/],
@@ -183,7 +183,7 @@ consumerTest(
     const eventStore = watchingEventStore(new MemoryEventStore({ segments: 1 }), state);
     const telemetry = new RecordingTelemetry();
     const app = new App(
-      { service: 'orders-service', address: 'static://hub:7000', outboxEnabled: false, consumerMaxAttempts: 2 },
+      { serviceName: 'orders-service', hubAddress: 'static://hub:7000', outboxEnabled: false, consumerMaxAttempts: 2 },
       { store, eventStore, clock, telemetry, dial: () => hub.client },
     );
     const order = [];
@@ -314,7 +314,7 @@ consumerTest(
     const { app, clock, eventStore } = newApp({
       store,
       telemetry,
-      settings: { consumerMaxAttempts: 2, sagaMaxAttempts: 1 },
+      settings: { consumerMaxAttempts: 2, sagasMaxAttempts: 1 },
       eventStore: watchingEventStore(new MemoryEventStore({ segments: 1 }), state),
     });
     let ordinary = 0;
@@ -383,8 +383,8 @@ function newApp({ clock = fakeClock(0), settings = {}, telemetry, store, eventSt
   const events = eventStore ?? new MemoryEventStore();
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
       hubEnabled: false,
       outboxEnabled: false,
       ...settings,
@@ -1040,9 +1040,9 @@ consumerTest('a handler that blocks the event loop warns once and the healthy st
   const store = new MemoryStore({ clock: () => clock.now() });
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
-      address: 'static://hub:7000',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
+      hubAddress: 'static://hub:7000',
       outboxEnabled: false,
     },
     { dial: () => hub.client, clock, store, eventStore: new MemoryEventStore() },
@@ -1761,8 +1761,8 @@ consumerTest(
     const telemetry = new RecordingTelemetry();
     const app = new App(
       {
-        service: 'orders-service',
-        instance: 'instance-1',
+        serviceName: 'orders-service',
+        instanceId: 'instance-1',
         hubEnabled: false,
         outboxEnabled: false,
         consumerMaxAttempts: 1,
@@ -2187,8 +2187,8 @@ consumerTest('two processors of one type are independent: one failing does not s
   const eventStore = new MemoryEventStore({ segments: 1 });
   const app = new App(
     {
-      service: 'orders-service',
-      instance: 'instance-1',
+      serviceName: 'orders-service',
+      instanceId: 'instance-1',
       hubEnabled: false,
       outboxEnabled: false,
       consumerMaxAttempts: 1,

@@ -699,7 +699,7 @@ probeTest('the rabbitmq family dead-letters to the event store and the probe rec
 // --- the level-4 saga surface ---
 
 /** Short saga timings, so the relay and the deadline scheduler run within a test. */
-const FAST_SAGAS = { sagaSettings: { sagaRelayPollIntervalMs: 20, deadlinePollIntervalMs: 20 } };
+const FAST_SAGAS = { sagaSettings: { sagasRelayPollInterval: 20, deadlinesPollInterval: 20 } };
 
 /** The 17 fields of the shared saga state, as the Go probe's `InteropSagaState` names them. */
 const STATE_FIELDS = [

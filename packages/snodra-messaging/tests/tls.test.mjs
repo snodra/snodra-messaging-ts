@@ -22,9 +22,9 @@ const otherKey = join(fixtures, 'other-key.pem');
 
 function settings(overrides) {
   return resolveSettings({
-    service: 'orders-service',
-    instance: 'instance-1',
-    address: 'static://hub:7000',
+    serviceName: 'orders-service',
+    instanceId: 'instance-1',
+    hubAddress: 'static://hub:7000',
     ...overrides,
   });
 }
@@ -133,7 +133,7 @@ test('a bad CA file is a ConfigurationError and a bad certificate fails before a
   assert.throws(
     () =>
       new App(
-        { service: 'orders-service', clientCert: otherCert, clientKey: otherKey },
+        { serviceName: 'orders-service', clientCert: otherCert, clientKey: otherKey },
         {
           dial: () => {
             dials += 1;

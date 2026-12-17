@@ -166,7 +166,7 @@ export interface EventConsumerDeps {
   readonly events: EventStore;
   readonly registry: EventRegistry;
   readonly sagaStage?: SagaStage;
-  /** The attempts one record's handlers get in all (`SNODRA_CONSUMER_MAX_ATTEMPTS`, 5). */
+  /** The attempts one record's handlers get in all (`SNODRA_EVENTS_CONSUMER_MAX_ATTEMPTS`, 5). */
   readonly maxAttempts: number;
   /** Where a record the processor cannot handle goes (`SNODRA_EVENTS_DEAD_LETTER_MODE`, `collection`). */
   readonly deadLetterMode: DeadLetterMode;

@@ -39,11 +39,11 @@ function harness(t, { hub, store = new MemoryStore(), eventStore, clock = fakeCl
   telemetry.externalCall = (type, outcome) => outcomes.push([type, outcome]);
   const app = new App(
     {
-      service: 'billing-service',
-      instance: 'billing-1',
-      ...(hub ? { address: 'static://hub:7000' } : { hubEnabled: false }),
+      serviceName: 'billing-service',
+      instanceId: 'billing-1',
+      ...(hub ? { hubAddress: 'static://hub:7000' } : { hubEnabled: false }),
       outboxEnabled: false,
-      externalCallLeaseMs: 100,
+      externalCallsLease: 100,
       ...settings,
     },
     {
@@ -368,7 +368,7 @@ check('long configured leases use supported timers and saturate the stored expir
       return time.setTimeout(fn, delay);
     },
   };
-  const { app, store } = harness(t, { clock, settings: { externalCallLeaseMs: Number.MAX_SAFE_INTEGER } });
+  const { app, store } = harness(t, { clock, settings: { externalCallsLease: Number.MAX_SAFE_INTEGER } });
   const insert = store.external.insert.bind(store.external);
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -563,7 +563,7 @@ for (const entryPoint of ['hub', 'event']) {
   check(`shutdown drains ${entryPoint} settlement beyond the handler drain`, async (t) => {
     const hub = entryPoint === 'hub' ? scriptedHub() : undefined;
     const eventStore = entryPoint === 'event' ? new MemoryEventStore({ segments: 1 }) : undefined;
-    const { app, store, clock } = harness(t, { hub, eventStore, settings: { externalCallLeaseMs: 20_000 } });
+    const { app, store, clock } = harness(t, { hub, eventStore, settings: { externalCallsLease: 20_000 } });
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
     const succeed = store.external.succeed.bind(store.external);

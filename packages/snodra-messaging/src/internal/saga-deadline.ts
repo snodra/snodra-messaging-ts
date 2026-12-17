@@ -14,7 +14,7 @@ interface SchedulerDeps {
   readonly stage: Pick<SagaStage, 'applyDeadline'>;
   readonly clock: Clock;
   readonly telemetry: Pick<Telemetry, 'countsSagas'>;
-  readonly settings: Pick<ResolvedSettings, 'deadlinePollIntervalMs' | 'deadlineLeaseMs'>;
+  readonly settings: Pick<ResolvedSettings, 'deadlinesPollInterval' | 'deadlinesLease'>;
 }
 
 /** Claims one deadline at a time; the stage owns the firing transaction and its committed metrics. */
@@ -77,7 +77,7 @@ export class SagaDeadlineScheduler {
     void this.runOnce()
       .then(() => {
         if (this.shutdown.signal.aborted) return;
-        const cancel = scheduleDelay(this.deps.clock, this.deps.settings.deadlinePollIntervalMs, () => this.tick());
+        const cancel = scheduleDelay(this.deps.clock, this.deps.settings.deadlinesPollInterval, () => this.tick());
         if (this.shutdown.signal.aborted) cancel();
         else this.cancelDelay = cancel;
       })
@@ -93,7 +93,7 @@ export class SagaDeadlineScheduler {
     try {
       for (let claimed = 0; claimed < BATCH_SIZE && !signal.aborted; claimed += 1) {
         const now = clock.now();
-        const until = storedTimeAfter(now, settings.deadlineLeaseMs);
+        const until = storedTimeAfter(now, settings.deadlinesLease);
         const deadline = await deadlines.claimDue(this.owner, now, until);
         // The claim cannot be cancelled. Leave it to expire if shutdown began while it was issued.
         if (deadline === undefined || signal.aborted) break;

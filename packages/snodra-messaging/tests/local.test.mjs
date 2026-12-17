@@ -91,7 +91,7 @@ function incoming(type, payload, id = 'r-1', headers = {}) {
 /** An app with no hub at all; its dial would fail the test if anything tried to connect. */
 function hubless(overrides = {}, options = {}) {
   return new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false, ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false, ...overrides },
     {
       dial: () => {
         throw new Error('a hubless app must not dial');
@@ -105,7 +105,7 @@ function hubless(overrides = {}, options = {}) {
 function withHub(overrides = {}, options = {}) {
   const hub = scriptedHub();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', address: 'static://hub:7000', ...overrides },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'static://hub:7000', ...overrides },
     { dial: () => hub.client, ...options },
   );
   return { app, hub };
@@ -133,7 +133,7 @@ appTest('a command of a type the instance serves is answered in-process', async 
 });
 
 appTest('a point query of a type the instance serves is answered in-process', async () => {
-  const app = hubless({ address: '' }); // no address at all is a service without a hub too
+  const app = hubless({ hubAddress: '' }); // no address at all is a service without a hub too
   app.queryHandler(CheckStock, Stock, () => ({ available: true }));
   await app.start();
   assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
@@ -298,7 +298,7 @@ appTest('a guarded local handler refuses an anonymous caller before decoding the
 appTest('a hubless app opens no stream and its local handlers still answer', async () => {
   const hub = scriptedHub();
   const app = new App(
-    { service: 'orders-service', instance: 'instance-1', hubEnabled: false },
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false },
     { dial: () => hub.client },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
@@ -498,7 +498,7 @@ appTest('always-route-through-hub without a hub is refused when the app is built
       /SNODRA_SERVER_ENABLED/.test(error.message),
   );
   assert.throws(
-    () => new App({ service: 'orders-service', address: '', alwaysRouteThroughHub: true }),
+    () => new App({ serviceName: 'orders-service', hubAddress: '', alwaysRouteThroughHub: true }),
     (error) => error instanceof ConfigurationError && /connects to no hub/.test(error.message),
   );
 });
