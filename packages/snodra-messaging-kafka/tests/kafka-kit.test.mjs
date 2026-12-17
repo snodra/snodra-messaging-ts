@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import kafkaClient from '@confluentinc/kafka-javascript';
-import { EVENT_HEADERS, EventStoreRejectedError, MemoryStore } from 'snodra-messaging';
+import { EVENT_HEADERS, EventStoreInvalidError, EventStoreRejectedError, MemoryStore } from 'snodra-messaging';
 import { EVENT_STORE_CHECKS, EVENT_STORE_L3_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
 import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { kafka } from '../dist/index.js';
@@ -330,13 +330,20 @@ test('the Kafka event store passes the kit and the pinned wire rules against a r
       });
     });
 
-    await t.test('a source that cannot be a topic is refused before the broker', async () => {
-      const events = store();
-      const outgoing = event('', 'order-1', randomUUID());
-      await assert.rejects(events.publish(outgoing), EventStoreRejectedError);
-      const invalid = event('not a topic', 'order-1', randomUUID());
-      await assert.rejects(events.publish(invalid), EventStoreRejectedError);
-    });
+    await t.test(
+      'an empty source is invalid and a source that cannot be a topic is rejected before the broker',
+      async () => {
+        const events = store();
+        const outgoing = event('', 'order-1', randomUUID());
+        await assert.rejects(events.publish(outgoing), (error) => {
+          assert.ok(error instanceof EventStoreInvalidError, `an invalid source, got ${error?.constructor?.name}`);
+          assert.equal(error.message, 'invalid: the event has no source');
+          return true;
+        });
+        const invalid = event('not a topic', 'order-1', randomUUID());
+        await assert.rejects(events.publish(invalid), EventStoreRejectedError);
+      },
+    );
   } finally {
     for (const opened of stores) {
       await opened.close().catch(() => undefined);
