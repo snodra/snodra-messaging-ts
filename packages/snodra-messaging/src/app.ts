@@ -52,6 +52,7 @@ import type { RegisteredConnection, RegisterInput, RegisterRejection } from './i
 import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
 import { ProcessorControl as ProcessorControlPlane } from './internal/control.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
+import { durationText } from './internal/duration.js';
 import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
 import { outboxEntry } from './internal/event-build.js';
@@ -1134,7 +1135,7 @@ class EventLoopWatch {
     }
     this.warned = true;
     process.emitWarning(
-      `the event loop was blocked for ${Math.round(delayMs)} ms, longer than the ${threshold} ms heartbeat interval: a handler that blocks this long starves the heartbeat and the event consumer`,
+      `the event loop was blocked for ${durationText(delayMs)}, longer than the ${durationText(threshold)} heartbeat interval: a handler that blocks this long starves the heartbeat and the event consumer`,
       { code: 'SNODRA_EVENT_LOOP' },
     );
   }
@@ -2885,7 +2886,7 @@ export class App {
       return;
     }
     if (outcome === 'timeout') {
-      const boundWord = options.timeoutMs === undefined ? '5 s' : `${boundMs} ms`;
+      const boundWord = durationText(options.timeoutMs === undefined ? PROCESSOR_PAUSE_BOUND_MS : boundMs);
       throw new OutcomeUnknownError(
         `${what}: the message store did not answer within ${boundWord}; the pause may still be kept`,
       );
@@ -3388,7 +3389,7 @@ export class App {
           return;
         }
         if (outcome === 'timeout') {
-          const message = `no credit within ${this.settings.streamCreditTimeout} ms`;
+          const message = `no credit within ${durationText(this.settings.streamCreditTimeout)}`;
           served.end(WireError.create({ requestId: served.id, code: WireErrorCode.TIMEOUT, message }));
           controller.abort();
           await closeIterator(iterator);
@@ -4398,7 +4399,7 @@ export class App {
         ]);
         live.cancel();
         if (result === 'timeout') {
-          throw new NeverSentError(`no hub took '${type}' within ${readyTimeoutMs} ms`);
+          throw new NeverSentError(`no hub took '${type}' within ${durationText(readyTimeoutMs)}`);
         }
         if (result === 'aborted') {
           throw new NeverSentError('the request was cancelled before it was sent');

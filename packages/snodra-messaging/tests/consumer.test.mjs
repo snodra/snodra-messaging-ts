@@ -24,6 +24,14 @@ import { scriptedHub } from './scripted-hub.mjs';
 
 const consumerTest = (name, fn) => test(name, { timeout: 15_000 }, fn);
 
+function durationFor(ms) {
+  if (ms % 86_400_000 === 0) return `${ms / 86_400_000}d`;
+  if (ms % 3_600_000 === 0) return `${ms / 3_600_000}h`;
+  if (ms % 60_000 === 0) return `${ms / 60_000}m`;
+  if (ms % 1_000 === 0) return `${ms / 1_000}s`;
+  return `${ms}ms`;
+}
+
 const encoder = new TextEncoder();
 
 const OrderPlaced = message('orders.OrderPlaced', {
@@ -837,7 +845,7 @@ consumerTest('a failing subscription is joined again after a doubling backoff', 
   process.emitWarning = (warning, options) => {
     warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
   };
-  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${ms} ms`)).length;
+  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
   try {
     await app.start();
     await waitFor(() => eventStore.subscribes.length === 1, 'the first subscription');
@@ -1107,8 +1115,8 @@ consumerTest('a handler that blocks the event loop warns once and the healthy st
     }
     const delayWarnings = warnings.filter((entry) => entry.code === 'SNODRA_EVENT_LOOP');
     assert.equal(delayWarnings.length, 1);
-    assert.match(delayWarnings[0].warning, /the event loop was blocked for \d+ ms/);
-    assert.match(delayWarnings[0].warning, /100 ms heartbeat interval/);
+    assert.match(delayWarnings[0].warning, /the event loop was blocked for \d+ms/);
+    assert.match(delayWarnings[0].warning, /100ms heartbeat interval/);
 
     // The healthy stream is not judged silent, and a second block does not warn again.
     assert.deepEqual(app.hubIds(), ['hub-1']);
@@ -1203,7 +1211,7 @@ consumerTest('a subscription that delivered a record starts its re-subscribe wai
   process.emitWarning = (warning, options) => {
     warnings.push({ warning: String(warning), code: typeof options === 'object' ? options.code : undefined });
   };
-  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${ms} ms`)).length;
+  const announced = (ms) => warnings.filter((entry) => entry.warning.includes(`subscribing again in ${durationFor(ms)}`)).length;
   try {
     await app.start();
     await waitFor(() => subscribes.length === 1, 'the first subscription');

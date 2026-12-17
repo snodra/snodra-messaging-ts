@@ -21,6 +21,7 @@
 
 import * as kafkaClient from '@confluentinc/kafka-javascript';
 import {
+  durationText,
   type EventStoreAdmin,
   EventStoreFailedError,
   EventStoreInvalidError,
@@ -532,7 +533,7 @@ export class KafkaAdmin implements EventStoreAdmin {
       if (Date.now() >= deadline) {
         throw new EventStoreFailedError(
           `kafka: the reset consumer of ${JSON.stringify(group)} did not get ` +
-            `${partitions.map(segmentOf).join(', ')} within ${timeout} ms`,
+            `${partitions.map(segmentOf).join(', ')} within ${durationText(timeout)}`,
         );
       }
       await delay(ASSIGNMENT_POLL_MS);

@@ -17,6 +17,7 @@ import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { jitterMs } from './backoff.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
+import { durationText } from './duration.js';
 import type { LocalDispatcher } from './local-dispatch.js';
 import { checkOutboxPayload } from './outbox-payload.js';
 import { validTraceparent } from './trace.js';
@@ -124,9 +125,8 @@ export class SagaDispatchRelay {
   constructor(private readonly deps: RelayDeps) {
     this.queue = deps.store.sagas.dispatch;
     this.clock = deps.clock;
-    // TODO(spec-gap): SG-39. A 1 ms lease expires before the 10 ms heartbeat floor.
-    // Keep at least three heartbeat ticks in the effective lease, without refusing small settings.
-    this.leaseMs = Math.max(deps.settings.sagasRelayLease, 3 * MIN_HEARTBEAT_MS);
+    // Settings refuses a lease at or below the 10ms heartbeat floor, so the lease is used as set.
+    this.leaseMs = deps.settings.sagasRelayLease;
   }
 
   start(): void {
@@ -401,7 +401,7 @@ export class SagaDispatchRelay {
     const timeout = new AbortController();
     const signal = AbortSignal.any([abandoned, timeout.signal]);
     const cancel = scheduleDelay(this.clock, route.timeoutMs, () => {
-      timeout.abort(new Error(`no answer after ${route.timeoutMs} ms: send abandoned`));
+      timeout.abort(new Error(`no answer after ${durationText(route.timeoutMs)}: send abandoned`));
     });
     try {
       await untilAborted(signal, () => route.send(request, signal));

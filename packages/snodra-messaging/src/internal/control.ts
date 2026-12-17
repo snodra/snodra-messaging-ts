@@ -45,6 +45,7 @@ import type { MessageDefinition } from '../message.js';
 import type { DeadLetterMode } from '../settings.js';
 import type { MessageStore, ProcessorControlState } from '../store.js';
 import type { Clock, ClockTimer } from './clock.js';
+import { durationText } from './duration.js';
 import type { EventConsumer } from './consumer.js';
 import { InvalidRequestError } from './errors.js';
 import type { EventRegistry } from './event-registry.js';
@@ -84,7 +85,7 @@ export const MAX_DEAD_LETTER_LIST = 100;
 const MAX_CONTROL_TYPE_BYTES = 256;
 
 /** The refusal of a prepare without an operation id or with a lease under `MIN_RESET_LEASE_MS`. */
-const BAD_PREPARE = 'a prepare needs an operation id and a lease of at least 1000 ms';
+const BAD_PREPARE = 'a prepare needs an operation id and a lease of at least 1s';
 
 /** The refusal of a dead-letter list with a limit outside 1..100. */
 const BAD_LIMIT = `the limit must be 1 to ${MAX_DEAD_LETTER_LIST}`;
@@ -598,7 +599,7 @@ export class ProcessorControl {
   /** Null when `held`'s lease was extended now and the execute is within `until`; else why not. */
   private async leaseLost(slot: Slot, held: Held, until: number): Promise<string | undefined> {
     if (this.clock.now() - until >= 0) {
-      return `lease lost: the reset ran longer than ${Math.floor(RESET_EXECUTE_LIMIT_MS / 1000)} s`;
+      return `lease lost: the reset ran longer than ${durationText(RESET_EXECUTE_LIMIT_MS)}`;
     }
     let renewed: boolean;
     try {

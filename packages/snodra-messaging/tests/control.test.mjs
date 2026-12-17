@@ -309,7 +309,7 @@ controlTest('a pause persists and the consumer pauses; a resume clears both', as
   }
 });
 
-controlTest('a prepare with a lease under 1000 ms is refused with Kotlin message', async () => {
+controlTest('a prepare with a lease under 1s is refused with the Kotlin message', async () => {
   const harness = planeHarness();
   const { plane } = harness;
   await harness.start();
@@ -319,13 +319,13 @@ controlTest('a prepare with a lease under 1000 ms is refused with Kotlin message
     const reply = await replyOf(connection, 'c1');
     assert.equal(reply.result.$case, 'refused');
     assert.equal(reply.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
-    assert.equal(reply.result.refused.message, 'a prepare needs an operation id and a lease of at least 1000 ms');
+    assert.equal(reply.result.refused.message, 'a prepare needs an operation id and a lease of at least 1s');
 
     plane.handle(request(prepare('   ', 30_000), { controlId: 'c2' }), connection);
     const blank = await replyOf(connection, 'c2');
     assert.equal(blank.result.$case, 'refused');
     assert.equal(blank.result.refused.code, ControlRefusal.CONTROL_REFUSAL_INVALID);
-    assert.equal(blank.result.refused.message, 'a prepare needs an operation id and a lease of at least 1000 ms');
+    assert.equal(blank.result.refused.message, 'a prepare needs an operation id and a lease of at least 1s');
     const state = await harness.store.control.get('default');
     assert.equal(state.operation, undefined, 'a refused prepare takes no lock');
   } finally {

@@ -340,7 +340,7 @@ test('bounds the wait for the ack at the protocol 10 s (L1-HANDSHAKE-ACK)', { ti
   assert.ok(error instanceof HandshakeTimeoutError);
   assert.equal(error.name, 'HandshakeTimeoutError');
   assert.equal(error.timeoutMs, HANDSHAKE_TIMEOUT_MS);
-  assert.match(error.message, /10000 ms/);
+  assert.match(error.message, /10s/);
   assert.match(error.message, /L1-HANDSHAKE-ACK/);
   assert.equal(hub.client.destroyed, true); // the timed-out stream is closed
   assert.equal(clock.pendingTimers(), 0); // no deadline and no heartbeat loop

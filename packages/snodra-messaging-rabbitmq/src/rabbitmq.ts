@@ -74,6 +74,7 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
+  durationText,
 } from 'snodra-messaging';
 import {
   type ConsumerUpdate,
@@ -1310,7 +1311,7 @@ function resolve(config: RabbitMQConfig): ResolvedConfig {
   const positive = (value: number | undefined, fallback: number, what: string): number => {
     const resolved = value ?? fallback;
     if (!Number.isInteger(resolved) || resolved < 1) {
-      throw new EventStoreInvalidError(`the RabbitMQ ${what} must be positive, was ${resolved}`);
+      throw new EventStoreInvalidError(`the RabbitMQ ${what} must be positive, was ${durationText(resolved)}`);
     }
     return resolved;
   };
@@ -1502,7 +1503,7 @@ function messageOf(error: unknown): string {
 function bounded<Result>(call: Promise<Result>, ms: number, what: string): Promise<Result> {
   return new Promise<Result>((resolve, reject) => {
     const timer = setTimeout(
-      () => reject(new EventStoreFailedError(`rabbitmq: ${what}: no answer within ${ms} ms`)),
+      () => reject(new EventStoreFailedError(`rabbitmq: ${what}: no answer within ${durationText(ms)}`)),
       ms,
     );
     call.then(

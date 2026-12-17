@@ -440,7 +440,7 @@ relayTest(
   },
 );
 
-for (const lease of [60, 1]) {
+for (const lease of [60, 11]) {
   relayTest(`a ${lease} ms configured lease protects a hung send across renewal and a competing relay`, async (t) => {
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
@@ -469,10 +469,10 @@ for (const lease of [60, 1]) {
       owner.clock.advance(2);
       await peer.relay.runOnce();
       assert.equal(competingSends, 0, 'a contender before the first heartbeat cannot acquire the lease');
-      for (let i = 0; i < 10; i += 1) {
-        owner.clock.advance(10);
+      for (let i = 0; i < 110; i += 1) {
+        owner.clock.advance(1);
         await setImmediate();
-        await peer.relay.runOnce();
+        if (i % 5 === 4) await peer.relay.runOnce();
       }
       assert.equal(competingSends, 0);
     } finally {
@@ -923,7 +923,7 @@ relayTest(
   },
 );
 
-for (const lease of [60, 1]) {
+for (const lease of [60, 11]) {
   relayTest(`a slow notice consumes both attempts and gives up under a ${lease} ms configured lease`, async (t) => {
     const { app, store, queue, clock, counts } = appHarness(t, {
       settings: {
@@ -933,7 +933,7 @@ for (const lease of [60, 1]) {
         sagasRelayInitialBackoff: 10,
       },
     });
-    const budget = lease === 1 ? 15 : 30;
+    const budget = lease === 11 ? 5 : 30;
     const handlers = [];
     const retries = [];
     const schedule = queue.scheduleNoticeRetry.bind(queue);
@@ -1040,7 +1040,7 @@ for (const [path, lateAt] of [
     const ordinary = path === 'ordinary';
     const { app, store, queue, clock, counts } = appHarness(testContext, {
       sagaDefinition: ordinary ? payment() : def,
-      settings: { sagasRelayLease: 1, sagasMaxAttempts: 1 },
+      settings: { sagasRelayLease: 30, sagasMaxAttempts: 1 },
     });
     const claim = queue.claimDueNotice.bind(queue);
     queue.claimDueNotice = async (...args) => {

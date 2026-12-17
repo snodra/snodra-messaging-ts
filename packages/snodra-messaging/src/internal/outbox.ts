@@ -39,6 +39,7 @@ import {
 import type { OutboxStore } from '../store.js';
 import type { Telemetry } from '../telemetry.js';
 import type { Clock, ClockTimer } from './clock.js';
+import { durationText } from './duration.js';
 import { outgoingEvent } from './event-build.js';
 
 /** The most one publish to the event store takes; one still unanswered then counts as a failed attempt. */
@@ -139,7 +140,7 @@ export class OutboxRelay {
     }
     if (settings.leaseMs <= sendTimeoutMs) {
       throw new ConfigurationError(
-        `the outbox lease (${settings.leaseMs} ms) must be longer than a send (${sendTimeoutMs} ms)`,
+        `the outbox lease (${durationText(settings.leaseMs)}) must be longer than a send (${durationText(sendTimeoutMs)})`,
       );
     }
     this.outbox = outbox;
@@ -293,7 +294,7 @@ export class OutboxRelay {
     let onStop: (() => void) | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = this.clock.setTimeout(
-        () => reject(new EventStoreFailedError(`no answer from the event store within ${this.sendTimeoutMs} ms`)),
+        () => reject(new EventStoreFailedError(`no answer from the event store within ${durationText(this.sendTimeoutMs)}`)),
         this.sendTimeoutMs,
       );
     });

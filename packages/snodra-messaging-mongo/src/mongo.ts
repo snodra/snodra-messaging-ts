@@ -61,6 +61,7 @@ import {
   type MongoClientOptions,
   MongoError,
 } from 'mongodb';
+import { durationText } from 'snodra-messaging';
 import {
   ConfigurationError,
   checkOutboxPayload,
@@ -708,9 +709,9 @@ export class MongoStore implements MessageStore<ClientSession>, StoreLifecycle {
           const setting =
             index.retention === undefined
               ? ''
-              : ` (${RETENTIONS.find(([field]) => field === index.retention)?.[1]}, MongoConfig.${index.retention} = ${this.#retentions[index.retention]} ms)`;
+              : ` (${RETENTIONS.find(([field]) => field === index.retention)?.[1]}, MongoConfig.${index.retention} = ${durationText(this.#retentions[index.retention])})`;
           throw new MessageStoreFailedError(
-            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${String(actual.expireAfterSeconds)} s, not ${index.ttlSeconds} s${setting}: every instance sharing a database needs the same retentions`,
+            `the MongoDB message store’s index '${index.name}' on '${collection}' has the TTL ${ttlText(actual.expireAfterSeconds)}, not ${ttlText(index.ttlSeconds)}${setting}: every instance sharing a database needs the same retentions`,
           );
         }
         if (
@@ -1164,11 +1165,11 @@ function resolveConfig(config: MongoConfig): Settings {
   for (const [field, variable, fallback] of RETENTIONS) {
     const value = config[field] ?? fallback;
     if (!Number.isSafeInteger(value) || value < 1) {
-      throw configuration(`needs a positive whole ${field} (${variable}) in milliseconds, has ${value}`);
+      throw configuration(`needs a positive whole ${field} (${variable}) in milliseconds, has ${Number.isFinite(value) ? durationText(value) : String(value)}`);
     }
     if (Math.floor(value / 1000) > INT32_MAX) {
       throw configuration(
-        `needs ${field} (${variable}) of at most ${INT32_MAX} s (a TTL index's largest), has ${value} ms`,
+        `needs ${field} (${variable}) of at most ${durationText(INT32_MAX * 1000)} (a TTL index's largest), has ${durationText(value)}`,
       );
     }
     retentions[field] = value;
@@ -1858,4 +1859,12 @@ function translate(error: unknown): unknown {
 /** `error`'s message, for a refusal. */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** A TTL in the shared duration form with its raw seconds, for the schema check's message. */
+function ttlText(seconds: unknown): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) {
+    return `none (expireAfterSeconds ${String(seconds)})`;
+  }
+  return `${durationText(seconds * 1000)} (expireAfterSeconds ${seconds})`;
 }

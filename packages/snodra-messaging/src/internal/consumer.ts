@@ -84,6 +84,7 @@ import type { DeadLetterMode } from '../settings.js';
 import { type DeadLetter, letterId, type MessageStore } from '../store.js';
 import type { EventConsumeOutcome, Telemetry } from '../telemetry.js';
 import { nextBackoff } from './backoff.js';
+import { durationText } from './duration.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { DEFAULT_PROCESSOR, type EventRegistry, processorMarker, processorSubscription } from './event-registry.js';
 import { deadLetterFailure, invalidError, LetterRuntime } from './letters.js';
@@ -586,7 +587,7 @@ export class EventConsumer {
           return;
         }
         warn(
-          `the event processor ${this.processor} could not subscribe to ${this.subscriptionName}, retrying in ${wait} ms`,
+          `the event processor ${this.processor} could not subscribe to ${this.subscriptionName}, retrying in ${durationText(wait)}`,
           detail(error),
         );
         if (!(await this.sleep(wait))) {
@@ -623,7 +624,7 @@ export class EventConsumer {
       }
       if (failure !== undefined) {
         warn(
-          `the event processor ${this.processor} stopped reading ${this.subscriptionName}, subscribing again in ${wait} ms`,
+          `the event processor ${this.processor} stopped reading ${this.subscriptionName}, subscribing again in ${durationText(wait)}`,
           detail(failure),
         );
         this.failing(`subscription: ${detail(failure)}`);
@@ -944,7 +945,7 @@ export class EventConsumer {
           return;
         }
         warn(
-          `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${this.backoff.attemptMs} ms`,
+          `the ${type} event ${eventId} failed on attempt ${attempt} in processor ${this.processor}, retrying in ${durationText(this.backoff.attemptMs)}`,
           detail(failed.error),
         );
         // One fixed second between two attempts, as every released consumer waits (SG-23): the
@@ -1240,7 +1241,7 @@ export class EventConsumer {
     try {
       if (!(await settleWithin(this.clock, subscription.close(), CLOSE_TIMEOUT_MS))) {
         warn(
-          `closing the subscription ${this.subscriptionName} of processor ${this.processor} did not answer within ${CLOSE_TIMEOUT_MS} ms; going on`,
+          `closing the subscription ${this.subscriptionName} of processor ${this.processor} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}; going on`,
         );
       }
     } catch (error) {

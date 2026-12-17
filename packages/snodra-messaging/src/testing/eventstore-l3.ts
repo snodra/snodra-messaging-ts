@@ -35,6 +35,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { durationText } from '../internal/duration.js';
 import {
   deadLetterSource,
   type EventStore,
@@ -242,7 +243,7 @@ async function lagCountsUnacked(kit: EventStoreKit): Promise<void> {
     while (!subset(primed, reader.assigned)) {
       assert.ok(
         performance.now() < priming,
-        `an acknowledged event on every segment within ${WAIT_MS / 1000} s (primed ` +
+        `an acknowledged event on every segment within ${durationText(WAIT_MS)} (primed ` +
           `${[...primed].sort(segmentOrder).join(', ')} of ${[...reader.assigned].sort(segmentOrder).join(', ')})`,
       );
       const prime = event(kit.source, fresh('key'));
@@ -262,7 +263,7 @@ async function lagCountsUnacked(kit: EventStoreKit): Promise<void> {
       if (reader.seen.length === count && knownLag(reader, [...reader.assigned].sort(segmentOrder)) === 0) {
         break;
       }
-      assert.ok(performance.now() < draining, `the source drained within ${WAIT_MS / 1000} s`);
+      assert.ok(performance.now() < draining, `the source drained within ${durationText(WAIT_MS)}`);
     }
     const listed = reader.segments().map((status) => status.segment);
     assert.deepEqual(
@@ -409,7 +410,7 @@ function inRange(events: EventStore, replay: ReplayRange, position: string): boo
 async function answered<Result>(step: string, call: () => Promise<Result>): Promise<Result> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`${step}: no answer within ${WAIT_MS / 1000} s`)), WAIT_MS);
+    timer = setTimeout(() => reject(new Error(`${step}: no answer within ${durationText(WAIT_MS)}`)), WAIT_MS);
   });
   try {
     return await Promise.race([call(), deadline]);

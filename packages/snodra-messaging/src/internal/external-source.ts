@@ -12,6 +12,7 @@ import type { ExternalRecord, ExternalSourceProvider, ExternalTranslator, Transl
 import { definitionOfValue, encodeMessageValue } from '../message.js';
 import { MessageStoreInvalidMessageError, NO_TRANSACTION, runInTransaction } from '../store.js';
 import { nextBackoff } from './backoff.js';
+import { durationText } from './duration.js';
 import type { Clock, ClockTimer } from './clock.js';
 import { type BackoffSettings, CLOSE_TIMEOUT_MS, RECORD_DRAIN_MS, settleWithin } from './consumer.js';
 import { externalEventHeaders, RESERVED_SOURCES } from './ingress.js';
@@ -146,7 +147,7 @@ export class ExternalSources {
             CLOSE_TIMEOUT_MS,
           ))
         ) {
-          warn(`closing the provider of external source ${name} did not answer within ${CLOSE_TIMEOUT_MS} ms`);
+          warn(`closing the provider of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`);
         }
       } catch (error) {
         warn(`closing the provider of external source ${name} failed`, detail(error));
@@ -205,7 +206,7 @@ export class ExternalSources {
       if (ended.kind === 'stopped' || this.signal.aborted) return;
       if (reading.delivered || clock.now() - startedAt >= backoff.stableMs) wait = backoff.minMs;
       warn(
-        `external source ${source.name}: the subscription ${String(source.provider.subscription)} failed, subscribing again in ${wait} ms`,
+        `external source ${source.name}: the subscription ${String(source.provider.subscription)} failed, subscribing again in ${durationText(wait)}`,
         detail(ended.error),
       );
       if (!(await this.sleep(wait))) return;
@@ -294,7 +295,7 @@ export class ExternalSources {
         return true;
       }
       warn(
-        `a record of external source ${source.name} at ${where} failed on attempt ${attempt}, retrying in ${backoff.attemptMs} ms`,
+        `a record of external source ${source.name} at ${where} failed on attempt ${attempt}, retrying in ${durationText(backoff.attemptMs)}`,
         detail(failure),
       );
       if (!(await this.sleep(backoff.attemptMs))) return false;
@@ -370,7 +371,7 @@ export class ExternalSources {
           CLOSE_TIMEOUT_MS,
         ))
       ) {
-        warn(`closing the subscription of external source ${name} did not answer within ${CLOSE_TIMEOUT_MS} ms`);
+        warn(`closing the subscription of external source ${name} did not answer within ${durationText(CLOSE_TIMEOUT_MS)}`);
       }
     } catch (error) {
       warn(`closing the subscription of external source ${name} failed`, detail(error));

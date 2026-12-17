@@ -34,6 +34,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { durationText } from '../internal/duration.js';
 import { randomUUID } from 'node:crypto';
 import {
   type Assigned,
@@ -331,7 +332,7 @@ async function aJoiningInstanceAnnouncesItsFirstAssignment(kit: EventStoreKit): 
         assert.ok(
           performance.now() < deadline,
           `instance ${readers.length} of ${segments + 1} (assigned ${assignments(readers)}): its first ` +
-            `assignment, possibly empty, within ${FIRST_ASSIGNMENT_WITHIN_MS / 1000} s of joining`,
+            `assignment, possibly empty, within ${durationText(FIRST_ASSIGNMENT_WITHIN_MS)} of joining`,
         );
         await Promise.all(readers.map((reader) => reader.pump(SLICE_MS)));
       }
@@ -638,7 +639,7 @@ export class Reader {
     while (!done(this)) {
       assert.ok(
         performance.now() < deadline,
-        `${this.name}: ${what} within ${WAIT_MS / 1000} s (assigned ${assignments([this])}, ` +
+        `${this.name}: ${what} within ${durationText(WAIT_MS)} (assigned ${assignments([this])}, ` +
           `${this.seen.length} deliveries)`,
       );
       await this.pump(SLICE_MS);
@@ -802,7 +803,7 @@ async function allUntil(
   while (!done(readers)) {
     assert.ok(
       performance.now() < deadline,
-      `${what} within ${WAIT_MS / 1000} s (assigned ${assignments(readers)}, ` +
+      `${what} within ${durationText(WAIT_MS)} (assigned ${assignments(readers)}, ` +
         `revocations ${JSON.stringify(readers.map((reader) => reader.revoked))})`,
     );
     await Promise.all(readers.map((reader) => reader.pump(SLICE_MS)));
@@ -815,7 +816,7 @@ async function bothUntil(a: Reader, b: Reader, what: string, done: (a: Reader, b
   while (!done(a, b)) {
     assert.ok(
       performance.now() < deadline,
-      `${what} within ${WAIT_MS / 1000} s (assigned ${assignments([a])} and ${assignments([b])}, ` +
+      `${what} within ${durationText(WAIT_MS)} (assigned ${assignments([a])} and ${assignments([b])}, ` +
         `${a.seen.length} and ${b.seen.length} deliveries)`,
     );
     await Promise.all([a.pump(SLICE_MS), b.pump(SLICE_MS)]);
@@ -840,7 +841,7 @@ async function slice<Result>(call: Promise<Result>, ms: number): Promise<Result 
 /** `call`'s outcome, or a failure naming `step` when it does not answer within a minute. */
 export function bounded<Result>(step: string, call: Promise<Result>): Promise<Result> {
   return new Promise<Result>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${step}: no answer within ${WAIT_MS / 1000} s`)), WAIT_MS);
+    const timer = setTimeout(() => reject(new Error(`${step}: no answer within ${durationText(WAIT_MS)}`)), WAIT_MS);
     call.then(
       (result) => {
         clearTimeout(timer);

@@ -35,6 +35,7 @@ import {
   type MessageStore,
 } from '../store.js';
 import type { Clock, ClockTimer } from './clock.js';
+import { durationText } from './duration.js';
 import type { EventRegistry } from './event-registry.js';
 import { processorMarker } from './event-registry.js';
 import { runStageOne } from './stage1.js';
@@ -180,7 +181,7 @@ export class LetterRuntime {
       this.clock,
       events.publish(event),
       DEAD_LETTER_PUBLISH_TIMEOUT_MS,
-      `publishing ${id} to the dead-letter source ${event.source} did not answer within ${DEAD_LETTER_PUBLISH_TIMEOUT_MS} ms`,
+      `publishing ${id} to the dead-letter source ${event.source} did not answer within ${durationText(DEAD_LETTER_PUBLISH_TIMEOUT_MS)}`,
     );
   }
 

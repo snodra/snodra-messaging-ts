@@ -7,6 +7,7 @@ import { type ExternalCall, type ExternalCallStore, NO_TRANSACTION, runInTransac
 import type { Telemetry } from '../telemetry.js';
 import { untilAborted } from './abort.js';
 import { type Clock, scheduleDelay, storedTimeAfter } from './clock.js';
+import { durationText } from './duration.js';
 import { runIndependentDelivery, runIndependentStoreWork } from './transaction.js';
 
 const MAX_BEGIN_ROUNDS = 3;
@@ -100,7 +101,7 @@ export function idempotent<Value>(
         ),
       );
     } catch (error) {
-      if (error === storeTimedOut) throw retry(`could not acquire its record within ${leaseMs} ms`);
+      if (error === storeTimedOut) throw retry(`could not acquire its record within ${durationText(leaseMs)}`);
       throw error;
     }
     signal.throwIfAborted();

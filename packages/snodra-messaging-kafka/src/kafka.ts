@@ -54,6 +54,7 @@ import {
   type SubscriptionEvent,
   type SubscriptionSpec,
   segmentOrder,
+  durationText,
 } from 'snodra-messaging';
 import { KafkaAdmin } from './admin.js';
 import { committedOffset, comparePositions, parsePosition, parseSegment, positionOf, segmentOf } from './offsets.js';
@@ -1229,14 +1230,14 @@ function resolve(config: KafkaConfig): ResolvedConfig {
   const statusRefresh = config.statusRefresh ?? DEFAULT_STATUS_REFRESH_MS;
   const adminTimeout = config.adminTimeout ?? DEFAULT_ADMIN_TIMEOUT_MS;
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka request timeout must be at least 1 ms, was ${requestTimeoutMs}`);
+    throw new EventStoreInvalidError(`the Kafka request timeout must be at least ${durationText(1)}, was ${durationText(requestTimeoutMs)}`);
   }
   if (!Number.isInteger(sessionTimeoutMs) || sessionTimeoutMs < 1) {
-    throw new EventStoreInvalidError(`the Kafka session timeout must be at least 1 ms, was ${sessionTimeoutMs}`);
+    throw new EventStoreInvalidError(`the Kafka session timeout must be at least ${durationText(1)}, was ${durationText(sessionTimeoutMs)}`);
   }
   if (requestTimeoutMs <= sessionTimeoutMs) {
     throw new EventStoreInvalidError(
-      `the Kafka request timeout (${requestTimeoutMs} ms) must be longer than the session timeout (${sessionTimeoutMs} ms)`,
+      `the Kafka request timeout (${durationText(requestTimeoutMs)}) must be longer than the session timeout (${durationText(sessionTimeoutMs)})`,
     );
   }
   if (!Number.isInteger(maxPollRecords) || maxPollRecords < 1) {
@@ -1478,7 +1479,7 @@ export function messageOf(error: unknown): string {
 /** `call`'s outcome, or a failure naming `what` when it does not answer within `ms`. @internal */
 export function bounded<Result>(call: Promise<Result>, ms: number, what: string): Promise<Result> {
   return new Promise<Result>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms} ms`)), ms);
+    const timer = setTimeout(() => reject(new Error(`${what}: no answer within ${durationText(ms)}`)), ms);
     call.then(
       (value) => {
         clearTimeout(timer);

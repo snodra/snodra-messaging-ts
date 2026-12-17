@@ -41,8 +41,9 @@ test('a reset handler is kept per processor in registration order', () => {
 test('a reset handler needs a processor with an event handler, and a valid name', () => {
   const registry = new ResetRegistry(events());
 
+  registry.add('notifications', () => {});
   assert.throws(
-    () => registry.add('notifications', () => {}),
+    () => registry.validate((processor) => processor === 'projections', false),
     (error) =>
       error instanceof ConfigurationError && /notifications/.test(error.message) && /event handler/.test(error.message),
   );

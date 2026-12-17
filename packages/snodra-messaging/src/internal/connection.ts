@@ -10,6 +10,7 @@ import {
   type ServerMessage,
 } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
+import { durationText } from './duration.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
 import { StreamPermits } from './permits.js';
 import { type StreamReader, startReader } from './reader.js';
@@ -220,7 +221,7 @@ export class HandshakeTimeoutError extends Error {
   readonly timeoutMs: number;
 
   constructor(timeoutMs: number) {
-    super(`the hub did not send a RegisterAck within ${timeoutMs} ms (L1-HANDSHAKE-ACK)`);
+    super(`the hub did not send a RegisterAck within ${durationText(timeoutMs)} (L1-HANDSHAKE-ACK)`);
     this.name = 'HandshakeTimeoutError';
     this.timeoutMs = timeoutMs;
   }

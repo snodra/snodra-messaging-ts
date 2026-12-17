@@ -45,6 +45,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { durationText } from 'snodra-messaging';
 import {
   createPool as createMySqlPool,
   type PoolConnection as MySqlConnection,
@@ -667,7 +668,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
         }
         if (performance.now() >= deadline) {
           throw new MessageStoreFailedError(
-            `the SQL message store’s purge did not finish within ${PURGE_TIMEOUT_MS / 1000} s`,
+            `the SQL message store’s purge did not finish within ${durationText(PURGE_TIMEOUT_MS)}`,
           );
         }
       });
@@ -982,7 +983,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     } catch (error) {
       if (postgresCode(error) === '55P03' || mysqlErrno(error) === 1205) {
         throw new PurgeLockTimeoutError(
-          `a row was locked by another transaction for more than ${PURGE_LOCK_WAIT_SECONDS} s; the next purge tries again`,
+          `a row was locked by another transaction for more than ${durationText(PURGE_LOCK_WAIT_SECONDS * 1000)}; the next purge tries again`,
         );
       }
       throw error;
@@ -1309,7 +1310,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       }
       if (Date.now() >= deadline) {
         throw new MessageStoreFailedError(
-          `the SQL message store timed out after ${SCHEMA_LOCK_WAIT_MS / 1000} s waiting for another instance to apply the schema`,
+          `the SQL message store timed out after ${durationText(SCHEMA_LOCK_WAIT_MS)} waiting for another instance to apply the schema`,
         );
       }
       await sleep(POSTGRES_SCHEMA_LOCK_POLL_MS);
@@ -1328,7 +1329,7 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
       const result = await session.run('SELECT GET_LOCK(?, ?) AS got', [MYSQL_SCHEMA_LOCK, SCHEMA_LOCK_WAIT_MS / 1000]);
       if (Number(result.rows[0]?.got ?? 0) !== 1) {
         throw new MessageStoreFailedError(
-          `the SQL message store timed out after ${SCHEMA_LOCK_WAIT_MS / 1000} s waiting for another instance to apply the schema`,
+          `the SQL message store timed out after ${durationText(SCHEMA_LOCK_WAIT_MS)} waiting for another instance to apply the schema`,
         );
       }
       locked = true;
@@ -1466,7 +1467,7 @@ export function sqlConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SqlConfi
   const interval = envDuration(env, 'SNODRA_STORE_SQL_PURGE_INTERVAL_MS', {
     min: 0,
     max: MAX_PURGE_INTERVAL_MS,
-    what: `must be a whole number of milliseconds of at most ${MAX_PURGE_INTERVAL_MS}`,
+    what: `must be a whole number of milliseconds of at most ${durationText(MAX_PURGE_INTERVAL_MS)}`,
   });
   if (interval !== undefined) {
     // 0 in the variable turns the purge off, which in code is a negative interval (0 there is the default).
@@ -1541,7 +1542,7 @@ function resolveConfig(config: SqlConfig): Settings {
   for (const [field, , fallback] of RETENTIONS) {
     const value = config[field] ?? fallback;
     if (!Number.isSafeInteger(value) || value < 1) {
-      throw configuration(`needs a positive whole ${field} in milliseconds, has ${value}`);
+      throw configuration(`needs a positive whole ${field} in milliseconds, has ${durationText(value)}`);
     }
     retention[field] = value;
   }

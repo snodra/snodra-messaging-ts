@@ -898,7 +898,7 @@ appTest('a readiness wait answers NEVER_SENT, not TIMEOUT', async () => {
     (error) =>
       error instanceof NeverSentError &&
       error.code === 'NEVER_SENT' &&
-      error.message === "no hub took 'orders.PlaceOrder' within 5000 ms",
+      error.message === "no hub took 'orders.PlaceOrder' within 5s",
   );
   assert.equal(requests(hub).length, 0);
   await app.shutdown();
@@ -922,7 +922,7 @@ appTest('a chosen timeout bounds the wait for an acknowledged hub', async () => 
     (error) =>
       error instanceof NeverSentError &&
       error.code === 'NEVER_SENT' &&
-      error.message === "no hub took 'orders.PlaceOrder' within 1200 ms",
+      error.message === "no hub took 'orders.PlaceOrder' within 1200ms",
   );
   assert.equal(requests(hub).length, 0);
   await app.shutdown();
@@ -2366,7 +2366,7 @@ appTest('a streaming handler that runs out of credit ends TIMEOUT and aborts it'
   const end = ends(hub)[0];
   assert.equal(end.parts, 1);
   assert.equal(end.error.code, ErrorCode.TIMEOUT);
-  assert.equal(end.error.message, 'no credit within 50 ms');
+  assert.equal(end.error.message, 'no credit within 50ms');
   await stopApp(app, hub);
 });
 
@@ -3342,7 +3342,7 @@ appTest('the pause store write is bounded by timeoutMs', async () => {
       pausing,
       (error) =>
         error instanceof OutcomeUnknownError &&
-        /processorControl.pause: the message store did not answer within 250 ms/.test(error.message),
+        /processorControl.pause: the message store did not answer within 250ms/.test(error.message),
     );
     assert.equal(paused.length, 1, 'the write was attempted once');
     assert.equal(
