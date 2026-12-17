@@ -40,7 +40,7 @@ test('an optional field given null reads as absent, for every field type includi
   assert.deepEqual(Optional({ count: null, big: null, text: null }), {});
 });
 
-test('an optional field without a value is written as null, nested fields and collections included', () => {
+test('an optional field without a value is left out while a nullable one is written null', () => {
   const Optional = message('fixtures.OptionalWritten', {
     shape: t.object({
       count: t.optional(t.integer()),
@@ -52,15 +52,8 @@ test('an optional field without a value is written as null, nested fields and co
       note: t.optional(t.nullable(t.string())),
     }),
   });
-  assert.equal(
-    encode(Optional, {}),
-    '{"count":null,"big":null,"text":null,"nested":null,"tags":null,"labels":null,"note":null}',
-  );
-  assert.equal(
-    encode(Optional, Optional({})),
-    '{"count":null,"big":null,"text":null,"nested":null,"tags":null,"labels":null,"note":null}',
-    'a value the definition built writes the absent optionals as null too',
-  );
+  assert.equal(encode(Optional, {}), '{}');
+  assert.equal(encode(Optional, Optional({})), '{}', 'a value the definition built leaves absent optionals out too');
   assert.equal(
     encode(Optional, {
       count: 1,
@@ -70,7 +63,7 @@ test('an optional field without a value is written as null, nested fields and co
       labels: { x: 2 },
       note: null,
     }),
-    '{"count":1,"big":9007199254740993,"text":null,"nested":{"id":"i"},"tags":["a"],"labels":{"x":2},"note":null}',
+    '{"count":1,"big":9007199254740993,"nested":{"id":"i"},"tags":["a"],"labels":{"x":2},"note":null}',
   );
   const Outer = message('fixtures.OptionalOuter', {
     shape: t.object({
@@ -81,11 +74,30 @@ test('an optional field without a value is written as null, nested fields and co
       }),
     }),
   });
-  assert.equal(encode(Outer, { inner: { items: [{}] } }), '{"inner":{"count":null,"big":null,"items":[{"n":null}]}}');
+  assert.equal(encode(Outer, { inner: { items: [{}] } }), '{"inner":{"items":[{}]}}');
   const InMap = message('fixtures.OptionalMap', {
     shape: t.object({ entries: t.map(t.object({ n: t.optional(t.integer()) })) }),
   });
-  assert.equal(encode(InMap, { entries: { a: {} } }), '{"entries":{"a":{"n":null}}}');
+  assert.equal(encode(InMap, { entries: { a: {} } }), '{"entries":{"a":{}}}');
+
+  const Nullable = message('fixtures.NullableWritten', {
+    shape: t.object({
+      note: t.nullable(t.string()),
+      other: t.nullable(t.int64()),
+      inner: t.object({ zip: t.nullable(t.string()), show: t.optional(t.boolean()) }),
+    }),
+  });
+  assert.equal(
+    encode(Nullable, { inner: {} }),
+    '{"note":null,"other":null,"inner":{"zip":null}}',
+    'an absent nullable field is written as null; optional fields stay out',
+  );
+  assert.equal(
+    encode(Nullable, { note: 'x', other: 9007199254740993n, inner: { zip: 'z', show: true } }),
+    '{"note":"x","other":9007199254740993,"inner":{"zip":"z","show":true}}',
+  );
+  const Required = message('fixtures.RequiredNullWritten', { shape: t.object({ count: t.integer() }) });
+  assert.throws(() => Required({ count: null }), InvalidRequestError, 'a required non-nullable field refuses null');
 });
 
 test('nested object and array integers validate their exact source token, never a rounded number', () => {

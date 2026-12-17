@@ -237,11 +237,11 @@ function bodyOf(shape: t.Shape, title: string, path: string, seen: Set<t.Shape>)
 }
 
 function fieldOf(shape: t.Shape, title: string, path: string, seen: Set<t.Shape>): Json {
-  const { base, nullable, optional } = unwrap(shape);
+  const { base, nullable } = unwrap(shape);
   const body = bodyOf(base, title, path, seen);
-  // An optional field without a value is written null, so its schema allows null; one null
-  // alternative covers both wrappers (optional(nullable X) does not repeat it).
-  return nullable || optional ? { anyOf: [body, { type: 'null' }] } : body;
+  // A nullable field (including optional(nullable X)) allows null; a plain optional field is
+  // left out when absent, so it keeps the inner schema (the field is only not required).
+  return nullable ? { anyOf: [body, { type: 'null' }] } : body;
 }
 
 function objectOf(shape: t.ObjectShape, title: string, path: string, seen: Set<t.Shape>): Record<string, Json> {

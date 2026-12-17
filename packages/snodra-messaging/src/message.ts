@@ -577,8 +577,8 @@ function toWire(shape: t.Shape, value: unknown): WireValue | undefined {
         const item = (value as Record<string, unknown>)[name];
         if (Object.hasOwn(value as object, name) && item !== undefined) {
           setOwn(fields, name, toWire(field, item) as WireValue);
-        } else if (isOptionalField(field)) {
-          // `library-authors/messages.md`: an optional field without a value is written as null.
+        } else if (field.kind === 'optional') {
+        } else if (acceptsNull(field)) {
           setOwn(fields, name, null);
         }
       }

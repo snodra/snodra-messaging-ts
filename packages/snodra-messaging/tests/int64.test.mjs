@@ -14,7 +14,7 @@ test('anInt64FieldKeepsEveryDigit', () => {
   assert.equal(value.count, 9007199254740993n);
   assert.equal(typeof value.count, 'bigint');
   const bytes = encodeMessageValue(Counter, value);
-  assert.equal(decoder.decode(bytes), '{"count":9007199254740993,"note":null}');
+  assert.equal(decoder.decode(bytes), '{"count":9007199254740993}');
   const decoded = decodeMessageValue(Counter, bytes);
   assert.equal(decoded.count, 9007199254740993n);
   assert.deepEqual(decoded, { count: 9007199254740993n });

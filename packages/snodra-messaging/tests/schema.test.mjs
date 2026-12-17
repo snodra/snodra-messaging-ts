@@ -36,7 +36,7 @@ const goldenPayload = {
     orderId: { type: 'string' },
     quantity: { type: 'integer' },
     price: { type: 'number' },
-    express: { anyOf: [{ type: 'boolean' }, { type: 'null' }] },
+    express: { type: 'boolean' },
     note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     tags: { type: 'array', items: { type: 'string' } },
     attributes: { type: 'object', additionalProperties: { type: 'string' } },
@@ -128,10 +128,10 @@ test('generates every field rule of the specification', () => {
     nested: { type: 'object', properties: { street: { type: 'string' } }, required: ['street'] },
     any: {},
     nullable: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    optional: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    optional: { type: 'string' },
     nullableAny: { anyOf: [{}, { type: 'null' }] },
     optionalNullable: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    optionalAny: { anyOf: [{}, { type: 'null' }] },
+    optionalAny: {},
   });
   assert.deepEqual(document.required, [
     'any',
@@ -150,30 +150,35 @@ test('generates every field rule of the specification', () => {
   ]);
 });
 
-test('a payload with a null optional field validates against the generated schema', () => {
-  for (const inner of [
-    t.string(),
-    t.integer(),
-    t.int64(),
-    t.boolean(),
-    t.anyJson(),
-    t.object({ id: t.string() }),
-    t.nullable(t.string()),
-  ]) {
-    const Shape = message('fixtures.OptionalValidation', { shape: t.object({ opt: t.optional(inner) }) });
-    const document = JSON.parse(Shape.schema);
-    const field = document.properties.opt;
-    assert.ok(Array.isArray(field.anyOf), 'the optional field has an anyOf schema');
-    assert.ok(!(document.required ?? []).includes('opt'), 'the optional field stays not required');
-    assert.equal(matchesSchema(document, { opt: null }), true, 'null validates for the optional field');
-    assert.equal(matchesSchema(document, {}), true, 'an absent optional field still validates');
-  }
-  const Plain = message('fixtures.OptionalPlain', { shape: t.object({ opt: t.optional(t.string()) }) });
+test('the generated schema allows null for nullable fields, not for plain optional fields', () => {
+  const Plain = message('fixtures.OptionalPlain', {
+    shape: t.object({
+      opt: t.optional(t.string()),
+      note: t.nullable(t.string()),
+      both: t.optional(t.nullable(t.string())),
+      any: t.optional(t.anyJson()),
+      nested: t.optional(t.object({ id: t.string() })),
+    }),
+  });
   const document = JSON.parse(Plain.schema);
-  assert.deepEqual(document.properties.opt, { anyOf: [{ type: 'string' }, { type: 'null' }] });
-  assert.equal(matchesSchema(document, { opt: 'value' }), true);
-  assert.equal(matchesSchema(document, { opt: 3 }), false, 'a wrong type is refused');
-  assert.equal(matchesSchema(document, { opt: null }), true, 'null validates against the generated schema');
+  assert.deepEqual(document.properties.opt, { type: 'string' }, 'optional keeps the inner schema');
+  assert.deepEqual(document.properties.note, { anyOf: [{ type: 'string' }, { type: 'null' }] });
+  assert.deepEqual(document.properties.both, { anyOf: [{ type: 'string' }, { type: 'null' }] });
+  assert.deepEqual(document.properties.any, {});
+  assert.deepEqual(document.properties.nested, {
+    type: 'object',
+    properties: { id: { type: 'string' } },
+    required: ['id'],
+  });
+  for (const field of ['opt', 'note', 'both', 'any', 'nested']) {
+    assert.ok(!(document.required ?? []).includes(field), `${field} stays out of required`);
+  }
+  assert.equal(matchesSchema(document, {}), true, 'absent optional fields validate');
+  assert.equal(matchesSchema(document, { opt: 'x', note: null, both: null }), true, 'nullable null validates');
+  assert.equal(matchesSchema(document, { opt: null }), false, 'null is not valid for a plain optional field');
+  assert.equal(matchesSchema(document, { opt: 3 }), false, 'a wrong type is still refused');
+  assert.equal(matchesSchema(document, { note: 'x', both: 'y' }), true);
+  assert.equal(matchesSchema(document, { note: 3 }), false, 'a wrong type is refused for nullable too');
 });
 
 test('sorts required by code point and omits an empty required', () => {
