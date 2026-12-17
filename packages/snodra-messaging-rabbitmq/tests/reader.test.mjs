@@ -6,10 +6,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { createRequire } from 'node:module';
 import { ApplicationProperties } from 'rabbitmq-stream-js-client/dist/amqp10/applicationProperties.js';
 import { Properties } from 'rabbitmq-stream-js-client/dist/amqp10/properties.js';
+import { BufferDataWriter } from 'rabbitmq-stream-js-client/dist/requests/buffer_data_writer.js';
 import { BufferDataReader } from 'rabbitmq-stream-js-client/dist/response_decoder.js';
 import { installClientPatch } from '../dist/client-patch.js';
+
+import { EVENT_HEADERS } from 'snodra-messaging';
 
 installClientPatch();
 
@@ -55,4 +59,30 @@ test('an empty header value is read as an empty string, a null too', () => {
   const elements = reader.readUInt32();
   assert.deepEqual(ApplicationProperties.parse(reader, elements), { id: 'xyz', empty: '', nul: '' });
   assert.equal(reader.position(), map.length);
+});
+
+
+test('the patched encoder writes an empty header and an empty annotation as an empty AMQP string', () => {
+  const encoder = createRequire(import.meta.url)('rabbitmq-stream-js-client/dist/amqp10/encoder.js');
+  const writer = new BufferDataWriter(Buffer.alloc(1024), 0);
+  encoder.amqpEncode(writer, {
+    content: Buffer.from('{}'),
+    messageAnnotations: { 'x-routing-key': '' },
+    applicationProperties: { [EVENT_HEADERS.userId]: '', other: 'x' },
+  });
+  const encoded = writer.toBuffer();
+  const reader = new BufferDataReader(encoded);
+  assert.equal(reader.readUInt32(), encoded.length - 4, 'the size prefix counts every byte after it');
+  reader.forward(3);
+  assert.equal(reader.readUInt8(), 0xd1, 'the annotations map');
+  reader.forward(4);
+  const annotations = reader.readUInt32();
+  assert.deepEqual(ApplicationProperties.parse(reader, annotations), { 'x-routing-key': '' });
+  reader.forward(3);
+  assert.equal(reader.readUInt8(), 0xd1, 'the application properties map');
+  reader.forward(4);
+  const properties = reader.readUInt32();
+  assert.deepEqual(ApplicationProperties.parse(reader, properties), { userId: '', other: 'x' });
+  assert.equal(reader.position(), encoded.length - 7, 'the data section follows');
+  assert.ok(encoded.includes(Buffer.from([0xa1, 0x00])), 'an empty value is a Str8 of length zero');
 });

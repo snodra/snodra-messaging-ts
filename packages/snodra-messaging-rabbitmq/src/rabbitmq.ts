@@ -1251,9 +1251,9 @@ function messageOptions(event: OutgoingEvent): {
   return {
     messageProperties: { messageId: event.id, contentType: CONTENT_TYPE },
     applicationProperties: { ...event.headers },
-    // TODO(spec-gap): SG-27 — the client writes an empty string as an AMQP null, which a reader
-    // sees as no key at all: an empty key travels as an absent annotation, never as a null one.
-    ...(event.key === undefined || event.key === '' ? {} : { messageAnnotations: { [KEY_ANNOTATION]: event.key } }),
+    // A key, an empty one included, travels as the x-routing-key annotation; only an unkeyed
+    // event has none. The patched encoder writes the empty string as an AMQP string.
+    ...(event.key === undefined ? {} : { messageAnnotations: { [KEY_ANNOTATION]: event.key } }),
   };
 }
 

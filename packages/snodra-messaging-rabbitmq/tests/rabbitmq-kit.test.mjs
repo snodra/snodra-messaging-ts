@@ -226,8 +226,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         for (const [name, value] of Object.entries(published.headers)) {
           assert.equal(seen.applicationProperties?.[name], value, `application property ${name}`);
         }
-        // The client writes an empty header value as an AMQP null and reads it back as the empty
-        // value the header means (SG-26).
+        // An empty header value travels as an empty AMQP string, never a null (SG-26).
         assert.equal(seen.applicationProperties?.[EVENT_HEADERS.userId], '', 'an empty header value');
       } finally {
         await consumer.close();
@@ -411,8 +410,8 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         await subscription.close();
       }
 
-      // An empty key is a key: it routes to the partition of the empty string, but the client
-      // writes an empty string as an AMQP null, so the annotation is left out (SG-27).
+      // An empty key is a key: it routes to the partition of the empty string and travels as an
+      // empty-string x-routing-key annotation (the encoder writes an empty AMQP string).
       const empty = event(source, '');
       const reader = await client();
       let seen;
@@ -430,7 +429,7 @@ test('the RabbitMQ Streams event store passes the kit and the pinned wire rules 
         );
         assert.ok(seen !== undefined, 'an empty key routes to partition 4');
         assert.equal(seen.messageProperties?.messageId, empty.id);
-        assert.deepEqual(Object.keys(seen.messageAnnotations ?? {}), [], 'no annotation for an empty key');
+        assert.equal(seen.messageAnnotations?.['x-routing-key'], '', 'the annotation holds the empty key as a string');
       } finally {
         await consumer.close();
       }
