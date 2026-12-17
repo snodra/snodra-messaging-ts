@@ -771,18 +771,13 @@ class RabbitSubscription implements EventStoreSubscription {
       return;
     }
     this.#belowHead(part, from);
-    const nextPosition =
-      part.ready.length > 0
-        ? parsePosition((part.ready[0] as Delivery).position)
-        : part.inflight.length > 0
-          ? parsePosition((part.inflight[0] as Delivery).position)
-          : part.next;
+    const nextPosition = part.next;
     if (nextPosition !== undefined && from > nextPosition) {
       throw new EventStoreInvalidError(
         `position ${from} is ahead of the next position ${nextPosition} of segment ${segment}: a redelivery only moves back`,
       );
     }
-    if (nextPosition !== undefined && from === nextPosition) {
+    if (nextPosition === undefined || from === nextPosition) {
       return;
     }
     const again = part.inflight.filter((delivery) => parsePosition(delivery.position) >= from);
