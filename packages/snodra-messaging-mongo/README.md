@@ -207,7 +207,7 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 ### Limits
 
 - **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
-  control state, `external` and `sagas` pass the kit's 28 checks on MongoDB 8.0.15 and carry the library's level-4
+  control state, `external` and `sagas` pass the kit's 30 checks on MongoDB 8.0.15 and carry the library's level-4
   runtime. External-call writes follow the layout's rules, and a commit whose outcome is unknown is an ordinary
   failure, never committed again.
 - **One set of retentions per database.** A dead letter keeps its own `expireAtMs` (the caller's), and the TTL indexes

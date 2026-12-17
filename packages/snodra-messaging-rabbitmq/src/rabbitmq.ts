@@ -303,7 +303,7 @@ export class RabbitMQEventStore implements EventStore {
     this.#config = resolve(config);
   }
 
-  /** Whether the store declares `capability`; at level 2 it declares `lag` and `native-dead-letter`. */
+  /** Whether the store declares `capability`; it declares `browse`, `lag` and `native-dead-letter`. */
   supports(capability: Capability): boolean {
     return this.capabilities.has(capability);
   }

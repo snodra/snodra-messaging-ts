@@ -447,7 +447,7 @@ export class KafkaEventStore implements EventStore {
     this.#config = resolve(config);
   }
 
-  /** Whether the store declares `capability`; it declares `lag`, `native-dead-letter` and `replay`. */
+  /** Whether the store declares `capability`; it declares `replay`, `browse`, `lag` and `native-dead-letter`. */
   supports(capability: Capability): boolean {
     return this.capabilities.has(capability);
   }

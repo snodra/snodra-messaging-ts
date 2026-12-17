@@ -180,8 +180,9 @@ name, topic, group id or bootstrap list, a topic name Kafka cannot have, no serv
 
 ### Guarantees
 
-The add-on declares the capabilities **`lag`**, **`native-dead-letter`** and **`replay`**. It has no event browser and
-declares no `browse`; nothing declares a capability the store does not honour.
+The add-on declares the capabilities **`replay`**, **`browse`**, **`lag`** and **`native-dead-letter`**. The library ships
+no event browser interface; `browse` is declared as the Kotlin capability set does, for a topic another program can
+read. Nothing declares a capability the store does not honour.
 
 - **Publish**: the outbox relay hands it one event; it returns once the brokers acknowledged it. The producer is
   idempotent and sends with `acks=all`; nothing is compressed, as the other reference add-ons' producers do. A blank
@@ -219,7 +220,6 @@ The dead-letter source is the topic `<source>.dlt`; the store publishes to it li
 
 ### Limits
 
-- **No browse.** The store has no event browser at any level; it declares no `browse`.
 - **The client commits offsets through a JavaScript number.** The add-on parses and compares positions as `BigInt`,
   but `@confluentinc/kafka-javascript` converts an offset to a number when it commits it; an offset above `2^53 - 1`
   cannot be committed exactly by this client.

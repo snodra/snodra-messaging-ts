@@ -1,5 +1,5 @@
 /**
- * The message-store conformance kit's level-3 checks: the eight every level-3 message-store add-on
+ * The message-store conformance kit's level-3 checks: the nine every level-3 message-store add-on
  * passes, a third party's included. They run after the nine of `store.ts` and use the same
  * `StoreCheck`, the same one-store-per-run rule and the same failure naming:
  *
@@ -18,7 +18,7 @@
  * - **Explicit times.** Every time a check asserts is a fixed number (`1_800_000_000_000` and offsets),
  *   the caller's clock, never the wall clock, so the assertions are exact.
  * - **The ids are the specification's**, one to one, in the order `store-checks-l3.txt` lists them:
- *   the same eight checks, in the Rust kit's order.
+ *   the same nine checks, in the Rust kit's order.
  *
  * The kit uses only `node:assert/strict`, `node:crypto` and the package's public modules: it imports
  * no store client, so a third-party store runs it as is.
@@ -62,7 +62,7 @@ const DAY_MS = 86_400_000;
 const encoder = new TextEncoder();
 
 /**
- * Every level-3 check, in the specification's order: the eight a level-3 message store passes.
+ * Every level-3 check, in the specification's order: the nine a level-3 message store passes.
  */
 export const MESSAGE_STORE_L3_CHECKS: readonly StoreCheck[] = Object.freeze([
   { id: 'delete_markers_removes_only_the_range', run: deleteMarkersRemovesOnlyTheRange },

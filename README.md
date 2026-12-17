@@ -85,7 +85,7 @@ and each add-on depends on `snodra-messaging` pinned to its own version. The pub
 
 | Add-on | Package | Holds |
 |---|---|---|
-| Kafka event store | [`snodra-messaging-kafka`](packages/snodra-messaging-kafka/) | Events, in ordered partitions, with `replay`, `lag` and `native-dead-letter`; it also reads a partner's topic (`kafkaExternalSource`) |
+| Kafka event store | [`snodra-messaging-kafka`](packages/snodra-messaging-kafka/) | Events, in ordered partitions, with `replay`, `browse`, `lag` and `native-dead-letter`; it also reads a partner's topic (`kafkaExternalSource`) |
 | RabbitMQ Streams event store | [`snodra-messaging-rabbitmq`](packages/snodra-messaging-rabbitmq/) | Events, in a partitioned super stream, with `browse`, `lag` and `native-dead-letter`; no `replay` |
 | MongoDB message store | [`snodra-messaging-mongo`](packages/snodra-messaging-mongo/) | Outbox, markers, dead letters, processor control, external calls and saga records, in the shared collections |
 | SQL message store | [`snodra-messaging-sql`](packages/snodra-messaging-sql/) | The same, on PostgreSQL or MySQL, in the shared V1 tables |

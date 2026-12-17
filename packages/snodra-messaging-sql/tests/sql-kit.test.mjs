@@ -19,7 +19,7 @@ import { skipOrFail, startContainer } from '../../../tests/support/containers.mj
 import { sql } from '../dist/index.js';
 
 // The SQL message store against both real engines: the message-store conformance kit's nine
-// level-2, eight level-3 and eleven level-4 checks, and the rules the published SQL layout pins that the kit cannot
+// level-2, nine level-3 and twelve level-4 checks, and the rules the published SQL layout pins that the kit cannot
 // see — the service's own statement in the store's transaction, a claim that skips a row another
 // transaction holds (`FOR UPDATE SKIP LOCKED`) in `(created_at, seq)` order, READ COMMITTED, the
 // PostgreSQL NOTIFY wake-up and MySQL's poll, the bounds and U+0000, the digits-exact read path (JSON as
@@ -390,14 +390,14 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         assert.equal(runs, 0);
       });
     }
-    await t.test('PostgreSQL passes all twenty-eight kit checks', async () => {
+    await t.test('PostgreSQL passes all thirty kit checks', async () => {
       const database = await postgres.createDatabase();
       const store = open(postgres.url(database), 'postgres');
       await store.initSchema();
       await runStoreConformance(() => store, { level: 4 });
     });
 
-    await t.test('MySQL passes all twenty-eight kit checks', async () => {
+    await t.test('MySQL passes all thirty kit checks', async () => {
       const database = await mysqlServer.createDatabase();
       const store = open(mysqlServer.url(database), 'mysql');
       await store.initSchema();

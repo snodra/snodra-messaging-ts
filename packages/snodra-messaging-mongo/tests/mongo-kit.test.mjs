@@ -1,6 +1,6 @@
 /**
  * The MongoDB message store against a real single-node replica set: the message-store conformance
- * kit's twenty-eight checks (levels 2 to 4), and the rules the published layout and the store's ports pin that the kit
+ * kit's thirty checks (levels 2 to 4), and the rules the published layout and the store's ports pin that the kit
  * cannot see — a claim is one conditional `findOneAndUpdate` per entry in `(createdAt, seq)` order,
  * a transaction rolls back its entry and its marker together, a duplicate marker records `false`
  * rather than throwing, a committed append wakes the relay and a rolled-back one does not, the

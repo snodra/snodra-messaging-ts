@@ -1,5 +1,5 @@
 /**
- * The message-store conformance kit: nine level-2 checks, eight more at level 3, and eleven more at
+ * The message-store conformance kit: nine level-2 checks, nine more at level 3, and twelve more at
  * level 4. An add-on's own test hands the kit a factory over a store whose schema is ready and which
  * holds nothing:
  *
@@ -104,7 +104,7 @@ export const MESSAGE_STORE_CHECKS: readonly StoreCheck[] = Object.freeze([
 /**
  * Runs every check in order on the store `open()` returns (called once); the first failing one
  * rejects naming itself and the store, with the check's own failure as the cause. `level` is 2 (the
- * nine level-2 checks, the default), 3 (adds eight level-3 checks), or 4 (adds eleven more).
+ * nine level-2 checks, the default), 3 (adds nine level-3 checks), or 4 (adds twelve more).
  */
 export async function runStoreConformance(
   open: () => MessageStore,
