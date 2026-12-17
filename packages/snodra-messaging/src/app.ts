@@ -4035,6 +4035,20 @@ export class App {
   }
 
   /**
+   * Whether a call may start now: before `start()` it is the registration-closed refusal; once
+   * shutdown began (or ended) a call outside a handler still draining is never sent with the
+   * protocol's shutdown text (a handler being drained may still send while the streams stay open).
+   */
+  private refuseCallOutsideStartup(type: string): void {
+    if (this.state === 'new' || this.state === 'starting') {
+      throw new RegistrationClosedError('the app is not started');
+    }
+    if (this.state === 'stopped' || (this.state === 'stopping' && currentHandlerContext() === undefined)) {
+      throw new NeverSentError(`'${type}' not sent: the app is shutting down`);
+    }
+  }
+
+  /**
    * Everything a multi-part call shares before it is written: the caller's part (`prepareRequest`)
    * and the state checks; the hubs are chosen live at every hop when it is written (`writeRequest`).
    */
@@ -4051,12 +4065,7 @@ export class App {
     readonly priority: number;
   }> {
     const prepared = this.prepareRequest(definition, reply, value, options);
-    if (this.state === 'stopped') {
-      throw new RegistrationClosedError('the app was shut down');
-    }
-    if (this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not started');
-    }
+    this.refuseCallOutsideStartup(definition.type);
     if (this.hubless()) {
       throw mode === 'multi'
         ? new NeverSentError(`the app connects to no hub (sending ${definition.type})`)
@@ -4274,12 +4283,7 @@ export class App {
     if (options.signal?.aborted) {
       throw new NeverSentError('the request was cancelled before it was sent');
     }
-    if (this.state === 'stopped') {
-      throw new RegistrationClosedError('the app was shut down');
-    }
-    if (this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not started');
-    }
+    this.refuseCallOutsideStartup(type);
     if (this.hubless()) {
       throw new NoHandlerError(type);
     }
@@ -4319,7 +4323,7 @@ export class App {
             throw new NeverSentError('the request was cancelled before it was sent');
           }
           if (outcome === 'stopped') {
-            throw new NeverSentError('the app stopped before a hub acknowledged the registration');
+            throw new NeverSentError(`'${type}' not sent: the app is shutting down`);
           }
         }
         if (declined !== undefined) {
@@ -4436,12 +4440,14 @@ export class App {
       let timer: ClockTimer | undefined;
       let onAbort: (() => void) | undefined;
       const live = pool.waitForLive();
+      const closed = pool.waitForClose();
       const finish = (outcome: 'changed' | 'timeout' | 'aborted' | 'stopped'): void => {
         if (done) {
           return;
         }
         done = true;
         live.cancel();
+        closed.cancel();
         if (timer !== undefined) {
           this.clock.clearTimeout(timer);
         }
@@ -4451,6 +4457,7 @@ export class App {
         resolve(outcome);
       };
       live.promise.then(() => finish('changed'));
+      closed.promise.then(() => finish('stopped'));
       pool.done.then(() => finish('stopped'));
       timer = this.clock.setTimeout(
         () => finish('timeout'),
@@ -4693,12 +4700,7 @@ export class App {
         );
       }
     }
-    if (this.state === 'stopped') {
-      throw new RegistrationClosedError('the app was shut down');
-    }
-    if (this.state !== 'started') {
-      throw new RegistrationClosedError('the app is not started');
-    }
+    this.refuseCallOutsideStartup(definition.type);
     if (options.timeoutMs !== undefined) {
       const timeoutMs = options.timeoutMs;
       if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff) {
@@ -4834,7 +4836,7 @@ export class App {
             throw new NeverSentError('the request was cancelled before it was sent');
           }
           if (outcome === 'stopped') {
-            throw new NeverSentError('the app stopped before a hub acknowledged the registration');
+            throw new NeverSentError(`'${type}' not sent: the app is shutting down`);
           }
         }
         if (tried.size === 0) {

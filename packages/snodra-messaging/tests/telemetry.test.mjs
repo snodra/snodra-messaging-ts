@@ -807,7 +807,12 @@ telemetryTest('a call of a stopped or not-started app records unavailable', asyn
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
   await stopApp(app, hub);
-  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt), RegistrationClosedError);
+  await assert.rejects(
+    app.commands.send(placeOrder(), OrderReceipt),
+    (error) =>
+      error instanceof NeverSentError &&
+      error.message === "'orders.PlaceOrder' not sent: the app is shutting down",
+  );
 
   assert.deepEqual(
     telemetry.calls.map((call) => call.outcome),

@@ -139,6 +139,7 @@ export class HubPool {
   private readonly drainWaiters = new Map<Entry, () => void>();
   private readonly rollWaiters = new Set<() => void>();
   private rollStopped = false;
+  private readonly closeWaiters: (() => void)[] = [];
   /** The latest `dns:///` answer applied; undefined for a fixed list. */
   private resolved: string[] | undefined;
   private stopped = false;
@@ -206,6 +207,39 @@ export class HubPool {
   /** Resolves once the pool shut down or aborted and every connection loop ended. */
   get done(): Promise<void> {
     return this.donePromise;
+  }
+
+  /** True once shutdown began (no new send starts after it). */
+  get closing(): boolean {
+    return this.closed;
+  }
+
+  /** Resolves when shutdown begins; `cancel()` removes the waiter. */
+  waitForClose(): { readonly promise: Promise<void>; cancel(): void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    if (this.closed) {
+      resolve();
+      return { promise, cancel: () => {} };
+    }
+    this.closeWaiters.push(resolve);
+    return {
+      promise,
+      cancel: () => {
+        const index = this.closeWaiters.indexOf(resolve);
+        if (index >= 0) {
+          this.closeWaiters.splice(index, 1);
+        }
+      },
+    };
+  }
+
+  private settleClose(): void {
+    for (const waiter of this.closeWaiters.splice(0)) {
+      waiter();
+    }
   }
 
   /** The hubs a request with `key` may go to, in order; empty while none is acknowledged. */
@@ -410,6 +444,7 @@ export class HubPool {
   /** The ordered shutdown's first half: every kept hub gets the empty `Register`. */
   async deregister(): Promise<void> {
     this.closed = true;
+    this.settleClose();
     const results = await Promise.allSettled(
       this.entries.filter((entry) => entry.role === 'active').map((entry) => entry.loop.deregister()),
     );
@@ -420,6 +455,7 @@ export class HubPool {
   async shutdown(): Promise<void> {
     this.closed = true;
     this.stopped = true;
+    this.settleClose();
     this.stopTimers();
     this.stopRolls();
     this.wakeDrains();
@@ -434,6 +470,7 @@ export class HubPool {
   abort(): void {
     this.closed = true;
     this.stopped = true;
+    this.settleClose();
     this.stopTimers();
     this.stopRolls();
     this.wakeDrains();

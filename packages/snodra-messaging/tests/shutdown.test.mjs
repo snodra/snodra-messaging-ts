@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { App, EVENT_HEADERS, MemoryEventStore, MemoryStore, message, t } from '../dist/index.js';
+import { App, EVENT_HEADERS, MemoryEventStore, MemoryStore, NeverSentError, message, t } from '../dist/index.js';
 import { fakeClock } from './fake-clock.mjs';
 import { RecordingTelemetry } from './recorder-telemetry.mjs';
 import { scriptedHub } from './scripted-hub.mjs';
@@ -231,6 +231,29 @@ shutdownTest('a handler that ignores the abort is left behind with one warning',
       await stopApp(app, hub);
     }
   }
+});
+
+shutdownTest('a call waiting for a hub or made once shutdown began is never sent with the shutdown text', async () => {
+  const hub = scriptedHub();
+  hub.holdRegisters();
+  const app = new App(
+    { serviceName: 'orders-service', instanceId: 'instance-1', hubAddress: 'hub:7000' },
+    { dial: () => hub.client },
+  );
+  const want = "'orders.PlaceOrder' not sent: the app is shutting down";
+  const Order = message('orders.PlaceOrder', { shape: t.object({ orderId: t.string() }) });
+  const Receipt = message('orders.OrderReceipt', { shape: t.object({ orderId: t.string() }) });
+  await app.start();
+  const waiting = app.commands.send(Order({ orderId: 'o-1' }), Receipt);
+  const refused = assert.rejects(waiting, (error) => error instanceof NeverSentError && error.message === want);
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopping = app.shutdown();
+  await refused;
+  await stopping;
+  await assert.rejects(
+    app.commands.send(Order({ orderId: 'o-1' }), Receipt),
+    (error) => error instanceof NeverSentError && error.message === want,
+  );
 });
 
 shutdownTest('a second stop returns the same promise', async () => {
