@@ -803,7 +803,7 @@ export class ProcessorControl {
       slot.held = undefined;
       slot.changes += 1;
       await this.converge(slot);
-      return this.ok(request, 'released, consuming again');
+      return this.ok(request, this.releasedDetail(slot));
     }
     const current = (await this.store.control.get(processor)).operation;
     const now = this.clock.now();
@@ -814,13 +814,21 @@ export class ProcessorControl {
     if (current.id === op) {
       await this.store.control.release(processor, op, now);
       await this.converge(slot);
-      return this.ok(request, 'released, consuming again');
+      return this.ok(request, this.releasedDetail(slot));
     }
     return this.refused(
       request,
       ControlRefusal.CONTROL_REFUSAL_NOT_PREPARED,
       `operation ${current.id} holds the lock of processor ${processor}, not ${op}`,
     );
+  }
+
+  /**
+   * The finish reply: consuming resumed only once a reader started; a left-behind reader still
+   * running holds the next start for a later poll, so the answer says that instead.
+   */
+  private releasedDetail(slot: Slot): string {
+    return slot.running ? 'released, consuming again' : 'released, waiting for the left-behind reader to end';
   }
 
   private async notPrepared(slot: Slot, request: ControlRequest, op: string): Promise<ControlReply> {

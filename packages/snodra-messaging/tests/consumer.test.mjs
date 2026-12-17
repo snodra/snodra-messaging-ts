@@ -1832,6 +1832,77 @@ consumerTest(
   },
 );
 
+consumerTest('stopWithin cancels the handler at 5s after arrival, capped by its bound', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let signal;
+  let abortedAt;
+  registry.add(OrderPlaced, async (_value, context) => {
+    signal = context.signal;
+    context.signal.addEventListener(
+      'abort',
+      () => {
+        abortedAt = clock.now();
+      },
+      { once: true },
+    );
+    entered.resolve();
+    await release.promise;
+  });
+  const { consumer, eventStore } = consumerHarness({ clock, registry });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'stop-cap', key: 'o-1' }));
+    await entered.promise;
+    // Arrived 2s ago with a 4s bound: cancel at min(arrived + 5s, arrived + 4s) = now + 2s.
+    const stopping = consumer.stopWithin(4_000, clock.now() - 2_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'not aborted at the stop request');
+    clock.advance(1_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'not aborted before the bound');
+    clock.advance(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, true, 'aborted when the bound is reached');
+    assert.equal(abortedAt, 2_000, 'the cancel is capped at the bound');
+    assert.equal(await stopping, false, 'the handler is still running at the bound');
+  } finally {
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    await consumer.stop();
+  }
+});
+
+consumerTest('stopWithin aborts at once when its arrival stamp is already past the bound', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let signal;
+  registry.add(OrderPlaced, async (_value, context) => {
+    signal = context.signal;
+    entered.resolve();
+    await release.promise;
+  });
+  const { consumer, eventStore } = consumerHarness({ clock, registry });
+  try {
+    await consumer.start();
+    await eventStore.publish(event(OrderPlaced.type, { orderId: 'o-1', quantity: 1 }, { id: 'stop-late', key: 'o-1' }));
+    await entered.promise;
+    const stopping = consumer.stopWithin(8_000, clock.now() - 9_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, true, 'the cancel time is already past for an old arrival stamp');
+    clock.advance(0);
+    assert.equal(await stopping, false, 'the bound passed with the handler still running');
+  } finally {
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    await consumer.stop();
+  }
+});
+
 /** One consumer over the in-memory stores, driven directly (the level-3 status and replay tests). */
 function consumerHarness({
   clock = fakeClock(0),

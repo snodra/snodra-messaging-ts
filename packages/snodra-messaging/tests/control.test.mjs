@@ -425,6 +425,98 @@ controlTest('a prepare waits at most 8s for a handler ignoring its abort and kee
   }
 });
 
+controlTest('a prepare stops reading at once but cancels the handler signal at 5s from arrival', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let signal;
+  let abortedAt;
+  registry.add(OrderPlaced, async (_value, context) => {
+    signal = context.signal;
+    context.signal.addEventListener(
+      'abort',
+      () => {
+        abortedAt = clock.now();
+      },
+      { once: true },
+    );
+    entered.resolve();
+    await release.promise;
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await harness.eventStore.publish(outgoing('signal-1', 'o-1'));
+    await entered.promise;
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'the handler signal is not aborted when the stop begins');
+    clock.advance(4_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'the handler signal is not aborted before 5s');
+    assert.equal(connection.sent.length, 0, 'the prepare waits while the handler runs');
+    clock.advance(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, true, 'the handler signal is aborted at 5s from arrival');
+    assert.equal(abortedAt, 5_000);
+    release.resolve();
+    const reply = await replyOf(connection, 'p');
+    assert.equal(reply.result.$case, 'ok');
+  } finally {
+    release.resolve();
+    plane.detach();
+  }
+});
+
+controlTest('a poll stop cancels the handler signal at 5s from the stop request', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  let signal;
+  let abortedAt;
+  registry.add(OrderPlaced, async (_value, context) => {
+    signal = context.signal;
+    context.signal.addEventListener(
+      'abort',
+      () => {
+        abortedAt = clock.now();
+      },
+      { once: true },
+    );
+    entered.resolve();
+    await new Promise((resolve) => context.signal.addEventListener('abort', resolve, { once: true }));
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane, store } = harness;
+  await harness.start();
+  try {
+    await harness.eventStore.publish(outgoing('poll-signal-1', 'o-1'));
+    await entered.promise;
+    await store.control.lock('default', 'foreign-op', 1_000_000, 0);
+    let polled = false;
+    const polling = plane.pollOnce().then(() => {
+      polled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'the poll stop does not abort the handler signal at once');
+    clock.advance(4_999);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, false, 'the poll stop waits 5s before cancelling');
+    assert.equal(polled, false);
+    clock.advance(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(signal.aborted, true, 'the poll stop cancels the handler at 5s');
+    assert.equal(abortedAt, 5_000);
+    await polling;
+    assert.equal(polled, true);
+  } finally {
+    plane.detach();
+  }
+});
+
 controlTest('a cancelled handler that returns inside the bound still lets the prepare answer ok', async () => {
   const clock = fakeClock(0);
   const registry = new EventRegistry();
@@ -712,6 +804,48 @@ controlTest('a finish releases and the consumer consumes again, still paused if 
     assert.equal(fresh.wasStarted, true);
     assert.equal(first.wasStarted, true);
   } finally {
+    plane.detach();
+  }
+});
+
+controlTest('a finish does not claim consumption resumed while the left-behind reader still runs', async () => {
+  const clock = fakeClock(0);
+  const registry = new EventRegistry();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  registry.add(OrderPlaced, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const harness = planeHarness({ clock, registry });
+  const { plane } = harness;
+  await harness.start();
+  const connection = sink();
+  try {
+    await harness.eventStore.publish(outgoing('left-behind-1', 'o-1'));
+    await entered.promise;
+    plane.handle(request(prepare('op-1', 30_000), { controlId: 'p' }), connection);
+    await new Promise((resolve) => setImmediate(resolve));
+    clock.advance(8_000);
+    const refused = await replyOf(connection, 'p');
+    assert.equal(refused.result.$case, 'refused');
+    plane.handle(request(finish('op-1'), { controlId: 'f' }), connection);
+    const finishReply = await replyOf(connection, 'f');
+    assert.equal(finishReply.result.$case, 'ok');
+    assert.notEqual(
+      finishReply.result.ok.detail,
+      'released, consuming again',
+      'not consuming again while the old reader is still running',
+    );
+    assert.match(finishReply.result.ok.detail, /left-behind reader/);
+    assert.equal(harness.built.length, 1, 'no fresh consumer starts beside the left-behind one');
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await plane.pollOnce();
+    await waitFor(() => harness.built.length === 2, 'the fresh consumer once the old reader ended');
+  } finally {
+    release.resolve();
     plane.detach();
   }
 });

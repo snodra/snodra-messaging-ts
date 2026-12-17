@@ -101,6 +101,9 @@ export const READ_SLICE_MS = 1000;
 /** How long a `stop` waits for the record in hand before it leaves it behind. */
 export const RECORD_DRAIN_MS = 5000;
 
+/** How long a stop request lets the handler in hand run before cancelling its signal. */
+export const HANDLER_CANCEL_DELAY_MS = 5000;
+
 /** How long a `stop` waits for a subscription's `close` before it goes on. */
 export const CLOSE_TIMEOUT_MS = 5000;
 
@@ -208,6 +211,10 @@ export class EventConsumer {
   private readonly decode: (definition: MessageDefinition, bytes: Uint8Array) => unknown;
 
   private readonly stopController = new AbortController();
+  /** The signal handlers see: aborted 5s into a bounded stop, or at once on shutdown. */
+  private readonly handlerController = new AbortController();
+  private handlerCancelTimer: ClockTimer | undefined;
+  private handlerCancelAt: number | undefined;
   /** The read started and not yet answered; carried across slices, never re-issued mid-run. */
   private pendingNext: Promise<SubscriptionEvent> | undefined;
   /** The delivery in hand: what a `stop` waits for, bounded. */
@@ -582,8 +589,46 @@ export class EventConsumer {
     if (!this.stopController.signal.aborted) {
       this.stopController.abort();
     }
-    const deadline = arrivedAtMs === undefined ? this.clock.now() + boundMs : arrivedAtMs + boundMs;
-    return this.waitStopped(deadline, boundMs);
+    const now = this.clock.now();
+    const arrived = arrivedAtMs ?? now;
+    const deadline = arrived + boundMs;
+    // Stop reading at once, but let the handler in hand run until 5s from arrival, capped by the
+    // bound: a cancellation that arrives at 5s rolls a signal-respecting handler back.
+    this.cancelHandlerAt(Math.min(arrived + HANDLER_CANCEL_DELAY_MS, deadline));
+    return this.waitStopped(deadline, boundMs).finally(() => this.clearHandlerCancel());
+  }
+
+  /** Aborts the handler signal at `at` (already passed: now), keeping an earlier scheduled cancel. */
+  private cancelHandlerAt(at: number): void {
+    if (this.handlerController.signal.aborted) {
+      return;
+    }
+    const now = this.clock.now();
+    if (at <= now) {
+      this.clearHandlerCancel();
+      this.handlerController.abort();
+      return;
+    }
+    if (this.handlerCancelAt !== undefined && this.handlerCancelAt <= at) {
+      return;
+    }
+    this.clearHandlerCancel();
+    this.handlerCancelAt = at;
+    this.handlerCancelTimer = this.clock.setTimeout(() => {
+      this.handlerCancelTimer = undefined;
+      this.handlerCancelAt = undefined;
+      if (!this.handlerController.signal.aborted) {
+        this.handlerController.abort();
+      }
+    }, at - now);
+  }
+
+  private clearHandlerCancel(): void {
+    if (this.handlerCancelTimer !== undefined) {
+      this.clock.clearTimeout(this.handlerCancelTimer);
+      this.handlerCancelTimer = undefined;
+    }
+    this.handlerCancelAt = undefined;
   }
 
   private async waitStopped(deadline: number, boundMs: number): Promise<boolean> {
@@ -610,6 +655,10 @@ export class EventConsumer {
 
   private async stopNow(): Promise<void> {
     this.stopController.abort();
+    this.clearHandlerCancel();
+    if (!this.handlerController.signal.aborted) {
+      this.handlerController.abort();
+    }
     const inHand = this.inHand;
     if (inHand !== undefined && !(await settleWithin(this.clock, inHand, RECORD_DRAIN_MS))) {
       warn(
@@ -1042,7 +1091,7 @@ export class EventConsumer {
   private contextOf(delivery: Delivery, eventId: string): HandlerContext {
     const correlationId = delivery.headers[EVENT_HEADERS.correlationId];
     return {
-      signal: this.stopController.signal,
+      signal: this.handlerController.signal,
       correlationId: correlationId === undefined || correlationId === '' ? eventId : correlationId,
       caller: undefined,
       headers: delivery.headers,
