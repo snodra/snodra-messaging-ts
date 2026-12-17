@@ -63,6 +63,8 @@ import {
 } from 'mongodb';
 import {
   ConfigurationError,
+  envDuration,
+  envValue,
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
@@ -153,33 +155,33 @@ export interface MongoConfig {
   /** The connection pool's size: 100, the official driver's default; TypeScript-only. */
   readonly maxPoolSize?: number;
   /** How long a sent outbox entry is kept, in milliseconds: `sentAt_ttl` (default 7 days, `SNODRA_OUTBOX_RETENTION_MS`). */
-  readonly outboxRetentionMs?: number;
+  readonly outboxRetention?: number;
   /** How long a processed-event marker is kept: `processedAt_ttl` (default 30 days, `SNODRA_IDEMPOTENCY_RETENTION_MS`). */
-  readonly idempotencyRetentionMs?: number;
+  readonly idempotencyRetention?: number;
   /** How long an external call is kept after its last update: `updatedAt_ttl` (default 30 days, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`). */
-  readonly externalCallsRetentionMs?: number;
+  readonly externalCallsRetention?: number;
   /** How long an ended saga is kept: `endedAt_ttl` (default 30 days, `SNODRA_SAGAS_ENDED_RETENTION_MS`). */
-  readonly sagasEndedRetentionMs?: number;
+  readonly sagasEndedRetention?: number;
   /** How long a dispatched saga entry is kept: `dispatchedAt_ttl` (default 7 days, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`). */
-  readonly sagasDispatchRetentionMs?: number;
+  readonly sagasDispatchRetention?: number;
   /**
    * How long what failed for good is kept: `saga_dispatch` `failedAt_ttl` and `saga_failures`
    * `lastFailedAt_ttl` (default 30 days, `SNODRA_SAGAS_FAILED_RETENTION_MS`).
    */
-  readonly sagasFailedRetentionMs?: number;
+  readonly sagasFailedRetention?: number;
   /** How long a fired or cancelled deadline is kept: `finishedAt_ttl` (default 7 days, `SNODRA_DEADLINES_RETENTION_MS`). */
-  readonly deadlinesRetentionMs?: number;
+  readonly deadlinesRetention?: number;
 }
 
 /** A retention field of {@link MongoConfig}. */
 type RetentionField =
-  | 'outboxRetentionMs'
-  | 'idempotencyRetentionMs'
-  | 'externalCallsRetentionMs'
-  | 'sagasEndedRetentionMs'
-  | 'sagasDispatchRetentionMs'
-  | 'sagasFailedRetentionMs'
-  | 'deadlinesRetentionMs';
+  | 'outboxRetention'
+  | 'idempotencyRetention'
+  | 'externalCallsRetention'
+  | 'sagasEndedRetention'
+  | 'sagasDispatchRetention'
+  | 'sagasFailedRetention'
+  | 'deadlinesRetention';
 
 const DAY_MS = 86_400_000;
 
@@ -188,13 +190,13 @@ const DAY_MS = 86_400_000;
  * default ("Retentions" of the MongoDB layout).
  */
 const RETENTIONS: readonly (readonly [RetentionField, string, number])[] = [
-  ['outboxRetentionMs', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
-  ['idempotencyRetentionMs', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
-  ['externalCallsRetentionMs', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
-  ['sagasEndedRetentionMs', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
-  ['sagasDispatchRetentionMs', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
-  ['sagasFailedRetentionMs', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
-  ['deadlinesRetentionMs', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
+  ['outboxRetention', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
+  ['idempotencyRetention', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
+  ['externalCallsRetention', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
+  ['sagasEndedRetention', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
+  ['sagasDispatchRetention', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
+  ['sagasFailedRetention', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
+  ['deadlinesRetention', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
 ];
 
 /**
@@ -227,14 +229,14 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'sentAt_ttl',
       keys: Object.freeze([['sentAt', 1]] as const),
-      retention: 'outboxRetentionMs',
+      retention: 'outboxRetention',
     }),
   ]),
   [PROCESSED_EVENTS]: Object.freeze([
     Object.freeze({
       name: 'processedAt_ttl',
       keys: Object.freeze([['processedAt', 1]] as const),
-      retention: 'idempotencyRetentionMs',
+      retention: 'idempotencyRetention',
     }),
   ]),
   [DEAD_LETTERS]: Object.freeze([
@@ -265,7 +267,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'updatedAt_ttl',
       keys: Object.freeze([['updatedAt', 1]] as const),
-      retention: 'externalCallsRetentionMs',
+      retention: 'externalCallsRetention',
     }),
   ]),
   // Ended instances neither route events nor hold their start key: both partial filters leave them out.
@@ -288,7 +290,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'endedAt_ttl',
       keys: Object.freeze([['endedAt', 1]] as const),
-      retention: 'sagasEndedRetentionMs',
+      retention: 'sagasEndedRetention',
     }),
   ]),
   saga_dispatch: Object.freeze([
@@ -311,12 +313,12 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'dispatchedAt_ttl',
       keys: Object.freeze([['dispatchedAt', 1]] as const),
-      retention: 'sagasDispatchRetentionMs',
+      retention: 'sagasDispatchRetention',
     }),
     Object.freeze({
       name: 'failedAt_ttl',
       keys: Object.freeze([['failedAt', 1]] as const),
-      retention: 'sagasFailedRetentionMs',
+      retention: 'sagasFailedRetention',
     }),
     Object.freeze({
       name: 'noticePending_noticeNextAt',
@@ -350,7 +352,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'finishedAt_ttl',
       keys: Object.freeze([['finishedAt', 1]] as const),
-      retention: 'deadlinesRetentionMs',
+      retention: 'deadlinesRetention',
     }),
   ]),
   saga_failures: Object.freeze([
@@ -364,7 +366,7 @@ const INDEXES: Readonly<Record<string, readonly IndexSpec[]>> = Object.freeze({
     Object.freeze({
       name: 'lastFailedAt_ttl',
       keys: Object.freeze([['lastFailedAt', 1]] as const),
-      retention: 'sagasFailedRetentionMs',
+      retention: 'sagasFailedRetention',
     }),
   ]),
 });
@@ -1078,34 +1080,39 @@ export function mongo(config: MongoConfig): MongoStore {
 }
 
 /**
- * The config from the environment: `SNODRA_STORE_MONGO_URI` and `SNODRA_STORE_MONGO_DATABASE`, both
- * required (a blank value is refused by `mongo()`, naming the field, never the connection string,
- * which can hold a password), and the retentions, each a positive whole number of milliseconds:
- * `SNODRA_OUTBOX_RETENTION_MS`, `SNODRA_IDEMPOTENCY_RETENTION_MS`,
+ * The config from the environment: `SNODRA_STORE_MONGO_URI` (required), `SNODRA_STORE_MONGO_DATABASE`
+ * (optional when the URI names a database; set, it wins), and the retentions, each a positive
+ * duration with its unit form: `SNODRA_OUTBOX_RETENTION_MS`, `SNODRA_IDEMPOTENCY_RETENTION_MS`,
  * `SNODRA_EXTERNAL_CALLS_RETENTION_MS`, `SNODRA_SAGAS_ENDED_RETENTION_MS`,
  * `SNODRA_SAGAS_DISPATCH_RETENTION_MS`, `SNODRA_SAGAS_FAILED_RETENTION_MS` and
- * `SNODRA_DEADLINES_RETENTION_MS`. A blank retention keeps its default; a value it cannot read is a
- * `ConfigurationError` naming the variable. The pool keeps the driver's default.
+ * `SNODRA_DEADLINES_RETENTION_MS`. A blank retention keeps its default; a value it cannot read is
+ * a `ConfigurationError` naming the variable. The pool keeps the driver's default.
  */
 export function mongoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): MongoConfig {
   const config: { -readonly [Field in keyof MongoConfig]: MongoConfig[Field] } = {
-    uri: (env.SNODRA_STORE_MONGO_URI ?? '').trim(),
-    database: (env.SNODRA_STORE_MONGO_DATABASE ?? '').trim(),
+    uri: envValue(env, 'SNODRA_STORE_MONGO_URI') ?? '',
+    database: envValue(env, 'SNODRA_STORE_MONGO_DATABASE') ?? '',
   };
   for (const [field, variable] of RETENTIONS) {
-    const text = (env[variable] ?? '').trim();
-    if (text === '') {
-      continue;
+    const milliseconds = envDuration(env, variable, { min: 1, max: Number.MAX_SAFE_INTEGER });
+    if (milliseconds !== undefined) {
+      config[field] = milliseconds;
     }
-    const milliseconds = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
-    if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
-      throw new ConfigurationError(
-        `${variable} must be a positive number of milliseconds, got ${JSON.stringify(text)}`,
-      );
-    }
-    config[field] = milliseconds;
   }
   return config;
+}
+
+/** The database the connection string's path names, when it names one. */
+function databaseOfUri(uri: string): string | undefined {
+  const match = /^mongodb(?:\+srv)?:\/\/[^/?#]*\/([^/?#]+)/i.exec(uri);
+  const raw = match?.[1];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  try {
+    const decoded = decodeURIComponent(raw).trim();
+    return decoded === '' ? undefined : decoded;
+  } catch {
+    return raw.trim();
+  }
 }
 
 // ---- config ------------------------------------------------------------------------------------
@@ -1127,30 +1134,35 @@ function resolveConfig(config: MongoConfig): Settings {
   if (uri === '') {
     throw configuration('needs a connection string (MongoConfig.uri, SNODRA_STORE_MONGO_URI)');
   }
-  const database = typeof config.database === 'string' ? config.database.trim() : '';
+  const database =
+    (typeof config.database === 'string' ? config.database.trim() : '') || (databaseOfUri(uri) ?? '');
   if (database === '') {
-    throw configuration('needs a database (MongoConfig.database, SNODRA_STORE_MONGO_DATABASE)');
+    throw configuration(
+      'needs a database (MongoConfig.database, SNODRA_STORE_MONGO_DATABASE): the URI names none either',
+    );
   }
   const maxPoolSize = config.maxPoolSize;
   if (maxPoolSize !== undefined && (!Number.isInteger(maxPoolSize) || maxPoolSize < 1)) {
     throw configuration(`needs a positive whole maxPoolSize, got ${maxPoolSize}`);
   }
   const retentions: { -readonly [Field in RetentionField]: number } = {
-    outboxRetentionMs: 0,
-    idempotencyRetentionMs: 0,
-    externalCallsRetentionMs: 0,
-    sagasEndedRetentionMs: 0,
-    sagasDispatchRetentionMs: 0,
-    sagasFailedRetentionMs: 0,
-    deadlinesRetentionMs: 0,
+    outboxRetention: 0,
+    idempotencyRetention: 0,
+    externalCallsRetention: 0,
+    sagasEndedRetention: 0,
+    sagasDispatchRetention: 0,
+    sagasFailedRetention: 0,
+    deadlinesRetention: 0,
   };
-  for (const [field, , fallback] of RETENTIONS) {
+  for (const [field, variable, fallback] of RETENTIONS) {
     const value = config[field] ?? fallback;
     if (!Number.isSafeInteger(value) || value < 1) {
-      throw configuration(`needs a positive whole ${field} in milliseconds, has ${value}`);
+      throw configuration(`needs a positive whole ${field} (${variable}) in milliseconds, has ${value}`);
     }
     if (Math.floor(value / 1000) > INT32_MAX) {
-      throw configuration(`needs a ${field} of at most ${INT32_MAX} s (a TTL index's largest), has ${value} ms`);
+      throw configuration(
+        `needs ${field} (${variable}) of at most ${INT32_MAX} s (a TTL index's largest), has ${value} ms`,
+      );
     }
     retentions[field] = value;
   }

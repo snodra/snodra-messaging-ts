@@ -41,7 +41,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
   const [postgres, mysqlServer] = await Promise.all([startPostgres(), startMySQL()]);
   const stores = [];
   const open = (url, driver, settings = {}) => {
-    const store = sql({ url, driver, ...settings });
+    const store = sql({ url, dialect: driver === 'postgres' ? 'postgresql' : 'mysql', ...settings });
     stores.push(store);
     return store;
   };
@@ -54,7 +54,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         `${driver}: aborted ingress rolls back an independently held handle`,
         { timeout: 5000 },
         async () => {
-          const store = sql({ driver, url: server.url(await server.createDatabase()), maxConnections: 2 });
+          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url: server.url(await server.createDatabase()), maxConnections: 2 });
           stores.push(store);
           await store.initSchema();
           const app = new App(
@@ -116,7 +116,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       await t.test(
         `${driver}: aborted ingress releases its session ahead of a queued independent checkout`,
         async () => {
-          const store = sql({ driver, url: server.url(await server.createDatabase()), maxConnections: 2 });
+          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url: server.url(await server.createDatabase()), maxConnections: 2 });
           stores.push(store);
           await store.initSchema();
           const held = await store.begin();
@@ -167,7 +167,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       for (const direction of ['independent waits for the handler', 'handler waits for the independent']) {
         await t.test(`${driver}: aborted ingress breaks a row-lock cycle where the ${direction}`, async () => {
           const url = server.url(await server.createDatabase());
-          const store = sql({ driver, url, maxConnections: 4 });
+          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url, maxConnections: 4 });
           stores.push(store);
           await store.initSchema();
           await lockedRow(driver, url);
@@ -230,7 +230,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       }
       await t.test(`${driver}: a session refuses statements once its transaction ended`, async () => {
         const url = server.url(await server.createDatabase());
-        const store = sql({ driver, url, maxConnections: 2 });
+        const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url, maxConnections: 2 });
         stores.push(store);
         await store.initSchema();
         await lockedRow(driver, url);
@@ -259,7 +259,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         `${driver}: a retained handle cannot write through the recycled connection after ingress cleanup`,
         async () => {
           const url = server.url(await server.createDatabase());
-          const store = sql({ driver, url, maxConnections: 2 });
+          const store = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url, maxConnections: 2 });
           stores.push(store);
           await store.initSchema();
           await lockedRow(driver, url);
@@ -304,7 +304,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
       );
       await t.test(`${driver}: aborted ingress cancels a custom idempotency port's queued checkout`, async () => {
         const url = server.url(await server.createDatabase());
-        const sqlStore = sql({ driver, url, maxConnections: 2 });
+        const sqlStore = sql({ dialect: driver === 'postgres' ? 'postgresql' : 'mysql', url, maxConnections: 2 });
         stores.push(sqlStore);
         await sqlStore.initSchema();
         await lockedRow(driver, url);
@@ -1085,13 +1085,13 @@ const HOUR = 3_600_000;
 
 /** Distinct retentions, so each step is seen reading its own: a row at its bound is kept, one 1 ms older goes. */
 const RETENTIONS = {
-  outboxRetentionMs: 1 * HOUR,
-  idempotencyRetentionMs: 2 * HOUR,
-  externalCallsRetentionMs: 3 * HOUR,
-  sagasEndedRetentionMs: 4 * HOUR,
-  sagasDispatchRetentionMs: 5 * HOUR,
-  sagasFailedRetentionMs: 6 * HOUR,
-  deadlinesRetentionMs: 7 * HOUR,
+  outboxRetention: 1 * HOUR,
+  idempotencyRetention: 2 * HOUR,
+  externalCallsRetention: 3 * HOUR,
+  sagasEndedRetention: 4 * HOUR,
+  sagasDispatchRetention: 5 * HOUR,
+  sagasFailedRetention: 6 * HOUR,
+  deadlinesRetention: 7 * HOUR,
 };
 
 /** Inserts `rows` (arrays in `columns`' order) into `table` in one statement, in a transaction of `store`. */
@@ -1118,7 +1118,7 @@ async function keysOf(store, table, key = 'id') {
  * more, delete them all.
  */
 async function exercisePurge({ driver, url, open }) {
-  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  const store = open(url, driver, { ...RETENTIONS, purgeInterval: -1 });
   await store.initSchema();
   const now = Date.UTC(2026, 11, 13, 12, 0, 0, 0);
   store.useClock(() => now);
@@ -1131,11 +1131,11 @@ async function exercisePurge({ driver, url, open }) {
   const outboxColumns = ['id', 'type', 'headers', 'payload', 'created_at', 'seq', 'attempts', 'sent_at', 'failed_at'];
   const outbox = (id, sentAt, failedAt = null) => [id, 'orders.Placed', '{}', '{}', old, 1, 0, sentAt, failedAt];
   const expiredOutbox = Array.from({ length: 1001 }, (_, index) =>
-    outbox(`sent-${index}`, at(now - r.outboxRetentionMs - 1)),
+    outbox(`sent-${index}`, at(now - r.outboxRetention - 1)),
   );
   await insertRows(store, 'snodra_outbox', outboxColumns, expiredOutbox);
   await insertRows(store, 'snodra_outbox', outboxColumns, [
-    outbox('sent-at-bound', at(now - r.outboxRetentionMs)),
+    outbox('sent-at-bound', at(now - r.outboxRetention)),
     outbox('unsent', null),
     outbox('failed-unsent', null, old),
   ]);
@@ -1147,27 +1147,27 @@ async function exercisePurge({ driver, url, open }) {
     store,
     'snodra_processed_events',
     markerColumns,
-    Array.from({ length: 1000 }, (_, index) => marker(`marker-${index}`, at(now - r.idempotencyRetentionMs - 1))),
+    Array.from({ length: 1000 }, (_, index) => marker(`marker-${index}`, at(now - r.idempotencyRetention - 1))),
   );
   await insertRows(store, 'snodra_processed_events', markerColumns, [
-    marker('marker-at-bound', at(now - r.idempotencyRetentionMs)),
+    marker('marker-at-bound', at(now - r.idempotencyRetention)),
   ]);
 
   // External calls, by their last update whatever their status (an old call still in progress goes too).
   const callColumns = ['id_hash', 'id', 'status', 'attempts', 'updated_at'];
   const call = (id, status, updatedAt) => [createHash('sha256').update(id).digest('hex'), id, status, 1, updatedAt];
   await insertRows(store, 'snodra_external_calls', callColumns, [
-    call('call-expired', 'SUCCEEDED', at(now - r.externalCallsRetentionMs - 1)),
-    call('call-in-progress-expired', 'IN_PROGRESS', at(now - r.externalCallsRetentionMs - 1)),
-    call('call-at-bound', 'SUCCEEDED', at(now - r.externalCallsRetentionMs)),
+    call('call-expired', 'SUCCEEDED', at(now - r.externalCallsRetention - 1)),
+    call('call-in-progress-expired', 'IN_PROGRESS', at(now - r.externalCallsRetention - 1)),
+    call('call-at-bound', 'SUCCEEDED', at(now - r.externalCallsRetention)),
   ]);
 
   // Sagas: only an ended one whose end passed the retention; a live saga stays whatever its times say.
   const sagaColumns = ['id', 'type', 'state', 'ended', 'ended_at', 'version', 'created_at', 'updated_at'];
   const saga = (id, ended, endedAt) => [id, 'orders.Payment', '{}', ended, endedAt, 1, old, old];
   await insertRows(store, 'snodra_sagas', sagaColumns, [
-    saga('saga-ended-expired', true, at(now - r.sagasEndedRetentionMs - 1)),
-    saga('saga-ended-at-bound', true, at(now - r.sagasEndedRetentionMs)),
+    saga('saga-ended-expired', true, at(now - r.sagasEndedRetention - 1)),
+    saga('saga-ended-at-bound', true, at(now - r.sagasEndedRetention)),
     saga('saga-live', false, null),
     saga('saga-live-with-old-ended-at', false, old),
   ]);
@@ -1209,10 +1209,10 @@ async function exercisePurge({ driver, url, open }) {
     failedAt,
   ];
   await insertRows(store, 'snodra_saga_dispatch', dispatchColumns, [
-    dispatch('dispatched-expired', at(now - r.sagasDispatchRetentionMs - 1), null),
-    dispatch('dispatched-at-bound', at(now - r.sagasDispatchRetentionMs), null),
-    dispatch('failed-expired', null, at(now - r.sagasFailedRetentionMs - 1)),
-    dispatch('failed-at-bound', null, at(now - r.sagasFailedRetentionMs)),
+    dispatch('dispatched-expired', at(now - r.sagasDispatchRetention - 1), null),
+    dispatch('dispatched-at-bound', at(now - r.sagasDispatchRetention), null),
+    dispatch('failed-expired', null, at(now - r.sagasFailedRetention - 1)),
+    dispatch('failed-at-bound', null, at(now - r.sagasFailedRetention)),
     dispatch('pending', null, null),
   ]);
 
@@ -1241,8 +1241,8 @@ async function exercisePurge({ driver, url, open }) {
     finishedAt,
   ];
   await insertRows(store, 'snodra_deadlines', deadlineColumns, [
-    deadline('deadline-expired', 'FIRED', at(now - r.deadlinesRetentionMs - 1)),
-    deadline('deadline-at-bound', 'CANCELLED', at(now - r.deadlinesRetentionMs)),
+    deadline('deadline-expired', 'FIRED', at(now - r.deadlinesRetention - 1)),
+    deadline('deadline-at-bound', 'CANCELLED', at(now - r.deadlinesRetention)),
     deadline('deadline-scheduled', 'SCHEDULED', null),
   ]);
 
@@ -1274,8 +1274,8 @@ async function exercisePurge({ driver, url, open }) {
     lastFailedAt,
   ];
   await insertRows(store, 'snodra_saga_failures', failureColumns, [
-    failure('failure-expired', at(now - r.sagasFailedRetentionMs - 1)),
-    failure('failure-at-bound', at(now - r.sagasFailedRetentionMs)),
+    failure('failure-expired', at(now - r.sagasFailedRetention - 1)),
+    failure('failure-at-bound', at(now - r.sagasFailedRetention)),
   ]);
 
   // Dead letters by their own expiry, inclusive: one expiring now goes, one a millisecond later stays.
@@ -1309,7 +1309,7 @@ async function exercisePurge({ driver, url, open }) {
 
   // The defaults are the layout's: with none set, a row a day past the outbox's 7 days goes and one
   // a day short of it stays.
-  const defaults = open(url, driver, { purgeIntervalMs: -1 });
+  const defaults = open(url, driver, { purgeInterval: -1 });
   defaults.useClock(() => now);
   await insertRows(defaults, 'snodra_outbox', outboxColumns, [
     outbox('default-expired', at(now - 8 * 86_400_000)),
@@ -1326,7 +1326,7 @@ async function exercisePurge({ driver, url, open }) {
 
 /** The background loop: it purges on its interval, a failed purge is reported and the next one runs, it stops with the store and leaves no timer, and an interval of 0 purges nothing. */
 async function exercisePurgeLoop({ driver, url, open }) {
-  const setup = open(url, driver, { purgeIntervalMs: -1 });
+  const setup = open(url, driver, { purgeInterval: -1 });
   await setup.initSchema();
   const outboxColumns = ['id', 'type', 'headers', 'payload', 'created_at', 'seq', 'attempts', 'sent_at'];
   const longAgo = new Date(Date.now() - 400 * 86_400_000);
@@ -1334,7 +1334,7 @@ async function exercisePurgeLoop({ driver, url, open }) {
 
   // Off: a negative interval set in code waits for the stop and deletes nothing.
   await insertRows(setup, 'snodra_outbox', outboxColumns, [sentLongAgo('kept-while-off')]);
-  const off = open(url, driver, { purgeIntervalMs: -1 });
+  const off = open(url, driver, { purgeInterval: -1 });
   const offStop = new AbortController();
   const offTask = off.background(offStop.signal);
   await sleep(600);
@@ -1344,7 +1344,7 @@ async function exercisePurgeLoop({ driver, url, open }) {
   await assert.rejects(off.purgeExpired(), /closed/, 'the store closes with its background');
 
   // An interval of 0 set in code is the default (60 s), as in Go and Python: the loop purges at its start.
-  const zero = open(url, driver, { purgeIntervalMs: 0 });
+  const zero = open(url, driver, { purgeInterval: 0 });
   const zeroStop = new AbortController();
   const zeroTask = zero.background(zeroStop.signal);
   try {
@@ -1368,7 +1368,7 @@ async function exercisePurgeLoop({ driver, url, open }) {
     }
     original.call(process, warning, ...rest);
   };
-  const looping = open(url, driver, { purgeIntervalMs: 100 });
+  const looping = open(url, driver, { purgeInterval: 100 });
   const stop = new AbortController();
   const task = looping.background(stop.signal);
   try {
@@ -1416,7 +1416,7 @@ async function exercisePurgeLoop({ driver, url, open }) {
     realClear(handle);
   };
   try {
-    const waiting = open(url, driver, { purgeIntervalMs: interval });
+    const waiting = open(url, driver, { purgeInterval: interval });
     const waitStop = new AbortController();
     const waitTask = waiting.background(waitStop.signal);
     await eventually(async () => created.size === 1, 'the loop waits its interval');
@@ -1474,7 +1474,7 @@ function rawRun(session, text, values) {
  * retry (whose repeat failure moves `last_failed_at` to now) and a dispatch lease renewed in place.
  */
 async function exercisePurgeRace({ driver, url, open }) {
-  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  const store = open(url, driver, { ...RETENTIONS, purgeInterval: -1 });
   await store.initSchema();
   const now = Date.now();
   const old = new Date(now - 400 * 86_400_000);
@@ -1562,7 +1562,7 @@ async function exercisePurgeRace({ driver, url, open }) {
  * the row once the lock is gone.
  */
 async function exercisePurgeLockTimeout({ driver, url, open }) {
-  const store = open(url, driver, { ...RETENTIONS, purgeIntervalMs: -1 });
+  const store = open(url, driver, { ...RETENTIONS, purgeInterval: -1 });
   await store.initSchema();
   const now = Date.now();
   await insertRows(

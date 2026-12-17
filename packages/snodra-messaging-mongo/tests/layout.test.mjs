@@ -42,7 +42,7 @@ test('the ten collections are the published layout’s, in its order', () => {
 });
 
 test('the config is read from the environment and refused when it cannot be used', () => {
-  assert.deepEqual(mongoConfigFromEnv({}), { uri: '', database: '' }, 'the variables are required, not defaulted');
+  assert.deepEqual(mongoConfigFromEnv({}), { uri: '', database: '' }, 'nothing defaults');
   assert.deepEqual(
     mongoConfigFromEnv({
       SNODRA_STORE_MONGO_URI: ' mongodb://db:27017/?directConnection=true ',
@@ -51,6 +51,17 @@ test('the config is read from the environment and refused when it cannot be used
     { uri: 'mongodb://db:27017/?directConnection=true', database: 'orders' },
     'both are trimmed',
   );
+  // The database is optional when the URI names one; set, the variable wins over the URI's.
+  assert.deepEqual(mongoConfigFromEnv({ SNODRA_STORE_MONGO_URI: 'mongodb://db:27017/uri-db' }), {
+    uri: 'mongodb://db:27017/uri-db',
+    database: '',
+  });
+  assert.doesNotThrow(() => mongo({ uri: 'mongodb://db:27017/uri-db' }));
+  assert.doesNotThrow(() => mongo({ uri: 'mongodb://user:pw@db:27017/uri-db?authSource=admin' }));
+  assert.doesNotThrow(() => mongo({ uri: 'mongodb+srv://db.example/uri-db' }));
+  assert.equal(mongo({ uri: 'mongodb://db:27017/uri-db', database: 'orders' }).name, 'mongo');
+  assert.throws(() => mongo({ uri: 'mongodb://db:27017/?directConnection=true' }), /database/);
+  assert.equal(mongo({ uri: 'mongodb://db:27017/uri-db', database: '  ' }).name, 'mongo');
   assert.throws(
     () => mongo({ uri: '', database: 'orders' }),
     (error) => {
@@ -79,13 +90,13 @@ test('the config is read from the environment and refused when it cannot be used
 });
 
 const RETENTION_VARIABLES = [
-  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetentionMs'],
-  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetentionMs'],
-  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetentionMs'],
-  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetentionMs'],
-  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetentionMs'],
-  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetentionMs'],
-  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetentionMs'],
+  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetention'],
+  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetention'],
+  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetention'],
+  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetention'],
+  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetention'],
+  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetention'],
+  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetention'],
 ];
 
 test('the seven retentions are read from the environment with the released rules', () => {
@@ -99,11 +110,22 @@ test('the seven retentions are read from the environment with the released rules
         () => mongoConfigFromEnv({ ...base, [variable]: bad }),
         (error) => {
           assert.ok(error instanceof ConfigurationError, `${variable}=${bad}: a configuration error`);
-          assert.match(error.message, new RegExp(`${variable} must be a positive number of milliseconds`));
+          assert.match(error.message, new RegExp(variable));
+          assert.ok(error.message.includes(JSON.stringify(bad)), 'the raw value is named');
           return true;
         },
       );
     }
+    const unit = variable.replace(/_MS$/, '');
+    assert.equal(
+      mongoConfigFromEnv({ ...base, [unit]: '1h' })[field],
+      3_600_000,
+      'the unit form works',
+    );
+    assert.throws(
+      () => mongoConfigFromEnv({ ...base, [variable]: '3600000', [unit]: '1h' }),
+      (error) => error instanceof ConfigurationError && /both set/.test(error.message),
+    );
     for (const bad of [0, -1, 1.5, Number.NaN, 2 ** 31 * 1000]) {
       assert.throws(
         () => mongo({ ...config, [field]: bad }),
@@ -1210,13 +1232,13 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
     await t.test('each TTL is created from its retention, and another instance’s retention is refused', async () => {
       const database = server.database();
       const retentions = {
-        outboxRetentionMs: 90_999,
-        idempotencyRetentionMs: 999,
-        externalCallsRetentionMs: 3_000,
-        sagasEndedRetentionMs: 4_000,
-        sagasDispatchRetentionMs: 5_000,
-        sagasFailedRetentionMs: 6_000,
-        deadlinesRetentionMs: 7_000,
+        outboxRetention: 90_999,
+        idempotencyRetention: 999,
+        externalCallsRetention: 3_000,
+        sagasEndedRetention: 4_000,
+        sagasDispatchRetention: 5_000,
+        sagasFailedRetention: 6_000,
+        deadlinesRetention: 7_000,
       };
       const first = mongo({ uri: server.uri, database, ...retentions });
       stores.push(first);
@@ -1249,7 +1271,7 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         );
 
         // An existing index is left as it is: a second store with other retentions changes no TTL.
-        const second = mongo({ uri: server.uri, database, outboxRetentionMs: 3_600_000 });
+        const second = mongo({ uri: server.uri, database, outboxRetention: 3_600_000 });
         stores.push(second);
         await assert.rejects(second.checkSchema(), (error) => {
           assert.match(error.message, /'sentAt_ttl' on 'outbox' has the TTL 90 s, not 3600 s/);
@@ -1260,7 +1282,7 @@ test('the layout’s documents and indexes on a real replica set', { timeout: 60
         await assert.rejects(second.initSchema(), 'MongoDB refuses another TTL under the same name');
         const outbox = await client.db(database).collection('outbox').indexes();
         assert.equal(outbox.find((index) => index.name === 'sentAt_ttl').expireAfterSeconds, 90, 'no collMod');
-        const failed = mongo({ uri: server.uri, database, ...retentions, sagasFailedRetentionMs: 60_000 });
+        const failed = mongo({ uri: server.uri, database, ...retentions, sagasFailedRetention: 60_000 });
         stores.push(failed);
         await assert.rejects(failed.checkSchema(), /SNODRA_SAGAS_FAILED_RETENTION_MS/);
       } finally {

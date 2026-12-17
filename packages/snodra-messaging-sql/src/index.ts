@@ -8,6 +8,7 @@ export {
   PUBLISHED_POSTGRES_SHA256,
   SCHEMA_VERSION,
   type SqlConfig,
+  type SqlDialect,
   type SqlDriver,
   type SqlSession,
   SqlStore,

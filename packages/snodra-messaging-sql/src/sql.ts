@@ -24,7 +24,7 @@
  *   runtime's calls in its transaction, a start serialised per start key, an update under
  *   `FOR UPDATE NOWAIT`, the claims under `FOR UPDATE SKIP LOCKED`), on the same seam.
  * - **The retentions.** `background` purges what the seven retentions let go, the expired saga
- *   dispatch leases and the expired dead letters, every `purgeIntervalMs`, in batches; a row still
+ *   dispatch leases and the expired dead letters, every `purgeInterval`, in batches; a row still
  *   in use (an unsent outbox entry, a live saga, a pending dispatch entry, a scheduled deadline)
  *   is never deleted. `purgeExpired()` is the same purge as a public call.
  * - **JSON is read as text.** Both drivers parse JSON with JavaScript numbers and round an integer
@@ -53,6 +53,10 @@ import {
 import { type PoolClient as PgConnection, Client as PgListener, Pool as PgPool, TypeOverrides } from 'pg';
 import {
   ConfigurationError,
+  envDuration,
+  envFlag,
+  envValue,
+  refuseOldNames,
   checkOutboxPayload,
   currentTransaction,
   type DeadLetterStore,
@@ -122,15 +126,18 @@ export const PUBLISHED_POSTGRES_SHA256 = '882bff968f8f2e13e021178f5772d124e6352e
 /** The published SHA-256 of the MySQL `V1__snodra.sql`. */
 export const PUBLISHED_MYSQL_SHA256 = 'ec77259da977f07ba83abe8ba9104dcf7a9e292760c87ae712639d786671557d';
 
-/** The database the store runs on. */
+/** The database the store runs on (the normalized SQL engine). */
 export type SqlDriver = 'postgres' | 'mysql';
+
+/** The values of `SNODRA_STORE_SQL_DIALECT`. */
+export type SqlDialect = 'postgresql' | 'mysql';
 
 /** How the store reaches its database. */
 export interface SqlConfig {
   /** The database to use: `postgres://…`, `postgresql://…` or `mysql://…` (`SNODRA_STORE_SQL_URL`). */
   readonly url: string;
-  /** The database kind; empty reads it from the URL's scheme (`SNODRA_STORE_SQL_DRIVER`). */
-  readonly driver?: SqlDriver;
+  /** The database dialect (`SNODRA_STORE_SQL_DIALECT`); absent reads it from the URL's scheme. */
+  readonly dialect?: SqlDialect;
   /**
    * PostgreSQL only: an append's transaction sends `pg_notify('snodra_outbox', '')` and the store
    * listens, so the relay claims as soon as the append commits (default true). Turn it off behind
@@ -147,47 +154,47 @@ export interface SqlConfig {
    * 0 is the default, as in Go and Python, and a negative value turns it off, so the service purges
    * by other means (`SNODRA_STORE_SQL_PURGE_INTERVAL_MS`, where 0 or negative turns it off).
    */
-  readonly purgeIntervalMs?: number;
+  readonly purgeInterval?: number;
   /** How long a sent outbox entry is kept, in milliseconds (default 7 days, `SNODRA_OUTBOX_RETENTION_MS`). */
-  readonly outboxRetentionMs?: number;
+  readonly outboxRetention?: number;
   /** How long a processed-event marker is kept (default 30 days, `SNODRA_IDEMPOTENCY_RETENTION_MS`). */
-  readonly idempotencyRetentionMs?: number;
+  readonly idempotencyRetention?: number;
   /** How long an external call is kept after its last update (default 30 days, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`). */
-  readonly externalCallsRetentionMs?: number;
+  readonly externalCallsRetention?: number;
   /** How long an ended saga is kept (default 30 days, `SNODRA_SAGAS_ENDED_RETENTION_MS`). */
-  readonly sagasEndedRetentionMs?: number;
+  readonly sagasEndedRetention?: number;
   /** How long a dispatched saga entry is kept (default 7 days, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`). */
-  readonly sagasDispatchRetentionMs?: number;
+  readonly sagasDispatchRetention?: number;
   /**
    * How long what failed for good is kept: a saga entry given up on and a parked saga event
    * (default 30 days, `SNODRA_SAGAS_FAILED_RETENTION_MS`).
    */
-  readonly sagasFailedRetentionMs?: number;
+  readonly sagasFailedRetention?: number;
   /** How long a fired or cancelled deadline is kept (default 7 days, `SNODRA_DEADLINES_RETENTION_MS`). */
-  readonly deadlinesRetentionMs?: number;
+  readonly deadlinesRetention?: number;
 }
 
 /** A retention field of {@link SqlConfig}. */
 type RetentionField =
-  | 'outboxRetentionMs'
-  | 'idempotencyRetentionMs'
-  | 'externalCallsRetentionMs'
-  | 'sagasEndedRetentionMs'
-  | 'sagasDispatchRetentionMs'
-  | 'sagasFailedRetentionMs'
-  | 'deadlinesRetentionMs';
+  | 'outboxRetention'
+  | 'idempotencyRetention'
+  | 'externalCallsRetention'
+  | 'sagasEndedRetention'
+  | 'sagasDispatchRetention'
+  | 'sagasFailedRetention'
+  | 'deadlinesRetention';
 
 const DAY_MS = 86_400_000;
 
 /** The retentions: each field, the variable `sqlConfigFromEnv` reads it from, and the layout's default. */
 const RETENTIONS: readonly (readonly [RetentionField, string, number])[] = [
-  ['outboxRetentionMs', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
-  ['idempotencyRetentionMs', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
-  ['externalCallsRetentionMs', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
-  ['sagasEndedRetentionMs', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
-  ['sagasDispatchRetentionMs', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
-  ['sagasFailedRetentionMs', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
-  ['deadlinesRetentionMs', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
+  ['outboxRetention', 'SNODRA_OUTBOX_RETENTION_MS', 7 * DAY_MS],
+  ['idempotencyRetention', 'SNODRA_IDEMPOTENCY_RETENTION_MS', 30 * DAY_MS],
+  ['externalCallsRetention', 'SNODRA_EXTERNAL_CALLS_RETENTION_MS', 30 * DAY_MS],
+  ['sagasEndedRetention', 'SNODRA_SAGAS_ENDED_RETENTION_MS', 30 * DAY_MS],
+  ['sagasDispatchRetention', 'SNODRA_SAGAS_DISPATCH_RETENTION_MS', 7 * DAY_MS],
+  ['sagasFailedRetention', 'SNODRA_SAGAS_FAILED_RETENTION_MS', 30 * DAY_MS],
+  ['deadlinesRetention', 'SNODRA_DEADLINES_RETENTION_MS', 7 * DAY_MS],
 ];
 
 /**
@@ -205,7 +212,7 @@ const DEFAULT_MAX_CONNECTIONS = 10;
 /** How many rows one purge statement deletes: the released add-ons' batch, so a purge never holds one long transaction. */
 const PURGE_BATCH = 1000;
 
-/** How often the background purge runs unless `purgeIntervalMs` says otherwise. */
+/** How often the background purge runs unless `purgeInterval` says otherwise. */
 const DEFAULT_PURGE_INTERVAL_MS = 60_000;
 
 /** The longest interval a timer takes: a longer one would fire at once. */
@@ -550,12 +557,12 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
    * connection pool. A store whose schema check failed is never asked to run it.
    *
    * While it waits it purges what the retentions let go ({@link SqlStore.purgeExpired}) — once at
-   * the start, then every `purgeIntervalMs` — each purge bounded at 30 s; a failed purge is reported
+   * the start, then every `purgeInterval` — each purge bounded at 30 s; a failed purge is reported
    * with `process.emitWarning` and never ends the loop. With the purge off it only waits.
    */
   async background(signal: AbortSignal): Promise<void> {
     try {
-      const interval = this.#retention.purgeIntervalMs;
+      const interval = this.#retention.purgeInterval;
       if (interval < 0) {
         await untilAborted(signal);
         return;
@@ -581,15 +588,15 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
    *
    * | Table | Deleted when |
    * |---|---|
-   * | `snodra_outbox` | `sent_at < now - outboxRetentionMs` |
-   * | `snodra_processed_events` | `processed_at < now - idempotencyRetentionMs` |
-   * | `snodra_external_calls` | `updated_at < now - externalCallsRetentionMs` |
-   * | `snodra_sagas` | `ended = TRUE AND ended_at < now - sagasEndedRetentionMs` |
-   * | `snodra_saga_dispatch` | `dispatched_at < now - sagasDispatchRetentionMs` |
-   * | `snodra_saga_dispatch` | `failed_at < now - sagasFailedRetentionMs` |
+   * | `snodra_outbox` | `sent_at < now - outboxRetention` |
+   * | `snodra_processed_events` | `processed_at < now - idempotencyRetention` |
+   * | `snodra_external_calls` | `updated_at < now - externalCallsRetention` |
+   * | `snodra_sagas` | `ended = TRUE AND ended_at < now - sagasEndedRetention` |
+   * | `snodra_saga_dispatch` | `dispatched_at < now - sagasDispatchRetention` |
+   * | `snodra_saga_dispatch` | `failed_at < now - sagasFailedRetention` |
    * | `snodra_saga_dispatch_leases` | `lease_until < now` |
-   * | `snodra_deadlines` | `finished_at < now - deadlinesRetentionMs` |
-   * | `snodra_saga_failures` | `last_failed_at < now - sagasFailedRetentionMs` |
+   * | `snodra_deadlines` | `finished_at < now - deadlinesRetention` |
+   * | `snodra_saga_failures` | `last_failed_at < now - sagasFailedRetention` |
    * | `snodra_dead_letters` | `expire_at <= now` |
    *
    * Each batch waits at most 5 s for a row another transaction holds; a step that meets one is
@@ -605,15 +612,15 @@ export class SqlStore implements MessageStore<SqlSession>, StoreLifecycle {
     const now = this.#clock();
     const retention = this.#retention;
     const steps: readonly (readonly [string, string, string, number])[] = [
-      ['snodra_outbox', 'id', 'sent_at < ?', now - retention.outboxRetentionMs],
-      ['snodra_processed_events', 'id_hash', 'processed_at < ?', now - retention.idempotencyRetentionMs],
-      ['snodra_external_calls', 'id_hash', 'updated_at < ?', now - retention.externalCallsRetentionMs],
-      ['snodra_sagas', 'id', 'ended = TRUE AND ended_at < ?', now - retention.sagasEndedRetentionMs],
-      ['snodra_saga_dispatch', 'id', 'dispatched_at < ?', now - retention.sagasDispatchRetentionMs],
-      ['snodra_saga_dispatch', 'id', 'failed_at < ?', now - retention.sagasFailedRetentionMs],
+      ['snodra_outbox', 'id', 'sent_at < ?', now - retention.outboxRetention],
+      ['snodra_processed_events', 'id_hash', 'processed_at < ?', now - retention.idempotencyRetention],
+      ['snodra_external_calls', 'id_hash', 'updated_at < ?', now - retention.externalCallsRetention],
+      ['snodra_sagas', 'id', 'ended = TRUE AND ended_at < ?', now - retention.sagasEndedRetention],
+      ['snodra_saga_dispatch', 'id', 'dispatched_at < ?', now - retention.sagasDispatchRetention],
+      ['snodra_saga_dispatch', 'id', 'failed_at < ?', now - retention.sagasFailedRetention],
       ['snodra_saga_dispatch_leases', 'saga_id', 'lease_until < ?', now],
-      ['snodra_deadlines', 'id', 'finished_at < ?', now - retention.deadlinesRetentionMs],
-      ['snodra_saga_failures', 'id_hash', 'last_failed_at < ?', now - retention.sagasFailedRetentionMs],
+      ['snodra_deadlines', 'id', 'finished_at < ?', now - retention.deadlinesRetention],
+      ['snodra_saga_failures', 'id_hash', 'last_failed_at < ?', now - retention.sagasFailedRetention],
       ['snodra_dead_letters', 'id', 'expire_at <= ?', now],
     ];
     let deleted = 0;
@@ -1414,83 +1421,58 @@ export function sql(config: SqlConfig): SqlStore {
 }
 
 /**
- * The config from the environment: `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DRIVER`
- * (`postgres`, `postgresql` or `mysql`; empty reads the URL's scheme), `SNODRA_STORE_SQL_NOTIFY`
- * (`true`, `1`, `yes`, `false`, `0` or `no`; default true), `SNODRA_STORE_SQL_PURGE_INTERVAL_MS`
- * (a whole number of milliseconds, default 60000; 0 or negative turns the purge off, read as a
- * negative `purgeIntervalMs`) and the
- * retentions, each a positive whole number of milliseconds: `SNODRA_OUTBOX_RETENTION_MS`,
+ * The config from the environment: `SNODRA_STORE_SQL_URL` (required), `SNODRA_STORE_SQL_DIALECT`
+ * (`postgresql` or `mysql`; absent reads the URL's scheme), `SNODRA_STORE_SQL_NOTIFY` (shared
+ * boolean rules; default true), `SNODRA_STORE_SQL_PURGE_INTERVAL_MS` (also its unit form,
+ * `SNODRA_STORE_SQL_PURGE_INTERVAL`; default 60000; 0 turns the purge off) and the retentions,
+ * each a positive duration with its unit form: `SNODRA_OUTBOX_RETENTION_MS`,
  * `SNODRA_IDEMPOTENCY_RETENTION_MS`, `SNODRA_EXTERNAL_CALLS_RETENTION_MS`,
  * `SNODRA_SAGAS_ENDED_RETENTION_MS`, `SNODRA_SAGAS_DISPATCH_RETENTION_MS`,
  * `SNODRA_SAGAS_FAILED_RETENTION_MS` and `SNODRA_DEADLINES_RETENTION_MS`. A blank variable keeps
- * its default and the pool keeps its own; a value it cannot read is a `ConfigurationError` naming
- * the variable.
+ * its default and the pool keeps its own; the old `SNODRA_STORE_SQL_DRIVER` is refused naming
+ * `SNODRA_STORE_SQL_DIALECT`; a value it cannot read is a `ConfigurationError` naming the variable.
  */
 export function sqlConfigFromEnv(env: NodeJS.ProcessEnv = process.env): SqlConfig {
-  const read = (name: string): string => (env[name] ?? '').trim();
-  const config: { -readonly [Field in keyof SqlConfig]: SqlConfig[Field] } = { url: read('SNODRA_STORE_SQL_URL') };
-  const driver = read('SNODRA_STORE_SQL_DRIVER').toLowerCase();
-  if (driver !== '') {
-    if (driver === 'postgres' || driver === 'postgresql') {
-      config.driver = 'postgres';
-    } else if (driver === 'mysql') {
-      config.driver = 'mysql';
+  refuseOldNames(env, [['SNODRA_STORE_SQL_DRIVER', 'SNODRA_STORE_SQL_DIALECT']]);
+  const config: { -readonly [Field in keyof SqlConfig]: SqlConfig[Field] } = {
+    url: envValue(env, 'SNODRA_STORE_SQL_URL') ?? '',
+  };
+  const dialect = envValue(env, 'SNODRA_STORE_SQL_DIALECT')?.toLowerCase();
+  if (dialect !== undefined) {
+    if (dialect === 'postgresql' || dialect === 'mysql') {
+      config.dialect = dialect;
     } else {
       throw new ConfigurationError(
-        `SNODRA_STORE_SQL_DRIVER must be "postgres" or "mysql", got ${JSON.stringify(read('SNODRA_STORE_SQL_DRIVER'))}`,
+        `SNODRA_STORE_SQL_DIALECT must be "postgresql" or "mysql", got ${JSON.stringify(envValue(env, 'SNODRA_STORE_SQL_DIALECT'))}`,
       );
     }
   }
-  const notify = read('SNODRA_STORE_SQL_NOTIFY').toLowerCase();
-  if (notify !== '') {
-    if (notify === 'true' || notify === '1' || notify === 'yes') {
-      config.notify = true;
-    } else if (notify === 'false' || notify === '0' || notify === 'no') {
-      config.notify = false;
-    } else {
-      throw new ConfigurationError(
-        `SNODRA_STORE_SQL_NOTIFY must be true or false, got ${JSON.stringify(read('SNODRA_STORE_SQL_NOTIFY'))}`,
-      );
-    }
+  const notify = envFlag(env, 'SNODRA_STORE_SQL_NOTIFY');
+  if (notify !== undefined) {
+    config.notify = notify;
   }
-  const interval = read('SNODRA_STORE_SQL_PURGE_INTERVAL_MS');
-  if (interval !== '') {
-    if (!/^[+-]?[0-9]+$/.test(interval)) {
-      throw new ConfigurationError(
-        `SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be a whole number of milliseconds, got ${JSON.stringify(interval)}`,
-      );
-    }
-    const milliseconds = Number(interval);
-    if (milliseconds > MAX_PURGE_INTERVAL_MS) {
-      throw new ConfigurationError(
-        `SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be at most ${MAX_PURGE_INTERVAL_MS} milliseconds, got ${JSON.stringify(interval)}`,
-      );
-    }
+  const interval = envDuration(env, 'SNODRA_STORE_SQL_PURGE_INTERVAL_MS', {
+    min: 0,
+    max: MAX_PURGE_INTERVAL_MS,
+    what: `must be a whole number of milliseconds of at most ${MAX_PURGE_INTERVAL_MS}`,
+  });
+  if (interval !== undefined) {
     // 0 in the variable turns the purge off, which in code is a negative interval (0 there is the default).
-    config.purgeIntervalMs = milliseconds <= 0 ? -1 : milliseconds;
+    config.purgeInterval = interval === 0 ? -1 : interval;
   }
   for (const [field, variable] of RETENTIONS) {
-    const text = read(variable);
-    if (text !== '') {
-      config[field] = positiveMilliseconds(variable, text);
+    const milliseconds = envDuration(env, variable, { min: 1, max: Number.MAX_SAFE_INTEGER });
+    if (milliseconds !== undefined) {
+      config[field] = milliseconds;
     }
   }
   return config;
 }
 
-/** A retention variable's value: a positive whole number of milliseconds, else a refusal naming it. */
-function positiveMilliseconds(variable: string, text: string): number {
-  const milliseconds = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
-    throw new ConfigurationError(`${variable} must be a positive number of milliseconds, got ${JSON.stringify(text)}`);
-  }
-  return milliseconds;
-}
-
 // ---- config ------------------------------------------------------------------------------------
 
 /** The purge's interval and the retentions, in milliseconds. */
-type Retention = { readonly purgeIntervalMs: number } & { readonly [Field in RetentionField]: number };
+type Retention = { readonly purgeInterval: number } & { readonly [Field in RetentionField]: number };
 
 /** The store's normalized settings. */
 interface Settings {
@@ -1507,9 +1489,17 @@ function resolveConfig(config: SqlConfig): Settings {
   if (url === '') {
     throw configuration('needs a database URL (SqlConfig.url, SNODRA_STORE_SQL_URL)');
   }
-  const driver = config.driver ?? driverOf(url);
-  if (driver !== 'postgres' && driver !== 'mysql') {
-    throw configuration(`has an unknown driver ${JSON.stringify(config.driver)}; it supports "postgres" and "mysql"`);
+  let driver: SqlDriver;
+  if (config.dialect === undefined) {
+    driver = driverOf(url);
+  } else if (config.dialect === 'postgresql') {
+    driver = 'postgres';
+  } else if (config.dialect === 'mysql') {
+    driver = 'mysql';
+  } else {
+    throw configuration(
+      `has an unknown dialect ${JSON.stringify(config.dialect)}; it supports "postgresql" and "mysql"`,
+    );
   }
   const maxConnections = config.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   if (!Number.isInteger(maxConnections) || maxConnections < 2) {
@@ -1518,25 +1508,25 @@ function resolveConfig(config: SqlConfig): Settings {
     );
   }
   // As in Go and Python, an interval of 0 set in code is the default; only a negative one turns the purge off.
-  const purgeIntervalMs =
-    config.purgeIntervalMs === undefined || config.purgeIntervalMs === 0
+  const purgeInterval =
+    config.purgeInterval === undefined || config.purgeInterval === 0
       ? DEFAULT_PURGE_INTERVAL_MS
-      : config.purgeIntervalMs;
-  const purgeOff = purgeIntervalMs < 0;
-  if (!purgeOff && !(Number.isInteger(purgeIntervalMs) && purgeIntervalMs <= MAX_PURGE_INTERVAL_MS)) {
+      : config.purgeInterval;
+  const purgeOff = purgeInterval < 0;
+  if (!purgeOff && !(Number.isInteger(purgeInterval) && purgeInterval <= MAX_PURGE_INTERVAL_MS)) {
     throw configuration(
-      `needs a whole purgeIntervalMs of at most ${MAX_PURGE_INTERVAL_MS} (0 is the default, a negative one turns the purge off), has ${purgeIntervalMs}`,
+      `needs a whole purgeInterval of at most ${MAX_PURGE_INTERVAL_MS} (0 is the default, a negative one turns the purge off), has ${purgeInterval}`,
     );
   }
   const retention: { -readonly [Field in keyof Retention]: number } = {
-    purgeIntervalMs: purgeOff ? -1 : purgeIntervalMs,
-    outboxRetentionMs: 0,
-    idempotencyRetentionMs: 0,
-    externalCallsRetentionMs: 0,
-    sagasEndedRetentionMs: 0,
-    sagasDispatchRetentionMs: 0,
-    sagasFailedRetentionMs: 0,
-    deadlinesRetentionMs: 0,
+    purgeInterval: purgeOff ? -1 : purgeInterval,
+    outboxRetention: 0,
+    idempotencyRetention: 0,
+    externalCallsRetention: 0,
+    sagasEndedRetention: 0,
+    sagasDispatchRetention: 0,
+    sagasFailedRetention: 0,
+    deadlinesRetention: 0,
   };
   for (const [field, , fallback] of RETENTIONS) {
     const value = config[field] ?? fallback;
@@ -1558,7 +1548,7 @@ function driverOf(url: string): SqlDriver {
     return 'mysql';
   }
   throw configuration(
-    'cannot tell the database from the URL’s scheme; set SqlConfig.driver to "postgres" or "mysql" (SNODRA_STORE_SQL_DRIVER)',
+    'cannot tell the database from the URL’s scheme; set SqlConfig.dialect to "postgresql" or "mysql" (SNODRA_STORE_SQL_DIALECT)',
   );
 }
 

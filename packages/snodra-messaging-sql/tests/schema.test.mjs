@@ -57,20 +57,40 @@ test('the config reader and the factory refuse what they cannot read', () => {
   assert.deepEqual(
     sqlConfigFromEnv({
       SNODRA_STORE_SQL_URL: 'postgres://user:secret@db:5432/service',
-      SNODRA_STORE_SQL_DRIVER: 'postgresql',
+      SNODRA_STORE_SQL_DIALECT: 'postgresql',
       SNODRA_STORE_SQL_NOTIFY: 'no',
     }),
-    { url: 'postgres://user:secret@db:5432/service', driver: 'postgres', notify: false },
+    { url: 'postgres://user:secret@db:5432/service', dialect: 'postgresql', notify: false },
   );
   assert.deepEqual(sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'mysql://db/service' }), { url: 'mysql://db/service' });
   assert.throws(
-    () => sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_DRIVER: 'sqlite' }),
-    /SNODRA_STORE_SQL_DRIVER must be "postgres" or "mysql"/,
+    () => sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_DIALECT: 'sqlite' }),
+    /SNODRA_STORE_SQL_DIALECT must be "postgresql" or "mysql"/,
+  );
+  assert.throws(
+    () => sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_DIALECT: 'postgres' }),
+    /SNODRA_STORE_SQL_DIALECT must be "postgresql" or "mysql"/,
   );
   assert.throws(
     () => sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: 'maybe' }),
-    /SNODRA_STORE_SQL_NOTIFY must be true or false/,
+    /SNODRA_STORE_SQL_NOTIFY/,
   );
+  for (const env of [
+    { SNODRA_STORE_SQL_DRIVER: 'postgresql' },
+    { SNODRA_STORE_SQL_DRIVER: 'postgresql', SNODRA_STORE_SQL_DIALECT: 'postgresql' },
+  ]) {
+    assert.throws(
+      () => sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', ...env }),
+      (error) =>
+        error instanceof ConfigurationError &&
+        /SNODRA_STORE_SQL_DRIVER/.test(error.message) &&
+        /SNODRA_STORE_SQL_DIALECT/.test(error.message),
+    );
+  }
+  assert.equal(sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: 'on' }).notify, true);
+  assert.equal(sqlConfigFromEnv({ SNODRA_STORE_SQL_URL: 'postgres://db/service', SNODRA_STORE_SQL_NOTIFY: '   ' }).notify, undefined);
+  assert.equal(sql({ url: 'postgres://db/service', dialect: 'postgresql' }).name, 'postgres');
+  assert.throws(() => sql({ url: 'postgres://db/service', dialect: 'postgres' }), /dialect/);
   // The refusals name the field and never a part of the URL: a password can be in one.
   for (const [config, expected] of [
     [{ url: '' }, /needs a database URL/],
@@ -92,13 +112,13 @@ test('the config reader and the factory refuse what they cannot read', () => {
 });
 
 const RETENTION_VARIABLES = [
-  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetentionMs'],
-  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetentionMs'],
-  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetentionMs'],
-  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetentionMs'],
-  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetentionMs'],
-  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetentionMs'],
-  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetentionMs'],
+  ['SNODRA_OUTBOX_RETENTION_MS', 'outboxRetention'],
+  ['SNODRA_IDEMPOTENCY_RETENTION_MS', 'idempotencyRetention'],
+  ['SNODRA_EXTERNAL_CALLS_RETENTION_MS', 'externalCallsRetention'],
+  ['SNODRA_SAGAS_ENDED_RETENTION_MS', 'sagasEndedRetention'],
+  ['SNODRA_SAGAS_DISPATCH_RETENTION_MS', 'sagasDispatchRetention'],
+  ['SNODRA_SAGAS_FAILED_RETENTION_MS', 'sagasFailedRetention'],
+  ['SNODRA_DEADLINES_RETENTION_MS', 'deadlinesRetention'],
 ];
 
 test('the config reader reads the purge interval and the seven retentions with the released rules', () => {
@@ -118,21 +138,40 @@ test('the config reader reads the purge interval and the seven retentions with t
         () => sqlConfigFromEnv({ ...url, [variable]: bad }),
         (error) => {
           assert.ok(error instanceof ConfigurationError, `${variable}=${bad}: a configuration error`);
-          assert.match(error.message, new RegExp(`${variable} must be a positive number of milliseconds`));
+          assert.match(error.message, new RegExp(variable));
+          assert.ok(error.message.includes(JSON.stringify(bad)), 'the raw value is named');
           return true;
         },
       );
     }
   }
-  const interval = (value) => sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: value }).purgeIntervalMs;
+  const unitForm = (variable) => variable.replace(/_MS$/, '');
+  assert.equal(
+    sqlConfigFromEnv({ ...url, SNODRA_OUTBOX_RETENTION: '1h' }).outboxRetention,
+    3_600_000,
+    'the unit form works',
+  );
+  assert.throws(
+    () => sqlConfigFromEnv({ ...url, SNODRA_OUTBOX_RETENTION_MS: '3600000', SNODRA_OUTBOX_RETENTION: '1h' }),
+    (error) => error instanceof ConfigurationError && /both set/.test(error.message),
+  );
+  assert.ok(unitForm('SNODRA_OUTBOX_RETENTION_MS') === 'SNODRA_OUTBOX_RETENTION');
+  const interval = (value) => sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: value }).purgeInterval;
   assert.equal(interval('250'), 250);
-  assert.equal(interval('+250'), 250);
   assert.equal(interval('0'), -1, '0 turns the purge off (a negative interval in code)');
-  assert.equal(interval('-1'), -1, 'a negative interval turns the purge off');
   assert.equal(interval(' '), undefined, 'blank keeps the default');
-  for (const bad of ['1.5', 'soon', '2147483648']) {
-    assert.throws(() => interval(bad), /SNODRA_STORE_SQL_PURGE_INTERVAL_MS must be/);
+  assert.equal(
+    sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL: '1m' }).purgeInterval,
+    60_000,
+    'the unit form works',
+  );
+  for (const bad of ['1.5', 'soon', '2147483648', '-1', '+250']) {
+    assert.throws(() => interval(bad), (error) => error instanceof ConfigurationError && /SNODRA_STORE_SQL_PURGE_INTERVAL_MS/.test(error.message));
   }
+  assert.throws(
+    () => sqlConfigFromEnv({ ...url, SNODRA_STORE_SQL_PURGE_INTERVAL_MS: '60000', SNODRA_STORE_SQL_PURGE_INTERVAL: '1m' }),
+    /both set/,
+  );
   // The factory takes the same fields in code and refuses one it cannot use, naming it.
   for (const [, field] of RETENTION_VARIABLES) {
     for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -147,9 +186,9 @@ test('the config reader reads the purge interval and the seven retentions with t
     }
   }
   for (const bad of [1.5, Number.NaN, 2 ** 31]) {
-    assert.throws(() => sql({ url: url.SNODRA_STORE_SQL_URL, purgeIntervalMs: bad }), /purgeIntervalMs/);
+    assert.throws(() => sql({ url: url.SNODRA_STORE_SQL_URL, purgeInterval: bad }), /purgeInterval/);
   }
-  assert.equal(sql({ url: url.SNODRA_STORE_SQL_URL, purgeIntervalMs: -5 }).name, 'postgres', 'negative turns it off');
+  assert.equal(sql({ url: url.SNODRA_STORE_SQL_URL, purgeInterval: -5 }).name, 'postgres', 'negative turns it off');
 });
 
 test('the schema files are the site’s published copies', {
@@ -184,7 +223,7 @@ test('the schema is applied once under the shared lock, and checked when it is a
 
 /** One engine's schema run: the refusal, the lock, twelve tables, idempotence, and the driver's own settings. */
 async function exercise({ driver, url, lock }) {
-  const store = sql({ url, driver });
+  const store = sql({ url, dialect: driver === 'postgres' ? 'postgresql' : 'mysql' });
   assert.equal(store.name, driver);
   const tablesOf = () =>
     store.transaction((tx) =>

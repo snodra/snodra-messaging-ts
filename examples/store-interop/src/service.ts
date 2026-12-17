@@ -341,11 +341,11 @@ export function buildStores(settings: ProbeSettings, family: Family): Stores {
       break;
     case 'postgres':
       database = settings.sqlDatabase;
-      store = sql({ url: settings.postgresUrl, driver: 'postgres' });
+      store = sql({ url: settings.postgresUrl, dialect: 'postgresql' });
       break;
     case 'mysql':
       database = settings.sqlDatabase;
-      store = sql({ url: settings.mysqlUrl, driver: 'mysql' });
+      store = sql({ url: settings.mysqlUrl, dialect: 'mysql' });
       break;
     case 'mongo':
       database = settings.mongoDatabase;
