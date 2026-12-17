@@ -11,11 +11,11 @@ import type { ReplayRange, ResetTarget } from './eventstore.js';
 /** Options an event-handler registration accepts. */
 export interface EventHandlerOptions {
   /**
-   * The processor's name (`[a-z0-9][a-z0-9-]{0,47}`): its own subscription, its own processed-event
+   * The processing group's name (`[a-z0-9][a-z0-9-]{0,47}`): its own subscription, its own processed-event
    * markers and its own read of the events, so one event type handled in two processors reaches
    * both. `default` when absent.
    */
-  readonly processor?: string;
+  readonly processingGroup?: string;
   /**
    * Whether the handler runs inside a replay range (default `true`). `false` skips the handler's
    * effects on a replayed delivery while the stage-1 marker is still recorded and the record is

@@ -125,7 +125,7 @@ function fixture(tc, settings = {}, options = {}) {
   );
   const warnings = tc.mock.method(process, 'emitWarning', () => {});
   tc.after(async () => {
-    await app.stop();
+    await app.shutdown();
     assert.equal(clock.pendingTimers(), 0, 'no timer is left after stop');
   });
   return { app, store, clock, warnings, republished };
@@ -174,7 +174,7 @@ sourceTest('a source name is validated at registration, and registration closes 
 
 sourceTest('a source needs a message store', (tc) => {
   const app = new App({ serviceName: 'orders-service', hubEnabled: false });
-  tc.after(() => app.stop());
+  tc.after(() => app.shutdown());
   assert.throws(() => app.externalSource('partner', partner().provider, translate), {
     name: ConfigurationError.name,
     message: /message store/,
@@ -188,7 +188,7 @@ sourceTest('records dispatch locally under <name>:<dedupeKey> or <name>:<segment
   const records = [];
   app.eventHandler(Order, (order, context) => seen.push(['default', order.id, context.headers, context.caller]));
   app.eventHandler(Order, (order, context) => seen.push(['reporting', order.id, context.headers.id]), {
-    processor: 'reporting',
+    processingGroup: 'reporting',
   });
   app.externalSource('partner', provider, (record) => {
     records.push(record);
@@ -461,7 +461,7 @@ sourceTest('a reader stopped by the app is not listed and does not warn', async 
   app.externalSource('partner', provider, translate);
   await app.start();
   await waitFor(() => state.subscribes === 1, 'the subscription');
-  await app.stop();
+  await app.shutdown();
   assert.deepEqual(app.stoppedSources(), []);
   assert.ok(
     !warnings.mock.calls.some(({ arguments: [message] }) => /external source partner/.test(String(message))),
@@ -489,7 +489,7 @@ sourceTest(
     await app.start();
     await produce({ id: 'one' });
     await waitFor(() => entered, 'the handler running');
-    await app.stop();
+    await app.shutdown();
     assert.equal(aborted, true);
     assert.deepEqual(state.acks, []);
     assert.equal(state.closes, 1);
@@ -518,7 +518,7 @@ sourceTest('stop during a retry wait or a resubscribe backoff leaves no timer an
   await waitFor(() => translations === 1 && failing.state.subscribes === 1, 'both readers waiting');
   await flush();
   assert.ok(clock.pendingTimers() >= 2);
-  await app.stop();
+  await app.shutdown();
   assert.equal(clock.pendingTimers(), 0);
   assert.deepEqual(waiting.state.acks, []);
   assert.equal(waiting.state.closes, 1);
@@ -545,7 +545,7 @@ sourceTest('a subscribe still pending at stop is closed once it arrives', async 
   app.externalSource('partner', provider, translate);
   await app.start();
   await flush();
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush();
   const inner = await events.subscribe({ name: GROUP, source: PARTNER_TOPIC });
   arrival.resolve({

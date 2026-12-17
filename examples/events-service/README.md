@@ -50,11 +50,11 @@ something to act on, in the same shapes the hub's control requests use (the dash
 event browser drive a real hub's; this walkthrough shows the local calls, on the in-memory stores,
 so it runs in-process with no infrastructure).
 
-1. **Pause.** `app.pauseProcessor('projections')` writes the pause to the message store, paused by
+1. **Pause.** `app.processorControl.pause('projections')` writes the pause to the message store, paused by
    `local`, and this instance's consumer stops delivering at once — the `notifications` processor is
    untouched, and a new event still delivers there while the projection waits. The dashboard's
    pause button does the same through the hub (paused by the control id). Every other instance of
-   the service follows within its 5 s control poll; `app.resumeProcessor('projections')` clears it.
+   the service follows within its 5 s control poll; `app.processorControl.resume('projections')` clears it.
 2. **A poison event and its dead letter.** An event published with
    `poison: true` fails the `projections` handler on purpose — after its attempts the consumer
    parks it in the message store's dead letters (the `INVALID`-shaped demo; the operator sees the

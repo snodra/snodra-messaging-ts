@@ -20,6 +20,8 @@
  */
 
 import type { HandlerContext } from '../context.js';
+import { ConfigurationError } from '../errors.js';
+import type { DeadLetterMode } from '../settings.js';
 import type { ProcessedMarker } from '../eventstore.js';
 import { type Delivery, deadLetterSource, EVENT_HEADERS, type EventStore, type OutgoingEvent } from '../eventstore.js';
 import type { MessageDefinition } from '../message.js';
@@ -206,11 +208,15 @@ export interface RetryAllResult {
 
 /** What the dead-letter administration needs: the store, the registry, the clock and the decoder. */
 export interface DeadLetterAdminOptions {
-  readonly store: MessageStore;
+  readonly store: MessageStore | undefined;
   readonly registry: EventRegistry;
   readonly clock: Clock;
   /** Reads a letter's payload as one handler's message; the app passes `decodeMessageValue`. */
   readonly decode: (definition: MessageDefinition, bytes: Uint8Array) => unknown;
+  /** The app's dead-letter mode; the default is `collection`. */
+  readonly deadLetterMode?: DeadLetterMode;
+  /** Called first by every public operation; the app requires it is started. */
+  readonly requireStarted?: () => void;
 }
 
 /**
@@ -229,31 +235,68 @@ export interface DeadLetterAdminOptions {
  * `library-authors/writing-a-library.md`, "Level 3: Processors"; Kotlin's `deadletter/DeadLetters.kt`.
  */
 export class DeadLetterAdmin {
-  private readonly store: MessageStore;
+  private readonly store: MessageStore | undefined;
   private readonly registry: EventRegistry;
   private readonly clock: Clock;
   private readonly decode: (definition: MessageDefinition, bytes: Uint8Array) => unknown;
+  private readonly deadLetterMode: DeadLetterMode;
+  private readonly requireStarted: (() => void) | undefined;
 
   constructor(options: DeadLetterAdminOptions) {
     this.store = options.store;
     this.registry = options.registry;
     this.clock = options.clock;
     this.decode = options.decode;
+    this.deadLetterMode = options.deadLetterMode ?? 'collection';
+    this.requireStarted = options.requireStarted;
   }
 
-  /** The processor's letters, oldest first, at most `limit`; a store failure is its own to throw. */
-  list(processor: string, limit: number): Promise<readonly DeadLetter[]> {
-    return this.store.deadLetters.list(processor, limit);
+  private check(): MessageStore {
+    this.requireStarted?.();
+    if (this.deadLetterMode !== 'collection') {
+      throw new ConfigurationError(
+        `dead letters are not kept in mode ${this.deadLetterMode}: there is nothing to list, retry or discard`,
+      );
+    }
+    if (this.store === undefined) {
+      throw new ConfigurationError('dead letters need a message store: pass store in AppOptions');
+    }
+    return this.store;
   }
 
-  /** Every letter of the processor, however many. */
-  count(processor: string): Promise<number> {
-    return this.store.deadLetters.count(processor);
+  /** The processor's letters, or every processor's, oldest first, at most `limit` (>= 1). */
+  async list(processor?: string, limit = 100): Promise<readonly DeadLetter[]> {
+    const store = this.check();
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new ConfigurationError(`limit must be at least 1, got ${String(limit)}`);
+    }
+    return store.deadLetters.list(processor, limit);
   }
 
-  /** Retries the letter `id` of `processor` once; see the class comment. */
-  async retry(processor: string, id: string): Promise<RetryResult> {
-    const letter = await this.store.deadLetters.get(id);
+  /** The letter `id`, or undefined when there is none. */
+  async get(id: string): Promise<DeadLetter | undefined> {
+    return this.check().deadLetters.get(id);
+  }
+
+  /** Every letter of the processor, or every processor's, however many. */
+  async count(processor?: string): Promise<number> {
+    return this.check().deadLetters.count(processor);
+  }
+
+  /** Retries the letter `id` once; see the class comment. */
+  async retry(id: string): Promise<RetryResult> {
+    const store = this.check();
+    const letter = await store.deadLetters.get(id);
+    if (letter === undefined) {
+      return { result: 'NotFound', detail: '' };
+    }
+    return this.retryLetter(letter);
+  }
+
+  /** @internal Retries the letter `id` of `processor`; another processor's letter is NotFound. */
+  async retryFor(processor: string, id: string): Promise<RetryResult> {
+    const store = this.check();
+    const letter = await store.deadLetters.get(id);
     if (letter === undefined || letter.processor !== processor) {
       return { result: 'NotFound', detail: '' };
     }
@@ -266,7 +309,8 @@ export class DeadLetterAdmin {
    * the keyless letters; `INVALID` letters and letters of another version are skipped.
    */
   async retryAll(processor: string): Promise<RetryAllResult> {
-    const summaries = await this.store.deadLetters.summaries(processor);
+    const store = this.check();
+    const summaries = await store.deadLetters.summaries(processor);
     let retried = 0;
     let failed = 0;
     let blocked = 0;
@@ -313,7 +357,7 @@ export class DeadLetterAdmin {
           blocked += 1;
           continue;
         }
-        const letter = await this.store.deadLetters.get(summary.id);
+        const letter = await store.deadLetters.get(summary.id);
         if (letter === undefined) {
           skipped += 1;
           continue;
@@ -341,17 +385,25 @@ export class DeadLetterAdmin {
     return { retried, failed, blocked, skipped };
   }
 
-  /** Deletes the letter `id` of `processor`; false when it is gone or another processor's. */
-  async discard(processor: string, id: string): Promise<boolean> {
-    const letter = await this.store.deadLetters.get(id);
+  /** Deletes the letter `id`; false when there was none. */
+  async discard(id: string): Promise<boolean> {
+    const store = this.check();
+    return store.deadLetters.delete(id);
+  }
+
+  /** @internal Deletes the letter `id` of `processor`; false when it is gone or another processor's. */
+  async discardFor(processor: string, id: string): Promise<boolean> {
+    const store = this.check();
+    const letter = await store.deadLetters.get(id);
     if (letter === undefined || letter.processor !== processor) {
       return false;
     }
-    return this.store.deadLetters.delete(id);
+    return store.deadLetters.delete(id);
   }
 
   private async retryLetter(letter: DeadLetter): Promise<RetryResult> {
-    const letters = this.store.deadLetters;
+    const store = this.check();
+    const letters = store.deadLetters;
     if (letter.reason === 'INVALID') {
       return { result: 'NotRetriable', detail: '' };
     }
@@ -411,7 +463,7 @@ export class DeadLetterAdmin {
     try {
       const payloads = handlers.map((handler) => this.decode(handler.definition, letter.payload));
       const duplicate = await runStageOne({
-        store: this.store,
+        store,
         marker,
         handlers,
         running,
@@ -443,7 +495,7 @@ export class DeadLetterAdmin {
 
   /** Records that the retry failed again; the letter stays. */
   private async failure(letter: DeadLetter, failure: DeadLetterError): Promise<RetryResult> {
-    const recorded = await this.store.deadLetters.recordFailure(letter.id, failure, this.clock.now());
+    const recorded = await this.check().deadLetters.recordFailure(letter.id, failure, this.clock.now());
     if (!recorded) {
       return { result: 'NotFound', detail: '' };
     }

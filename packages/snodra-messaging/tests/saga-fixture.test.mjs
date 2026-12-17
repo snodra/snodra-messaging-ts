@@ -35,12 +35,12 @@ const orderPayment = saga('orders.OrderPayment', {
   .start(OrderPlaced, { association: 'orderId' }, (state, event, ctx) => {
     state.orderId = event.orderId;
     state.paymentRef = `pay-${event.orderId}`;
-    ctx.associate('paymentRef', state.paymentRef);
+    ctx.associateWith('paymentRef', state.paymentRef);
     ctx.send(ChargeCard({ orderId: event.orderId, paymentRef: state.paymentRef, amount: event.amount }), {
       routingKey: event.orderId,
       reply: ChargeAccepted, // billing-service answers version 2
     });
-    ctx.schedule('charge-timeout', { afterMs: 15 * 60_000 }, ChargeTimeout({ attempt: 1 }));
+    ctx.deadlines.schedule('charge-timeout', { afterMs: 15 * 60_000 }, ChargeTimeout({ attempt: 1 }));
   })
   .on(PaymentCaptured, { association: 'paymentRef', end: true }, (state, _event, ctx) => {
     state.step = 'charged';
@@ -186,7 +186,7 @@ fixtureTest('a deadline handler error fails whenTimeElapses naming the saga and 
   const late = saga('orders.Late', { state: t.object({ n: t.integer() }) })
     .initial(() => ({ n: 0 }))
     .start(OrderPlaced, { association: 'orderId' }, (_state, _event, ctx) => {
-      ctx.schedule('reminder', { afterMs: 1000 });
+      ctx.deadlines.schedule('reminder', { afterMs: 1000 });
     })
     .deadline('reminder', {}, () => {
       throw new Error('reminder broke');
@@ -262,15 +262,15 @@ fixtureTest('whenTimeElapses fires each due deadline at its own due time, in due
   const timed = saga('orders.Timed', { state: t.object({ ticks: t.integer() }) })
     .initial(() => ({ ticks: 0 }))
     .start(OrderPlaced, { association: 'orderId' }, (_state, _event, ctx) => {
-      ctx.schedule('late', { afterMs: 3000 });
-      ctx.schedule('tick', { afterMs: 1000 });
-      ctx.schedule('early', { afterMs: 1000 });
+      ctx.deadlines.schedule('late', { afterMs: 3000 });
+      ctx.deadlines.schedule('tick', { afterMs: 1000 });
+      ctx.deadlines.schedule('early', { afterMs: 1000 });
     })
     .deadline('tick', {}, (state, _payload, ctx) => {
       state.ticks += 1;
       ctx.publish(Fired({ name: 'tick', count: state.ticks }));
       // The polling pattern: due 1 s after this firing, so it fires once per interval.
-      ctx.schedule('tick', { afterMs: 1000 });
+      ctx.deadlines.schedule('tick', { afterMs: 1000 });
     })
     .deadline('early', {}, (state, _payload, ctx) => {
       ctx.publish(Fired({ name: 'early', count: state.ticks }));
@@ -303,11 +303,11 @@ fixtureTest('whenTimeElapses stops at 10 000 deadlines in one step', async () =>
   const looping = saga('orders.Looping', { state: t.object({ n: t.integer() }) })
     .initial(() => ({ n: 0 }))
     .start(OrderPlaced, { association: 'orderId' }, (_state, _event, ctx) => {
-      ctx.schedule('again', { afterMs: 1 });
+      ctx.deadlines.schedule('again', { afterMs: 1 });
     })
     .deadline('again', {}, (_state, _payload, ctx) => {
       fired += 1;
-      ctx.schedule('again', { afterMs: 1 });
+      ctx.deadlines.schedule('again', { afterMs: 1 });
     });
   const fixture = sagaFixture(looping);
   await fixture.whenEvent(OrderPlaced({ orderId: 'o-1', amount: 1 }));

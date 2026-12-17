@@ -8,7 +8,7 @@
  * stores are in memory here, so the example runs with no infrastructure; a real service replaces
  * them with its own database and broker, keeping the same handlers.
  *
- * The example also shows the level-3 processor control: `app.pauseProcessor`, and a reset handler
+ * The example also shows the level-3 processor control: `app.processorControl.pause`, and a reset handler
  * that clears the projection a reset's replay rebuilds. A poisoned event parks a dead letter at the
  * operator's hand. See the README's walkthrough.
  */
@@ -120,7 +120,7 @@ export interface Service {
  * The orders service, on the in-memory stores, and the projection it fills.
  *
  * `settings` defaults to the environment, `projection` to an empty one, and `options` carries the
- * stores and telemetry (and the tests' seams); `main.ts` shows the start/serve/stop lifecycle.
+ * stores and telemetry (and the tests' seams); `main.ts` shows the start/serve/shutdown lifecycle.
  */
 export function build(
   settings: AppSettingsInput = settingsFromEnvironment(),
@@ -143,7 +143,7 @@ export function build(
     // The outbox append is its own transaction here: in memory the event is published even if this
     // handler fails afterwards. A command that writes its own rows opens one `store.transaction()`
     // and publishes inside it, so the rows and the event commit together (or neither does).
-    await app.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
+    await app.events.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
     return OrderAccepted({});
   });
   // snippet:end
@@ -159,7 +159,7 @@ export function build(
       }
       projection.totals.set(event.orderId, event.total);
     },
-    { processor: PROCESSOR },
+    { processingGroup: PROCESSOR },
   );
   // snippet:end
 
@@ -170,7 +170,7 @@ export function build(
       // projections processor without stopping these.
       notifications.push(event.orderId);
     },
-    { processor: NOTIFICATIONS },
+    { processingGroup: NOTIFICATIONS },
   );
 
   app.resetHandler(

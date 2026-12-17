@@ -55,7 +55,7 @@ function newApp(hub, endpoint, overrides = {}, options = {}) {
 
 test.afterEach(async () => {
   for (const { app, hub } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     void hub.halfClosed.then(() => hub.end());
     try {
       await stopping;
@@ -73,7 +73,7 @@ async function startApp(app, hub) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;

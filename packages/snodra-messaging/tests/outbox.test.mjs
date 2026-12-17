@@ -433,7 +433,7 @@ outboxTest('the outbox gauges are counted only when the telemetry asks for them'
   );
   try {
     await countingApp.start();
-    await countingApp.publish(OrderPlaced({ orderId: 'o-1' }));
+    await countingApp.events.publish(OrderPlaced({ orderId: 'o-1' }));
     await flush();
     countingClock.jump(5_000);
     const counted = counting.gauges();
@@ -441,7 +441,7 @@ outboxTest('the outbox gauges are counted only when the telemetry asks for them'
     assert.equal(counted.outboxPending, 1);
     assert.equal(counted.outboxOldestAgeSeconds, 5);
   } finally {
-    await countingApp.stop();
+    await countingApp.shutdown();
   }
 
   const plainClock = fakeClock(1_000);
@@ -460,13 +460,13 @@ outboxTest('the outbox gauges are counted only when the telemetry asks for them'
   );
   try {
     await plainApp.start();
-    await plainApp.publish(OrderPlaced({ orderId: 'o-1' }));
+    await plainApp.events.publish(OrderPlaced({ orderId: 'o-1' }));
     await flush();
     const uncounted = plain.gauges();
     assert.equal(uncounted.outboxCounted, false);
     assert.equal(uncounted.outboxPending, 0);
     assert.equal(uncounted.outboxOldestAgeSeconds, 0);
   } finally {
-    await plainApp.stop();
+    await plainApp.shutdown();
   }
 });

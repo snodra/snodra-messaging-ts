@@ -112,7 +112,7 @@ eventsTest(
     const clock = fakeClock(Date.parse('2026-12-07T10:00:00.000Z'));
     const { app, store } = newApp({ clock });
 
-    await app.publish(placed(), { key: 'o-1' });
+    await app.events.publish(placed(), { key: 'o-1' });
 
     const [entry] = await entries(store);
     assert.ok(entry);
@@ -137,7 +137,7 @@ eventsTest(
 eventsTest('a version 2 event names its version, always explicitly', async () => {
   const { app, store } = newApp();
 
-  await app.publish(OrderShipped({ orderId: 'o-1' }));
+  await app.events.publish(OrderShipped({ orderId: 'o-1' }));
 
   const [entry] = await entries(store);
   assert.ok(entry);
@@ -147,8 +147,8 @@ eventsTest('a version 2 event names its version, always explicitly', async () =>
 eventsTest('a publish outside any handling gets a fresh correlationId, never empty', async () => {
   const { app, store } = newApp();
 
-  await app.publish(placed('o-1'));
-  await app.publish(placed('o-2'));
+  await app.events.publish(placed('o-1'));
+  await app.events.publish(placed('o-2'));
 
   const claimed = await entries(store);
   assert.equal(claimed.length, 2);
@@ -163,7 +163,7 @@ eventsTest('inside a handler the event carries the handled correlation id and tr
   const { app, store } = newApp();
   const handled = context({ correlationId: 'correlation-7', headers: { traceparent: TRACEPARENT } });
 
-  await runInHandlerContext(handled, undefined, () => app.publish(placed()));
+  await runInHandlerContext(handled, undefined, () => app.events.publish(placed()));
 
   const [entry] = await entries(store);
   assert.ok(entry);
@@ -180,7 +180,7 @@ eventsTest('userId is the verified caller subject, and a token never becomes a h
     headers: { traceparent: TRACEPARENT },
   });
 
-  await runInHandlerContext(handled, 'Bearer a-secret-token', () => app.publish(placed()));
+  await runInHandlerContext(handled, 'Bearer a-secret-token', () => app.events.publish(placed()));
 
   const [entry] = await entries(store);
   assert.ok(entry);
@@ -195,7 +195,7 @@ eventsTest('inside an event handler the event carries the handled event userId',
     headers: { type: 'orders.Placed', id: 'event-1', correlationId: 'correlation-9', userId: 'user-2' },
   });
 
-  await runInEventHandler(handled, 'user-2', () => app.publish(placed()));
+  await runInEventHandler(handled, 'user-2', () => app.events.publish(placed()));
 
   const [entry] = await entries(store);
   assert.ok(entry);
@@ -207,7 +207,7 @@ eventsTest('a userId header a caller supplied to a request never becomes an even
   const { app, store } = newApp();
   const handled = context({ caller: undefined, headers: { userId: 'spoofed' } });
 
-  await runInHandlerContext(handled, undefined, () => app.publish(placed()));
+  await runInHandlerContext(handled, undefined, () => app.events.publish(placed()));
 
   const [entry] = await entries(store);
   assert.ok(entry);
@@ -218,13 +218,13 @@ eventsTest('publish inside store.transaction() joins it, and a rollback leaves n
   const { app, store } = newApp();
 
   await store.transaction(async () => {
-    await app.publish(placed('o-1'));
+    await app.events.publish(placed('o-1'));
   });
   assert.equal(await store.outbox.pending(), 1);
 
   await assert.rejects(
     store.transaction(async () => {
-      await app.publish(placed('o-2'));
+      await app.events.publish(placed('o-2'));
       throw new Error('the handler failed');
     }),
     /the handler failed/,
@@ -247,7 +247,7 @@ eventsTest('a transaction that appends and records a marker, then throws, leaves
   await assert.rejects(
     runInHandlerContext(context(), undefined, () =>
       store.transaction(async () => {
-        await app.publish(placed());
+        await app.events.publish(placed());
         await store.processed.record(marker);
         throw new Error('the handler failed');
       }),
@@ -264,39 +264,39 @@ eventsTest('a publish whose signal is aborted rejects before appending', async (
   const controller = new AbortController();
   controller.abort();
 
-  await assert.rejects(app.publish(placed(), { signal: controller.signal }), NeverSentError);
+  await assert.rejects(app.events.publish(placed(), { signal: controller.signal }), NeverSentError);
   assert.equal(await store.outbox.pending(), 0);
 });
 
 eventsTest('a value not built by a message definition is refused', async () => {
   const { app, store } = newApp();
 
-  await assert.rejects(app.publish({ orderId: 'o-1', quantity: 2 }), ConfigurationError);
+  await assert.rejects(app.events.publish({ orderId: 'o-1', quantity: 2 }), ConfigurationError);
   assert.equal(await store.outbox.pending(), 0);
 });
 
 eventsTest('a payload that is not a JSON object, or is too deep, is refused before the store sees it', async () => {
   const { app, store } = newApp();
 
-  await assert.rejects(app.publish(Listing(['a'])), MessageStoreInvalidMessageError);
+  await assert.rejects(app.events.publish(Listing(['a'])), MessageStoreInvalidMessageError);
   let deep = 1;
   for (let level = 0; level < 101; level += 1) {
     deep = { nested: deep };
   }
-  await assert.rejects(app.publish(Deep({ data: deep })), MessageStoreInvalidMessageError);
+  await assert.rejects(app.events.publish(Deep({ data: deep })), MessageStoreInvalidMessageError);
   assert.equal(await store.outbox.pending(), 0);
 });
 
 eventsTest('publishing without a store or an event store names the missing add-on', async () => {
   const clock = fakeClock(0);
   const withoutStore = new App({ serviceName: 'orders-service', hubAddress: '' }, { clock });
-  await assert.rejects(withoutStore.publish(placed()), /message store/);
+  await assert.rejects(withoutStore.events.publish(placed()), /message store/);
 
   const withoutEventStore = new App(
     { serviceName: 'orders-service', hubAddress: '' },
     { clock, store: new MemoryStore({ clock: () => clock.now() }) },
   );
-  await assert.rejects(withoutEventStore.publish(placed()), /event store/);
+  await assert.rejects(withoutEventStore.events.publish(placed()), /event store/);
 });
 
 eventsTest('the relay publishes a committed entry to the event store', async () => {
@@ -310,7 +310,7 @@ eventsTest('the relay publishes a committed entry to the event store', async () 
   const subscription = await eventStore.subscribe({ name: 'orders.projector', source: 'snodra.events' });
   try {
     await app.start();
-    await app.publish(placed(), { key: 'o-1' });
+    await app.events.publish(placed(), { key: 'o-1' });
 
     const delivery = await nextDelivery(subscription);
     assert.equal(delivery.key, 'o-1');
@@ -323,7 +323,7 @@ eventsTest('the relay publishes a committed entry to the event store', async () 
     await flush();
     assert.equal(await store.outbox.pending(), 0);
   } finally {
-    await app.stop();
+    await app.shutdown();
     await subscription.close();
   }
 });
@@ -336,12 +336,12 @@ eventsTest('SNODRA_OUTBOX_ENABLED=false starts no relay', async () => {
   const app = new App({ ...settings, hubAddress: '' }, { clock, store, eventStore });
   try {
     await app.start();
-    await app.publish(placed());
+    await app.events.publish(placed());
     await flush();
     assert.equal(await store.outbox.pending(), 1);
     assert.equal(eventStore.published.length, 0);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -405,7 +405,7 @@ eventsTest('an event handler records whether it replays, true by default', () =>
 
   assert.equal(registry.add(OrderPlaced, () => {}).replay, true);
   assert.equal(registry.add(OrderPlaced, () => {}, { replay: true }).replay, true);
-  assert.equal(registry.add(OrderPlaced, () => {}, { processor: 'projections', replay: false }).replay, false);
+  assert.equal(registry.add(OrderPlaced, () => {}, { processingGroup: 'projections', replay: false }).replay, false);
 });
 
 // --- Task 10: resetHandler, and the ResetContext a reset carries ---
@@ -476,7 +476,7 @@ eventsTest(
   'resetHandler registers before start; after it is RegistrationClosedError, and its rules are the registry rules',
   async () => {
     const { app } = runtimeApp();
-    app.eventHandler(OrderPlaced, () => {}, { processor: 'projections' });
+    app.eventHandler(OrderPlaced, () => {}, { processingGroup: 'projections' });
     // A processor with an event handler takes one; the default processor has none here.
     app.resetHandler(() => {}, { processor: 'projections' });
     assert.throws(
@@ -495,7 +495,7 @@ eventsTest(
     try {
       assert.throws(() => app.resetHandler(() => {}, { processor: 'projections' }), RegistrationClosedError);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -504,7 +504,7 @@ eventsTest(
   'a reset of the app runs the registered handler with the processor, operation, target and ranges',
   async () => {
     const { app, store, eventStore } = runtimeApp();
-    app.eventHandler(OrderPlaced, () => {}, { processor: 'default' });
+    app.eventHandler(OrderPlaced, () => {}, { processingGroup: 'default' });
     const seen = [];
     app.resetHandler((reset) => {
       seen.push(reset);
@@ -548,7 +548,7 @@ eventsTest(
         [{ source: 'snodra.events', segment: '0', start: '0', until: '1' }],
       );
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );

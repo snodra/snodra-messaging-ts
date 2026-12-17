@@ -39,7 +39,7 @@ test('ordinary local handlers have independent, positionless processor markers; 
   };
   for (const processor of ['reports', 'default']) {
     registry.add(Order, (order, context) => seen.push([processor, order.id, context.correlationId, context.caller]), {
-      processor,
+      processingGroup: processor,
     });
   }
   const deliver = () => dispatch('partner:one', Order, Order({ id: 'one' }), { correlationId: 'original' });
@@ -117,7 +117,7 @@ test('local stage 1 owns its transaction under an ambient caller and still runs 
       assert.notEqual(currentTransaction(), ambient);
       await store.processed.record({ id: 'body-committed', type: Order.type, processedAtMs: 10 });
     },
-    { processor: 'reports' },
+    { processingGroup: 'reports' },
   );
   await assert.rejects(
     store.transaction(async (tx) => {

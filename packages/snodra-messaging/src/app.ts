@@ -51,7 +51,7 @@ import {
 import { type Clock, type ClockTimer, scheduleDelay, systemClock } from './internal/clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './internal/connection.js';
 import { DEFAULT_EVENT_BACKOFF, EventConsumer } from './internal/consumer.js';
-import { ProcessorControl } from './internal/control.js';
+import { ProcessorControl as ProcessorControlPlane } from './internal/control.js';
 import { buildCredentials, type CredentialProvider, type TokenHttp } from './internal/credentials.js';
 import { StreamCredit } from './internal/credit.js';
 import { errorFromWire, errorToWire } from './internal/error-wire.js';
@@ -63,6 +63,7 @@ import { IdempotentWork, idempotent } from './internal/idempotent.js';
 import { type CallerVerifier, type IdentityResolver, identityResolver } from './internal/identity.js';
 import { ExternalIngress, validateIngressKey } from './internal/ingress.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
+import { DeadLetterAdmin, type RetryAllResult, type RetryResult } from './internal/letters.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
 import { OutboundStream } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
@@ -193,6 +194,11 @@ export interface CommandHandlerOptions {
 export interface SendOptions {
   /** `Request.routing_key`: requests with the same key for the type reach the same instance. */
   readonly routingKey?: string;
+  /**
+   * `Request.priority`: higher first when the hub queues requests for a busy, flow-controlled handler.
+   * Absent uses the app's `priorities` setting for the type (`SNODRA_SERVER_PRIORITIES`), else 0.
+   */
+  readonly priority?: number;
   /** The request's timeout in milliseconds; absent uses the app's setting. */
   readonly timeoutMs?: number;
   /** Aborts the call; the hub is sent a `Cancel` for the request. */
@@ -725,7 +731,7 @@ function subscriptionFailure(id: string, error: unknown): WireError {
 }
 
 /**
- * The handle a subscription handler returns (`app.subscriptionHandler()`): `emit` pushes one update
+ * The handle a subscription handler returns (`app.subscriptionQueryHandler()`): `emit` pushes one update
  * to every served subscription of its type whose query the match accepts, `complete` ends them with
  * a clean `ReplyEnd`, and `fail` ends them with a failure (always `HANDLER_ERROR`). Each returns how
  * many subscriptions it reached. A match that throws skips that subscription.
@@ -765,14 +771,16 @@ class SubscriptionUpdates implements Updates<unknown, unknown> {
 interface PendingGather {
   readonly id: string;
   readonly type: string;
-  readonly reply: MessageDefinition;
   readonly connection: RegisteredConnection;
-  readonly parts: ReplyPart[];
-  readonly resolve: (value: Gathered<unknown>) => void;
-  readonly reject: (error: unknown) => void;
   timer: ClockTimer | undefined;
   readonly signal: AbortSignal | undefined;
   onAbort: (() => void) | undefined;
+  /** One part arrived, in order. */
+  readonly push: (part: ReplyPart) => void;
+  /** The gather ended cleanly. */
+  readonly end: (end: ReplyEnd) => void;
+  /** The gather failed as a whole (a hub error, a timeout, an abort or a lost stream). */
+  readonly fail: (error: unknown) => void;
 }
 
 /** One opened streaming query: its frame queue, its local guards and how a part decodes. */
@@ -788,7 +796,7 @@ interface StreamHandle {
 }
 
 /**
- * The async iterable `app.stream()` returns: nothing is sent until the first `next()`, the items
+ * The async iterable `app.queries.stream()` returns: nothing is sent until the first `next()`, the items
  * come under the credit this library grants, and leaving the loop (a `break`, `return()`, an abort
  * or `await using`) cancels the stream at the hub when it has not ended.
  */
@@ -913,7 +921,7 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
 }
 
 /**
- * An open subscription (`app.subscribe()`): the initial result the hub delivered, then an async
+ * An open subscription (`app.queries.subscribe()`): the initial result the hub delivered, then an async
  * iterator of the updates. Breaking out of the loop, `return()`, `cancel()`, an abort or
  * `await using` cancels the subscription at the hub when it has not ended.
  */
@@ -1161,7 +1169,7 @@ class Slots {
   }
 }
 
-/** Options `pauseProcessor` and `resumeProcessor` accept. */
+/** Options `processorControl.pause` and `processorControl.resume` accept. */
 export interface ProcessorPauseOptions {
   /**
    * Aborts the wait. An already-aborted signal refuses the call before anything is written; an
@@ -1239,7 +1247,7 @@ export class App {
   private externalCalls: ExternalCallStore | undefined;
   private readonly idempotentWork = new IdempotentWork();
   private readonly sagas: SagaRegistry;
-  private readonly events: EventRegistry;
+  private readonly eventRegistry: EventRegistry;
   /** The reset handlers by processor (level 3); the control plane's reset execute reads them. */
   private readonly resets: ResetRegistry;
   private readonly commandTypes: string[] = [];
@@ -1256,7 +1264,7 @@ export class App {
   private readonly stopWaiters = new Set<() => void>();
 
   private pool: HubPool | undefined;
-  private controlPlane: ProcessorControl | undefined;
+  private controlPlane: ProcessorControlPlane | undefined;
   private sagaStage: SagaStage | undefined;
   private sagaRelay: SagaDispatchRelay | undefined;
   private sagaDeadlines: SagaDeadlineScheduler | undefined;
@@ -1287,6 +1295,17 @@ export class App {
 
   /** The administration of parked saga events. Its operations require a started app. */
   readonly sagaFailures: SagaFailures = this.sagaAdmin.api;
+
+  /** Commands: `send`. */
+  readonly commands: CommandBus;
+  /** Queries: `send`, `scatterGather`, `scatterGatherStream`, `stream` and `subscribe`. */
+  readonly queries: QueryBus;
+  /** Events: `publish` through the outbox. */
+  readonly events: EventBus;
+  /** The administration of the instance's dead letters: `list`, `get`, `count`, `retry`, `retryAll`, `discard`. */
+  readonly deadLetters: DeadLetterAdmin;
+  /** Pauses and resumes the service's event processors from code. */
+  readonly processorControl: ProcessorControl;
   private relay: OutboxRelay | undefined;
   private relayStop: AbortController | undefined;
   private relayTask: Promise<void> | undefined;
@@ -1308,8 +1327,8 @@ export class App {
   constructor(settings: AppSettingsInput, options: AppOptions | InternalAppOptions = {}) {
     this.settings = resolveSettings(settings);
     this.sagas = new SagaRegistry(this.settings.sagasEnabled);
-    this.events = new EventRegistry(this.sagas);
-    this.resets = new ResetRegistry(this.events);
+    this.eventRegistry = new EventRegistry(this.sagas);
+    this.resets = new ResetRegistry(this.eventRegistry);
     this.clock = (options as InternalAppOptions).clock ?? systemClock;
     // A telemetry implementation that throws must not fail a call, a handler or a send: every
     // method is isolated, and the first failure is warned about once (`guardedTelemetry`).
@@ -1353,6 +1372,29 @@ export class App {
     this.verifies = verifier !== undefined;
     this.identities = identityResolver(verifier);
     this.dial = seams.dial ?? ((target) => this.dialHub(target));
+    this.commands = new CommandBus(this);
+    this.queries = new QueryBus(this);
+    this.events = new EventBus(this);
+    this.deadLetters = new DeadLetterAdmin({
+      store: this.store,
+      registry: this.eventRegistry,
+      clock: this.clock,
+      decode: decodeMessageValue,
+      deadLetterMode: this.settings.deadLetterMode,
+      requireStarted: () => {
+        if (this.state !== 'started') {
+          throw new InvalidRequestError(
+            `dead letter administration requires a started app; the app is ${this.state}`,
+          );
+        }
+      },
+    });
+    this.processorControl = {
+      pause: (processor, options = {}) =>
+        this.setProcessorPaused('processorControl.pause', processor, true, options),
+      resume: (processor, options = {}) =>
+        this.setProcessorPaused('processorControl.resume', processor, false, options),
+    };
   }
 
   /**
@@ -1466,7 +1508,7 @@ export class App {
    * then one `ReplyEnd`. The request holds its handler slot and its permit until the stream ends.
    * A unary request of the type is answered `INVALID_REQUEST` naming the mode to use.
    */
-  streamHandler<RequestDefinition extends MessageDefinitionLike, ItemDefinition extends MessageDefinitionLike>(
+  streamingQueryHandler<RequestDefinition extends MessageDefinitionLike, ItemDefinition extends MessageDefinitionLike>(
     request: RequestDefinition,
     item: ItemDefinition,
     handler: (
@@ -1499,7 +1541,7 @@ export class App {
    * permit and no handler slot; it ends with a clean `ReplyEnd` when `complete` runs, when the hub
    * cancels it, or at the shutdown, which completes every one before the half-close.
    */
-  subscriptionHandler<
+  subscriptionQueryHandler<
     RequestDefinition extends MessageDefinitionLike,
     InitialDefinition extends MessageDefinitionLike,
     UpdateDefinition extends MessageDefinitionLike,
@@ -1548,7 +1590,7 @@ export class App {
     if (this.state !== 'new') {
       throw new RegistrationClosedError();
     }
-    this.events.add(
+    this.eventRegistry.add(
       definition as unknown as MessageDefinition,
       handler as unknown as (payload: unknown, context: HandlerContext) => unknown,
       options,
@@ -1652,18 +1694,12 @@ export class App {
    * anything is written, and one aborted during the write ends the wait (the pause may still be
    * kept — the port takes no signal, so the outcome is unknown, never sent-safe as a call is).
    */
-  async pauseProcessor(processor: string, options: ProcessorPauseOptions = {}): Promise<void> {
-    await this.setProcessorPaused('pauseProcessor', processor, true, options);
-  }
 
   /**
    * Resumes the event processor `processor`: the stored pause is cleared and this instance
    * delivers again from where the pause stopped it; the other instances follow within their
-   * control poll. Idempotent; refused as `pauseProcessor` is.
+   * control poll. Idempotent; refused as `processorControl.pause` is.
    */
-  async resumeProcessor(processor: string, options: ProcessorPauseOptions = {}): Promise<void> {
-    await this.setProcessorPaused('resumeProcessor', processor, false, options);
-  }
 
   /**
    * Opens the connection and starts serving. It returns at once; the stream registers and
@@ -1692,7 +1728,7 @@ export class App {
    * its `signal`; the heartbeat stops and the stream half-closes; calls still waiting for an answer
    * then fail with `OutcomeUnknownError`.
    */
-  stop(): Promise<void> {
+  shutdown(): Promise<void> {
     if (this.ingress?.inDelivery()) {
       return Promise.reject(new InvalidRequestError('stop the app outside its active ingress delivery'));
     }
@@ -1745,14 +1781,15 @@ export class App {
       process.once('SIGINT', onSignal);
       this.stopWaiters.add(finish);
     });
-    await this.stop();
+    await this.shutdown();
   }
 
   /**
    * Sends a command built by its message definition and returns the decoded reply. The request
    * type is the definition that built `request`.
    */
-  send<ReplyShape extends t.Shape>(
+  /** @internal */
+  sendCommand<ReplyShape extends t.Shape>(
     request: unknown,
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
@@ -1772,7 +1809,8 @@ export class App {
   }
 
   /** Sends a point query, as `send` sends a command. */
-  query<ReplyShape extends t.Shape>(
+  /** @internal */
+  sendQuery<ReplyShape extends t.Shape>(
     request: unknown,
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
@@ -1804,7 +1842,8 @@ export class App {
    * `ConfigurationError` naming the missing add-on. A value not built by its `message()` definition
    * is refused too, because the event type cannot be recovered from it.
    */
-  async publish(value: unknown, options: PublishOptions = {}): Promise<void> {
+  /** @internal */
+  async publishEvent(value: unknown, options: PublishOptions = {}): Promise<void> {
     refuseInSaga('publish', 'publish');
     if (this.store === undefined) {
       throw new ConfigurationError(
@@ -1868,12 +1907,13 @@ export class App {
    * error. The local guard is the hub's bound for the request plus 1 s; a timeout or an abort after
    * the request was written sends the hub a `Cancel`.
    */
-  async gather<ReplyShape extends t.Shape>(
+  /** @internal */
+  async scatterGather<ReplyShape extends t.Shape>(
     request: unknown,
     reply: MessageDefinition<ReplyShape>,
     options: SendOptions = {},
   ): Promise<Gathered<t.InferShape<ReplyShape>>> {
-    refuseInSaga('gather', 'send');
+    refuseInSaga('scatterGather', 'send');
     const definition = definitionOfValue(request);
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
@@ -1895,11 +1935,12 @@ export class App {
       payload: prepared.payload,
       headers: prepared.headers,
       timeoutMs: prepared.timeoutMs,
-      priority: 0,
+      priority: prepared.priority,
       mode: RequestMode.SCATTER_GATHER,
       maxResults,
     });
     return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
+      const parts: ReplyPart[] = [];
       let connection: RegisteredConnection;
       try {
         connection = this.writeRequest(prepared.candidates, wire, definition.type);
@@ -1910,14 +1951,16 @@ export class App {
       const gather: PendingGather = {
         id,
         type: definition.type,
-        reply: reply as unknown as MessageDefinition,
         connection,
-        parts: [],
-        resolve: resolve as (value: Gathered<unknown>) => void,
-        reject,
         timer: undefined,
         signal: options.signal,
         onAbort: undefined,
+        push: (part) => {
+          parts.push(part);
+        },
+        end: (end) =>
+          resolve(assembleGather(definition.type, reply as unknown as MessageDefinition, parts, end) as Gathered<t.InferShape<ReplyShape>>),
+        fail: reject,
       };
       this.gathers.set(id, gather);
       gather.timer = this.clock.setTimeout(
@@ -1936,6 +1979,71 @@ export class App {
   }
 
   /**
+   * A scatter-gather read as the parts arrive: an async iterable of every target's answer, in
+   * arrival order, until the hub's `ReplyEnd`. Nothing is sent until the first `next()`. A failure
+   * of the whole gather is raised after the parts that came before it. Leaving the loop early drops
+   * the later parts without sending a `Cancel`.
+   */
+  /** @internal */
+  scatterGatherStream<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): AsyncIterableIterator<GatherPart<t.InferShape<ReplyShape>>> {
+    refuseInSaga('scatterGather', 'send');
+    const definition = definitionOfValue(request);
+    if (definition === undefined) {
+      throw new TypeError('the request must be a value built by its message definition');
+    }
+    const replyDefinition = reply as unknown as MessageDefinition;
+    return new GatherStream<t.InferShape<ReplyShape>>(async (stream) => {
+      const maxResults = maxResultsOf(options.maxResults);
+      const prepared = await this.prepareCall(definition, replyDefinition, request, options, 'multi');
+      const id = randomUUID();
+      const wire = Request.create({
+        id,
+        kind: RequestKind.QUERY,
+        type: definition.type,
+        routingKey: options.routingKey ?? '',
+        payload: prepared.payload,
+        headers: prepared.headers,
+        timeoutMs: prepared.timeoutMs,
+        priority: prepared.priority,
+        mode: RequestMode.SCATTER_GATHER,
+        maxResults,
+      });
+      const connection = this.writeRequest(prepared.candidates, wire, definition.type);
+      const gather: PendingGather = {
+        id,
+        type: definition.type,
+        connection,
+        timer: undefined,
+        signal: options.signal,
+        onAbort: undefined,
+        push: (part) => stream.push(decodeGatherPart(definition.type, replyDefinition, part)),
+        end: () => stream.end(),
+        fail: (error) => stream.fail(error),
+      };
+      this.gathers.set(id, gather);
+      gather.timer = this.clock.setTimeout(
+        () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
+        prepared.guard,
+      );
+      if (options.signal !== undefined) {
+        const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
+        gather.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        if (options.signal.aborted) {
+          onAbort();
+        }
+      }
+      return () => {
+        this.abandonGather(id);
+      };
+    });
+  }
+
+  /**
    * A streaming query (`RequestMode.STREAMING`): an async iterable of the handler's items, decoded
    * as `item`. Nothing is sent until the first `next()`; the parts come under the credit this
    * library grants (`initialCredit`, 64 by default, refilled by half the window as the caller
@@ -1945,7 +2053,8 @@ export class App {
    * waits the hub's bound plus 1 s between parts (twice that for the first), then answers `TIMEOUT`
    * and cancels.
    */
-  stream<ItemShape extends t.Shape>(
+  /** @internal */
+  streamQuery<ItemShape extends t.Shape>(
     request: unknown,
     item: MessageDefinition<ItemShape>,
     options: SendOptions = {},
@@ -1967,7 +2076,8 @@ export class App {
    * `cancel()`, `return()` or abort sends the hub a `Cancel`. There is no idle timeout after the
    * initial result; a lost stream is `OUTCOME_UNKNOWN`, and a gap in the parts is `LOST_PARTS`.
    */
-  async subscribe<InitialShape extends t.Shape, UpdateShape extends t.Shape>(
+  /** @internal */
+  async subscribeQuery<InitialShape extends t.Shape, UpdateShape extends t.Shape>(
     request: unknown,
     initial: MessageDefinition<InitialShape>,
     update: MessageDefinition<UpdateShape>,
@@ -1996,7 +2106,7 @@ export class App {
       payload: prepared.payload,
       headers: prepared.headers,
       timeoutMs: prepared.timeoutMs,
-      priority: 0,
+      priority: prepared.priority,
       mode: RequestMode.SUBSCRIPTION,
       initialCredit: credit,
       maxResults,
@@ -2209,7 +2319,7 @@ export class App {
         reply: entry.reply,
         ...(entry.update === undefined ? {} : { update: entry.update }),
       })),
-      [...this.events.consumers(), ...this.sagas.consumers()],
+      [...this.eventRegistry.consumers(), ...this.sagas.consumers()],
     );
   }
 
@@ -2262,7 +2372,7 @@ export class App {
   }
 
   private async doStart(): Promise<void> {
-    this.events.close();
+    this.eventRegistry.close();
     this.resets.close();
     // A guarded handler without a JWKS could only ever refuse its callers, or act on claims
     // nobody verified: that is a deployment error, named at startup (library-authors/messages.md,
@@ -2393,13 +2503,13 @@ export class App {
    * only publishes is not visible here: its first `publish` fails the same way.
    */
   private checkEventStores(): void {
-    const processors = this.events.processors();
+    const processors = this.eventRegistry.processors();
     if (processors.length === 0) {
       return;
     }
     let first: string | undefined;
     for (const processor of processors) {
-      for (const type of this.events.types(processor)) {
+      for (const type of this.eventRegistry.types(processor)) {
         if (first === undefined || type < first) {
           first = type;
         }
@@ -2459,7 +2569,7 @@ export class App {
   }
 
   private localDispatcher(store: MessageStore): LocalDispatcher {
-    return new LocalDispatcher({ store, registry: this.events, sagaStage: this.sagaStage, clock: this.clock });
+    return new LocalDispatcher({ store, registry: this.eventRegistry, sagaStage: this.sagaStage, clock: this.clock });
   }
 
   /** Hands the store its clock, then prepares or checks its schema, when it implements the lifecycle. */
@@ -2496,21 +2606,21 @@ export class App {
     if (this.state !== 'started' || !this.settings.consumerEnabled || store === undefined || eventStore === undefined) {
       return;
     }
-    const consumers = this.events
+    const consumers = this.eventRegistry
       .processors()
-      .filter((processor) => this.events.types(processor).length > 0)
+      .filter((processor) => this.eventRegistry.types(processor).length > 0)
       .map((processor) => this.buildConsumer(processor));
     if (consumers.length === 0) {
       return;
     }
-    const plane = new ProcessorControl({
+    const plane = new ProcessorControlPlane({
       store,
       events: eventStore,
       resets: this.resets,
       clock: this.clock,
       buildConsumer: (processor) => this.buildConsumer(processor),
       deadLetterMode: this.settings.deadLetterMode,
-      registry: this.events,
+      registry: this.eventRegistry,
       decode: decodeMessageValue,
     });
     this.controlPlane = plane;
@@ -2519,7 +2629,7 @@ export class App {
     } catch (error) {
       this.controlPlane = undefined;
       await Promise.allSettled(consumers.map((consumer) => consumer.stop()));
-      await this.stop();
+      await this.shutdown();
       throw error;
     }
     if (this.state !== 'started') {
@@ -2545,7 +2655,7 @@ export class App {
       source: this.settings.eventsSource,
       store,
       events: eventStore,
-      registry: this.events,
+      registry: this.eventRegistry,
       ...(this.sagaStage === undefined ? {} : { sagaStage: this.sagaStage }),
       maxAttempts: this.settings.consumerMaxAttempts,
       deadLetterMode: this.settings.deadLetterMode,
@@ -2667,7 +2777,7 @@ export class App {
    * caller (the port takes no signal), so the refusal names the outcome unknown.
    */
   private async setProcessorPaused(
-    what: 'pauseProcessor' | 'resumeProcessor',
+    what: string,
     processor: string,
     paused: boolean,
     options: ProcessorPauseOptions,
@@ -2869,7 +2979,7 @@ export class App {
   }
 
   /** @internal The plane a test reads (the route test drives it through `routeForTest`). */
-  controlPlaneForTest(): ProcessorControl | undefined {
+  controlPlaneForTest(): ProcessorControlPlane | undefined {
     return this.controlPlane;
   }
 
@@ -3333,7 +3443,7 @@ export class App {
       }
       this.gathers.delete(error.requestId);
       this.clearGather(gather);
-      gather.reject(errorFromWire(gather.type, error));
+      gather.fail(errorFromWire(gather.type, error));
       return;
     }
     const stream = this.outboundStreams.get(error.requestId);
@@ -3371,7 +3481,7 @@ export class App {
     const gather = this.gathers.get(part.requestId);
     if (gather !== undefined) {
       if (gather.connection === connection) {
-        gather.parts.push(part);
+        gather.push(part);
       }
       return;
     }
@@ -3391,10 +3501,10 @@ export class App {
       this.gathers.delete(end.requestId);
       this.clearGather(gather);
       if (end.error !== undefined) {
-        gather.reject(errorFromWire(gather.type, end.error));
+        gather.fail(errorFromWire(gather.type, end.error));
         return;
       }
-      gather.resolve(assembleGather(gather, end));
+      gather.end(end);
       return;
     }
     const stream = this.outboundStreams.get(end.requestId);
@@ -3419,7 +3529,16 @@ export class App {
     } catch {
       // The stream is gone; the hub has already forgotten the gather and its targets.
     }
-    gather.reject(error);
+    gather.fail(error);
+  }
+
+  private abandonGather(id: string): void {
+    const gather = this.gathers.get(id);
+    if (gather === undefined) {
+      return;
+    }
+    this.gathers.delete(id);
+    this.clearGather(gather);
   }
 
   private clearGather(gather: PendingGather): void {
@@ -3440,7 +3559,7 @@ export class App {
       }
       this.gathers.delete(id);
       this.clearGather(gather);
-      gather.reject(new OutcomeUnknownError(`the hub stream ended before the gather of '${gather.type}' answered`));
+      gather.fail(new OutcomeUnknownError(`the hub stream ended before the gather of '${gather.type}' answered`));
     }
     for (const [id, stream] of this.outboundStreams) {
       if (stream.connection !== connection) {
@@ -3474,7 +3593,7 @@ export class App {
     for (const [id, gather] of this.gathers) {
       this.gathers.delete(id);
       this.clearGather(gather);
-      gather.reject(error);
+      gather.fail(error);
     }
     for (const [id, stream] of this.outboundStreams) {
       this.outboundStreams.delete(id);
@@ -3530,6 +3649,7 @@ export class App {
     readonly timeoutMs: number;
     readonly payload: Uint8Array;
     readonly headers: Record<string, string>;
+    readonly priority: number;
   } {
     // A reserved header is the caller's mistake: refused before anything is sent, never silently
     // overwritten (library-authors/messages.md, Request headers).
@@ -3556,7 +3676,22 @@ export class App {
       timeoutMs,
       payload: encodeMessageValue(definition, value),
       headers: this.outgoingHeaders(definition, reply, own),
+      priority: this.priorityOf(definition.type, options),
     };
+  }
+
+  /** `Request.priority`: the per-call choice, else the app's priority for the type, else 0. */
+  private priorityOf(type: string, options: SendOptions): number {
+    const value = options.priority;
+    if (value === undefined) {
+      return this.settings.priorities[type] ?? 0;
+    }
+    if (!Number.isInteger(value) || value < -2_147_483_648 || value > 2_147_483_647) {
+      throw new ConfigurationError(
+        `priority must be an integer from -2147483648 to 2147483647, got ${String(value)}`,
+      );
+    }
+    return value;
   }
 
   /**
@@ -3618,6 +3753,7 @@ export class App {
     readonly guard: number;
     readonly payload: Uint8Array;
     readonly headers: Record<string, string>;
+    readonly priority: number;
   }> {
     const prepared = this.prepareRequest(definition, reply, value, options);
     const candidates = await this.connectionsForCall(definition.type, options, mode);
@@ -3656,7 +3792,7 @@ export class App {
       payload: prepared.payload,
       headers: prepared.headers,
       timeoutMs: prepared.timeoutMs,
-      priority: 0,
+      priority: prepared.priority,
       mode: RequestMode.STREAMING,
       initialCredit: credit,
       maxResults,
@@ -3740,7 +3876,7 @@ export class App {
     kind: RequestKind,
     type: string,
     reply: MessageDefinition | undefined,
-    prepared: { readonly payload: Uint8Array; readonly headers: Record<string, string> },
+    prepared: { readonly payload: Uint8Array; readonly headers: Record<string, string>; readonly priority: number },
     options: SendOptions,
     timeoutMs: number,
     onCallerAbort: () => void,
@@ -3755,7 +3891,7 @@ export class App {
       payload: prepared.payload,
       headers: prepared.headers,
       timeoutMs,
-      priority: 0,
+      priority: prepared.priority,
     });
     return new Promise<unknown>((resolve, reject) => {
       const pending: PendingCall = {
@@ -3801,7 +3937,12 @@ export class App {
         throughHub: false,
         timeoutMs: configured,
         send: async (raw, signal) => {
-          const request = Request.create({ id: randomUUID(), kind: RequestKind.COMMAND, ...raw });
+          const request = Request.create({
+            id: randomUUID(),
+            kind: RequestKind.COMMAND,
+            priority: this.priorityOf(type, {}),
+            ...raw,
+          });
           await this.invokeLocally(local, request, undefined, undefined, signal, true);
         },
       };
@@ -3828,7 +3969,7 @@ export class App {
           RequestKind.COMMAND,
           type,
           undefined,
-          raw,
+          { ...raw, priority: this.priorityOf(type, {}) },
           { ...(raw.routingKey === undefined ? {} : { routingKey: raw.routingKey }), signal },
           timeoutMs,
           () => {},
@@ -3847,7 +3988,12 @@ export class App {
     kind: RequestKind,
     definition: MessageDefinition,
     reply: MessageDefinition,
-    prepared: { readonly timeoutMs: number; readonly payload: Uint8Array; readonly headers: Record<string, string> },
+    prepared: {
+      readonly timeoutMs: number;
+      readonly payload: Uint8Array;
+      readonly headers: Record<string, string>;
+      readonly priority: number;
+    },
     options: SendOptions,
     policy: RetryPolicy,
     onCallerAbort: () => void,
@@ -4047,7 +4193,7 @@ export class App {
       routingKey: options.routingKey ?? '',
       payload: encodeMessageValue(definition, value),
       headers: this.outgoingHeaders(definition, reply, own),
-      priority: 0,
+      priority: this.priorityOf(definition.type, options),
     });
     // The local path sees the same forwarded caller the hub path would carry.
     const caller = this.settings.forwardJwt ? currentHandlerContext()?.caller : undefined;
@@ -4351,35 +4497,216 @@ export class App {
   }
 }
 
+/** Commands: `send`. Get it as `app.commands`. */
+export class CommandBus {
+  constructor(private readonly app: App) {}
+
+  /** Sends a command built by its message definition and returns the decoded reply. */
+  send<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<t.InferShape<ReplyShape>> {
+    return this.app.sendCommand(request, reply, options);
+  }
+}
+
+/** Queries: `send`, `scatterGather`, `scatterGatherStream`, `stream` and `subscribe`. Get it as `app.queries`. */
+export class QueryBus {
+  constructor(private readonly app: App) {}
+
+  /** Sends a point query and returns the decoded answer. */
+  send<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<t.InferShape<ReplyShape>> {
+    return this.app.sendQuery(request, reply, options);
+  }
+
+  /** Sends a scatter-gather query and collects every target's answer until the hub's `ReplyEnd`. */
+  scatterGather<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): Promise<Gathered<t.InferShape<ReplyShape>>> {
+    return this.app.scatterGather(request, reply, options);
+  }
+
+  /** A scatter-gather read as the parts arrive. */
+  scatterGatherStream<ReplyShape extends t.Shape>(
+    request: unknown,
+    reply: MessageDefinition<ReplyShape>,
+    options: SendOptions = {},
+  ): AsyncIterableIterator<GatherPart<t.InferShape<ReplyShape>>> {
+    return this.app.scatterGatherStream(request, reply, options);
+  }
+
+  /** A streaming query: an async iterable of the handler's items. */
+  stream<ItemShape extends t.Shape>(
+    request: unknown,
+    item: MessageDefinition<ItemShape>,
+    options: SendOptions = {},
+  ): AsyncIterableIterator<t.InferShape<ItemShape>> {
+    return this.app.streamQuery(request, item, options);
+  }
+
+  /** A subscription query: the initial result and an async iterator of the updates. */
+  subscribe<InitialShape extends t.Shape, UpdateShape extends t.Shape>(
+    request: unknown,
+    initial: MessageDefinition<InitialShape>,
+    update: MessageDefinition<UpdateShape>,
+    options: SendOptions = {},
+  ): Promise<Subscription<t.InferShape<InitialShape>, t.InferShape<UpdateShape>>> {
+    return this.app.subscribeQuery(request, initial, update, options);
+  }
+}
+
+/** Events: `publish` through the outbox. Get it as `app.events`. */
+export class EventBus {
+  constructor(private readonly app: App) {}
+
+  /** Builds an event and appends it to the service's outbox. */
+  publish(value: unknown, options: PublishOptions = {}): Promise<void> {
+    return this.app.publishEvent(value, options);
+  }
+}
+
+/** Processor control from code: pause and resume an event processor on every instance. */
+export interface ProcessorControl {
+  pause(processor: string, options?: ProcessorPauseOptions): Promise<void>;
+  resume(processor: string, options?: ProcessorPauseOptions): Promise<void>;
+}
+
+/** One gather target's answer, decoded as the reply type; a failure is the part's error. */
+function decodeGatherPart(type: string, reply: MessageDefinition, part: ReplyPart): GatherPart<unknown> {
+  const service = part.responderService;
+  const instance = part.responderInstance;
+  let value: unknown;
+  let error: Error | undefined;
+  if (part.error !== undefined) {
+    error = errorFromWire(type, part.error);
+  } else {
+    try {
+      value = decodeMessageValue(reply, part.payload);
+    } catch (cause) {
+      error = new Error(`cannot decode the answer of ${service}/${instance}: ${messageOf(cause)}`, { cause });
+    }
+  }
+  return { service, instance, value, error };
+}
+
 /**
  * A gather's result from its parts, in arrival order, and its `ReplyEnd`. `failed` is counted from
  * the parts, so a part that does not decode counts; `targets` is the end's own count plus the
  * targets it says timed out (the hub cancels targets still working when `max_results` ends a
  * gather, and counts them nowhere).
  */
-function assembleGather(gather: PendingGather, end: ReplyEnd): Gathered<unknown> {
+function assembleGather(
+  type: string,
+  reply: MessageDefinition,
+  rawParts: readonly ReplyPart[],
+  end: ReplyEnd,
+): Gathered<unknown> {
   const parts: GatherPart<unknown>[] = [];
   let failed = 0;
-  for (const part of gather.parts) {
-    const service = part.responderService;
-    const instance = part.responderInstance;
-    let value: unknown;
-    let error: Error | undefined;
-    if (part.error !== undefined) {
-      error = errorFromWire(gather.type, part.error);
-    } else {
-      try {
-        value = decodeMessageValue(gather.reply, part.payload);
-      } catch (cause) {
-        error = new Error(`cannot decode the answer of ${service}/${instance}: ${messageOf(cause)}`, { cause });
-      }
-    }
-    if (error !== undefined) {
+  for (const part of rawParts) {
+    const decoded = decodeGatherPart(type, reply, part);
+    if (decoded.error !== undefined) {
       failed += 1;
     }
-    parts.push({ service, instance, value, error });
+    parts.push(decoded);
   }
   return { parts, targets: end.parts + end.timedOut, failed, timedOut: end.timedOut };
+}
+
+/**
+ * The async iterable of a scatter-gather stream: yields each target's answer in arrival order,
+ * raises a failure of the whole gather after the parts before it, and drops later parts without a
+ * Cancel when the caller leaves early.
+ */
+class GatherStream<T> implements AsyncIterableIterator<GatherPart<T>> {
+  private readonly queue: (
+    | { readonly kind: 'part'; readonly part: GatherPart<T> }
+    | { readonly kind: 'error'; readonly error: unknown }
+  )[] = [];
+  private waiter: (() => void) | undefined;
+  private ended = false;
+  private started = false;
+  private abandon: (() => void) | undefined;
+
+  constructor(
+    private readonly open: (stream: GatherStream<T>) => Promise<() => void>,
+  ) {}
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<GatherPart<T>> {
+    return this;
+  }
+
+  push(part: GatherPart<unknown>): void {
+    this.queue.push({ kind: 'part', part: part as GatherPart<T> });
+    this.wake();
+  }
+
+  end(): void {
+    this.ended = true;
+    this.wake();
+  }
+
+  fail(error: unknown): void {
+    this.queue.push({ kind: 'error', error });
+    this.ended = true;
+    this.wake();
+  }
+
+  private wake(): void {
+    const waiter = this.waiter;
+    this.waiter = undefined;
+    waiter?.();
+  }
+
+  async next(): Promise<IteratorResult<GatherPart<T>>> {
+    if (!this.started) {
+      this.started = true;
+      this.abandon = await this.open(this);
+    }
+    for (;;) {
+      const item = this.queue.shift();
+      if (item !== undefined) {
+        if (item.kind === 'error') {
+          this.ended = true;
+          this.release();
+          throw item.error;
+        }
+        return { value: item.part, done: false };
+      }
+      if (this.ended) {
+        this.release();
+        return { value: undefined, done: true };
+      }
+      await new Promise<void>((resolve) => {
+        this.waiter = resolve;
+      });
+    }
+  }
+
+  async return(): Promise<IteratorResult<GatherPart<T>>> {
+    this.ended = true;
+    this.release();
+    this.wake();
+    return { value: undefined, done: true };
+  }
+
+  async throw(error?: unknown): Promise<IteratorResult<GatherPart<T>>> {
+    await this.return();
+    throw error;
+  }
+
+  private release(): void {
+    const abandon = this.abandon;
+    this.abandon = undefined;
+    abandon?.();
+  }
 }
 
 /**
@@ -4491,14 +4818,14 @@ function refusalFor(entry: HandlerEntry, request: Request): Refusal | undefined 
         case 'stream':
           return {
             code: WireErrorCode.INVALID_REQUEST,
-            message: `${request.type} is a streaming query: send it with app.stream (mode STREAMING)`,
+            message: `${request.type} is a streaming query: send it with app.queries.stream (mode STREAMING)`,
           };
         case 'subscription':
           return request.id.endsWith('#0')
             ? undefined
             : {
                 code: WireErrorCode.INVALID_REQUEST,
-                message: `${request.type} is a subscription query: send it with app.subscribe (mode SUBSCRIPTION)`,
+                message: `${request.type} is a subscription query: send it with app.queries.subscribe (mode SUBSCRIPTION)`,
               };
       }
       return undefined;

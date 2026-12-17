@@ -83,7 +83,7 @@ function appHarness(
   );
   app.saga(sagaDefinition);
   t.after(async () => {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await setImmediate();
     clock.advance(5000);
     await stopping;
@@ -719,7 +719,7 @@ relayTest(
       app.eventHandler(
         SagaCommandFailed,
         (notice, context) => received.push([processor, notice, context.correlationId]),
-        { processor },
+        { processingGroup: processor },
       );
     }
     assert.equal(
@@ -803,7 +803,7 @@ relayTest(
       attempts.push(clock.now());
       throw new Error('ordinary notice handler failed');
     });
-    app.eventHandler(SagaCommandFailed, () => succeeded.push(clock.now()), { processor: 'reports' });
+    app.eventHandler(SagaCommandFailed, () => succeeded.push(clock.now()), { processingGroup: 'reports' });
     await queue.record([entry('a', 0)]);
     await app.start();
     await until(() => attempts.length === 1, 'notice invoked at once');
@@ -849,14 +849,14 @@ relayTest('shutdown abandons a hung ordinary notice delivery and keeps its marke
   await app.start();
   try {
     const signal = await entered.promise;
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     clock.advance(5000);
     await until(() => signal.aborted, 'notice handler was signalled');
     await Promise.race([stopping, setImmediate().then(() => assert.fail('an uncooperative notice held shutdown'))]);
     assert.equal(clock.pendingTimers(), 0);
   } finally {
     release.resolve();
-    await app.stop();
+    await app.shutdown();
   }
   assert.ok((await lateWrite.promise) instanceof Error, 'abandoned ambient write was refused');
   await setImmediate();
@@ -888,14 +888,14 @@ relayTest(
         staleHandler.resolve();
         await resumeStale.promise;
       },
-      { processor: 'reports' },
+      { processingGroup: 'reports' },
     );
     peer.app.eventHandler(
       SagaCommandFailed,
       () => {
         throw new Error('peer delivery failed');
       },
-      { processor: 'audit' },
+      { processingGroup: 'audit' },
     );
     await old.queue.record([entry('a', 0)]);
     await old.app.start();
@@ -912,7 +912,7 @@ relayTest(
       assert.deepEqual(await retry.promise, ['a:0', 1, 1061]);
     } finally {
       resumeStale.resolve();
-      await old.app.stop();
+      await old.app.shutdown();
     }
     assert.deepEqual(effects, ['default']);
     assert.equal(await store.processed.exists('notice-effect'), true);
@@ -978,7 +978,7 @@ for (const lease of [60, 1]) {
       assert.deepEqual(counts, [[Charge.type, 'NO_HANDLER']]);
       assert.equal(await queue.claimDueNotice(100_000, 200_000), undefined);
     } finally {
-      const stopping = app.stop();
+      const stopping = app.shutdown();
       for (const handler of handlers) handler.release.resolve();
       await stopping;
     }
@@ -1067,7 +1067,7 @@ for (const [path, lateAt] of [
           await pause();
           await store.processed.record({ id: 'late-effect', type: Charge.type, processedAtMs: lateAt });
         },
-        { processor: 'reports' },
+        { processingGroup: 'reports' },
       );
     } else {
       await store.sagas.sagas.insert({
@@ -1099,7 +1099,7 @@ for (const [path, lateAt] of [
       resume.resolve();
     }
     if (lateAt < 30) assert.equal(await until(() => settlements[0], 'notice settled'), 'scheduleNoticeRetry');
-    await app.stop();
+    await app.shutdown();
     assert.deepEqual(counts, []);
     if (ordinary) {
       assert.equal(await store.processed.exists('early-effect'), true);

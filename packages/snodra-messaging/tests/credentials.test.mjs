@@ -53,7 +53,7 @@ function newApp(settings, farm, clock, extra = {}) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -571,7 +571,7 @@ appTest('ready is refused before start, after stop and without a hub', async () 
   );
   await hubless.start();
   await assert.rejects(hubless.ready(1000), (error) => error instanceof RegistrationClosedError);
-  await hubless.stop();
+  await hubless.shutdown();
 
   await assert.rejects(app.ready(0), (error) => error instanceof ConfigurationError);
 });
@@ -597,7 +597,7 @@ appTest('ready times out while no ack arrives', async () => {
   clock.advance(100);
   await assert.rejects(waiting, (error) => error instanceof NeverSentError && /within 100 ms/.test(error.message));
   assert.equal(hubs.length, 1);
-  await holding.stop();
+  await holding.shutdown();
 });
 
 appTest('ready rejects at once on a refusal while the loop keeps retrying it', async () => {
@@ -610,7 +610,7 @@ appTest('ready rejects at once on a refusal while the loop keeps retrying it', a
     refusedApp.ready(5000),
     (error) => error instanceof Rejected && error.rejectionCode === 'ALREADY_EXISTS',
   );
-  await refusedApp.stop();
+  await refusedApp.shutdown();
 
   // The access refusal is reported the same way; the retry goes on and a later ready() resolves.
   const retried = hubFarm({}, (hub, index) => {

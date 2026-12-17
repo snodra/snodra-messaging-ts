@@ -17,7 +17,7 @@ function track(app, hub) {
 }
 test.afterEach(async () => {
   for (const { app, hub } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     void hub.halfClosed.then(() => hub.end());
     try {
       await stopping;
@@ -43,7 +43,7 @@ async function flush() {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -233,7 +233,7 @@ appTest('a subscription declares its response override as the pair document', as
   });
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.subscriptionHandler(Watch, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
+  app.subscriptionQueryHandler(Watch, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
 
   await app.start();
   await flush();
@@ -296,7 +296,7 @@ appTest('the contracts carry the specification golden documents', async () => {
   assert.deepEqual(JSON.parse(decoder.decode(contract.payloadSchema)), goldenPayload);
   assert.equal(decoder.decode(contract.responseSchema), canonicalJson(goldenReply));
   assert.deepEqual(JSON.parse(decoder.decode(contract.responseSchema)), goldenReply);
-  await app.stop();
+  await app.shutdown();
 });
 
 // ---- local refusals -------------------------------------------------------------------------
@@ -365,7 +365,7 @@ const WatchOrder = message('fixtures.WatchOrder', { shape: t.object({ orderId: t
 appTest('a streaming query declares its item type as the response', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.streamHandler(GetOrder, Order, async function* () {
+  app.streamingQueryHandler(GetOrder, Order, async function* () {
     yield { orderId: 'o-1', total: 1 };
   });
 
@@ -385,7 +385,7 @@ appTest('a streaming query declares its item type as the response', async () => 
 appTest('a subscription declares the pair document and the subscription flag', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.subscriptionHandler(WatchOrder, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
+  app.subscriptionQueryHandler(WatchOrder, { initial: Order, update: Order }, () => ({ orderId: 'o-1', total: 1 }));
 
   await app.start();
   await flush();
@@ -418,7 +418,7 @@ appTest('a subscription whose initial or update type carries a checked-in schema
     shape: t.object({ orderId: t.string() }),
     schema: '{"title":"fixtures.CheckedInitial","type":"object"}',
   });
-  app.subscriptionHandler(WatchOrder, { initial: Checked, update: Order }, () => ({ orderId: 'o-1' }));
+  app.subscriptionQueryHandler(WatchOrder, { initial: Checked, update: Order }, () => ({ orderId: 'o-1' }));
 
   assert.throws(
     () => app.contracts(),

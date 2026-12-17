@@ -97,12 +97,12 @@ consumerTest(
     app.saga(
       shippingSaga(async (_state, value) => {
         await Promise.resolve();
-        assert.throws(() => app.send(value, OrderShipped), SagaError);
-        assert.throws(() => app.query(value, OrderShipped), SagaError);
-        assert.throws(() => app.stream(value, OrderShipped), SagaError);
-        await assert.rejects(app.publish(value), SagaError);
-        await assert.rejects(app.gather(value, OrderShipped), SagaError);
-        await assert.rejects(app.subscribe(value, OrderShipped, OrderShipped), SagaError);
+        assert.throws(() => app.commands.send(value, OrderShipped), SagaError);
+        assert.throws(() => app.queries.send(value, OrderShipped), SagaError);
+        assert.throws(() => app.queries.stream(value, OrderShipped), SagaError);
+        await assert.rejects(app.events.publish(value), SagaError);
+        await assert.rejects(app.queries.scatterGather(value, OrderShipped), SagaError);
+        await assert.rejects(app.queries.subscribe(value, OrderShipped, OrderShipped), SagaError);
         ran += 1;
       }),
     );
@@ -116,7 +116,7 @@ consumerTest(
       assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:right'), true);
       assert.equal(await store.processed.exists('processor:default:right'), false);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -152,7 +152,7 @@ consumerTest(
     try {
       assert.deepEqual(app.contracts().events, []);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
     const state = { acks: [] };
     const running = newApp({
@@ -168,7 +168,7 @@ consumerTest(
       assert.equal(await running.store.sagas.markers.exists('saga:orders.Shipping:disabled'), false);
       assert.deepEqual(await running.store.sagas.failures.list(), []);
     } finally {
-      await running.app.stop();
+      await running.app.shutdown();
     }
   },
 );
@@ -247,7 +247,7 @@ consumerTest(
         ['parked', 'parked'],
       );
     } finally {
-      const stopping = app.stop();
+      const stopping = app.shutdown();
       await hub.halfClosed;
       hub.end();
       await stopping;
@@ -296,7 +296,7 @@ consumerTest('a replay does not run stage 2, including a replay sequenced behind
     );
     assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:e-3'), false);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -344,7 +344,7 @@ consumerTest(
       assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:first'), false);
       assert.equal(await store.sagas.markers.exists('saga:orders.Shipping:next'), true);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -511,7 +511,7 @@ consumerTest('a delivery runs the handlers and records the marker, and the ack w
     assert.equal(marker.processedAtMs, 0);
     assert.equal(await store.processed.exists(`processor:default:${id}`), true);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -544,7 +544,7 @@ consumerTest('an existing marker skips the handlers, counts a duplicate and stil
     assert.equal(telemetry.handled[0].processor, 'default');
     assert.equal(state.acks.length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -563,7 +563,7 @@ consumerTest('a type no handler handles is acknowledged, counted skipped and run
     assert.equal(telemetry.handled.length, 0);
     assert.equal(state.acks.length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -597,7 +597,7 @@ consumerTest('another version of a type is skipped and acknowledged, a malformed
     assert.equal(letters[0].attempts, 0);
     assert.equal(letters[0].error.type, 'InvalidMessage');
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -617,7 +617,7 @@ consumerTest('an absent version reads as 1 and is handled', async () => {
     await waitFor(() => calls === 1, 'the record to be handled');
     assert.deepEqual(telemetry.consumed, [{ processor: 'default', type: 'orders.OrderPlaced', outcome: 'handled' }]);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -678,7 +678,7 @@ consumerTest('a payload that does not decode, and one above 2^53, are parked wit
     // Both were acknowledged: a payload no handler can read never redelivers.
     assert.equal(state.acks.length, 2);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -723,7 +723,7 @@ consumerTest('a failing handler is retried once a second, not sooner, and then p
     assert.equal(letters[0].expireAtMs, clock.now() + 2_592_000_000);
     assert.equal(letters[0].replay, false);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -734,7 +734,7 @@ consumerTest('a handler that publishes joins the same transaction, so a rollback
   let calls = 0;
   app.eventHandler(OrderPlaced, async (payload) => {
     calls += 1;
-    await app.publish(OrderShipped({ orderId: payload.orderId }));
+    await app.events.publish(OrderShipped({ orderId: payload.orderId }));
     throw new Error('the handler failed after publishing');
   });
   try {
@@ -749,7 +749,7 @@ consumerTest('a handler that publishes joins the same transaction, so a rollback
     assert.equal(await store.outbox.pending(), 0);
     assert.equal(await store.processed.exists(`processor:default:${id}`), false);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -759,7 +759,7 @@ consumerTest('a handler that publishes commits its event with the marker', async
   const { app, eventStore } = newApp({ clock, store });
   let handled = false;
   app.eventHandler(OrderPlaced, async (payload) => {
-    await app.publish(OrderShipped({ orderId: payload.orderId }), { key: payload.orderId });
+    await app.events.publish(OrderShipped({ orderId: payload.orderId }), { key: payload.orderId });
     handled = true;
   });
   try {
@@ -776,7 +776,7 @@ consumerTest('a handler that publishes commits its event with the marker', async
     assert.equal(entry.headers[EVENT_HEADERS.userId], 'user-1');
     assert.equal(entry.headers[EVENT_HEADERS.correlationId], `correlation-${id}`);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -840,7 +840,7 @@ consumerTest('a failing subscription is joined again after a doubling backoff', 
     assert.deepEqual(eventStore.subscribes, [0, 1000, 3000]);
   } finally {
     process.emitWarning = original;
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -879,7 +879,7 @@ consumerTest('a next() that never answers is abandoned on stop, and its timer do
   app.eventHandler(OrderPlaced, () => {});
   await app.start();
   await waitFor(() => nextCalls === 1, 'the first read');
-  await app.stop();
+  await app.shutdown();
   assert.ok(closes >= 1);
   assert.equal(nextCalls, 1);
   assert.equal(clock.pendingTimers(), 0);
@@ -950,7 +950,7 @@ consumerTest('a wait dropped mid-run carries the read, so the event still runs i
     assert.deepEqual(acks, [{ segment: '0', position: '0' }]);
     await waitFor(() => nextCalls === 2, 'the second read');
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
   // The only read abandoned is the one stop left behind: the second read was started after the
   // first event was handled, and stop abandoned it.
@@ -978,7 +978,7 @@ consumerTest('one event type reaches two processors and a failure in one leaves 
     () => {
       billingCalls += 1;
     },
-    { processor: 'billing' },
+    { processingGroup: 'billing' },
   );
   try {
     await app.start();
@@ -999,7 +999,7 @@ consumerTest('one event type reaches two processors and a failure in one leaves 
     ]);
     assert.equal(await (await store.deadLetters.list('default')).length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1030,7 +1030,7 @@ consumerTest('eventConsumed is once per record and eventHandled times every stag
       assert.equal(typeof record.seconds, 'number');
     }
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1125,7 +1125,7 @@ consumerTest('a handler that blocks the event loop warns once and the healthy st
     assert.deepEqual(app.hubIds(), ['hub-1']);
   } finally {
     process.emitWarning = original;
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await hub.halfClosed;
     hub.end();
     await stopping;
@@ -1206,7 +1206,7 @@ consumerTest('a subscription that delivered a record starts its re-subscribe wai
     assert.deepEqual(subscribes, [0, 1000, 2000]);
   } finally {
     process.emitWarning = original;
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1243,7 +1243,7 @@ consumerTest('a record without a type header is parked INVALID and never blocks 
     // An INVALID letter never blocks its key: a later record of it runs its handlers.
     assert.equal(await store.deadLetters.head('default', 'o-1'), undefined);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1276,7 +1276,7 @@ consumerTest('the subscription is <prefix>.<processor> on the events source', as
 
   const prefixed = newApp({ clock, eventStore, settings: { subscriptionPrefix: 'orders' } });
   prefixed.app.eventHandler(OrderPlaced, () => {});
-  prefixed.app.eventHandler(OrderPlaced, () => {}, { processor: 'billing' });
+  prefixed.app.eventHandler(OrderPlaced, () => {}, { processingGroup: 'billing' });
   try {
     await prefixed.app.start();
     await waitFor(() => specs.length === 2, 'both processors to subscribe');
@@ -1285,7 +1285,7 @@ consumerTest('the subscription is <prefix>.<processor> on the events source', as
       assert.equal(spec.source, 'snodra.events');
     }
   } finally {
-    await prefixed.app.stop();
+    await prefixed.app.shutdown();
   }
 
   specs.length = 0;
@@ -1298,7 +1298,7 @@ consumerTest('the subscription is <prefix>.<processor> on the events source', as
     assert.equal(specs[0].name, 'orders-service.default');
     assert.equal(specs[0].source, 'snodra.events');
   } finally {
-    await unprefixed.app.stop();
+    await unprefixed.app.shutdown();
   }
 });
 
@@ -1329,7 +1329,7 @@ consumerTest('the skipped-version table stops at 1024 and reports it once', asyn
     );
   } finally {
     process.emitWarning = original;
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1363,7 +1363,7 @@ consumerTest('a store that resolves no subscription is reported, not an unhandle
     );
   } finally {
     process.emitWarning = original;
-    await app.stop();
+    await app.shutdown();
   }
   assert.equal(clock.pendingTimers(), 0);
 });
@@ -1410,7 +1410,7 @@ consumerTest(
       // The key's head is the failed record, not the sequenced one behind it.
       assert.equal(await store.deadLetters.head('default', 'k-1'), head.id);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -1445,7 +1445,7 @@ consumerTest('a redelivery of a record whose own letter is parked is acknowledge
     );
     assert.equal((await lettersOf(store)).length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1470,7 +1470,7 @@ consumerTest('a letter parked inside a handler transaction that rolls back stays
     assert.equal(await store.processed.exists(`processor:default:${id}`), false);
     assert.equal((await store.deadLetters.list('default')).length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1507,7 +1507,7 @@ consumerTest('mode log keeps level 2: a record that exhausts its attempts is log
     assert.deepEqual(telemetry.consumed[1], { processor: 'default', type: 'other', outcome: 'failed' });
     assert.equal((await store.deadLetters.list('default')).length, 0);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1568,7 +1568,7 @@ consumerTest('mode event-store publishes to the dead-letter source with the six 
     assert.equal(letter.headers[EVENT_HEADERS.userId], 'user-1');
     assert.deepEqual(JSON.parse(new TextDecoder().decode(letter.payload)), { orderId: 'o-1', quantity: 1 });
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1596,7 +1596,7 @@ consumerTest(
       assert.match(letter.headers['snodra-dlt-error'], /^InvalidMessage: record without type header$/);
       assert.equal(letter.headers[EVENT_HEADERS.id], undefined);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -1665,7 +1665,7 @@ consumerTest(
       assert.equal((await store.deadLetters.list('default')).length, 0);
     } finally {
       process.emitWarning = original;
-      await app.stop();
+      await app.shutdown();
     }
     assert.equal(clock.pendingTimers(), 0);
   },
@@ -1806,7 +1806,7 @@ consumerTest(
       // handlers ran only once (for the first record, not the SEQUENCED second).
       assert.equal(calls, 1);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -2201,14 +2201,14 @@ consumerTest('two processors of one type are independent: one failing does not s
     () => {
       throw new Error('processor a failed');
     },
-    { processor: 'a' },
+    { processingGroup: 'a' },
   );
   app.eventHandler(
     OrderPlaced,
     () => {
       otherRan += 1;
     },
-    { processor: 'b' },
+    { processingGroup: 'b' },
   );
   try {
     await app.start();
@@ -2220,7 +2220,7 @@ consumerTest('two processors of one type are independent: one failing does not s
     );
     assert.deepEqual(await store.deadLetters.list('b'), []);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -2257,7 +2257,7 @@ consumerTest(
       assert.equal(gauges.processors[0].state, 'failing', 'the failure is inside its window');
       assert.equal(clock.now(), 0);
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );
@@ -2281,6 +2281,6 @@ consumerTest('the letter count is sampled every 30 s', async () => {
     clock.advance(DEAD_LETTER_SAMPLE_MS);
     await waitFor(() => telemetry.gauges().processors[0].deadLetters === 0, 'the 30 s sample');
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });

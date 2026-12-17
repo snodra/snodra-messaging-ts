@@ -4,11 +4,18 @@ export type {
   Gathered,
   GatherPart,
   HandlerOptions,
+  ProcessorPauseOptions,
   SendOptions,
   Subscription,
   Updates,
 } from './app.js';
-export { App } from './app.js';
+export {
+  App,
+  CommandBus,
+  EventBus,
+  ProcessorControl,
+  QueryBus,
+} from './app.js';
 export type { AuthKind, AuthStatus } from './auth.js';
 export type { Caller, HandlerContext } from './context.js';
 export type { Contracts, EventContract, MessageContract } from './contracts.js';
@@ -36,6 +43,21 @@ export {
   UnauthenticatedError,
 } from './errors.js';
 export type { EventHandlerOptions, PublishOptions, ResetContext } from './events.js';
+export {
+  envDuration,
+  envFlag,
+  envInteger,
+  envIntegerMap,
+  envMap,
+  envNumber,
+  envValue,
+  parseFlag,
+  parseInteger,
+  parseNumber,
+  refuseOldNames,
+  unitFormOf,
+} from './env.js';
+export type { DurationBounds } from './env.js';
 export type {
   Assigned,
   Capability,
@@ -93,6 +115,8 @@ export type { Guard } from './guards.js';
 export { authenticated, callerMatches, messageMatches, role } from './guards.js';
 export { INGRESS_MARKER_PREFIX } from './internal/ingress.js';
 export { checkOutboxPayload, MAX_PAYLOAD_DEPTH } from './internal/outbox-payload.js';
+export { DeadLetterAdmin } from './internal/letters.js';
+export type { RetryAllResult, RetryResult, RetryResultKind } from './internal/letters.js';
 export type { SagaFailures } from './internal/saga-failures.js';
 export type { StoreWorkOwner } from './internal/transaction.js';
 export { selfTrackingStorePort, storeAdmission, trackStoreOperation, trackStorePort } from './internal/transaction.js';
@@ -105,6 +129,7 @@ export type {
   SagaCommandFailedReason,
   SagaCommandFailedValue,
   SagaContext,
+  SagaDeadlines,
   SagaDefinition,
   SagaEventOptions,
   SagaHandler,

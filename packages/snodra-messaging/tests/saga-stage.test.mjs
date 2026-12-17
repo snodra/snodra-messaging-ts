@@ -53,7 +53,7 @@ stageTest(
       .start(Order, { association: 'id' }, (state) => {
         state.count += 10;
       })
-      .on(Remove, { association: 'id' }, (_state, event, ctx) => ctx.removeAssociation('id', event.id));
+      .on(Remove, { association: 'id' }, (_state, event, ctx) => ctx.removeAssociationWith('id', event.id));
     const { stage, store, outcomes } = await setup(def);
     await deliver(stage, 'start');
     const [started] = await live(store);
@@ -79,8 +79,8 @@ stageTest('forceNew adds a keyless instance; a start can also remove its own sta
   const def = definition()
     .start(Order, { association: 'id' }, (_state, event, ctx) => {
       if (event.id === 'discard') {
-        ctx.removeAssociation('id', event.id);
-        ctx.associate('other', 'kept');
+        ctx.removeAssociationWith('id', event.id);
+        ctx.associateWith('other', 'kept');
       }
     })
     .start(Remove, { association: 'id', forceNew: true }, () => {});
@@ -95,7 +95,7 @@ stageTest('forceNew adds a keyless instance; a start can also remove its own sta
 stageTest('handlers route independently by field, header, or derivation; blank values match nothing', async () => {
   const seen = [];
   const def = definition()
-    .start(Order, { association: 'id' }, (_state, event, ctx) => ctx.associate('tracking', `ref-${event.id}`))
+    .start(Order, { association: 'id' }, (_state, event, ctx) => ctx.associateWith('tracking', `ref-${event.id}`))
     .on(Remove, { association: 'id' }, (_state, _event, ctx) => seen.push(['field', ctx.sagaId]))
     .on(Remove, { header: 'tracking' }, (_state, _event, ctx) => seen.push(['header', ctx.sagaId]))
     .on(Remove, { key: 'id', value: (_event, headers) => headers.derived }, (_state, _event, ctx) => {
@@ -169,7 +169,7 @@ stageTest('a throwing handler rolls back its marker and every effect before park
     sagaId = ctx.sagaId;
     state.count = 8;
     ctx.send(Charge(event));
-    deadlineId = ctx.schedule('payment', { afterMs: 42 });
+    deadlineId = ctx.deadlines.schedule('payment', { afterMs: 42 });
     throw new Error('handler broke');
   });
   const store = new MemoryStore();
@@ -287,11 +287,11 @@ stageTest(
       .start(Order, { association: 'id' }, (_state, event, ctx) => {
         ctx.send(Charge(event), { reply: Reply, routingKey: 'route' });
         ctx.publish(Order(event), { key: 'o-1' });
-        deadline = ctx.schedule('payment', { afterMs: 42 }, Reply({}));
+        deadline = ctx.deadlines.schedule('payment', { afterMs: 42 }, Reply({}));
       })
       .on(Remove, { association: 'id' }, (_state, event, ctx) => {
         ctx.send(Charge(event));
-        endedDeadline = ctx.schedule('payment', { at: new Date(43) });
+        endedDeadline = ctx.deadlines.schedule('payment', { at: new Date(43) });
         ctx.end();
       });
     const { stage, store } = await setup(def);
@@ -333,9 +333,9 @@ stageTest(
     const def = definition().start(Order, { association: 'id' }, (_state, event, ctx) => {
       assert.throws(() => ctx.publish(Order({ id: '\ud800' })), MessageStoreInvalidMessageError);
       assert.throws(() => ctx.send({}), TypeError);
-      assert.throws(() => ctx.schedule('payment', { afterMs: Infinity }), RangeError);
-      assert.throws(() => ctx.schedule('payment', { at: new Date(NaN) }), RangeError);
-      assert.throws(() => ctx.schedule('payment', { afterMs: 1 }, {}), TypeError);
+      assert.throws(() => ctx.deadlines.schedule('payment', { afterMs: Infinity }), RangeError);
+      assert.throws(() => ctx.deadlines.schedule('payment', { at: new Date(NaN) }), RangeError);
+      assert.throws(() => ctx.deadlines.schedule('payment', { afterMs: 1 }, {}), TypeError);
       for (let index = 0; index < 999; index += 1) ctx.send(Charge(event));
       assert.throws(() => ctx.send(Charge(event)), SagaError);
     });
@@ -436,7 +436,7 @@ stageTest('the stage can reapply a parked event once and fires deadlines and not
   const def = definition()
     .start(Order, { association: 'id' }, (_state, _event, ctx) => {
       if (shouldFail) throw new Error('not yet');
-      deadlineId = ctx.schedule('payment', { afterMs: 10 }, Charge({ id: 'payload' }));
+      deadlineId = ctx.deadlines.schedule('payment', { afterMs: 10 }, Charge({ id: 'payload' }));
     })
     .deadline('payment', { payload: Charge }, (state, payload, ctx) => {
       state.count += 1;

@@ -92,7 +92,7 @@ function appHarness(t, def, { store = new MemoryStore(), clock = fakeClock(), se
   );
   if (def !== undefined) app.saga(def);
   t.after(async () => {
-    await app.stop();
+    await app.shutdown();
     assert.equal(clock.pendingTimers(), 0);
   });
   return { app, store, clock, deadlines: store.sagas.deadlines, gauges: () => gauges() };
@@ -142,7 +142,7 @@ for (const hubEnabled of [false, true]) {
     const { app, store, deadlines, clock } = appHarness(t, payment(), {
       settings: { hubEnabled, ...(hubEnabled ? { hubAddress: 'static://hub:7000' } : {}), outboxEnabled: true },
       observe: (started) => {
-        stopping = started.stop();
+        stopping = started.shutdown();
       },
       dial: () => {
         dials += 1;
@@ -170,7 +170,7 @@ deadlineTest('stop from the outbox subscription hook prevents later startup work
   const { app, store, deadlines } = appHarness(t, payment(), { settings: { outboxEnabled: true } });
   const subscribe = store.outbox.onAppend.bind(store.outbox);
   t.mock.method(store.outbox, 'onAppend', (listener) => {
-    stopping = app.stop();
+    stopping = app.shutdown();
     return subscribe(listener);
   });
   const claims = t.mock.method(deadlines, 'claimDue');
@@ -212,14 +212,14 @@ for (const method of ['findScheduled', 'findById', 'markFired']) {
     let stopping;
     try {
       await entered.promise;
-      stopping = app.stop().then(() => {
+      stopping = app.shutdown().then(() => {
         stopped = true;
       });
       await setImmediate();
       assert.equal(stopped, false);
     } finally {
       release.resolve();
-      await (stopping ?? app.stop());
+      await (stopping ?? app.shutdown());
     }
     assert.equal(calls, 0);
     assert.equal(next?.mock.callCount() ?? 0, 0);
@@ -253,14 +253,14 @@ deadlineTest('stop waits for an issued commit and keeps its successful result', 
   let stopped = false;
   try {
     await committing.promise;
-    stopping = app.stop().then(() => {
+    stopping = app.shutdown().then(() => {
       stopped = true;
     });
     await setImmediate();
     assert.equal(stopped, false);
   } finally {
     release.resolve();
-    await (stopping ?? app.stop());
+    await (stopping ?? app.shutdown());
   }
   assert.equal((await store.sagas.sagas.findById('payment')).version, 1);
   assert.equal(await deadlines.findScheduled('due'), undefined);
@@ -473,7 +473,7 @@ deadlineTest(
       calls += 1;
       state.count += 1;
       ctx.send(Order({ id: ctx.sagaId }));
-      followUp = ctx.schedule('later', { afterMs: 100 });
+      followUp = ctx.deadlines.schedule('later', { afterMs: 100 });
     });
     const { store, clock, fired, deadlines, scheduler } = await harness(t, def);
     await seed(store);
@@ -569,7 +569,7 @@ deadlineTest('the app exposes deadline samples and uses its configured poll inte
   clock.advance(1);
   await setImmediate();
   assert.deepEqual([...gauges().deadlinesDue], [['timeout', 0]]);
-  await app.stop();
+  await app.shutdown();
   assert.equal(clock.pendingTimers(), 0);
 });
 
@@ -583,7 +583,7 @@ deadlineTest('the app does not poll without an enabled saga', async (t) => {
     const count = t.mock.method(deadlines, 'countOverdueByName');
     await app.start();
     await setImmediate();
-    await app.stop();
+    await app.shutdown();
     assert.equal(claim.mock.callCount(), 0);
     assert.equal(count.mock.callCount(), 0);
   }
@@ -621,7 +621,7 @@ deadlineTest('app stop gives a firing that ignores its signal five seconds, then
     await setImmediate();
     assert.equal((await deadlines.findScheduled('first')).claimedUntilMs, 30_000);
     const signal = await entered.promise;
-    stopping = app.stop();
+    stopping = app.shutdown();
     clock.advance(4_999);
     assert.equal(await settled(stopping), false);
     assert.equal(signal.aborted, true);
@@ -631,7 +631,7 @@ deadlineTest('app stop gives a firing that ignores its signal five seconds, then
     await stopping;
   } finally {
     release.resolve();
-    await (stopping ?? app.stop());
+    await (stopping ?? app.shutdown());
   }
   assert.equal((await store.sagas.sagas.findById('payment')).version, 0);
   assert.equal((await deadlines.findScheduled('first')).claimedUntilMs, 30_000);
@@ -643,7 +643,7 @@ deadlineTest('a deadline handler cannot stop its own app', async (t) => {
   const refused = Promise.withResolvers();
   let selfStop;
   const def = payment().deadline('timeout', {}, async (state) => {
-    selfStop = app.stop();
+    selfStop = app.shutdown();
     selfStop.catch(() => {});
     refused.resolve();
     await selfStop.catch(() => {});
@@ -658,7 +658,7 @@ deadlineTest('a deadline handler cannot stop its own app', async (t) => {
   await setImmediate();
   assert.equal(await deadlines.findScheduled('due'), undefined);
   assert.equal((await store.sagas.sagas.findById('payment')).version, 1);
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   assert.equal(await settled(stopping), true);
   await stopping;
   assert.equal(clock.pendingTimers(), 0);
@@ -687,7 +687,7 @@ deadlineTest('app stop awaits an issued claim but starts neither a firing nor a 
     assert.equal(claim.mock.callCount(), 1);
     await entered.promise;
     let stopped = false;
-    stopping = app.stop().then(() => {
+    stopping = app.shutdown().then(() => {
       stopped = true;
     });
     clock.advance(60_000);
@@ -695,7 +695,7 @@ deadlineTest('app stop awaits an issued claim but starts neither a firing nor a 
     assert.equal(stopped, false);
   } finally {
     release.resolve();
-    await (stopping ?? app.stop());
+    await (stopping ?? app.shutdown());
   }
   assert.ok((await deadlines.findScheduled('due')).claimedBy);
   assert.equal(claim.mock.callCount(), 1);
@@ -716,7 +716,7 @@ deadlineTest('a stopped app reads no saga gauges', async (t) => {
   const live = gauges();
   assert.equal(live.sagasSampled, true);
   assert.deepEqual([...live.deadlinesDue], [['timeout', 1]]);
-  await app.stop();
+  await app.shutdown();
   const stopped = gauges();
   assert.deepEqual(
     [stopped.sagasSampled, [...stopped.sagasActive], stopped.sagaDispatchPending, [...stopped.deadlinesDue]],

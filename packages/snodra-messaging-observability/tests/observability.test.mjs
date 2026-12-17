@@ -582,7 +582,7 @@ function paymentSaga() {
     .start(Placed, { association: 'id' }, (state, event, ctx) => {
       state.id = event.id;
       if (event.id === 'one') ctx.send(Refund({}));
-      if (event.id === 'late') ctx.schedule('expire', { afterMs: 1000 });
+      if (event.id === 'late') ctx.deadlines.schedule('expire', { afterMs: 1000 });
     })
     .on(Paid, { association: 'id', end: true }, () => {})
     .deadline('expire', { end: true }, () => {});
@@ -605,7 +605,7 @@ function sagaApp(context, telemetry, { store = new MemoryStore(), settings = {},
   );
   for (const def of defs) app.saga(def);
   context.after(async () => {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await setImmediate();
     clock.advance(5000);
     await stopping;
@@ -675,10 +675,10 @@ level4Test('the saga, deadline and external-call counters record through a real 
     );
   }, 'every saga instrument recorded');
 
-  assert.deepEqual(await app.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
+  assert.deepEqual(await app.commands.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
     number: 1,
   });
-  assert.deepEqual(await app.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
+  assert.deepEqual(await app.commands.send(Charge({ id: 'x' }), Receipt, { headers: { 'idempotency-key': 'k' } }), {
     number: 1,
   });
   byName = await collect(sink);
@@ -930,7 +930,7 @@ level4Test('a stopped app reports no saga gauge series', async (context) => {
   assert.deepEqual(valuesOf(byName.get('snodra.deadlines.due'), 'name'), { expire: 1 });
   assert.equal(byName.has('snodra.saga.dispatch.pending'), true);
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await setImmediate();
   clock.advance(5000);
   await stopping;

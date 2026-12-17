@@ -156,7 +156,7 @@ should use TLS instead.
   frozen layout has no version column). A read outside a transaction locks nothing. A retry deletes the failure in
   its transaction before it runs the handler, so the row stays locked for the whole handler: `sagaFailures.discard`,
   or a second instance retrying the same parked event, waits for it — on PostgreSQL with no bound, on MySQL until
-  `innodb_lock_wait_timeout` (50 s by default) ends it with `MessageStoreConflictError` — and `app.stop()` waits with
+  `innodb_lock_wait_timeout` (50 s by default) ends it with `MessageStoreConflictError` — and `app.shutdown()` waits with
   it. This is Kotlin's and Python's behaviour; `MemoryStore` does not wait.
 
 ### Limits

@@ -194,7 +194,7 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   (`MessageStoreConflictError`), even for a replacement identical to the original. A write outside a transaction to a
   failure a running retry has deleted waits for that retry's transaction to end and then finds it gone: a retry
   deletes the failure before it runs the handler, so `sagaFailures.discard`, or a failed retry's bookkeeping on
-  another instance, waits for the whole handler, and `app.stop()` waits with it. `MemoryStore` does not wait. A
+  another instance, waits for the whole handler, and `app.shutdown()` waits with it. `MemoryStore` does not wait. A
   `sagaFailures.discard` of the very failure being retried, called from inside that retry's own handler, waits for
   the transaction it is running in: it blocks until the server's transaction lifetime limit
   (`transactionLifetimeLimitSeconds`, 60 s by default) aborts the retry, and then the retry fails with that abort.

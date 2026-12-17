@@ -97,7 +97,7 @@ async function waitFor(done, what, ms = 3000) {
 }
 
 async function stopApp(app, hubs, clock) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   for (const hub of hubs.all()) {
     void hub.halfClosed.then(() => hub.end());
   }
@@ -163,7 +163,7 @@ function incoming(type, payload, id) {
 
 /** Answers the one request any hub of the farm holds unanswered, and resolves the call. */
 async function ask(app, hubs, value, options = {}, payload = receipt()) {
-  const call = app.send(value, OrderReceipt, options);
+  const call = app.commands.send(value, OrderReceipt, options);
   for (let attempt = 0; attempt < 20; attempt += 1) {
     await flush();
     for (const hub of hubs.all()) {
@@ -206,7 +206,7 @@ appTest('unkeyed requests go round-robin over the acknowledged hubs', async () =
 
   const seen = [];
   for (let i = 0; i < 4; i += 1) {
-    const call = app.send(placeOrder(`o-${i}`), OrderReceipt);
+    const call = app.commands.send(placeOrder(`o-${i}`), OrderReceipt);
     await flush();
     for (const list of hubs.perTarget.values()) {
       const request = requests(list[0]).find((entry) => !seen.includes(entry.id));
@@ -283,7 +283,7 @@ appTest('a request the hub routes before its ack is served before the ack', asyn
   b.releaseRegisters();
   await flush();
   assert.equal(served, 1);
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   for (const hub of made.values()) {
     void hub.halfClosed.then(() => hub.end());
   }
@@ -526,7 +526,7 @@ appTest('every status tick carries one ProcessorStatus per started processor, th
     { clock, store, eventStore, random: () => 0.5 },
   );
   app.eventHandler(PlaceOrder, () => {});
-  app.eventHandler(OrderReceipt, () => {}, { processor: 'billing' });
+  app.eventHandler(OrderReceipt, () => {}, { processingGroup: 'billing' });
   await app.start();
   await flush();
 
@@ -703,7 +703,7 @@ appTest('a request lost before it was written moves with the same id and its ful
     held.push(message);
     throw new Error('the stream is gone');
   };
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 4321 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 4321 });
   await flush();
   const moved = requests(hubs.hub('hub-b:7000'))[0];
   assert.equal(held.length, 1);
@@ -730,7 +730,7 @@ appTest('a ninth unwritten loss fails the call as never sent', async () => {
     };
   }
   await assert.rejects(
-    app.send(placeOrder(), OrderReceipt),
+    app.commands.send(placeOrder(), OrderReceipt),
     (error) => error instanceof NeverSentError && /not written: 9 hub streams lost before it was/.test(error.message),
   );
   await stopApp(app, hubs);
@@ -745,7 +745,7 @@ appTest('a NO_HANDLER answer is tried on the other hubs with the same id', async
   const order = rank(['hub-a:7000', 'hub-b:7000'], 'order-42');
   const first = hubs.hub(order[0]);
   const second = hubs.hub(order[1]);
-  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
   await flush();
   const declined = requests(first)[0];
   replyError(first, declined.id, ErrorCode.NO_HANDLER);
@@ -766,7 +766,7 @@ appTest('a NO_HANDLER walk that reaches the deadline is never sent, not NO_HANDL
 
   const order = rank(['hub-a:7000', 'hub-b:7000'], 'order-42');
   const first = hubs.hub(order[0]);
-  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42', timeoutMs: 1 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { routingKey: 'order-42', timeoutMs: 1 });
   const rejected = assert.rejects(
     call,
     (error) => error instanceof NeverSentError && /within its deadline/.test(error.message),
@@ -786,7 +786,7 @@ appTest('when every hub declines, the last NO_HANDLER is the answer', async () =
   await app.start();
   await flush();
 
-  const call = app.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { routingKey: 'order-42' });
   const rejected = assert.rejects(call, (error) => error instanceof NoHandlerError);
   const answered = new Set();
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -814,7 +814,7 @@ appTest("a written call stays on its hub and ignores another stream's answer", a
   await app.start();
   await flush();
 
-  const call = app.send(placeOrder(), OrderReceipt);
+  const call = app.commands.send(placeOrder(), OrderReceipt);
   let settled = false;
   void call.then(
     () => {
@@ -897,7 +897,7 @@ appTest('a renewed client certificate is presented at the next connection', asyn
       new X509Certificate(secondPem).fingerprint256.replaceAll(':', '').toLowerCase().slice(0, 8),
     );
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -1072,7 +1072,7 @@ appTest('ready() reports a stop before any ack as RegistrationClosedError', asyn
   await flush();
   const rejected = assert.rejects(app.ready(), (error) => error instanceof RegistrationClosedError);
   await flush();
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   for (const hub of made) {
     void hub.halfClosed.then(() => hub.end());
   }

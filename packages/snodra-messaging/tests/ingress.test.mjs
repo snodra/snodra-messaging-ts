@@ -17,7 +17,7 @@ function fixture(testContext, overrides = {}) {
   store.outbox.append = () => assert.fail('ingress appended to the outbox');
   const app = new App({ ...settings, ...overrides }, { store, clock, eventStore });
   testContext.after(async () => {
-    await app.stop();
+    await app.shutdown();
     assert.equal(clock.pendingTimers(), 0);
   });
   return { app, store, clock };
@@ -40,7 +40,7 @@ test('invalid ingress requests never read or write markers', async (testContext)
     await assert.rejects(app.acceptExternal(source, 'one', order), InvalidRequestError);
   }
   await assert.rejects(app.acceptExternal('partner', ' \t', order), InvalidRequestError);
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await assert.rejects(app.acceptExternal('partner', 'one', order), InvalidRequestError);
   await stopping;
   await assert.rejects(app.acceptExternal('partner', 'one', order), InvalidRequestError);
@@ -48,7 +48,7 @@ test('invalid ingress requests never read or write markers', async (testContext)
 
 test('ingress names the missing message store on a started app', async (testContext) => {
   const app = new App(settings);
-  testContext.after(() => app.stop());
+  testContext.after(() => app.shutdown());
   await app.start();
   await assert.rejects(app.acceptExternal('partner', 'one', order), {
     name: ConfigurationError.name,
@@ -73,7 +73,7 @@ test('ingress runs every processor then the header-routed saga with authoritativ
     });
     seen.push('default');
   });
-  app.eventHandler(Order, () => seen.push('reporting'), { processor: 'reporting' });
+  app.eventHandler(Order, () => seen.push('reporting'), { processingGroup: 'reporting' });
   app.saga(payment(() => seen.push('saga')));
   await app.start();
   assert.equal(snodra.INGRESS_MARKER_PREFIX, 'ingress:');
@@ -112,7 +112,7 @@ test('retry after partial failure runs only the processor that rolled back', asy
     await store.processed.record({ id: 'effect', type: Order.type, processedAtMs: 0 });
     if (seen.length === 1) throw failed;
   });
-  app.eventHandler(Order, () => seen.push('reporting'), { processor: 'reporting' });
+  app.eventHandler(Order, () => seen.push('reporting'), { processingGroup: 'reporting' });
   app.saga(payment(() => seen.push('saga')));
   await app.start();
   const deliver = () => app.acceptExternal('partner', 'one', order, { headers: { tracking: 'one' } });
@@ -222,7 +222,7 @@ test('cancellation and shutdown abandon ingress handlers before committing marke
 
   const second = assert.rejects(app.acceptExternal('partner', 'two', order), { name: 'AbortError' });
   const shutdownSignal = await entered[1].promise;
-  await app.stop();
+  await app.shutdown();
   assert.equal(shutdownSignal.aborted, true);
   await second;
   for (const id of ['one', 'two']) assert.equal(await store.processed.exists(`ingress:partner:${id}`), false);
@@ -245,7 +245,7 @@ test('shutdown waits for a marker write already issued after successful dispatch
   const delivery = app.acceptExternal('partner', 'one', order);
   await entered.promise;
   let stopped = false;
-  const stopping = app.stop().then(() => {
+  const stopping = app.shutdown().then(() => {
     stopped = true;
   });
   await new Promise((resolve) => setImmediate(resolve));
@@ -276,7 +276,7 @@ test('shutdown abandons an ingress saga handler that does not observe cancellati
   });
   const signal = await entered.promise;
   let stopped = false;
-  const stopping = app.stop().then(() => {
+  const stopping = app.shutdown().then(() => {
     stopped = true;
   });
   await new Promise((resolve) => setImmediate(resolve));
@@ -295,7 +295,7 @@ test('shutdown abandons an ingress saga handler that does not observe cancellati
 test('a concurrent final marker committed by another app returns duplicate', async (tc) => {
   const { app, store } = fixture(tc);
   const other = new App(settings, { store, eventStore: new MemoryEventStore() });
-  tc.after(() => other.stop());
+  tc.after(() => other.shutdown());
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   const record = store.processed.record.bind(store.processed);
@@ -366,7 +366,7 @@ for (const stage of ['processor', 'saga']) {
     const finishing = delivery.then(() => {
       delivered = true;
     });
-    const stopping = app.stop().then(() => {
+    const stopping = app.shutdown().then(() => {
       stopped = true;
     });
     attemptLate.resolve();
@@ -434,7 +434,7 @@ test('a continuation of a settled ingress may deliver the same key again', async
 test('an ingress handler cannot stop the app that is delivering it', async (tc) => {
   const { app } = fixture(tc);
   app.eventHandler(Order, async () => {
-    await assert.rejects(app.stop(), /stop.*outside.*ingress/i);
+    await assert.rejects(app.shutdown(), /stop.*outside.*ingress/i);
   });
   await app.start();
   assert.equal(await app.acceptExternal('partner', 'one', order), 'accepted');

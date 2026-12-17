@@ -337,7 +337,9 @@ export class Sends {
     try {
       const request = build(target.request, m.payload);
       const opts = options(m, signal, true);
-      const call = (target.query ? this.app.query.bind(this.app) : this.app.send.bind(this.app)) as unknown as Call;
+      const call = (target.query
+        ? this.app.queries.send.bind(this.app.queries)
+        : this.app.commands.send.bind(this.app.commands)) as unknown as Call;
       const reply = await call(request, target.reply, opts);
       return { result: 'ok', payload: reply };
     } catch (error) {
@@ -351,7 +353,7 @@ export class Sends {
       return unsupported(`target ${m.target} is not a query target of this service`);
     }
     try {
-      const gather = this.app.gather.bind(this.app) as unknown as GatherCall;
+      const gather = this.app.queries.scatterGather.bind(this.app.queries) as unknown as GatherCall;
       const gathered = await gather(build(request, m.payload), JsonReply, options(m, signal, false));
       const parts = gathered.parts.map((part) => {
         const answer: Record<string, unknown> = {
@@ -381,7 +383,7 @@ export class Sends {
     let stopped = false;
     const enough = (): boolean => m.read !== undefined && items.length >= m.read;
     try {
-      const open = this.app.stream.bind(this.app) as unknown as StreamCall;
+      const open = this.app.queries.stream.bind(this.app.queries) as unknown as StreamCall;
       const stream = open(build(target.request, m.payload), target.item, options(m, signal, false));
       for await (const item of stream) {
         if (enough()) {
@@ -413,7 +415,7 @@ export class Sends {
     const enough = (): boolean => m.read !== undefined && items.length >= m.read;
     let subscription: Subscription<unknown, unknown>;
     try {
-      const subscribe = this.app.subscribe.bind(this.app) as unknown as SubscribeCall;
+      const subscribe = this.app.queries.subscribe.bind(this.app.queries) as unknown as SubscribeCall;
       subscription = await subscribe(
         build(target.request, m.payload),
         target.initial,

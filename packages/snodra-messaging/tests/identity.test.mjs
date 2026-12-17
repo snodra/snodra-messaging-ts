@@ -42,7 +42,7 @@ function newApp(hub, overrides = {}, options = {}) {
 // A failing assertion must not leave a heartbeat running and hang node --test.
 test.afterEach(async () => {
   for (const { app, hub } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     void hub.halfClosed.then(() => hub.end());
     try {
       await stopping;
@@ -60,7 +60,7 @@ async function startApp(app, hub) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -99,7 +99,7 @@ appTest('a nested request forwards the handled request authorization', async () 
   app.commandHandler(PlaceOrder, OrderReceipt, (payload, context) => {
     // A query sent while a command is handled carries the same token; its answer is not awaited
     // here (the scripted hub routes nothing).
-    void app.query(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
+    void app.queries.send(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
     caller = context.caller;
     return { orderId: payload.orderId, total: 1 };
   });
@@ -250,7 +250,7 @@ appTest('a caller-set reserved header is refused before anything is sent', async
     'Snodra-Response-Schema-Version',
   ]) {
     await assert.rejects(
-      app.send(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt, { headers: { [name]: 'x' } }),
+      app.commands.send(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt, { headers: { [name]: 'x' } }),
       (error) => error instanceof InvalidRequestError && /is set by the library/.test(error.message),
       name,
     );
@@ -263,7 +263,7 @@ appTest('a caller header the library does not own reaches the handler', async ()
   const hub = scriptedHub();
   const app = newApp(hub);
   await startApp(app, hub);
-  const sent = app
+  const sent = app.commands
     .send(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt, {
       headers: { 'x-trace': 'v-1' },
     })
@@ -282,7 +282,7 @@ appTest('an anonymous request has no caller and forwards no authorization', asyn
   const app = newApp(hub);
   let caller = 'unset';
   app.commandHandler(PlaceOrder, OrderReceipt, () => {
-    void app.query(CheckStock({ quantity: 1 }), Stock).catch(() => {});
+    void app.queries.send(CheckStock({ quantity: 1 }), Stock).catch(() => {});
     caller = null;
     return { orderId: 'o-1', total: 1 };
   });

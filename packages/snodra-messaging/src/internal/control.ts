@@ -891,7 +891,7 @@ export class ProcessorControl {
     if (id.trim() === '') {
       return this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, 'no letter id');
     }
-    const outcome = await this.letters.retry(request.processor, id);
+    const outcome = await this.letters.retryFor(request.processor, id);
     info(`retry of dead letter ${id} in processor ${request.processor}: ${outcome.result}`);
     return ControlReply.create({
       controlId: request.controlId,
@@ -934,7 +934,7 @@ export class ProcessorControl {
     if (id.trim() === '') {
       return this.refused(request, ControlRefusal.CONTROL_REFUSAL_INVALID, 'no letter id');
     }
-    const deleted = await this.letters.discard(request.processor, id);
+    const deleted = await this.letters.discardFor(request.processor, id);
     if (!deleted) {
       return this.refused(
         request,

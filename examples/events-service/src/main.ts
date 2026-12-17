@@ -31,7 +31,7 @@ async function main(): Promise<void> {
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
     if (started) {
-      await app.stop();
+      await app.shutdown();
     }
   }
 }

@@ -240,7 +240,7 @@ function planeHarness({
   const events = eventStore ?? new MemoryEventStore({ segments: 1 });
   const handlers = registry ?? new EventRegistry();
   if (registry === undefined) {
-    handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+    handlers.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   }
   const resetRegistry = resets ?? new ResetRegistry(handlers);
   const built = [];
@@ -411,7 +411,7 @@ controlTest('an execute runs the steps and answers reset; its lease is extended 
   const state = {};
   const eventStore = watchingAdmin(inner, state);
   const handlers = new EventRegistry();
-  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  handlers.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   const resets = new ResetRegistry(handlers);
   const resetCalls = [];
   resets.add('default', (context) => {
@@ -463,7 +463,7 @@ controlTest('the lease is extended during a slow reset handler', async () => {
   const store = new MemoryStore({ clock: () => clock.now() });
   const inner = new MemoryEventStore({ segments: 1 });
   const handlers = new EventRegistry();
-  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  handlers.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   const resets = new ResetRegistry(handlers);
   let release;
   resets.add('default', async () => {
@@ -501,7 +501,7 @@ controlTest('a renewal is answered at once while an execute runs', async () => {
   const store = new MemoryStore({ clock: () => clock.now() });
   const inner = new MemoryEventStore({ segments: 1 });
   const handlers = new EventRegistry();
-  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  handlers.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   const resets = new ResetRegistry(handlers);
   let release;
   resets.add('default', async () => {
@@ -903,7 +903,7 @@ controlTest('route dispatches a control frame to the plane', async () => {
     assert.equal(connection.sent.length, 1);
   } finally {
     app.controlPlane = undefined;
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -991,7 +991,7 @@ controlTest('a failing reset handler answers RESET_HANDLER_FAILED and says what 
   const store = new MemoryStore({ clock: () => clock.now() });
   const inner = new MemoryEventStore({ segments: 1 });
   const handlers = new EventRegistry();
-  handlers.add(OrderPlaced, () => {}, { processor: 'default' });
+  handlers.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   const resets = new ResetRegistry(handlers);
   resets.add('default', () => {});
   resets.add('default', async function clearProjection() {
@@ -1099,7 +1099,7 @@ controlTest('the app wires the plane: start builds it, stop detaches it before t
     assert.equal((await store.control.get('default')).paused, true);
     assert.ok(clock.pendingTimers() > 0, 'the plane scheduled its poll');
   } finally {
-    await app.stop();
+    await app.shutdown();
     assert.equal(clock.pendingTimers(), 0, 'the stop aborted the poll timer');
   }
 });
@@ -1154,7 +1154,7 @@ controlTest('a list answers the oldest letters with the total, and clamps the li
 controlTest('a retried letter is handled and deleted in one transaction', async () => {
   const handled = [];
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processingGroup: 'default' });
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
   await harness.start();
@@ -1183,7 +1183,7 @@ controlTest('a retry whose handler fails again keeps the letter and answers Fail
     () => {
       throw new Error('still broken');
     },
-    { processor: 'default' },
+    { processingGroup: 'default' },
   );
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
@@ -1219,7 +1219,7 @@ controlTest('a retry whose transaction rolls back keeps the letter', async () =>
     () => {
       throw new Error('rollback me');
     },
-    { processor: 'default' },
+    { processingGroup: 'default' },
   );
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
@@ -1247,7 +1247,7 @@ controlTest('a retry whose transaction rolls back keeps the letter', async () =>
 controlTest('a letter whose marker exists answers Duplicate and is deleted', async () => {
   const handled = [];
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processingGroup: 'default' });
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
   await harness.start();
@@ -1272,7 +1272,7 @@ controlTest('a letter whose marker exists answers Duplicate and is deleted', asy
 controlTest('a letter behind an earlier one of its key answers Blocked naming the head', async () => {
   const handled = [];
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processingGroup: 'default' });
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
   await harness.start();
@@ -1299,7 +1299,7 @@ controlTest('a letter behind an earlier one of its key answers Blocked naming th
 controlTest('a letter of another schema version is deleted unhandled and answers Skipped', async () => {
   const handled = [];
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, (payload) => handled.push(payload), { processor: 'default' });
+  registry.add(OrderPlaced, (payload) => handled.push(payload), { processingGroup: 'default' });
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
   await harness.start();
@@ -1385,7 +1385,7 @@ controlTest('a retry-all retried one key, fails the other and blocks its later l
         throw new Error('nope');
       }
     },
-    { processor: 'default' },
+    { processingGroup: 'default' },
   );
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
@@ -1426,7 +1426,7 @@ controlTest('a retry-all retried one key, fails the other and blocks its later l
 
 controlTest('a retry-all skips the letters of another schema version', async () => {
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, () => {}, { processor: 'default' });
+  registry.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   const harness = planeHarness({ registry });
   const { plane, store } = harness;
   await harness.start();

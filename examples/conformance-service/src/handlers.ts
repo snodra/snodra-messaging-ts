@@ -100,7 +100,7 @@ export function registerHandlers(app: App, env: Env): Sends {
     shared: true,
   });
 
-  app.streamHandler(Stream, StreamItem, async function* (m, context) {
+  app.streamingQueryHandler(Stream, StreamItem, async function* (m, context) {
     for (let n = 1; n <= (m.count ?? 0); n += 1) {
       if ((m.delayMs ?? 0) > 0) {
         await delay(m.delayMs as number, context.signal);
@@ -112,7 +112,7 @@ export function registerHandlers(app: App, env: Env): Sends {
     }
   });
 
-  const watches = app.subscriptionHandler(
+  const watches = app.subscriptionQueryHandler(
     Watch,
     { initial: WatchInitial, update: WatchUpdate },
     (m: t.Infer<typeof Watch.shape>): t.Infer<typeof WatchInitial.shape> => ({
@@ -168,7 +168,7 @@ export function registerHandlers(app: App, env: Env): Sends {
 
   app.commandHandler(Relay, RelayAnswer, async (m) => {
     const target = m.target === 'missing' ? Missing : Probe;
-    const reply = await app.send(target(m.payload ?? null), JsonReply);
+    const reply = await app.commands.send(target(m.payload ?? null), JsonReply);
     return { reply };
   });
 

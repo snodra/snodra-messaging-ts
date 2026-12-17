@@ -81,8 +81,8 @@ sagaTest('a retry handler cannot await stopping its own app but may stop another
   const { app, store, failures } = harness(context, {
     defs: [
       definition(payment, async (state) => {
-        await other.app.stop();
-        selfStop = app.stop();
+        await other.app.shutdown();
+        selfStop = app.shutdown();
         await Promise.race([selfStop, release.promise]);
         state.count += 1;
       }),
@@ -99,7 +99,7 @@ sagaTest('a retry handler cannot await stopping its own app but may stop another
   assert.match((await failures.find(row.id)).error, /SagaError/);
   assert.deepEqual(await store.sagas.sagas.countLiveByType(), {});
   assert.equal(await store.sagas.markers.exists(`saga:${row.id}`), true);
-  await app.stop();
+  await app.shutdown();
 });
 
 sagaTest(
@@ -208,7 +208,7 @@ sagaTest('shutdown cancels bookkeeping backoff before another write', async (con
   const settled = Promise.allSettled([retry]);
   await setImmediate();
   assert.equal(writes.mock.callCount(), 1);
-  await app.stop();
+  await app.shutdown();
   assert.equal((await settled)[0].reason.name, 'AbortError');
   assert.equal(clock.pendingTimers(), 0);
   assert.equal(writes.mock.callCount(), 1);
@@ -394,7 +394,7 @@ for (const boundary of ['list', 'find', 'delete', 'handler', 'failedAgain']) {
           signal.addEventListener(
             'abort',
             () => {
-              reentered = app.stop();
+              reentered = app.shutdown();
             },
             { once: true },
           );
@@ -410,7 +410,7 @@ for (const boundary of ['list', 'find', 'delete', 'handler', 'failedAgain']) {
       const operation = failures[boundary].bind(failures);
       context.mock.method(failures, boundary, (...args) => {
         // A synchronous adapter can ask the app to stop on the very first issued operation.
-        if (boundary === 'list') stopping = app.stop();
+        if (boundary === 'list') stopping = app.shutdown();
         entered.resolve();
         return release.promise.then(() => operation(...args));
       });
@@ -426,7 +426,7 @@ for (const boundary of ['list', 'find', 'delete', 'handler', 'failedAgain']) {
     let stopped = false;
     try {
       await entered.promise;
-      const shutdown = stopping ?? app.stop();
+      const shutdown = stopping ?? app.shutdown();
       stopping = shutdown.then(() => {
         stopped = true;
       });
@@ -464,7 +464,7 @@ sagaTest('app stop gives a retry handler that ignores its signal five seconds, t
   const retry = app.sagaFailures.retry(row.id);
   retry.catch(() => {});
   const signal = await entered.promise;
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   const done = { value: false };
   void stopping.then(
     () => (done.value = true),
@@ -504,7 +504,7 @@ sagaTest('app stop drains an issued applying commit without changing its result'
   try {
     await committing.promise;
     let stopped = false;
-    stopping = app.stop().then(() => {
+    stopping = app.shutdown().then(() => {
       stopped = true;
     });
     await setImmediate();
@@ -552,7 +552,7 @@ function harness(
   );
   for (const def of defs) app.saga(def);
   t.after(async () => {
-    await app.stop();
+    await app.shutdown();
     assert.equal(clock.pendingTimers(), 0);
   });
   return { app, store, clock, failures: store.sagas.failures, gauges: () => read() };
@@ -609,7 +609,7 @@ sagaTest('all administration calls require a started app', async (t) => {
   const starting = app.start();
   await assert.rejects(() => app.sagaFailures.list(), /starting/);
   await starting;
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await assert.rejects(() => app.sagaFailures.discard(row.id), /stopping/);
   await stopping;
   await check('stopped');
@@ -889,7 +889,7 @@ for (const boundary of ['live', 'pending']) {
         assert.equal(gauges().sagasSampled, false);
         assert.deepEqual([...gauges().sagasActive], []);
         let stopped = false;
-        const stopping = app.stop().then(() => {
+        const stopping = app.shutdown().then(() => {
           stopped = true;
         });
         clock.advance(60_000);
@@ -914,7 +914,7 @@ sagaTest('stop reentered from the first count drains the sample before resolving
   let stopped = false;
   let stopping;
   t.mock.method(store.sagas.sagas, 'countLiveByType', () => {
-    stopping = app.stop().then(() => {
+    stopping = app.shutdown().then(() => {
       stopped = true;
     });
     return release.promise;
@@ -940,7 +940,7 @@ sagaTest('stop from observeGauges prevents saga sampling during startup', async 
   const { app, store } = harness(t, {
     telemetry,
     observe: (started) => {
-      stopping = started.stop();
+      stopping = started.shutdown();
     },
   });
   const live = t.mock.method(store.sagas.sagas, 'countLiveByType');

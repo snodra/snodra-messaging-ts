@@ -660,7 +660,7 @@ export class Probe {
         }
         this.ledger.observeHandled(event);
       },
-      { processor: processorName(this.family.name) },
+      { processingGroup: processorName(this.family.name) },
     );
 
     // The same type's second handler, which a reset's replay does not run again: the count is how
@@ -673,7 +673,7 @@ export class Probe {
         }
         this.optedOut += 1;
       },
-      { processor: processorName(this.family.name), replay: false },
+      { processingGroup: processorName(this.family.name), replay: false },
     );
 
     this.app.resetHandler(
@@ -708,7 +708,7 @@ export class Probe {
     this.app.commandHandler(SagaSlow, SagaSlowReply, async (command) => {
       // The driver answers this send only after it probed the lease from the other language: the
       // command stays in flight, and the relay holds the saga's lease, until then.
-      await this.app.send(
+      await this.app.commands.send(
         SagaSlowStarted({ sagaId: command.sagaId, orderId: command.orderId, language: this.language }),
         SagaSlowStartedReply,
       );
@@ -1023,7 +1023,7 @@ export class Probe {
     await this.#stopDlt();
     await this.#stopNoticeWatch();
     try {
-      await this.app.stop();
+      await this.app.shutdown();
     } finally {
       await closeOwned(this.eventStore);
       await closeOwned(this.store.inner);
@@ -1046,10 +1046,10 @@ export function interopSaga(language: string): SagaDefinition<InteropSagaStateVa
       state.mode = event.mode;
       state.startedBy = language;
       state.deadlineScheduledBy = language;
-      context.associate(SAGA_ASSOCIATION_KEY, event.orderId);
+      context.associateWith(SAGA_ASSOCIATION_KEY, event.orderId);
       if (event.mode === 'deadline') {
         const delay = event.deadlineDelayMs ?? 0;
-        context.schedule(
+        context.deadlines.schedule(
           SAGA_DEADLINE_NAME,
           { afterMs: delay > 0 ? delay : SAGA_DEADLINE_DEFAULT_MS },
           SagaDeadlinePayload({ orderId: event.orderId, run: event.run, family: event.family }),

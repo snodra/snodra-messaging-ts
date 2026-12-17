@@ -52,7 +52,7 @@ function track(app, hub, clock) {
 }
 test.afterEach(async () => {
   for (const { app, hub, clock } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     void hub.halfClosed.then(() => hub.end());
     // A fake clock must be advanced past the shutdown's bounds, or a failed test would wait
     // forever on a timer no test will run.
@@ -127,7 +127,7 @@ async function startApp(app, hub) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -416,7 +416,7 @@ appTest('a handler that finishes during stop() gets its reply', async () => {
   hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 2, placedAt: '2026-01-02T03:04:05Z' }));
   await flush();
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush();
   // The drain does not abort a running handler: the reference order lets it finish and reply.
   assert.equal(signal.aborted, false);
@@ -448,7 +448,7 @@ appTest('stop deregisters before it drains, so the reply goes out on the open st
   void hub.halfClosed.then(() => {
     writtenAtHalfClose = hub.received.length;
   });
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush();
 
   // The empty Register and its Heartbeat went out first, while the handler is still running. (The
@@ -493,7 +493,7 @@ appTest('stop aborts what is still running at the 5 s drain bound', async () => 
   await flush();
   assert.equal(signal.aborted, false);
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush();
   assert.equal(signal.aborted, false); // the drain waits for the bound; it does not abort at once
   clock.advance(5000);
@@ -517,7 +517,7 @@ appTest('stop stops the heartbeat before it half-closes', async () => {
   const before = hub.heartbeats.length;
   assert.equal(before, 4); // the Register's own and one per interval
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush();
   await hub.halfClosed;
   assert.equal(hub.heartbeats.length, before + 1); // the empty Register's Heartbeat, and no more
@@ -534,14 +534,14 @@ appTest('stop fails a call still pending with OUTCOME_UNKNOWN', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   const settled = sent.then(
     () => assert.fail('the call resolved after the app stopped'),
     (error) => error,
   );
   await flush();
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -573,7 +573,7 @@ appTest('a failed deregistration still closes the stream and settles stop', asyn
   await flush();
   assert.equal(handlerSignal.aborted, false);
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   // The drain still runs after the rejected deregistration: the 5 s bound aborts the handler.
   await flush();
   base.advance(5000);
@@ -590,7 +590,7 @@ appTest('a send inside a handler carries the handled request correlation id', as
   const hub = scriptedHub();
   const app = newApp(hub);
   app.commandHandler(PlaceOrder, OrderReceipt, async (payload) => {
-    const stock = await app.query(CheckStock({ quantity: payload.quantity }), Stock);
+    const stock = await app.queries.send(CheckStock({ quantity: payload.quantity }), Stock);
     return { orderId: payload.orderId, total: stock.available ? 42 : 0 };
   });
 
@@ -641,7 +641,7 @@ appTest('app.send writes a command and returns the decoded reply', async () => {
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 42 }));
 
   await startApp(app, hub);
-  const sent = app.send(
+  const sent = app.commands.send(
     PlaceOrder({ orderId: 'o-1', quantity: 2, placedAt: new Date('2026-01-02T03:04:05Z') }),
     OrderReceipt,
   );
@@ -686,7 +686,7 @@ appTest('a request carries the versions of its request and reply definitions', a
   app.commandHandler(VersionedRequest, VersionedReply, () => ({ total: 7 }));
 
   await startApp(app, hub);
-  const sent = app.send(VersionedRequest({ orderId: 'o-1' }), VersionedReply);
+  const sent = app.commands.send(VersionedRequest({ orderId: 'o-1' }), VersionedReply);
   await flush();
 
   const [request] = requests(hub);
@@ -759,7 +759,7 @@ appTest('app.send forwards the routing key', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt, { routingKey: 'o-1' });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { routingKey: 'o-1' });
   await flush();
   const [request] = requests(hub);
   assert.equal(request.routingKey, 'o-1');
@@ -786,7 +786,7 @@ appTest('a timed call sends Cancel and answers TIMEOUT', async () => {
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
   await flush();
   const [request] = requests(hub);
   assert.equal(request.timeoutMs, 1000);
@@ -805,7 +805,7 @@ appTest('an abort after the write sends Cancel and answers CANCELLED', async () 
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const sent = app.send(placeOrder(), OrderReceipt, { signal: controller.signal });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { signal: controller.signal });
   await flush();
   const [request] = requests(hub);
 
@@ -822,12 +822,12 @@ appTest('a stream that ends with a call pending answers OUTCOME_UNKNOWN', async 
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   hub.end();
 
   await assert.rejects(sent, (error) => error instanceof OutcomeUnknownError && error.code === 'OUTCOME_UNKNOWN');
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a hub Cancel aborts the handler and writes no reply', async () => {
@@ -877,7 +877,7 @@ appTest('a hand-built value is refused before it is sent', () => {
   const hub = scriptedHub();
   const app = newApp(hub);
   assert.throws(
-    () => app.send({ orderId: 'o-1', quantity: 1, placedAt: new Date() }, OrderReceipt),
+    () => app.commands.send({ orderId: 'o-1', quantity: 1, placedAt: new Date() }, OrderReceipt),
     /built by its message definition/,
   );
 });
@@ -890,7 +890,7 @@ appTest('a readiness wait answers NEVER_SENT, not TIMEOUT', async () => {
   await app.start();
   await flush();
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   clock.advance(5000);
 
@@ -902,7 +902,7 @@ appTest('a readiness wait answers NEVER_SENT, not TIMEOUT', async () => {
       error.message === "no hub took 'orders.PlaceOrder' within 5000 ms",
   );
   assert.equal(requests(hub).length, 0);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a chosen timeout bounds the wait for an acknowledged hub', async () => {
@@ -913,7 +913,7 @@ appTest('a chosen timeout bounds the wait for an acknowledged hub', async () => 
   await app.start();
   await flush();
 
-  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1200 });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1200 });
   await flush();
   clock.advance(1199);
   clock.advance(1);
@@ -926,7 +926,7 @@ appTest('a chosen timeout bounds the wait for an acknowledged hub', async () => 
       error.message === "no hub took 'orders.PlaceOrder' within 1200 ms",
   );
   assert.equal(requests(hub).length, 0);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('an abort before the write answers NEVER_SENT', async () => {
@@ -937,7 +937,7 @@ appTest('an abort before the write answers NEVER_SENT', async () => {
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(
-    app.send(placeOrder(), OrderReceipt, { signal: controller.signal }),
+    app.commands.send(placeOrder(), OrderReceipt, { signal: controller.signal }),
     (error) => error instanceof NeverSentError && error.code === 'NEVER_SENT',
   );
   assert.equal(requests(hub).length, 0);
@@ -954,19 +954,19 @@ appTest('an abort while waiting for the hub answers NEVER_SENT', async () => {
   await flush();
 
   const controller = new AbortController();
-  const sent = app.send(placeOrder(), OrderReceipt, { signal: controller.signal });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { signal: controller.signal });
   await flush();
   controller.abort();
 
   await assert.rejects(sent, (error) => error instanceof NeverSentError && error.code === 'NEVER_SENT');
   assert.equal(requests(hub).length, 0);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('stop before start closes without opening a stream', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  await app.stop();
+  await app.shutdown();
   assert.equal(hub.received.length, 0);
   await assert.rejects(app.start(), RegistrationClosedError);
 });
@@ -982,14 +982,14 @@ appTest('start and stop are idempotent', async () => {
   await flush();
   assert.equal(hub.registers.length, 1);
 
-  const stopping = app.stop();
-  const again = app.stop();
+  const stopping = app.shutdown();
+  const again = app.shutdown();
   assert.equal(stopping, again);
   await hub.halfClosed;
   hub.end();
   await stopping;
   assert.equal(hub.received.filter((message) => message.message?.$case === 'register').length, 2);
-  await app.stop(); // a third call returns at once
+  await app.shutdown(); // a third call returns at once
 });
 
 appTest('an explicit setting wins over the environment', async () => {
@@ -1013,10 +1013,10 @@ appTest('a service without a hub opens no stream and answers no call', async () 
   assert.equal(hub.received.length, 0);
 
   await assert.rejects(
-    app.query(CheckStock({ quantity: 1 }), Stock),
+    app.queries.send(CheckStock({ quantity: 1 }), Stock),
     (error) => error instanceof NoHandlerError && error.code === 'NO_HANDLER',
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a refused registration is retried at the cap and stays readable', async () => {
@@ -1096,7 +1096,7 @@ appTest('a refusal after an acknowledged attempt names the hub by its id', async
   assert.ok(rejection !== undefined);
   assert.equal(rejection.hub, 'hub-1');
   assert.equal(rejection.code, 'ALREADY_EXISTS');
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a contract conflict is retried at the cap and ready() reports ContractRejected', async () => {
@@ -1151,7 +1151,7 @@ appTest('a call before start is refused, and registration closes at start', asyn
   const hub = scriptedHub();
   const app = newApp(hub);
   await assert.rejects(
-    app.query(CheckStock({ quantity: 1 }), Stock),
+    app.queries.send(CheckStock({ quantity: 1 }), Stock),
     (error) => error instanceof RegistrationClosedError,
   );
   await app.start();
@@ -1357,7 +1357,7 @@ appTest('a stream that ends during the drain is not re-dialled', async () => {
   await flush();
   assert.equal(dials, 1);
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await flush(); // the empty Register and its ack
   hub.end(); // the hub closes the stream while the handler still drains
   await flush();
@@ -1381,7 +1381,7 @@ appTest('a stream that ends stops the permits flush timer', async () => {
   hub.send(incoming('orders.PlaceOrder', { orderId: 'o-1', quantity: 1, placedAt: '2026-01-02T03:04:05Z' }));
   await flush();
 
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -1530,7 +1530,7 @@ appTest('a call that chose no timeout is guarded by the hub maximum plus 1 s', a
   await startApp(app, hub);
 
   let settled = false;
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   void sent.then(
     () => {
       settled = true;
@@ -1566,7 +1566,7 @@ appTest('a per-type timeout override bounds the local guard', async () => {
   await startApp(app, hub);
 
   let settled = false;
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   void sent.then(
     () => {
       settled = true;
@@ -1599,7 +1599,7 @@ appTest('a timed call is guarded 1 s past its own timeout', async () => {
   await startApp(app, hub);
 
   let settled = false;
-  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1000 });
   void sent.then(
     () => {
       settled = true;
@@ -1653,7 +1653,7 @@ appTest('a gather collects every target until the ReplyEnd', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 2000 });
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 2000 });
   await flush();
   const request = requests(hub)[0];
   assert.equal(request.mode, RequestMode.SCATTER_GATHER);
@@ -1692,7 +1692,7 @@ appTest('a gather answer that does not decode is a failed part, not a failed gat
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 0, { level: 4 }, 'stock-a', 'a1'));
@@ -1710,7 +1710,7 @@ appTest('a gather answers the hub error that ends the whole request', async () =
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel);
   await flush();
   const request = requests(hub)[0];
   hub.send(
@@ -1733,7 +1733,7 @@ appTest('a gather that gets no ReplyEnd is TIMEOUT and cancels the gather', asyn
   await startApp(app, hub);
 
   let settled = false;
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
   void gathering.then(
     () => {
       settled = true;
@@ -1770,7 +1770,7 @@ appTest('an abort after the gather was written sends Cancel and answers CANCELLE
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
   await flush();
   const request = requests(hub)[0];
   controller.abort();
@@ -1788,12 +1788,12 @@ appTest('a hub stream that ends with a gather pending answers OUTCOME_UNKNOWN', 
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel);
   await flush();
   hub.end();
 
   await assert.rejects(gathering, (error) => error instanceof OutcomeUnknownError);
-  await app.stop();
+  await app.shutdown();
 });
 
 function flows(hub) {
@@ -1820,7 +1820,7 @@ appTest('a stream sends nothing until its first next, then yields the parts unde
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 4 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 4 });
   await flush();
   assert.deepEqual(requests(hub), []);
 
@@ -1866,7 +1866,7 @@ appTest('a stream with no chosen credit sends the protocol window of 64', async 
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   assert.equal(requests(hub)[0].initialCredit, 64);
@@ -1880,7 +1880,7 @@ appTest('breaking out of a stream cancels it at the hub', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 2 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { initialCredit: 2 });
   const seen = [];
   const reading = (async () => {
     for await (const item of items) {
@@ -1907,7 +1907,7 @@ appTest('an abort after the stream was written sends Cancel and answers CANCELLE
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -1927,7 +1927,7 @@ appTest('an abort before the first next answers NEVER_SENT and sends nothing', a
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { signal: controller.signal });
   controller.abort();
 
   await assert.rejects(items.next(), (error) => error instanceof NeverSentError);
@@ -1940,7 +1940,7 @@ appTest('a gap in a stream is LOST_PARTS and cancels it', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -1959,7 +1959,7 @@ appTest('a clean end that counts more parts than arrived is LOST_PARTS', async (
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -1979,7 +1979,7 @@ appTest('a stream with no first part is TIMEOUT and cancels it', async () => {
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2000,7 +2000,7 @@ appTest('a stream the hub ends with an error answers its code', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2015,13 +2015,13 @@ appTest('a hub stream that ends with a stream open answers OUTCOME_UNKNOWN', asy
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   hub.end();
 
   await assert.rejects(first, (error) => error instanceof OutcomeUnknownError);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a subscription returns the initial result and yields its updates under credit', async () => {
@@ -2029,7 +2029,7 @@ appTest('a subscription returns the initial result and yields its updates under 
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
     initialCredit: 2,
   });
   await flush();
@@ -2065,7 +2065,7 @@ appTest('breaking out of a subscription cancels it at the hub', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -2095,7 +2095,7 @@ appTest('cancel() ends a subscription and writes one Cancel', async () => {
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -2117,7 +2117,7 @@ appTest('an abort after the initial result cancels the subscription and answers 
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
     signal: controller.signal,
   });
   await flush();
@@ -2140,7 +2140,7 @@ appTest('a subscription with no initial result is TIMEOUT and cancels it', async
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
     timeoutMs: 1000,
   });
   await flush();
@@ -2162,7 +2162,7 @@ appTest('a gap in the updates is LOST_PARTS and cancels the subscription', async
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -2184,7 +2184,7 @@ appTest('a subscription the hub ends with an error answers its code', async () =
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -2204,7 +2204,7 @@ appTest('a subscription the hub ends before its initial result is INVALID_REQUES
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   hub.send(streamEnd(requests(hub)[0].id, 0));
   await assert.rejects(opening, (error) => error instanceof InvalidRequestError);
@@ -2216,7 +2216,7 @@ appTest('a hub stream lost after the initial result answers OUTCOME_UNKNOWN', as
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   hub.send(gatherPart(requests(hub)[0].id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
   const sub = await opening;
@@ -2225,7 +2225,7 @@ appTest('a hub stream lost after the initial result answers OUTCOME_UNKNOWN', as
   await flush();
   hub.end();
   await assert.rejects(update, (error) => error instanceof OutcomeUnknownError);
-  await app.stop();
+  await app.shutdown();
 });
 
 // ---- Serving streaming and subscription handlers -------------------------------------------
@@ -2277,7 +2277,7 @@ appTest('a streaming handler registers its type and serves items under the calle
   const hub = scriptedHub();
   const app = newApp(hub);
   const seen = [];
-  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query, ctx) {
     seen.push({ query, signal: ctx.signal, correlationId: ctx.correlationId });
     for (let level = 1; level <= 3; level += 1) {
       yield { item: query.item, level };
@@ -2324,7 +2324,7 @@ appTest('a streaming handler registers its type and serves items under the calle
 appTest('a streaming handler that throws ends the stream with its stable code', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query) {
     yield { item: query.item, level: 1 };
     throw new HandlerError('stock lookup failed', { details: { item: query.item } });
   });
@@ -2346,7 +2346,7 @@ appTest('a streaming handler that runs out of credit ends TIMEOUT and aborts it'
   const hub = scriptedHub();
   const app = newApp(hub, { streamCreditTimeout: 50 }, { clock });
   let aborted = false;
-  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query, ctx) {
     ctx.signal.addEventListener('abort', () => {
       aborted = true;
     });
@@ -2373,7 +2373,7 @@ appTest('a hub Cancel stops a streaming handler and writes no ReplyEnd', async (
   const hub = scriptedHub();
   const app = newApp(hub);
   let aborted = false;
-  app.streamHandler(ListStock, InventoryLevel, async function* (query, ctx) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query, ctx) {
     ctx.signal.addEventListener('abort', () => {
       aborted = true;
     });
@@ -2398,7 +2398,7 @@ appTest('a unary request to a streaming handler is INVALID_REQUEST naming the mo
   const hub = scriptedHub();
   const app = newApp(hub);
   let called = 0;
-  app.streamHandler(ListStock, InventoryLevel, async function* () {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* () {
     called += 1;
     yield { item: 'sku-1', level: 1 };
   });
@@ -2409,7 +2409,7 @@ appTest('a unary request to a streaming handler is INVALID_REQUEST naming the mo
 
   const error = replies(hub)[0].result.error;
   assert.equal(error.code, ErrorCode.INVALID_REQUEST);
-  assert.equal(error.message, 'stock.ListStock is a streaming query: send it with app.stream (mode STREAMING)');
+  assert.equal(error.message, 'stock.ListStock is a streaming query: send it with app.queries.stream (mode STREAMING)');
   assert.equal(called, 0);
   await stopApp(app, hub);
 });
@@ -2435,7 +2435,7 @@ appTest('a streaming request to a command handler is NO_HANDLER in a ReplyEnd', 
 appTest('a finished streaming request returns its permit', async () => {
   const hub = scriptedHub();
   const app = newApp(hub, { maxConcurrentHandlers: 1 });
-  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query) {
     yield { item: query.item, level: 1 };
   });
 
@@ -2454,7 +2454,7 @@ appTest('a finished streaming request returns its permit', async () => {
 appTest('a subscription handler registers the type and answers the initial request', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
     item: query.item,
     level: 1,
   }));
@@ -2479,7 +2479,7 @@ appTest('a subscription handler registers the type and answers the initial reque
 appTest('hubIds names the acknowledged hubs and subscriptionsServed counts the open subscriptions', async () => {
   const hub = scriptedHub({ hubId: 'hub-7' });
   const app = newApp(hub);
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
     item: query.item,
     level: 1,
   }));
@@ -2502,7 +2502,7 @@ appTest('hubIds names the acknowledged hubs and subscriptionsServed counts the o
 appTest('a subscription target gets the updates its match accepts and ends cleanly', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2556,7 +2556,7 @@ appTest('an update emitted before a subscription is admitted is held, then writt
       },
     },
   );
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2581,7 +2581,7 @@ appTest('an update emitted before a subscription is admitted is held, then writt
 appTest('a hub Cancel removes a subscription target and nothing more is emitted', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2606,7 +2606,7 @@ appTest('a hub Cancel removes a subscription target and nothing more is emitted'
 appTest('a subscription limit refuses the next target with RESOURCE_EXHAUSTED', async () => {
   const hub = scriptedHub();
   const app = newApp(hub, { maxSubscriptions: 1 });
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
     item: query.item,
     level: 1,
   }));
@@ -2627,7 +2627,7 @@ appTest('a subscription limit refuses the next target with RESOURCE_EXHAUSTED', 
 appTest('a duplicate subscription id is INVALID_REQUEST', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
     item: query.item,
     level: 1,
   }));
@@ -2646,7 +2646,7 @@ appTest('a duplicate subscription id is INVALID_REQUEST', async () => {
 appTest('updates.fail ends the subscription with HANDLER_ERROR', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2670,7 +2670,7 @@ appTest('updates.fail ends the subscription with HANDLER_ERROR', async () => {
 appTest('a subscription request to a stream handler is INVALID_REQUEST', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query) {
     yield { item: query.item, level: 1 };
   });
 
@@ -2703,7 +2703,7 @@ appTest('a unary request that is not #0 to a subscription handler is INVALID_REQ
   const hub = scriptedHub();
   const app = newApp(hub);
   let called = 0;
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => {
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => {
     called += 1;
     return { item: query.item, level: 1 };
   });
@@ -2716,7 +2716,7 @@ appTest('a unary request that is not #0 to a subscription handler is INVALID_REQ
   assert.equal(error.code, ErrorCode.INVALID_REQUEST);
   assert.equal(
     error.message,
-    'stock.WatchInventory is a subscription query: send it with app.subscribe (mode SUBSCRIPTION)',
+    'stock.WatchInventory is a subscription query: send it with app.queries.subscribe (mode SUBSCRIPTION)',
   );
   assert.equal(called, 0);
   await stopApp(app, hub);
@@ -2725,7 +2725,7 @@ appTest('a unary request that is not #0 to a subscription handler is INVALID_REQ
 appTest('stop ends the served subscriptions before the half-close', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2738,7 +2738,7 @@ appTest('stop ends the served subscriptions before the half-close', async () => 
   await flush();
 
   let atHalfClose;
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   void hub.halfClosed.then(() => {
     atHalfClose = hub.received.map((message) => message.message?.$case);
     hub.end();
@@ -2759,20 +2759,20 @@ appTest('a gather, a stream or a subscription without a hub answers NEVER_SENT',
   await app.start();
 
   await assert.rejects(
-    app.gather(Inventory({ item: 'sku-1' }), InventoryLevel),
+    app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel),
     (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
   );
   await assert.rejects(
-    app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus),
+    app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus),
     (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
   );
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   await assert.rejects(
     items.next(),
     (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message),
   );
   assert.equal(hub.received.length, 0);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async () => {
@@ -2780,7 +2780,7 @@ appTest('a subscription whose initial part is not seq 1 is LOST_PARTS', async ()
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 2, { item: 'sku-1', level: 2 }, 'stock-a', 'a1'));
@@ -2817,7 +2817,7 @@ appTest('a hub Error for a stream fails it at once with NO_HANDLER', async () =>
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2837,7 +2837,7 @@ appTest('a hub Error for a stream fails it at once with INVALID_REQUEST', async 
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { timeoutMs: 1000 });
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2855,13 +2855,13 @@ appTest('a hub Error for a subscription fails it at once, before or after the in
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const firstRequest = requests(hub)[0];
   hub.send(hubError(firstRequest.id, ErrorCode.INVALID_REQUEST, 'not a subscription type'));
   await assert.rejects(opening, (error) => error instanceof InvalidRequestError);
 
-  const opening2 = app.subscribe(WatchInventory({ item: 'sku-2' }), InventoryStatus, InventoryStatus);
+  const opening2 = app.queries.subscribe(WatchInventory({ item: 'sku-2' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[1];
   hub.send(gatherPart(request.id, 1, { item: 'sku-2', level: 1 }, 'stock-a', 'a1'));
@@ -2886,7 +2886,7 @@ appTest('a subscription end queued before admission is written once admitted', a
       },
     },
   );
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -2919,7 +2919,7 @@ appTest('a clean stream end finishes the reader: the map is empty and a second n
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2939,7 +2939,7 @@ appTest('a clean subscription end finishes the reader: the map is empty and a se
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -2958,7 +2958,7 @@ appTest('a short clean end fails the reader without a Cancel and finishes it', a
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const first = items.next();
   await flush();
   const request = requests(hub)[0];
@@ -2978,7 +2978,7 @@ appTest('returning a stream while a next is pending settles that next', async ()
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel);
   const pending = items.next();
   await flush();
   const returning = items.return();
@@ -2997,7 +2997,7 @@ appTest('cancelling a subscription while a next is pending settles that next', a
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus);
   await flush();
   const request = requests(hub)[0];
   hub.send(gatherPart(request.id, 1, { item: 'sku-1', level: 1 }, 'stock-a', 'a1'));
@@ -3017,7 +3017,7 @@ appTest('cancelling a subscription while a next is pending settles that next', a
 appTest('a serving stream with initial_credit 0 sends the protocol window of 64 parts', async () => {
   const hub = scriptedHub();
   const app = newApp(hub);
-  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query) {
     for (let level = 1; level <= 65; level += 1) {
       yield { item: query.item, level };
     }
@@ -3042,7 +3042,7 @@ appTest('a quiet subscription has no idle timeout after the initial result', asy
   const app = newApp(hub, {}, { clock });
   await startApp(app, hub);
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
     timeoutMs: 1000,
   });
   await flush();
@@ -3069,7 +3069,7 @@ appTest('served subscriptions end after the empty Register ack, not before', asy
   const clock = fakeClock(0);
   const hub = scriptedHub();
   const app = newApp(hub, {}, { clock });
-  app.subscriptionHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
+  app.subscriptionQueryHandler(WatchInventory, { initial: InventoryStatus, update: InventoryStatus }, (query) => ({
     item: query.item,
     level: 1,
   }));
@@ -3079,7 +3079,7 @@ appTest('served subscriptions end after the empty Register ack, not before', asy
   await flush();
 
   hub.holdRegisters();
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   void hub.halfClosed.then(() => hub.end());
   await flush();
   // The empty Register is unanswered: the served subscription has not ended yet.
@@ -3098,7 +3098,7 @@ appTest('a streaming handler holds its permit until the stream ends', async () =
   const gate = deferred();
   const hub = scriptedHub();
   const app = newApp(hub, { maxConcurrentHandlers: 1 });
-  app.streamHandler(ListStock, InventoryLevel, async function* (query) {
+  app.streamingQueryHandler(ListStock, InventoryLevel, async function* (query) {
     yield { item: query.item, level: 1 };
     await gate.promise;
   });
@@ -3125,20 +3125,20 @@ appTest('maxResults is sent on a gather, a stream and a subscription', async () 
   const app = newApp(hub);
   await startApp(app, hub);
 
-  const gathering = app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 });
+  const gathering = app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 });
   await flush();
   assert.equal(requests(hub)[0].maxResults, 2);
   hub.send(gatherEnd(requests(hub)[0].id, 2));
   await gathering;
 
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 1 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 1 });
   const first = items.next();
   await flush();
   assert.equal(requests(hub)[1].maxResults, 1);
   hub.send(streamEnd(requests(hub)[1].id, 0));
   await first;
 
-  const opening = app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
+  const opening = app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, {
     maxResults: 3,
   });
   await flush();
@@ -3154,16 +3154,16 @@ appTest('a maxResults outside the uint32 range is refused before anything is sen
   await startApp(app, hub);
 
   await assert.rejects(
-    app.gather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: -1 }),
+    app.queries.scatterGather(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: -1 }),
     (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
   );
-  const items = app.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 ** 32 });
+  const items = app.queries.stream(Inventory({ item: 'sku-1' }), InventoryLevel, { maxResults: 2 ** 32 });
   await assert.rejects(
     items.next(),
     (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
   );
   await assert.rejects(
-    app.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, { maxResults: 1.5 }),
+    app.queries.subscribe(WatchInventory({ item: 'sku-1' }), InventoryStatus, InventoryStatus, { maxResults: 1.5 }),
     (error) => error instanceof ConfigurationError && /maxResults/.test(error.message),
   );
   assert.deepEqual(requests(hub), []);
@@ -3183,7 +3183,7 @@ appTest('a queued subscription end is replaced by the admission refusal', async 
       },
     },
   );
-  const updates = app.subscriptionHandler(
+  const updates = app.subscriptionQueryHandler(
     WatchInventory,
     { initial: InventoryStatus, update: InventoryStatus },
     (query) => ({ item: query.item, level: 1 }),
@@ -3220,7 +3220,7 @@ function eventApp({ clock = fakeClock(0), store, eventStore, processors = ['defa
     { clock, store: memory, eventStore: events },
   );
   for (const processor of processors) {
-    app.eventHandler(OrderPlaced, () => {}, { processor });
+    app.eventHandler(OrderPlaced, () => {}, { processingGroup: processor });
   }
   return { app, store: memory, eventStore: events, clock };
 }
@@ -3258,7 +3258,7 @@ appTest('pauseProcessor writes the pause by local and pauses the consumer; resum
   await app.start();
   try {
     assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
-    await app.pauseProcessor('default');
+    await app.processorControl.pause('default');
     const paused = await store.control.get('default');
     assert.equal(paused.paused, true);
     assert.equal(paused.pausedBy, 'local');
@@ -3266,21 +3266,21 @@ appTest('pauseProcessor writes the pause by local and pauses the consumer; resum
     assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_PAUSED);
 
     // Idempotent: a second pause keeps the same state and does not fail.
-    await app.pauseProcessor('default');
+    await app.processorControl.pause('default');
     await flush();
     const again = await store.control.get('default');
     assert.equal(again.paused, true);
     assert.equal(again.pausedBy, 'local');
     assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_PAUSED);
 
-    await app.resumeProcessor('default');
+    await app.processorControl.resume('default');
     const resumed = await store.control.get('default');
     assert.equal(resumed.paused, false);
     assert.equal(resumed.pausedBy, undefined);
     await flush();
     assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -3289,38 +3289,38 @@ appTest('pauseProcessor refuses a processor this instance does not run, naming i
   await app.start();
   try {
     await assert.rejects(
-      app.pauseProcessor('projections'),
+      app.processorControl.pause('projections'),
       (error) =>
         error instanceof InvalidRequestError &&
         error.code === 'INVALID_REQUEST' &&
         /processor projections does not run on this instance/.test(error.message),
     );
-    await assert.rejects(app.resumeProcessor('projections'), InvalidRequestError);
+    await assert.rejects(app.processorControl.resume('projections'), InvalidRequestError);
     assert.equal(app.controlPlaneForTest().statuses().length, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
 appTest('pauseProcessor before start and after stop refuses naming the state, as send does', async () => {
   const { app } = eventApp();
   await assert.rejects(
-    app.pauseProcessor('default'),
-    (error) => error instanceof InvalidRequestError && /pauseProcessor: the app is not started/.test(error.message),
+    app.processorControl.pause('default'),
+    (error) => error instanceof InvalidRequestError && /processorControl.pause: the app is not started/.test(error.message),
   );
   await assert.rejects(
-    app.resumeProcessor('default'),
-    (error) => error instanceof InvalidRequestError && /resumeProcessor: the app is not started/.test(error.message),
+    app.processorControl.resume('default'),
+    (error) => error instanceof InvalidRequestError && /processorControl.resume: the app is not started/.test(error.message),
   );
   await app.start();
-  await app.stop();
+  await app.shutdown();
   await assert.rejects(
-    app.pauseProcessor('default'),
-    (error) => error instanceof InvalidRequestError && /pauseProcessor: the app was shut down/.test(error.message),
+    app.processorControl.pause('default'),
+    (error) => error instanceof InvalidRequestError && /processorControl.pause: the app was shut down/.test(error.message),
   );
   await assert.rejects(
-    app.resumeProcessor('default'),
-    (error) => error instanceof InvalidRequestError && /resumeProcessor: the app was shut down/.test(error.message),
+    app.processorControl.resume('default'),
+    (error) => error instanceof InvalidRequestError && /processorControl.resume: the app was shut down/.test(error.message),
   );
 });
 
@@ -3331,13 +3331,13 @@ appTest('the pause store write is bounded by timeoutMs', async () => {
   const { app } = eventApp({ clock, store });
   await app.start();
   try {
-    const pausing = app.pauseProcessor('default', { timeoutMs: 250 });
+    const pausing = app.processorControl.pause('default', { timeoutMs: 250 });
     clock.advance(250);
     await assert.rejects(
       pausing,
       (error) =>
         error instanceof OutcomeUnknownError &&
-        /pauseProcessor: the message store did not answer within 250 ms/.test(error.message),
+        /processorControl.pause: the message store did not answer within 250 ms/.test(error.message),
     );
     assert.equal(paused.length, 1, 'the write was attempted once');
     assert.equal(
@@ -3346,7 +3346,7 @@ appTest('the pause store write is bounded by timeoutMs', async () => {
       'a write that did not answer pauses nothing',
     );
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -3358,15 +3358,15 @@ appTest('a signal aborted before the call refuses before anything is written', a
     const controller = new AbortController();
     controller.abort();
     await assert.rejects(
-      app.pauseProcessor('default', { signal: controller.signal }),
+      app.processorControl.pause('default', { signal: controller.signal }),
       (error) =>
         error instanceof NeverSentError &&
-        /pauseProcessor: the request was cancelled before it was sent/.test(error.message),
+        /processorControl.pause: the request was cancelled before it was sent/.test(error.message),
     );
     assert.deepEqual(paused, [], 'the store was never asked');
     assert.equal((await store.control.get('default')).paused, false);
     assert.equal(stateOf(app, 'default'), ProcessorState.PROCESSOR_RUNNING);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });

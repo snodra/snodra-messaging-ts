@@ -13,12 +13,12 @@ const OrderShipped = message('orders.OrderShipped', { shape: t.object({ orderId:
 function events({ projections = true, notifications = false } = {}) {
   const registry = new EventRegistry();
   if (projections) {
-    registry.add(OrderPlaced, () => {}, { processor: 'projections' });
+    registry.add(OrderPlaced, () => {}, { processingGroup: 'projections' });
   }
   if (notifications) {
-    registry.add(OrderShipped, () => {}, { processor: 'notifications' });
+    registry.add(OrderShipped, () => {}, { processingGroup: 'notifications' });
   }
-  registry.add(OrderPlaced, () => {}, { processor: 'default' });
+  registry.add(OrderPlaced, () => {}, { processingGroup: 'default' });
   return registry;
 }
 

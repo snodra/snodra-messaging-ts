@@ -107,7 +107,7 @@ function track(app, hub, clock) {
 }
 test.afterEach(async () => {
   for (const { app, hub, clock } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     if (hub !== undefined) {
       void hub.halfClosed.then(() => hub.end());
     }
@@ -158,7 +158,7 @@ async function startApp(app, hub) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   void hub.halfClosed.then(() => hub.end());
   await stopping;
 }
@@ -247,7 +247,7 @@ telemetryTest('a call through the hub records one outcome with its kind, type an
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true }, { clock });
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   const [request] = requests(hub);
   clock.advance(25);
@@ -264,7 +264,7 @@ telemetryTest('a query records the query kind', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
 
-  const sent = app.query(GetOrder({ orderId: 'o-1' }), Order);
+  const sent = app.queries.send(GetOrder({ orderId: 'o-1' }), Order);
   await flush();
   const [request] = requests(hub);
   replyTo(hub, request.id, { orderId: 'o-1', total: 42 });
@@ -288,7 +288,7 @@ telemetryTest('a call answered in-process records nothing', async () => {
   });
   await startApp(app, hub);
 
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), { orderId: 'o-1', total: 42 });
+  assert.deepEqual(await app.commands.send(placeOrder(), OrderReceipt), { orderId: 'o-1', total: 42 });
   assert.equal(handled, 1);
   assert.deepEqual(telemetry.calls, []);
 
@@ -301,8 +301,8 @@ telemetryTest('a call whose options refuse records nothing', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
 
-  await assert.rejects(app.send(placeOrder(), OrderReceipt, { headers: { traceparent: 'x' } }), InvalidRequestError);
-  await assert.rejects(app.send(placeOrder(), OrderReceipt, { timeoutMs: 1.5 }), /timeoutMs must be an integer/);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { headers: { traceparent: 'x' } }), InvalidRequestError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 1.5 }), /timeoutMs must be an integer/);
   assert.deepEqual(requests(hub), []);
   assert.deepEqual(telemetry.calls, []);
 
@@ -316,7 +316,7 @@ telemetryTest('a call the caller cancels records nothing', async () => {
   await startApp(app, hub);
 
   const controller = new AbortController();
-  const sent = app.send(placeOrder(), OrderReceipt, { signal: controller.signal });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { signal: controller.signal });
   await flush();
   assert.equal(requests(hub).length, 1);
   controller.abort();
@@ -364,7 +364,7 @@ telemetryTest('the hub outcomes are the reference names', async () => {
     const telemetry = new RecordingTelemetry();
     const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
     await startApp(app, hub);
-    const sent = app.send(placeOrder(), OrderReceipt);
+    const sent = app.commands.send(placeOrder(), OrderReceipt);
     await flush();
     const [request] = requests(hub);
     hub.send(
@@ -391,7 +391,7 @@ telemetryTest('a stream lost before the answer is unavailable', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   assert.equal(requests(hub).length, 1);
   hub.drop(status.UNAVAILABLE, 'the hub went away');
@@ -411,7 +411,7 @@ telemetryTest('the call deadline is the timeout outcome', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true }, { clock });
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt, { timeoutMs: 100 });
+  const sent = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 100 });
   await flush();
   clock.advance(2000);
   await assert.rejects(sent, MessageTimeoutError);
@@ -483,7 +483,7 @@ telemetryTest(
     };
     const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
     app.commandHandler(PlaceOrder, OrderReceipt, () => {
-      void app.query(GetOrder({ orderId: 'nested' }), Order).catch(() => {});
+      void app.queries.send(GetOrder({ orderId: 'nested' }), Order).catch(() => {});
       return { orderId: 'o-1', total: 42 };
     });
     await startApp(app, hub);
@@ -513,7 +513,7 @@ telemetryTest('an invalid traceparent from inject is ignored', async () => {
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   const [request] = requests(hub);
   assert.equal(request.headers.traceparent, undefined);
@@ -638,7 +638,7 @@ telemetryTest('a renewed client certificate is a rotation', async () => {
     await waitFor(() => presented.includes(secondPem));
     assert.equal(telemetry.rotations, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -720,7 +720,7 @@ telemetryTest('a streaming handler runs in the handling context', async () => {
   const Watch = message('orders.Watch', { shape: t.object({ id: t.string() }) });
   const Tick = message('orders.Tick', { shape: t.object({ n: t.integer() }) });
   let active;
-  app.streamHandler(Watch, Tick, async function* () {
+  app.streamingQueryHandler(Watch, Tick, async function* () {
     active = telemetry.handlingActive;
     yield { n: 1 };
   });
@@ -753,7 +753,7 @@ telemetryTest('an in-process call runs in its own handling context inside the ca
     return { total: 7 };
   });
   app.commandHandler(PlaceOrder, OrderReceipt, async () => {
-    await app.query(Local({ id: 'l-1' }), LocalReply);
+    await app.queries.send(Local({ id: 'l-1' }), LocalReply);
     return { orderId: 'o-1', total: 42 };
   });
   await startApp(app, hub);
@@ -783,25 +783,25 @@ telemetryTest('a hubless call records no_handler', async () => {
     undefined,
   );
   await app.start();
-  await assert.rejects(app.send(placeOrder(), OrderReceipt), NoHandlerError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt), NoHandlerError);
   assert.deepEqual(
     telemetry.calls.map((call) => [call.kind, call.type, call.outcome]),
     [['command', 'orders.PlaceOrder', 'no_handler']],
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 telemetryTest('a call of a stopped or not-started app records unavailable', async () => {
   const hub = scriptedHub();
   const telemetry = new RecordingTelemetry();
   const notStarted = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
-  await assert.rejects(notStarted.send(placeOrder(), OrderReceipt), RegistrationClosedError);
-  await notStarted.stop();
+  await assert.rejects(notStarted.commands.send(placeOrder(), OrderReceipt), RegistrationClosedError);
+  await notStarted.shutdown();
 
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
   await stopApp(app, hub);
-  await assert.rejects(app.send(placeOrder(), OrderReceipt), RegistrationClosedError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt), RegistrationClosedError);
 
   assert.deepEqual(
     telemetry.calls.map((call) => call.outcome),
@@ -819,7 +819,7 @@ telemetryTest('a call that waits for a live hub records the wait in its duration
   await flush();
   assert.equal(hub.registers.length, 0);
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   clock.advance(30);
   hub.releaseRegisters();
@@ -842,7 +842,7 @@ telemetryTest('a wait for a live hub that runs out records unavailable with its 
   void app.start();
   await flush();
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   clock.advance(5000);
   await assert.rejects(sent, NeverSentError);
@@ -850,7 +850,7 @@ telemetryTest('a wait for a live hub that runs out records unavailable with its 
     { kind: 'command', type: 'orders.PlaceOrder', outcome: 'unavailable', seconds: 5 },
   ]);
 
-  await app.stop();
+  await app.shutdown();
 });
 
 // ---- the remaining outcomes, gauges and call modes ---------------------------------------------
@@ -864,7 +864,7 @@ telemetryTest('handler_disconnected and resource_exhausted are their own outcome
     const telemetry = new RecordingTelemetry();
     const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
     await startApp(app, hub);
-    const sent = app.send(placeOrder(), OrderReceipt);
+    const sent = app.commands.send(placeOrder(), OrderReceipt);
     await flush();
     const [request] = requests(hub);
     hub.send(
@@ -890,7 +890,7 @@ telemetryTest('a subscription the app opens records no call outcome', async () =
   const StatusUpdate = message('orders.StatusUpdate', { shape: t.object({ level: t.integer() }) });
   await startApp(app, hub);
 
-  const subscribing = app.subscribe(Watch({ item: 'widget' }), Status, StatusUpdate);
+  const subscribing = app.queries.subscribe(Watch({ item: 'widget' }), Status, StatusUpdate);
   await flush();
   const [request] = requests(hub);
   assert.equal(request.mode, RequestMode.SUBSCRIPTION);
@@ -918,7 +918,7 @@ telemetryTest("a subscription handler's initial request opens a handling context
   const Status = message('orders.Status', { shape: t.object({ level: t.integer() }) });
   const StatusUpdate = message('orders.StatusUpdate', { shape: t.object({ level: t.integer() }) });
   let active;
-  app.subscriptionHandler(Watch, { initial: Status, update: StatusUpdate }, () => {
+  app.subscriptionQueryHandler(Watch, { initial: Status, update: StatusUpdate }, () => {
     active = telemetry.handlingActive;
     return { level: 1 };
   });
@@ -1038,7 +1038,7 @@ telemetryTest('a throwing telemetry never fails a call, a handler or a send, and
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1', total: 42 }));
   try {
     await startApp(app, hub);
-    const sent = app.send(placeOrder(), OrderReceipt);
+    const sent = app.commands.send(placeOrder(), OrderReceipt);
     await flush();
     const [request] = requests(hub);
     replyTo(hub, request.id, { orderId: 'o-1', total: 42 });
@@ -1114,7 +1114,7 @@ telemetryTest('a local request sent by a handler is injected too, inside its han
   const LocalReply = message('orders.LocalReply', { shape: t.object({ total: t.integer() }) });
   app.queryHandler(Local, LocalReply, () => ({ total: 7 }));
   app.commandHandler(PlaceOrder, OrderReceipt, async () => {
-    await app.query(Local({ id: 'l-1' }), LocalReply);
+    await app.queries.send(Local({ id: 'l-1' }), LocalReply);
     return { orderId: 'o-1', total: 42 };
   });
   await startApp(app, hub);
@@ -1206,7 +1206,7 @@ for (const [name, handleImpl, throws] of [
     });
     try {
       await startApp(app, hub);
-      const sent = app.query(Local({ id: 'l-1' }), LocalReply);
+      const sent = app.queries.send(Local({ id: 'l-1' }), LocalReply);
       if (throws) {
         await assert.rejects(sent, /the handler failed/);
       } else {
@@ -1239,7 +1239,7 @@ telemetryTest(
     });
     try {
       await startApp(app, hub);
-      await assert.rejects(app.query(Local({ id: 'l-1' }), LocalReply), /the handler failed/);
+      await assert.rejects(app.queries.send(Local({ id: 'l-1' }), LocalReply), /the handler failed/);
       assert.equal(warnings.warnings.length, 1);
       assert.equal(warnings.warnings[0].code, 'SNODRA_TELEMETRY');
     } finally {
@@ -1265,21 +1265,21 @@ telemetryTest('a pre-aborted call of a hubless, stopped or not-started app repor
     undefined,
   );
   await hubless.start();
-  await assert.rejects(hubless.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
-  await hubless.stop();
+  await assert.rejects(hubless.commands.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await hubless.shutdown();
 
   const hub = scriptedHub();
   const notStarted = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
-  await assert.rejects(notStarted.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
-  await notStarted.stop();
+  await assert.rejects(notStarted.commands.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await notStarted.shutdown();
 
   const app = newApp(hub, telemetry, { alwaysRouteThroughHub: true });
   await startApp(app, hub);
   // A live hub: the same pre-aborted signal writes nothing and reports nothing.
-  await assert.rejects(app.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
   assert.deepEqual(requests(hub), []);
   await stopApp(app, hub);
-  await assert.rejects(app.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt, { signal: aborted() }), NeverSentError);
 
   assert.deepEqual(telemetry.calls, []);
 });
@@ -1293,9 +1293,9 @@ telemetryTest('a stop during the hub wait is unavailable', async () => {
   void app.start();
   await flush();
 
-  const sent = app.send(placeOrder(), OrderReceipt);
+  const sent = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await assert.rejects(sent, NeverSentError);
   await stopping;
   assert.deepEqual(

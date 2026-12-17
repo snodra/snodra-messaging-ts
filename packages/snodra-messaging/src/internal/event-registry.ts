@@ -55,7 +55,7 @@ export class EventRegistry {
   }
 
   /**
-   * Registers `handler` as a handler of the event type `definition` names, in `options.processor`.
+   * Registers `handler` as a handler of the event type `definition` names, in `options.processingGroup`.
    *
    * @throws RegistrationClosedError once the app started, TypeError for a value that cannot be an
    * event handler or a definition, ConfigurationError for a processor name outside
@@ -76,7 +76,7 @@ export class EventRegistry {
     if (typeof handler !== 'function') {
       throw new TypeError(`the event handler for '${definition.type}' must be a function`);
     }
-    const processor = options.processor ?? DEFAULT_PROCESSOR;
+    const processor = options.processingGroup ?? DEFAULT_PROCESSOR;
     if (typeof processor !== 'string' || !PROCESSOR_NAME.test(processor)) {
       throw new ConfigurationError(
         `the event handler for '${definition.type}' names the processor ${JSON.stringify(processor)}: a processor name matches [a-z0-9][a-z0-9-]{0,47}`,

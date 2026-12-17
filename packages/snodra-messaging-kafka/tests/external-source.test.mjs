@@ -225,11 +225,11 @@ test('a partner topic is read in the service group and committed only after the 
       for (const id of ['partner:0:0', 'partner:1:0', 'partner:1:1']) {
         assert.equal(await store.processed.exists(`processor:default:${id}`), true);
       }
-      await app.stop();
+      await app.shutdown();
       assert.equal((await admin.listTopics()).includes(missing), false);
     });
   } finally {
-    await Promise.allSettled(apps.map((app) => app.stop()));
+    await Promise.allSettled(apps.map((app) => app.shutdown()));
     await producer.disconnect().catch(() => undefined);
     await admin.deleteTopics({ topics: [topic] }).catch(() => undefined);
     await admin.disconnect().catch(() => undefined);

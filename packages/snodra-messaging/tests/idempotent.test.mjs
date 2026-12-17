@@ -56,7 +56,7 @@ function harness(t, { hub, store = new MemoryStore(), eventStore, clock = fakeCl
     },
   );
   t.after(async () => {
-    const stopped = app.stop();
+    const stopped = app.shutdown();
     if (hub) void hub.halfClosed.then(() => hub.end());
     await stopped;
     assert.equal(clock.pendingTimers(), 0);
@@ -65,7 +65,7 @@ function harness(t, { hub, store = new MemoryStore(), eventStore, clock = fakeCl
 }
 
 const call = (app, key, id = 'order', signal) =>
-  app.send(Charge({ id }), Receipt, { headers: key === undefined ? {} : { 'idempotency-key': key }, signal });
+  app.commands.send(Charge({ id }), Receipt, { headers: key === undefined ? {} : { 'idempotency-key': key }, signal });
 
 const marked = (predicate) => (error) => error.code === 'HANDLER_ERROR' && predicate(error);
 
@@ -88,7 +88,7 @@ check('replays the encoded command reply, preserves the key verbatim and shares 
   await app.start();
   assert.deepEqual(await call(app, ' order '), { number: 1 });
   assert.deepEqual(await call(app, ' order ', 'other-order'), { number: 1 });
-  assert.deepEqual(await app.send(Refund({ id: 'order' }), Receipt, { headers: { 'key-prefix': ' ' } }), { number: 1 });
+  assert.deepEqual(await app.commands.send(Refund({ id: 'order' }), Receipt, { headers: { 'key-prefix': ' ' } }), { number: 1 });
   assert.equal((await store.external.find(' order ')).reply, '{"number":1}');
   assert.deepEqual(await call(app, 'order'), { number: 2 });
   assert.deepEqual(outcomes, [
@@ -114,7 +114,7 @@ check('refuses missing, blank and invalid keys before inserting or running the h
     await assert.rejects(call(app, key), { code: 'HANDLER_ERROR', message: /billing\.Charge.*key/ });
   }
   for (const id of ['blank', 'missing', 'throws']) {
-    await assert.rejects(app.send(Refund({ id }), Receipt, { headers: { 'idempotency-key': 'no-fallback' } }), {
+    await assert.rejects(app.commands.send(Refund({ id }), Receipt, { headers: { 'idempotency-key': 'no-fallback' } }), {
       code: 'HANDLER_ERROR',
       message: /billing\.Refund.*key/,
     });
@@ -464,7 +464,7 @@ check('shutdown aborts a local idempotent command; a cancelled body leaves its l
   const pending = assert.rejects(call(app, 'shutdown'));
   void pending.catch(() => {});
   const signal = await entered.promise;
-  await app.stop();
+  await app.shutdown();
   assert.equal(signal.aborted, true);
   await pending;
   assert.equal((await store.external.find('shutdown')).status, 'IN_PROGRESS');
@@ -500,7 +500,7 @@ check('shutdown drains a held local settlement before stopping store background 
   const result = pending.catch((error) => error);
   await started.promise;
   let stopped = false;
-  const stopping = app.stop().then(() => {
+  const stopping = app.shutdown().then(() => {
     stopped = true;
   });
   await setImmediate();
@@ -535,7 +535,7 @@ check(
     const pending = call(app, 'follow-up').catch((error) => error);
     await started.promise;
     let stopped = false;
-    const stopping = app.stop().then(() => {
+    const stopping = app.shutdown().then(() => {
       stopped = true;
     });
     clock.advance(100);
@@ -592,7 +592,7 @@ for (const entryPoint of ['hub', 'event']) {
     } else await eventStore.publish(order('event-delivery', 'drained'));
     await started.promise;
     let stopped = false;
-    const stopping = app.stop().then(() => {
+    const stopping = app.shutdown().then(() => {
       stopped = true;
     });
     if (hub) void hub.halfClosed.then(() => hub.end());
@@ -613,7 +613,7 @@ check('a local adapter can await its own app shutdown without admitting a late s
   const release = Promise.withResolvers();
   const bodyStoppedApp = Promise.withResolvers();
   app.idempotentCommandHandler(Charge, Receipt, async () => {
-    await app.stop();
+    await app.shutdown();
     bodyStoppedApp.resolve();
     await release.promise;
     return { number: 12 };
@@ -717,7 +717,7 @@ check('ingress completion after shutdown cannot start idempotent settlement', as
     { name: 'AbortError' },
   );
   await entered.promise;
-  await app.stop();
+  await app.shutdown();
   await delivery;
   release.resolve();
   await setImmediate();
@@ -801,7 +801,7 @@ check(
         skipped += 1;
       },
       {
-        processor: 'billing',
+        processingGroup: 'billing',
         replay: false,
         key: (_, context) => `skip:${context.headers.id}`,
       },
@@ -813,14 +813,14 @@ check(
         runs += 1;
         await store.processed.record({ id: 'transactional-effect', type: Order.type, processedAtMs: epoch });
       },
-      { processor: 'billing' },
+      { processingGroup: 'billing' },
     );
     app.eventHandler(
       Order,
       (_value, context) => {
         if (context.headers.id === 'first') throw new Error('roll back the processor transaction');
       },
-      { processor: 'billing' },
+      { processingGroup: 'billing' },
     );
     await store.control.setReplay(
       'billing',

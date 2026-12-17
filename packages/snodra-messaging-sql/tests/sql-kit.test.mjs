@@ -109,7 +109,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
             clearTimeout(timer);
             if (first) await store.rollback(first);
             released.resolve();
-            await app.stop();
+            await app.shutdown();
           }
         },
       );
@@ -160,7 +160,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
             clearTimeout(timer);
             await store.rollback(held);
             await delivery;
-            await app.stop();
+            await app.shutdown();
           }
         },
       );
@@ -209,7 +209,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
               Promise.all([
                 // The delivery joins the independent statement before it settles, not only shutdown.
                 delivery.then(() => assert.equal(outcome.settled, true)),
-                app.stop(),
+                app.shutdown(),
               ]),
               new Promise((_, reject) => {
                 timer = setTimeout(() => reject(new Error('shutdown waited on a row-lock cycle')), 5000);
@@ -298,7 +298,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
             }
             assert.equal(await rowValue(driver, url), 10);
           } finally {
-            await app.stop();
+            await app.shutdown();
           }
         },
       );
@@ -373,7 +373,7 @@ test('the SQL message store passes the kit and the layout’s rules on PostgreSQ
         } finally {
           clearTimeout(timer);
           await sqlStore.rollback(held);
-          await app.stop();
+          await app.shutdown();
         }
         // The abandoned acquisition never wrote, even once a connection was free.
         await sleep(200);

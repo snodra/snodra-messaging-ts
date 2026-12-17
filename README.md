@@ -36,7 +36,7 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
 - **Message contracts**: `message(name, { version?, shape })` declares a wire type, its version (1 by default) and a
   shape built with `t`; the library generates its JSON Schema (or keeps a checked-in one byte for byte) and declares
   the contract of every handled type and consumed event, and every request and event carries its version headers.
-- **Events** through an outbox: `app.publish` appends the event in the transaction bound to the current context, and a
+- **Events** through an outbox: `app.events.publish` appends the event in the transaction bound to the current context, and a
   relay in every instance publishes it to the event store, at least once. `key` is the order key.
 - **Event processors** with processed-event markers: `app.eventHandler(definition, handler, { processor })` runs in the
   `default` processor or a named one, each with its own subscription and `processor:<processor>:<eventId>` markers, so
@@ -44,7 +44,7 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
 - **Dead letters and processor control**: a record that exhausts its attempts is parked in the message store
   (`collection`), published to the event store's dead-letter source (`event-store`) or logged (`log`). The hub's
   dashboard lists, retries and discards the letters and pauses, resumes and resets a processor on every instance;
-  `app.pauseProcessor` and `app.resumeProcessor` pause and resume it from code, and `app.resetHandler` clears what a
+  `app.processorControl.pause` and `app.processorControl.resume` pause and resume it from code, and `app.resetHandler` clears what a
   reset's replay rebuilds.
 - **Sagas** with associations, deadlines and a relay that retries commands, parked failures (`app.sagaFailures`), the
   local `SagaCommandFailed` notice, idempotent adapters (`idempotentCommandHandler`, `idempotentEventHandler`), a
@@ -135,7 +135,7 @@ app.commandHandler(PlaceOrder, OrderAccepted, async (command) => {
   // The outbox append is its own transaction here: in memory the event is published even if this
   // handler fails afterwards. A command that writes its own rows opens one `store.transaction()`
   // and publishes inside it, so the rows and the event commit together (or neither does).
-  await app.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
+  await app.events.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
   return OrderAccepted({});
 });
 ```
@@ -146,7 +146,7 @@ request and a `HandlerContext` (its `signal`, the correlation id, the verified c
 the caller as `RemoteHandlerError` (`HANDLER_ERROR`) with its message, or as the code a `HandlerError` names. A guard
 checks the caller first, verified against the issuer's JWKS: `{ guard: role('orders-user') }`. `await app.run()`
 starts the app, serves until SIGTERM or SIGINT, then stops it in order. A caller sends with
-`await app.send(PlaceOrder({ orderId: 'o-1', total: 2500 }), OrderAccepted)`, with `SendOptions` for the routing key,
+`await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 2500 }), OrderAccepted)`, with `SendOptions` for the routing key,
 the timeout, the headers and the retry policy of one call.
 
 ## An event
@@ -165,7 +165,7 @@ app.eventHandler(
     }
     projection.totals.set(event.orderId, event.total);
   },
-  { processor: PROCESSOR },
+  { processingGroup: PROCESSOR },
 );
 ```
 
@@ -175,9 +175,9 @@ skipped. The key is the order key: events with one key reach a processor in publ
 `processor` runs in `default`, which also runs the sagas.
 
 From the service's own code, `app.sagaFailures.retry(id)` applies a parked saga event once and
-`app.pauseProcessor('projections')` pauses the processor on every instance, as the hub's dashboard pauses it. The dead
-letters are listed, retried and discarded from the hub's dashboard; the app has no dead-letter API (the store port
-`store.deadLetters` lists and deletes them).
+`app.processorControl.pause('projections')` pauses the processor on every instance, as the hub's dashboard pauses it. The dead
+letters are listed, retried and discarded on the hub's dashboard and from code with `app.deadLetters`
+(`list`, `get`, `count`, `retry`, `retryAll`, `discard`).
 
 ## Documentation
 
@@ -224,7 +224,7 @@ sh scripts/readme-versions.test.sh
   (transport, handshake, heartbeat, reader, reconnect, permits, hub pool and rendezvous), the payload codec,
   credentials, TLS, JWKS, the outbox relay, the consumer, the control plane and the saga runtime. The production dial
   uses `@grpc/grpc-js` with plain-text credentials unless TLS is configured, and `createSsl` with the CA and the client
-  pair when it is; `app.send` finds a request's definition from the value it built through a `WeakMap`.
+  pair when it is; `app.commands.send` finds a request's definition from the value it built through a `WeakMap`.
 - `packages/snodra-messaging-{kafka,rabbitmq,sql,mongo}`: the store add-ons, each with its client as its only new
   dependency (`@confluentinc/kafka-javascript`, `rabbitmq-stream-js-client`, `pg` and `mysql2`, `mongodb`), and
   `packages/snodra-messaging-observability` on `@opentelemetry/api` alone.

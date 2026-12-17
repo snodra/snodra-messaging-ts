@@ -323,7 +323,7 @@ probeTest('the probe registers its instance and subscription and answers Who', a
   const { probe, state, settings } = probeOnMemory('kafka', 'memory', 'kafka');
   await probe.start();
   try {
-    assert.deepEqual(await probe.app.send(Who({}), WhoReply), {
+    assert.deepEqual(await probe.app.commands.send(Who({}), WhoReply), {
       instance: instanceName('typescript', 'kafka'),
       language: 'typescript',
       family: 'kafka',
@@ -339,7 +339,7 @@ probeTest('the probe registers its instance and subscription and answers Who', a
     }
     assert.equal(instanceName('typescript', 'kafka'), 'typescript-kafka');
     assert.equal(subscriptionName('kafka'), 'store-interop.interop-kafka');
-    const reply = await probe.app.send(State({ markers: [] }), StateReply);
+    const reply = await probe.app.commands.send(State({ markers: [] }), StateReply);
     assert.equal(reply.instance, 'typescript-kafka');
     assert.equal(reply.language, 'typescript');
     assert.equal(reply.family, 'kafka');
@@ -361,7 +361,7 @@ probeTest('Publish appends to the outbox and the consumer records the delivery',
   const { probe } = probeOnMemory('kafka', 'memory', 'kafka');
   await probe.start();
   try {
-    const reply = await probe.app.send(
+    const reply = await probe.app.commands.send(
       Publish({ family: 'kafka', publisher: 'typescript', run: 'run1', count: 2, keys: ['a', 'b'] }),
       PublishReply,
     );
@@ -371,7 +371,7 @@ probeTest('Publish appends to the outbox and the consumer records the delivery',
       () => probe.ledger.snapshot().handled === 2,
       'the relay to publish both events and the consumer to handle them',
     );
-    const state = await probe.app.send(State({ markers: reply.ids }), StateReply);
+    const state = await probe.app.commands.send(State({ markers: reply.ids }), StateReply);
     assert.equal(state.outboxPending, 0);
     assert.equal(state.handled, 2);
     assert.equal(state.duplicates, 0);
@@ -392,7 +392,7 @@ probeTest('PublishRaw publishes through the event store and the consumer records
   const { probe, state } = probeOnMemory('kafka', 'memory', 'kafka');
   await probe.start();
   try {
-    const reply = await probe.app.send(
+    const reply = await probe.app.commands.send(
       PublishRaw({ family: 'kafka', publisher: 'go', run: 'run1', ids: ['raw-1'], keys: ['a'] }),
       PublishRawReply,
     );
@@ -415,14 +415,14 @@ probeTest('a command of another family or run is refused', async () => {
   await probe.start();
   try {
     await assert.rejects(
-      probe.app.send(
+      probe.app.commands.send(
         Publish({ family: 'mongo', publisher: 'typescript', run: 'run1', count: 1, keys: ['a'] }),
         PublishReply,
       ),
       /this instance is the kafka family, not mongo/,
     );
     await assert.rejects(
-      probe.app.send(
+      probe.app.commands.send(
         Publish({ family: 'kafka', publisher: 'typescript', run: 'run2', count: 1, keys: ['a'] }),
         PublishReply,
       ),
@@ -438,7 +438,7 @@ probeTest('a refusal answers INVALID_REQUEST, as the Go and Python probes do', a
   await probe.start();
   try {
     await assert.rejects(
-      probe.app.send(
+      probe.app.commands.send(
         Publish({ family: 'mongo', publisher: 'typescript', run: 'run1', count: 1, keys: ['a'] }),
         PublishReply,
       ),
@@ -466,7 +466,7 @@ probeTest('the database family reports the run database and the add-on names', a
   });
   await probe.start();
   try {
-    const state = await probe.app.send(State({}), StateReply);
+    const state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.store, 'postgres');
     assert.equal(state.eventStore, 'kafka');
     assert.equal(state.database, 'snodra_interop_run1');
@@ -483,7 +483,7 @@ probeTest('ControlSet pauses the processor through the store and State reports t
   const { probe } = probeOnMemory('kafka', 'memory', 'kafka');
   await probe.start();
   try {
-    const reply = await probe.app.send(
+    const reply = await probe.app.commands.send(
       ControlSet({ family: 'kafka', run: 'run1', paused: true, by: 'probe' }),
       ControlSetReply,
     );
@@ -492,7 +492,7 @@ probeTest('ControlSet pauses the processor through the store and State reports t
     assert.equal(paused.paused, true);
     assert.equal(paused.pausedBy, 'probe');
 
-    let state = await probe.app.send(State({}), StateReply);
+    let state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.paused, true);
     assert.equal(state.pausedBy, 'probe');
     assert.equal(state.operationId, null);
@@ -500,17 +500,17 @@ probeTest('ControlSet pauses the processor through the store and State reports t
     assert.deepEqual(state.deadLetters, []);
     assert.equal(state.deadLetterTotal, 0);
 
-    const resumed = await probe.app.send(
+    const resumed = await probe.app.commands.send(
       ControlSet({ family: 'kafka', run: 'run1', paused: false, by: 'probe' }),
       ControlSetReply,
     );
     assert.deepEqual(resumed, { instance: 'typescript-kafka', paused: false, pausedBy: null });
-    state = await probe.app.send(State({}), StateReply);
+    state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.paused, false);
     assert.equal(state.pausedBy, null);
 
     await assert.rejects(
-      probe.app.send(ControlSet({ family: 'kafka', run: 'run1', paused: true, by: '' }), ControlSetReply),
+      probe.app.commands.send(ControlSet({ family: 'kafka', run: 'run1', paused: true, by: '' }), ControlSetReply),
       /by is required/,
     );
   } finally {
@@ -523,7 +523,7 @@ probeTest('a Poison event is rejected until Allow and parks a letter in collecti
   const processor = processorName('kafka');
   await probe.start();
   try {
-    const published = await probe.app.send(
+    const published = await probe.app.commands.send(
       Poison({ family: 'kafka', publisher: 'typescript', run: 'run1', id: 'poison-1', key: 'a' }),
       PoisonReply,
     );
@@ -535,7 +535,7 @@ probeTest('a Poison event is rejected until Allow and parks a letter in collecti
     );
     assert.equal(probe.ledger.snapshot().handled, 0, 'the poison handler never committed');
 
-    let state = await probe.app.send(State({}), StateReply);
+    let state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.deadLetterTotal, 1);
     assert.equal(state.deadLetters.length, 1);
     assert.equal(state.deadLetters[0].eventId, 'poison-1');
@@ -545,7 +545,7 @@ probeTest('a Poison event is rejected until Allow and parks a letter in collecti
     assert.equal(state.dltTotal, 0);
 
     const [letter] = await probe.store.deadLetters.list(processor);
-    const allowed = await probe.app.send(Allow({ family: 'kafka', run: 'run1', ids: ['poison-1'] }), AllowReply);
+    const allowed = await probe.app.commands.send(Allow({ family: 'kafka', run: 'run1', ids: ['poison-1'] }), AllowReply);
     assert.deepEqual(allowed, { instance: 'typescript-kafka', allowed: 1 });
 
     const connection = controlSink();
@@ -562,7 +562,7 @@ probeTest('a Poison event is rejected until Allow and parks a letter in collecti
     assert.equal(retried.result.$case, 'retry');
     assert.equal(retried.result.retry.result, 'Retried');
     assert.equal(probe.ledger.snapshot().handled, 1);
-    state = await probe.app.send(State({}), StateReply);
+    state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.deadLetterTotal, 0);
   } finally {
     await probe.stop();
@@ -574,12 +574,12 @@ probeTest('a reset runs the family reset handler, replays, and skips the opt-out
   const processor = processorName('kafka');
   await probe.start();
   try {
-    await probe.app.send(
+    await probe.app.commands.send(
       Publish({ family: 'kafka', publisher: 'typescript', run: 'run1', count: 1, keys: ['a'] }),
       PublishReply,
     );
     await waitUntil(() => probe.ledger.snapshot().handled === 1, 'the delivery to be handled');
-    let state = await probe.app.send(State({}), StateReply);
+    let state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.optedOut, 1, 'the opt-out handler counts a live delivery');
 
     const connection = controlSink();
@@ -612,7 +612,7 @@ probeTest('a reset runs the family reset handler, replays, and skips the opt-out
     assert.equal(probe.resets[0].operationId, 'op-1');
     assert.ok(probe.resets[0].ranges.length > 0, 'the reset replays a range');
 
-    state = await probe.app.send(State({}), StateReply);
+    state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.operationId, 'op-1');
     assert.equal(state.replay.length, probe.resets[0].ranges.length);
     assert.equal(state.replay[0].segment, probe.resets[0].ranges[0].segment);
@@ -630,10 +630,10 @@ probeTest('a reset runs the family reset handler, replays, and skips the opt-out
     assert.equal((await controlReply(connection, 'finish')).result.$case, 'ok');
     await waitUntil(() => probe.ledger.snapshot().handled === 2, 'the replay to deliver the event again');
     await waitUntil(async () => {
-      const now = await probe.app.send(State({}), StateReply);
+      const now = await probe.app.commands.send(State({}), StateReply);
       return now.replay.length === 0;
     }, 'the replay range to close once the replay is caught up');
-    state = await probe.app.send(State({}), StateReply);
+    state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.optedOut, 1, 'a replay does not run the opt-out handler again');
     assert.equal(state.operationId, null);
     assert.deepEqual(state.replay, []);
@@ -666,17 +666,17 @@ probeTest('the rabbitmq family dead-letters to the event store and the probe rec
     const dltSpec = eventStore.state.subscriptions.find((spec) => spec.name.endsWith('-dlt-typescript'));
     assert.equal(dltSpec.source, 'snodra.interop.run1.rabbitmq.dlt');
 
-    const published = await probe.app.send(
+    const published = await probe.app.commands.send(
       Poison({ family: 'rabbitmq', publisher: 'typescript', run: 'run1', id: 'poison-dlt', key: 'a' }),
       PoisonReply,
     );
     assert.deepEqual(published, { instance: 'typescript-rabbitmq', published: 'poison-dlt' });
     await waitUntil(async () => {
-      const state = await probe.app.send(State({}), StateReply);
+      const state = await probe.app.commands.send(State({}), StateReply);
       return state.dltTotal === 1;
     }, 'the consumer to publish the record to the dead-letter source');
 
-    const state = await probe.app.send(State({}), StateReply);
+    const state = await probe.app.commands.send(State({}), StateReply);
     assert.equal(state.deadLetterTotal, 0, 'the event-store mode parks no letter in the message store');
     assert.deepEqual(state.deadLetters, []);
     assert.equal(state.dlt.length, 1);
@@ -724,12 +724,12 @@ const STATE_FIELDS = [
 
 /** Publishes one saga event through the probe's `SagaPublish`. */
 async function sagaPublish(probe, fields) {
-  return probe.app.send(SagaPublish({ family: 'kafka', run: 'run1', mode: 'continue', ...fields }), SagaPublishReply);
+  return probe.app.commands.send(SagaPublish({ family: 'kafka', run: 'run1', mode: 'continue', ...fields }), SagaPublishReply);
 }
 
 /** The live saga of `order`, read by its association as the driver reads it. */
 function sagaByOrder(probe, order) {
-  return probe.app.send(
+  return probe.app.commands.send(
     SagaState({ family: 'kafka', run: 'run1', type: 'interop-saga', key: 'orderId', value: order, sagaId: '' }),
     SagaStateReply,
   );
@@ -804,7 +804,7 @@ probeTest('a saga started and advanced through SagaPublish keeps the shared stat
     assert.equal(advanced.sagaId, started.sagaId);
 
     // By id: the same instance, and the live count of its first association.
-    const byId = await probe.app.send(
+    const byId = await probe.app.commands.send(
       SagaState({ family: 'kafka', run: 'run1', type: 'interop-saga', sagaId: started.sagaId }),
       SagaStateReply,
     );
@@ -859,27 +859,27 @@ probeTest('the saga commands refuse what Go and Python refuse', async () => {
       /this instance is the kafka family, not mongo/,
     );
     await assert.rejects(
-      probe.app.send(SagaState({ family: 'kafka', run: 'run1', type: '' }), SagaStateReply),
+      probe.app.commands.send(SagaState({ family: 'kafka', run: 'run1', type: '' }), SagaStateReply),
       /type is required/,
     );
     await assert.rejects(
-      probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId: '' }), SagaDispatchReply),
+      probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId: '' }), SagaDispatchReply),
       /sagaId is required/,
     );
     await assert.rejects(
-      probe.app.send(SagaLease({ family: 'kafka', run: 'run1', sagaId: 's', owner: 'o', untilMs: 0 }), SagaLeaseReply),
+      probe.app.commands.send(SagaLease({ family: 'kafka', run: 'run1', sagaId: 's', owner: 'o', untilMs: 0 }), SagaLeaseReply),
       /sagaId, owner and untilMs are required/,
     );
     await assert.rejects(
-      probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId: 's', owner: '' }), SagaReleaseReply),
+      probe.app.commands.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId: 's', owner: '' }), SagaReleaseReply),
       /sagaId and owner are required/,
     );
     await assert.rejects(
-      probe.app.send(SagaNotice({ family: 'kafka', run: 'run2', sagaId: 's' }), SagaNoticeReply),
+      probe.app.commands.send(SagaNotice({ family: 'kafka', run: 'run2', sagaId: 's' }), SagaNoticeReply),
       /belongs to run run1, not run2/,
     );
     await assert.rejects(
-      probe.app.send(SagaFail({ sagaId: 's', orderId: 'o' }), SagaFailReply),
+      probe.app.commands.send(SagaFail({ sagaId: 's', orderId: 'o' }), SagaFailReply),
       (error) => error.code === 'INVALID_REQUEST' && /fails on purpose/.test(error.message),
     );
   } finally {
@@ -904,7 +904,7 @@ probeTest('a notice-mode advance records SagaFail, whose INVALID notice stays lo
     assert.match(noticed.state.noticeMessage, /fails on purpose/);
     assert.equal(noticed.state.advancedBy, 'typescript');
 
-    const dispatch = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    const dispatch = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
     assert.deepEqual(dispatch, {
       instance: 'typescript-kafka',
       pending: false,
@@ -917,12 +917,12 @@ probeTest('a notice-mode advance records SagaFail, whose INVALID notice stays lo
     });
 
     await waitUntil(async () => {
-      const notice = await probe.app.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
+      const notice = await probe.app.commands.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
       return notice.ordinary === 1;
     }, 'the ordinary notice handler');
-    const notice = await probe.app.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
+    const notice = await probe.app.commands.send(SagaNotice({ family: 'kafka', run: 'run1', sagaId }), SagaNoticeReply);
     assert.deepEqual(notice, { instance: 'typescript-kafka', language: 'typescript', ordinary: 1, published: 0 });
-    const other = await probe.app.send(
+    const other = await probe.app.commands.send(
       SagaNotice({ family: 'kafka', run: 'run1', sagaId: 'another-saga' }),
       SagaNoticeReply,
     );
@@ -954,7 +954,7 @@ probeTest('the notice watch counts a snodra.SagaCommandFailed record published o
       ),
     });
     await waitUntil(async () => {
-      const notice = await probe.app.send(
+      const notice = await probe.app.commands.send(
         SagaNotice({ family: 'kafka', run: 'run1', sagaId: 'saga-x' }),
         SagaNoticeReply,
       );
@@ -993,7 +993,7 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
     await waitFor(() => slowStarted.length === 1, 'the slow handler to tell the driver');
     assert.deepEqual(slowStarted[0], { sagaId, orderId: 'order-l', language: 'typescript' });
 
-    const dispatch = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+    const dispatch = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
     assert.equal(dispatch.instance, 'typescript-kafka');
     assert.equal(dispatch.pending, true);
     assert.equal(dispatch.pendingCount, 1);
@@ -1004,7 +1004,7 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
     assert.equal(dispatch.attempts, 0);
 
     const owner = `interop-probe-run1-${sagaId}`;
-    const lease = await probe.app.send(
+    const lease = await probe.app.commands.send(
       SagaLease({ family: 'kafka', run: 'run1', sagaId, owner, untilMs: Date.now() + 10_000 }),
       SagaLeaseReply,
     );
@@ -1012,23 +1012,23 @@ probeTest('a lease-mode advance holds the dispatch lease until SlowStarted is an
 
     answer();
     await waitUntil(async () => {
-      const now = await probe.app.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
+      const now = await probe.app.commands.send(SagaDispatch({ family: 'kafka', run: 'run1', sagaId }), SagaDispatchReply);
       return !now.pending;
     }, 'the slow entry to be sent');
     let released;
     await waitUntil(async () => {
-      released = await probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+      released = await probe.app.commands.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
       return released.released;
     }, 'the relay to let go of the lease');
     assert.deepEqual(released, { instance: 'typescript-kafka', released: true });
 
     // The probe's own claim and release, as the driver's lease probe does after the entry was sent.
-    const taken = await probe.app.send(
+    const taken = await probe.app.commands.send(
       SagaLease({ family: 'kafka', run: 'run1', sagaId, owner, untilMs: Date.now() + 10_000 }),
       SagaLeaseReply,
     );
     assert.equal(taken.taken, true);
-    const freed = await probe.app.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
+    const freed = await probe.app.commands.send(SagaRelease({ family: 'kafka', run: 'run1', sagaId, owner }), SagaReleaseReply);
     assert.equal(freed.released, true);
     assert.equal(slowStarted.length, 1, 'the slow handler ran once');
   } finally {

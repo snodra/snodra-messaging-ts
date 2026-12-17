@@ -97,7 +97,7 @@ function hubApp({ clock, store, eventStore, telemetry, settings = {} }) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -127,7 +127,7 @@ shutdownTest('after the hub leave the consumer closes and the relay stops, leavi
       releaseClose = resolve;
     });
     state.beforeClose = () => closeGate;
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await waitFor(() => state.closed, 'the consumer to reach its close');
     let connectionClosed = false;
     void hub.halfClosed.then(() => {
@@ -174,7 +174,7 @@ shutdownTest('a handler mid-transaction at shutdown rolls back and its record is
     await eventStore.publish(event({ orderId: 'o-1', quantity: 1 }, id));
     await waitFor(() => started, 'the handler to start');
 
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await hub.halfClosed;
     hub.end();
     await stopping;
@@ -213,7 +213,7 @@ shutdownTest('a handler that ignores the abort is left behind with one warning',
     await eventStore.publish(event({ orderId: 'o-1', quantity: 1 }));
     await waitFor(() => started, 'the handler to start');
 
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     await flush();
     clock.advance(5000);
     await hub.halfClosed;
@@ -243,10 +243,10 @@ shutdownTest('a second stop returns the same promise', async () => {
   );
   app.eventHandler(OrderPlaced, () => {});
   await app.start();
-  const first = app.stop();
-  const second = app.stop();
+  const first = app.shutdown();
+  const second = app.shutdown();
   assert.equal(first, second);
   await first;
-  await app.stop();
+  await app.shutdown();
   assert.equal(clock.pendingTimers(), 0);
 });

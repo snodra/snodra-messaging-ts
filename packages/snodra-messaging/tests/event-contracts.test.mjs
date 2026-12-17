@@ -85,7 +85,7 @@ async function flush() {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -160,7 +160,7 @@ contractsTest('a type handled in two processors with one version and one schema 
   const hub = scriptedHub();
   const app = newApp(hub);
   app.eventHandler(OrderPlaced, function defaultHandler() {});
-  app.eventHandler(OrderPlaced, function billingHandler() {}, { processor: 'billing' });
+  app.eventHandler(OrderPlaced, function billingHandler() {}, { processingGroup: 'billing' });
   try {
     await app.start();
     await flush();
@@ -181,7 +181,7 @@ contractsTest('two versions of one type across processors are refused, naming bo
   app.eventHandler(first, function firstHandler() {});
 
   assert.throws(
-    () => app.eventHandler(second, function secondHandler() {}, { processor: 'billing' }),
+    () => app.eventHandler(second, function secondHandler() {}, { processingGroup: 'billing' }),
     (error) => {
       assert.ok(error instanceof InvalidContractError);
       assert.match(error.message, /firstHandler in processor 'default' \(version 1\)/);
@@ -198,7 +198,7 @@ contractsTest('two schemas of one type across processors are refused at start, n
   const second = message('orders.Placed', { shape: t.object({ id: t.string(), note: t.string() }) });
   const app = newApp(hub);
   app.eventHandler(first, function firstHandler() {});
-  app.eventHandler(second, function secondHandler() {}, { processor: 'billing' });
+  app.eventHandler(second, function secondHandler() {}, { processingGroup: 'billing' });
 
   await assert.rejects(app.start(), (error) => {
     assert.ok(error instanceof InvalidContractError);
@@ -207,7 +207,7 @@ contractsTest('two schemas of one type across processors are refused at start, n
     assert.match(error.message, /different schemas/);
     return true;
   });
-  await app.stop();
+  await app.shutdown();
 });
 
 contractsTest('an event schema over the hub limit fails start locally', async () => {
@@ -222,7 +222,7 @@ contractsTest('an event schema over the hub limit fails start locally', async ()
     assert.match(error.message, /orders\.Huge/);
     return true;
   });
-  await app.stop();
+  await app.shutdown();
 });
 
 contractsTest('registration closes at start, and a processor name outside the pattern is refused', async () => {
@@ -230,7 +230,7 @@ contractsTest('registration closes at start, and a processor name outside the pa
   const app = newApp(hub);
   app.eventHandler(OrderPlaced, function placeHandler() {});
   assert.throws(
-    () => app.eventHandler(OrderPlaced, function badHandler() {}, { processor: 'Billing' }),
+    () => app.eventHandler(OrderPlaced, function badHandler() {}, { processingGroup: 'Billing' }),
     ConfigurationError,
   );
   try {
@@ -257,8 +257,8 @@ contractsTest('a service that only publishes declares no event contract', async 
 
 contractsTest('the registry lists default first, then the other processors by name', () => {
   const registry = new EventRegistry();
-  registry.add(OrderPlaced, function zetaHandler() {}, { processor: 'zeta' });
-  registry.add(OrderPlaced, function alphaHandler() {}, { processor: 'alpha' });
+  registry.add(OrderPlaced, function zetaHandler() {}, { processingGroup: 'zeta' });
+  registry.add(OrderPlaced, function alphaHandler() {}, { processingGroup: 'alpha' });
   registry.add(OrderPlaced, function defaultHandler() {});
   assert.deepEqual(registry.processors(), ['default', 'alpha', 'zeta']);
   assert.deepEqual(registry.types('default'), ['orders.OrderPlaced']);

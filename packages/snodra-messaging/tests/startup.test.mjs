@@ -100,7 +100,7 @@ startupTest('an event handler without a message store fails start naming store',
     assert.match(error.message, /pass store in AppOptions/);
     return true;
   });
-  await app.stop();
+  await app.shutdown();
 });
 
 startupTest('an event handler without an event store fails start naming eventStore', async () => {
@@ -113,7 +113,7 @@ startupTest('an event handler without an event store fails start naming eventSto
     assert.match(error.message, /pass eventStore in AppOptions/);
     return true;
   });
-  await app.stop();
+  await app.shutdown();
 });
 
 startupTest('a first publish without the stores fails naming the missing one', async () => {
@@ -122,13 +122,13 @@ startupTest('a first publish without the stores fails naming the missing one', a
     { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false },
     { clock, eventStore: new MemoryEventStore() },
   );
-  await assert.rejects(withoutStore.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /message store/);
+  await assert.rejects(withoutStore.events.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /message store/);
 
   const withoutEventStore = new App(
     { serviceName: 'orders-service', instanceId: 'instance-1', hubEnabled: false },
     { clock, store: new MemoryStore({ clock: () => clock.now() }) },
   );
-  await assert.rejects(withoutEventStore.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /event store/);
+  await assert.rejects(withoutEventStore.events.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 })), /event store/);
 });
 
 startupTest('a command, query and subscription service starts with neither store', async () => {
@@ -136,9 +136,9 @@ startupTest('a command, query and subscription service starts with neither store
   app.commandHandler(PlaceOrder, Receipt, (payload) => ({ orderId: payload.orderId }));
   try {
     await app.start();
-    assert.deepEqual(await app.send(PlaceOrder({ orderId: 'o-1' }), Receipt), { orderId: 'o-1' });
+    assert.deepEqual(await app.commands.send(PlaceOrder({ orderId: 'o-1' }), Receipt), { orderId: 'o-1' });
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -154,13 +154,13 @@ startupTest('a hubless app with event handlers starts, consumes and relays', asy
   try {
     await app.start();
     assert.equal(app.hubIds().length, 0);
-    await app.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 }), { key: 'o-1' });
+    await app.events.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 }), { key: 'o-1' });
     await waitFor(() => handled === 1, 'the relayed event to be consumed');
 
     assert.equal(await store.outbox.pending(), 0);
     assert.equal(handled, 1);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -175,7 +175,7 @@ startupTest('ready() stays refused on a hubless app (SG-6)', async () => {
       return true;
     });
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -191,7 +191,7 @@ startupTest('consumerEnabled=false relays but reads nothing and records no marke
   const reader = await eventStore.subscribe({ name: 'startup-reader', source: 'snodra.events' });
   try {
     await app.start();
-    await app.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 }), { key: 'o-1' });
+    await app.events.publish(OrderPlaced({ orderId: 'o-1', quantity: 1 }), { key: 'o-1' });
     // The relay publishes it, and the reader sees it: nothing consumed it.
     const delivery = await nextDelivery(reader);
     const deadline = Date.now() + 3000;
@@ -204,7 +204,7 @@ startupTest('consumerEnabled=false relays but reads nothing and records no marke
     assert.equal(handled, 0);
     assert.equal(await store.processed.exists(`processor:default:${delivery.headers.id}`), false);
   } finally {
-    await app.stop();
+    await app.shutdown();
     await reader.close();
   }
 });
@@ -219,7 +219,7 @@ startupTest('the store gets the clock and initSchema when storeInitSchema is on'
     clock.advance(7);
     assert.equal(store.clock?.(), 1007);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -231,7 +231,7 @@ startupTest('storeInitSchema=false checks the schema instead of preparing it', a
     await app.start();
     assert.deepEqual(store.calls.slice(0, 2), ['useClock', 'checkSchema']);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -242,7 +242,7 @@ startupTest('the store background work runs with the app and is aborted on stop'
   await app.start();
   assert.ok(store.calls.includes('background'));
   assert.equal(store.backgroundSignal?.aborted, false);
-  await app.stop();
+  await app.shutdown();
   assert.equal(store.backgroundSignal?.aborted, true);
 });
 
@@ -251,12 +251,12 @@ startupTest('the store check runs before the contract check, so the store is nam
   const second = message('orders.Placed', { shape: t.object({ id: t.string(), note: t.string() }) });
   const app = hubless();
   app.eventHandler(first, function firstHandler() {});
-  app.eventHandler(second, function secondHandler() {}, { processor: 'billing' });
+  app.eventHandler(second, function secondHandler() {}, { processingGroup: 'billing' });
   await assert.rejects(app.start(), (error) => {
     assert.ok(error instanceof ConfigurationError);
     assert.match(error.message, /message store/);
     assert.doesNotMatch(error.message, /different schemas/);
     return true;
   });
-  await app.stop();
+  await app.shutdown();
 });

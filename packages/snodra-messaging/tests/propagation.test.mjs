@@ -44,7 +44,7 @@ function newApp(hub, endpoint, overrides = {}) {
 
 test.afterEach(async () => {
   for (const { app, hub } of resources) {
-    const stopping = app.stop();
+    const stopping = app.shutdown();
     void hub.halfClosed.then(() => hub.end());
     try {
       await stopping;
@@ -62,7 +62,7 @@ async function startApp(app, hub) {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   await hub.halfClosed;
   hub.end();
   await stopping;
@@ -97,7 +97,7 @@ function token(claims = {}) {
 async function nestedApp(hub, endpoint, overrides = {}) {
   const app = newApp(hub, endpoint, overrides);
   app.commandHandler(PlaceOrder, OrderReceipt, (payload) => {
-    void app.query(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
+    void app.queries.send(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
     return { orderId: payload.orderId, total: 1 };
   });
   await startApp(app, hub);
@@ -156,7 +156,7 @@ appTest('a request sent outside a handler carries no trace context', async () =>
   const endpoint = jwksEndpoint();
   const app = newApp(hub, endpoint);
   await startApp(app, hub);
-  const sent = app.send(PlaceOrder({ orderId: 'o-1', quantity: 2 }), OrderReceipt).catch(() => {});
+  const sent = app.commands.send(PlaceOrder({ orderId: 'o-1', quantity: 2 }), OrderReceipt).catch(() => {});
   await flush();
 
   const [request] = requests(hub);
@@ -173,7 +173,7 @@ appTest('forwardJwt false keeps the caller but sends no authorization on', async
   let seen;
   app.commandHandler(PlaceOrder, OrderReceipt, (payload, context) => {
     seen = context.caller;
-    void app.query(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
+    void app.queries.send(CheckStock({ quantity: payload.quantity }), Stock).catch(() => {});
     return { orderId: payload.orderId, total: 1 };
   });
   await startApp(app, hub);

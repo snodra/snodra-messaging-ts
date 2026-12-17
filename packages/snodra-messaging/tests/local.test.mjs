@@ -49,7 +49,7 @@ async function flush() {
 }
 
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   void hub.halfClosed.then(() => hub.end());
   await flush();
   await stopping;
@@ -122,22 +122,22 @@ appTest('a command of a type the instance serves is answered in-process', async 
   });
   await app.start();
 
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.deepEqual(await app.commands.send(placeOrder(), OrderReceipt), receipt());
   assert.deepEqual(seen.payload, placeOrder());
   // The handler sees the headers a request through the hub would carry, and no caller.
   assert.equal(seen.context.caller, undefined);
   assert.equal(seen.context.headers['snodra-schema-version'], '1');
   assert.equal(seen.context.headers['snodra-response-schema-version'], '1');
   assert.match(seen.context.correlationId, /^[0-9a-f-]{36}$/);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a point query of a type the instance serves is answered in-process', async () => {
   const app = hubless({ hubAddress: '' }); // no address at all is a service without a hub too
   app.queryHandler(CheckStock, Stock, () => ({ available: true }));
   await app.start();
-  assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
-  await app.stop();
+  assert.deepEqual(await app.queries.send(CheckStock({ quantity: 1 }), Stock), { available: true });
+  await app.shutdown();
 });
 
 appTest('a shared query of a type the instance serves is answered in-process too', async () => {
@@ -156,9 +156,9 @@ appTest('a shared query of a type the instance serves is answered in-process too
     { shared: true },
   );
   await app.start();
-  assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
+  assert.deepEqual(await app.queries.send(CheckStock({ quantity: 1 }), Stock), { available: true });
   assert.equal(ran, 1);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a local handler that throws answers the error a hub would relay', async () => {
@@ -168,10 +168,10 @@ appTest('a local handler that throws answers the error a hub would relay', async
   });
   await app.start();
   await assert.rejects(
-    app.send(placeOrder(), OrderReceipt),
+    app.commands.send(placeOrder(), OrderReceipt),
     (error) => error instanceof RemoteHandlerError && error.code === 'HANDLER_ERROR',
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a local handler reply that does not match its definition answers HANDLER_ERROR', async () => {
@@ -179,10 +179,10 @@ appTest('a local handler reply that does not match its definition answers HANDLE
   app.commandHandler(PlaceOrder, OrderReceipt, () => ({ orderId: 'o-1' }));
   await app.start();
   await assert.rejects(
-    app.send(placeOrder(), OrderReceipt),
+    app.commands.send(placeOrder(), OrderReceipt),
     (error) => error instanceof RemoteHandlerError && error.code === 'HANDLER_ERROR',
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a nested local query carries the handled request correlation id', async () => {
@@ -195,35 +195,35 @@ appTest('a nested local query carries the handled request correlation id', async
   });
   app.commandHandler(PlaceOrder, OrderReceipt, async (payload, context) => {
     correlation = context.correlationId;
-    await app.query(CheckStock({ quantity: payload.quantity }), Stock);
+    await app.queries.send(CheckStock({ quantity: payload.quantity }), Stock);
     return receipt();
   });
   await app.start();
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.deepEqual(await app.commands.send(placeOrder(), OrderReceipt), receipt());
   assert.equal(nested, correlation);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a point query of a streaming or subscription type is INVALID_REQUEST', async () => {
   const streaming = hubless();
-  streaming.streamHandler(WatchOrders, OrderEvent, async function* () {});
+  streaming.streamingQueryHandler(WatchOrders, OrderEvent, async function* () {});
   await streaming.start();
   await assert.rejects(
-    streaming.query(WatchOrders({ orderId: 'o-1' }), OrderEvent),
+    streaming.queries.send(WatchOrders({ orderId: 'o-1' }), OrderEvent),
     (error) => error instanceof InvalidRequestError && /STREAMING/.test(error.message),
   );
-  await streaming.stop();
+  await streaming.shutdown();
 
   const subscribing = hubless();
-  subscribing.subscriptionHandler(WatchSub, { initial: OrderEvent, update: OrderEvent }, () => ({
+  subscribing.subscriptionQueryHandler(WatchSub, { initial: OrderEvent, update: OrderEvent }, () => ({
     orderId: 'o-1',
   }));
   await subscribing.start();
   await assert.rejects(
-    subscribing.query(WatchSub({ orderId: 'o-1' }), OrderEvent),
+    subscribing.queries.send(WatchSub({ orderId: 'o-1' }), OrderEvent),
     (error) => error instanceof InvalidRequestError && /SUBSCRIPTION/.test(error.message),
   );
-  await subscribing.stop();
+  await subscribing.shutdown();
 });
 
 appTest('a kind the type is not served in, and an unknown type, are NO_HANDLER', async () => {
@@ -232,27 +232,27 @@ appTest('a kind the type is not served in, and an unknown type, are NO_HANDLER',
   app.queryHandler(CheckStock, Stock, () => ({ available: true }));
   await app.start();
   await assert.rejects(
-    app.query(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt),
+    app.queries.send(PlaceOrder({ orderId: 'o-1', quantity: 1 }), OrderReceipt),
     (error) => error instanceof NoHandlerError,
   );
-  await assert.rejects(app.send(GetOrder({ orderId: 'o-1' }), Order), (error) => error instanceof NoHandlerError);
-  await app.stop();
+  await assert.rejects(app.commands.send(GetOrder({ orderId: 'o-1' }), Order), (error) => error instanceof NoHandlerError);
+  await app.shutdown();
 });
 
 appTest('a gather, a stream and a subscription need a hub', async () => {
   const app = hubless();
   app.queryHandler(CheckStock, Stock, () => ({ available: true }), { shared: true });
-  app.streamHandler(WatchOrders, OrderEvent, async function* () {});
-  app.subscriptionHandler(WatchSub, { initial: OrderEvent, update: OrderEvent }, () => ({
+  app.streamingQueryHandler(WatchOrders, OrderEvent, async function* () {});
+  app.subscriptionQueryHandler(WatchSub, { initial: OrderEvent, update: OrderEvent }, () => ({
     orderId: 'o-1',
   }));
   await app.start();
   const refused = (error) => error instanceof NeverSentError && /connects to no hub/.test(error.message);
-  await assert.rejects(app.gather(CheckStock({ quantity: 1 }), Stock), refused);
-  await assert.rejects(app.subscribe(WatchSub({ orderId: 'o-1' }), OrderEvent, OrderEvent), refused);
-  const stream = app.stream(WatchOrders({ orderId: 'o-1' }), OrderEvent);
+  await assert.rejects(app.queries.scatterGather(CheckStock({ quantity: 1 }), Stock), refused);
+  await assert.rejects(app.queries.subscribe(WatchSub({ orderId: 'o-1' }), OrderEvent, OrderEvent), refused);
+  const stream = app.queries.stream(WatchOrders({ orderId: 'o-1' }), OrderEvent);
   await assert.rejects(stream.next(), refused);
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a guarded local handler refuses an anonymous caller', async () => {
@@ -267,10 +267,10 @@ appTest('a guarded local handler refuses an anonymous caller', async () => {
   app.commandHandler(PlaceOrder, OrderReceipt, () => receipt(), { guard: authenticated() });
   await app.start();
   await assert.rejects(
-    app.send(placeOrder(), OrderReceipt),
+    app.commands.send(placeOrder(), OrderReceipt),
     (error) => error instanceof UnauthenticatedError && /requires authentication/.test(error.message),
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a guarded local handler refuses an anonymous caller before decoding the payload', async () => {
@@ -289,10 +289,10 @@ appTest('a guarded local handler refuses an anonymous caller before decoding the
   app.commandHandler(PlaceOrder, OrderReceipt, () => receipt(), { guard: authenticated() });
   await app.start();
   await assert.rejects(
-    app.send(CallerPlaceOrder({ orderId: 'o-1' }), OrderReceipt),
+    app.commands.send(CallerPlaceOrder({ orderId: 'o-1' }), OrderReceipt),
     (error) => error instanceof UnauthenticatedError && /requires authentication/.test(error.message),
   );
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('a hubless app opens no stream and its local handlers still answer', async () => {
@@ -303,9 +303,9 @@ appTest('a hubless app opens no stream and its local handlers still answer', asy
   );
   app.commandHandler(PlaceOrder, OrderReceipt, () => receipt());
   await app.start();
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.deepEqual(await app.commands.send(placeOrder(), OrderReceipt), receipt());
   assert.equal(hub.received.length, 0);
-  await app.stop();
+  await app.shutdown();
 });
 
 // ---- with a hub: D-29 rule 3 ------------------------------------------------
@@ -321,7 +321,7 @@ appTest('with a hub, an own non-shared command is answered in-process', async ()
   });
   await app.start();
   await flush();
-  assert.deepEqual(await app.send(placeOrder(), OrderReceipt), receipt());
+  assert.deepEqual(await app.commands.send(placeOrder(), OrderReceipt), receipt());
   assert.equal(ran, 1);
   assert.equal(requests(hub).length, 0);
   await stopApp(app, hub);
@@ -336,7 +336,7 @@ appTest('with a hub, an own non-shared point query is answered in-process', asyn
   });
   await app.start();
   await flush();
-  assert.deepEqual(await app.query(CheckStock({ quantity: 1 }), Stock), { available: true });
+  assert.deepEqual(await app.queries.send(CheckStock({ quantity: 1 }), Stock), { available: true });
   assert.equal(ran, 1);
   assert.equal(requests(hub).length, 0);
   await stopApp(app, hub);
@@ -359,7 +359,7 @@ appTest('with a hub, a shared query goes through the hub even when the instance 
   await app.start();
   await flush();
 
-  const call = app.query(CheckStock({ quantity: 1 }), Stock);
+  const call = app.queries.send(CheckStock({ quantity: 1 }), Stock);
   await flush();
   const request = requests(hub)[0];
   assert.equal(request.type, 'stock.CheckStock');
@@ -376,7 +376,7 @@ appTest('with a hub, a multi-part call goes through the hub', async () => {
   await app.start();
   await flush();
 
-  const call = app.gather(CheckStock({ quantity: 1 }), Stock);
+  const call = app.queries.scatterGather(CheckStock({ quantity: 1 }), Stock);
   await flush();
   const request = requests(hub)[0];
   assert.equal(request.mode, RequestMode.SCATTER_GATHER);
@@ -407,11 +407,11 @@ appTest('with a hub, a multi-part call goes through the hub', async () => {
 
 appTest('with a hub, a point query of an own streaming type is answered locally INVALID_REQUEST', async () => {
   const { app, hub } = withHub();
-  app.streamHandler(WatchOrders, OrderEvent, async function* () {});
+  app.streamingQueryHandler(WatchOrders, OrderEvent, async function* () {});
   await app.start();
   await flush();
   await assert.rejects(
-    app.query(WatchOrders({ orderId: 'o-1' }), OrderEvent),
+    app.queries.send(WatchOrders({ orderId: 'o-1' }), OrderEvent),
     (error) => error instanceof InvalidRequestError && /STREAMING/.test(error.message),
   );
   assert.equal(requests(hub).length, 0);
@@ -440,7 +440,7 @@ appTest('with a hub, an own local query runs the guards with the caller of the h
     { guard: authenticated() },
   );
   app.commandHandler(PlaceOrder, OrderReceipt, async (payload) => {
-    const stock = await app.query(CheckStock({ quantity: payload.quantity }), Stock);
+    const stock = await app.queries.send(CheckStock({ quantity: payload.quantity }), Stock);
     return { orderId: payload.orderId, total: stock.available ? 1 : 0 };
   });
   await app.start();
@@ -470,14 +470,14 @@ appTest('with a hub and always-route-through-hub, own commands and point queries
   await app.start();
   await flush();
 
-  const command = app.send(placeOrder(), OrderReceipt);
+  const command = app.commands.send(placeOrder(), OrderReceipt);
   await flush();
   const first = requests(hub)[0];
   assert.equal(first.type, 'orders.PlaceOrder');
   replyPayload(hub, first.id, receipt());
   assert.deepEqual(await command, receipt());
 
-  const query = app.query(CheckStock({ quantity: 1 }), Stock);
+  const query = app.queries.send(CheckStock({ quantity: 1 }), Stock);
   await flush();
   const second = requests(hub)[1];
   assert.equal(second.type, 'stock.CheckStock');

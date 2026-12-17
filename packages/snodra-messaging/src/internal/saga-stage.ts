@@ -757,11 +757,11 @@ class Recording {
       correlationId: event.correlationId,
       headers: event.headers,
       signal: event.signal,
-      associate(key, value) {
+      associateWith(key, value) {
         const association = { key, value };
         if (!associations.some((entry) => sameAssociation(entry, association))) associations.push(association);
       },
-      removeAssociation(key, value) {
+      removeAssociationWith(key, value) {
         const index = associations.findIndex((entry) => sameAssociation(entry, { key, value }));
         if (index >= 0) associations.splice(index, 1);
       },
@@ -770,36 +770,38 @@ class Recording {
       },
       send: (value, options) => dispatch('COMMAND', value, options?.routingKey, options?.reply?.version),
       publish: (value, options) => dispatch('EVENT', value, options?.key),
-      schedule: (name, when, value) => {
-        const dueAtMs = 'afterMs' in when ? now + when.afterMs : when.at.getTime();
-        if (!Number.isFinite(dueAtMs)) throw new RangeError('a saga deadline needs a finite time');
-        const definition = definitionOfValue(value);
-        if (value !== undefined && definition === undefined) {
-          throw new TypeError('a saga deadline payload must be built by its message definition');
-        }
-        const id = randomUUID();
-        const deadline: DeadlineDocument = {
-          id,
-          sagaType,
-          sagaId,
-          name,
-          payload: definition === undefined ? undefined : decoder.decode(encodeMessageValue(definition, value)),
-          payloadType: definition?.type,
-          dueAtMs,
-          correlationId: event.correlationId,
-          status: 'SCHEDULED',
-          claimedBy: undefined,
-          claimedUntilMs: undefined,
-          finishedAtMs: undefined,
-        };
-        this.deadlineOps.push((deadlines, tx) => deadlines.insert(deadline, tx));
-        return id;
-      },
-      cancelDeadline: (id) => {
-        this.deadlineOps.push((deadlines, tx) => deadlines.cancel(sagaId, id, now, tx));
-      },
-      cancelDeadlines: (name) => {
-        this.deadlineOps.push((deadlines, tx) => deadlines.cancelByName(sagaId, name, now, tx));
+      deadlines: {
+        schedule: (name, when, value) => {
+          const dueAtMs = 'afterMs' in when ? now + when.afterMs : when.at.getTime();
+          if (!Number.isFinite(dueAtMs)) throw new RangeError('a saga deadline needs a finite time');
+          const definition = definitionOfValue(value);
+          if (value !== undefined && definition === undefined) {
+            throw new TypeError('a saga deadline payload must be built by its message definition');
+          }
+          const id = randomUUID();
+          const deadline: DeadlineDocument = {
+            id,
+            sagaType,
+            sagaId,
+            name,
+            payload: definition === undefined ? undefined : decoder.decode(encodeMessageValue(definition, value)),
+            payloadType: definition?.type,
+            dueAtMs,
+            correlationId: event.correlationId,
+            status: 'SCHEDULED',
+            claimedBy: undefined,
+            claimedUntilMs: undefined,
+            finishedAtMs: undefined,
+          };
+          this.deadlineOps.push((deadlines, tx) => deadlines.insert(deadline, tx));
+          return id;
+        },
+        cancel: (id) => {
+          this.deadlineOps.push((deadlines, tx) => deadlines.cancel(sagaId, id, now, tx));
+        },
+        cancelAll: (name) => {
+          this.deadlineOps.push((deadlines, tx) => deadlines.cancelByName(sagaId, name, now, tx));
+        },
       },
     };
   }

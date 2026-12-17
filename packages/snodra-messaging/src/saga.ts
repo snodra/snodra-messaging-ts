@@ -91,18 +91,26 @@ export interface SagaContext {
   /** Aborted at shutdown. */
   readonly signal: AbortSignal;
 
-  associate(key: string, value: string): void;
-  removeAssociation(key: string, value: string): void;
+  associateWith(key: string, value: string): void;
+  removeAssociationWith(key: string, value: string): void;
   /** Ends the instance after the handler returns and cancels its scheduled deadlines. */
   end(): void;
   /** Records a command built by its definition, sent after the transaction commits. */
   send(command: unknown, options?: SagaSendOptions): void;
   /** Records an event built by its definition, appended to the outbox after the commit. */
   publish(event: unknown, options?: { readonly key?: string }): void;
+  /** Schedules, cancels and cancels all the instance's deadlines. */
+  readonly deadlines: SagaDeadlines;
+}
+
+/** The deadline operations of one saga instance. */
+export interface SagaDeadlines {
   /** Records a deadline and returns its id. */
   schedule(name: string, when: { readonly afterMs: number } | { readonly at: Date }, payload?: unknown): string;
-  cancelDeadline(deadlineId: string): void;
-  cancelDeadlines(name: string): void;
+  /** Cancels one deadline by id. */
+  cancel(deadlineId: string): void;
+  /** Cancels every deadline named `name`. */
+  cancelAll(name: string): void;
 }
 
 export interface SagaSendOptions {
@@ -150,7 +158,7 @@ interface DeadlineHandler<State> {
   readonly handler: SagaHandler<State, unknown>;
 }
 
-interface DefinitionData<State> {
+export interface DefinitionData<State> {
   readonly shape: t.ObjectShape;
   readonly initial: () => State;
   readonly events: readonly EventHandler<State>[];
@@ -160,14 +168,14 @@ interface DefinitionData<State> {
 
 const definitions = new WeakMap<object, unknown>();
 
-/** @internal The immutable registration data, kept off the public builder. */
+/** The immutable registration data, kept off the public builder. */
 export function sagaDefinitionData<State>(definition: SagaDefinition<State>): DefinitionData<State> {
   const data = definitions.get(definition) as DefinitionData<State> | undefined;
   if (data === undefined) throw new SagaError('expected a definition built by saga()');
   return data;
 }
 
-/** @internal Registration checks that may call user code. */
+/** Registration checks that may call user code. */
 export function validateSagaDefinition<State>(definition: SagaDefinition<State>): DefinitionData<State> {
   const data = sagaDefinitionData<State>(definition);
   if (!data.events.some((event) => event.start)) {

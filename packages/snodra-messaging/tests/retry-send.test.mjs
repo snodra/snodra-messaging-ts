@@ -61,7 +61,7 @@ async function setup(settings = {}, appOptions = {}) {
 }
 
 async function stop(app, hubs, clock) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   for (const hub of hubs) {
     void hub.halfClosed.then(() => hub.end());
   }
@@ -110,7 +110,7 @@ async function firstRequest(hub) {
 
 appTest('NO_HANDLER is retried with a fresh id and what is left of the caller budget', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hub);
   assert.equal(first.timeoutMs, 5000);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
@@ -129,7 +129,7 @@ appTest('NO_HANDLER is retried with a fresh id and what is left of the caller bu
 
 appTest('without a caller timeout the budget comes from the hub, never 0', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt);
+  const call = app.commands.send(placeOrder(), OrderReceipt);
   const first = await firstRequest(hub);
   assert.equal(first.timeoutMs, 5000, 'the scripted hub default timeout');
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
@@ -145,7 +145,7 @@ appTest('without a caller timeout the budget comes from the hub, never 0', async
 
 appTest('RESOURCE_EXHAUSTED is retried for a command too', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.RESOURCE_EXHAUSTED);
   await flush();
@@ -164,7 +164,7 @@ appTest('a command is not retried after TIMEOUT or HANDLER_DISCONNECTED', async 
     [ErrorCode.HANDLER_DISCONNECTED, HandlerDisconnectedError],
   ]) {
     const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-    const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+    const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
     const first = await firstRequest(hub);
     errorReply(hub, first.id, code);
     await assert.rejects(call, (thrown) => thrown instanceof error);
@@ -179,7 +179,7 @@ appTest('a command is not retried after TIMEOUT or HANDLER_DISCONNECTED', async 
 appTest('a query is retried after TIMEOUT and HANDLER_DISCONNECTED, a command is not', async () => {
   for (const code of [ErrorCode.TIMEOUT, ErrorCode.HANDLER_DISCONNECTED]) {
     const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-    const call = app.query(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+    const call = app.queries.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
     const first = await firstRequest(hub);
     errorReply(hub, first.id, code);
     await flush();
@@ -195,7 +195,7 @@ appTest('a query is retried after TIMEOUT and HANDLER_DISCONNECTED, a command is
 
 appTest('a command whose stream broke after the write is not replayed', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   await firstRequest(hub);
   hub.end();
   await assert.rejects(call, (error) => error instanceof OutcomeUnknownError);
@@ -208,7 +208,7 @@ appTest('a command whose stream broke after the write is not replayed', async ()
 
 appTest('a query whose stream broke after the write is retried on the new stream', async () => {
   const { app, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.query(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.queries.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hubs[0]);
   hubs[0].end();
   await flush();
@@ -225,7 +225,7 @@ appTest('a query whose stream broke after the write is retried on the new stream
 
 appTest('a retry that cannot leave max(initial backoff, 250 ms) of the budget ends with the error', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 300 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 300 });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await assert.rejects(call, (error) => error instanceof NoHandlerError);
@@ -237,7 +237,7 @@ appTest('a retry that cannot leave max(initial backoff, 250 ms) of the budget en
 
 appTest('a retried attempt waits for a hub only what is left of the budget', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hub);
   // The first attempt burns 4.6 s of the budget; the 100 ms wait leaves 300 ms for the retry.
   clock.advance(4600);
@@ -269,7 +269,7 @@ appTest('a retried attempt waits for a hub only what is left of the budget', asy
 
 appTest('a retry that runs out of attempts answers with the last failure', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy({ maxAttempts: 2 }) });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await flush();
@@ -288,7 +288,7 @@ appTest('a retry that runs out of attempts answers with the last failure', async
 appTest('no policy means no retry, and retry false switches a configured one off', async () => {
   // The app has no policy: one attempt.
   const plain = await setup();
-  const call = plain.app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = plain.app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(plain.hub);
   errorReply(plain.hub, first.id, ErrorCode.NO_HANDLER);
   await assert.rejects(call, (error) => error instanceof NoHandlerError);
@@ -299,7 +299,7 @@ appTest('no policy means no retry, and retry false switches a configured one off
 
   // A configured policy, switched off for this call.
   const configured = await setup({ retry: new RetryPolicy() });
-  const off = configured.app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, retry: false });
+  const off = configured.app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, retry: false });
   const offFirst = await firstRequest(configured.hub);
   errorReply(configured.hub, offFirst.id, ErrorCode.NO_HANDLER);
   await assert.rejects(off, (error) => error instanceof NoHandlerError);
@@ -311,7 +311,7 @@ appTest('no policy means no retry, and retry false switches a configured one off
 
 appTest('a call may take a policy of its own without an app default', async () => {
   const { app, hub, hubs, clock } = await setup();
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, retry: new RetryPolicy() });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, retry: new RetryPolicy() });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await flush();
@@ -327,7 +327,7 @@ appTest('a call may take a policy of its own without an app default', async () =
 appTest('an abort during the retry wait ends the call and writes nothing more', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
   const controller = new AbortController();
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, signal: controller.signal });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000, signal: controller.signal });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await flush();
@@ -351,14 +351,14 @@ appTest('a hubless app does not retry its NO_HANDLER: no hub will bring an owner
     },
   );
   await app.start();
-  await assert.rejects(app.send(placeOrder(), OrderReceipt), (error) => error instanceof NoHandlerError);
+  await assert.rejects(app.commands.send(placeOrder(), OrderReceipt), (error) => error instanceof NoHandlerError);
   assert.equal(clock.pendingTimers(), 0, 'a retry wait was scheduled with no hub to retry on');
-  await app.stop();
+  await app.shutdown();
 });
 
 appTest('the waits double on the clock: 100 ms then 200 ms', async () => {
   const { app, hub, hubs, clock } = await setup({ retry: new RetryPolicy() });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 5000 });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await flush();
@@ -386,7 +386,7 @@ appTest('at the cap a wait is 80 to 100 percent of it, on the clock', async () =
   const { app, hub, hubs, clock } = await setup({
     retry: new RetryPolicy({ initialBackoffMs: 2000, maxBackoffMs: 2000 }),
   });
-  const call = app.send(placeOrder(), OrderReceipt, { timeoutMs: 10_000 });
+  const call = app.commands.send(placeOrder(), OrderReceipt, { timeoutMs: 10_000 });
   const first = await firstRequest(hub);
   errorReply(hub, first.id, ErrorCode.NO_HANDLER);
   await flush();

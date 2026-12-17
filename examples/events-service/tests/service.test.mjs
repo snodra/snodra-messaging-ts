@@ -128,7 +128,7 @@ async function replyTo(hub, requestId) {
 
 /** Stops an app over a scripted hub: the empty Register is followed by the half-close the hub ends. */
 async function stopApp(app, hub) {
-  const stopping = app.stop();
+  const stopping = app.shutdown();
   void hub.halfClosed.then(() => hub.end());
   await stopping;
 }
@@ -168,12 +168,12 @@ serviceTest('the service starts hubless from the environment, publishes, project
   await app.start();
   try {
     assert.deepEqual(app.hubIds(), []);
-    assert.deepEqual(await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted), {});
+    assert.deepEqual(await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted), {});
     await waitFor(() => projection.totals.get('o-1') === 42, 'the event handler to project the order');
-    assert.deepEqual(await app.query(GetOrder({ orderId: 'o-1' }), Order), { orderId: 'o-1', total: 42 });
-    assert.deepEqual(await app.query(GetOrder({ orderId: 'o-2' }), Order), { orderId: 'o-2', total: 0 });
+    assert.deepEqual(await app.queries.send(GetOrder({ orderId: 'o-1' }), Order), { orderId: 'o-1', total: 42 });
+    assert.deepEqual(await app.queries.send(GetOrder({ orderId: 'o-2' }), Order), { orderId: 'o-2', total: 0 });
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -190,7 +190,7 @@ serviceTest('an event delivered twice is projected once, and reaches both proces
   const { app, projection, notifications } = build(settings, undefined, { eventStore, telemetry });
   await app.start();
   try {
-    await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
+    await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
     await waitFor(() => state.acks.length === 4, 'both processors to acknowledge both deliveries');
     assert.equal(state.duplicated, true);
     // Two processors, each named with its own subscription; the relay published the event once, and
@@ -208,7 +208,7 @@ serviceTest('an event delivered twice is projected once, and reaches both proces
     assert.equal(projection.totals.get('o-1'), 42);
     assert.deepEqual(notifications, ['o-1']);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -217,7 +217,7 @@ serviceTest('stop() leaves no timer behind', async () => {
   const { app } = build(hublessSettings(), undefined, { clock });
   await app.start();
   assert.ok(clock.pendingTimers() > 0, 'the running relay, processor and watch hold timers');
-  await app.stop();
+  await app.shutdown();
   assert.equal(clock.pendingTimers(), 0);
 });
 
@@ -284,22 +284,22 @@ serviceTest('pausing the projections processor leaves the notifications processo
   });
   await app.start();
   try {
-    await app.pauseProcessor(PROCESSOR);
+    await app.processorControl.pause(PROCESSOR);
     const paused = await store.control.get(PROCESSOR);
     assert.equal(paused.paused, true);
     assert.equal(paused.pausedBy, 'local');
 
-    await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
+    await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
     await waitFor(() => notifications.includes('o-1'), 'the notifications processor to deliver the event');
     assert.equal(projection.totals.has('o-1'), false, 'the paused processor kept its record');
 
-    await app.resumeProcessor(PROCESSOR);
+    await app.processorControl.resume(PROCESSOR);
     await waitFor(() => projection.totals.get('o-1') === 42, 'the resumed processor to catch up');
     const resumed = await store.control.get(PROCESSOR);
     assert.equal(resumed.paused, false);
     assert.equal(resumed.pausedBy, undefined);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -310,7 +310,7 @@ serviceTest('a poisoned event parks a dead letter that a retry clears once the o
   });
   await app.start();
   try {
-    await app.publish(OrderPlaced({ orderId: 'o-9', total: 7, poison: true }), { key: 'o-9' });
+    await app.events.publish(OrderPlaced({ orderId: 'o-9', total: 7, poison: true }), { key: 'o-9' });
     await waitUntil(
       async () => (await store.deadLetters.list(PROCESSOR)).length === 1,
       'the poisoned event to park a letter',
@@ -338,7 +338,7 @@ serviceTest('a poisoned event parks a dead letter that a retry clears once the o
     assert.equal(projection.totals.get('o-9'), 7);
     assert.deepEqual(await store.deadLetters.list(PROCESSOR), []);
   } finally {
-    await app.stop();
+    await app.shutdown();
   }
 });
 
@@ -349,7 +349,7 @@ serviceTest(
     const { app, projection, resets } = build(hublessSettings(), undefined, { store });
     await app.start();
     try {
-      await app.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
+      await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 42 }), OrderAccepted);
       await waitFor(() => projection.totals.get('o-1') === 42, 'the event handler to project the order');
 
       const connection = controlSink();
@@ -396,7 +396,7 @@ serviceTest(
       assert.equal((await controlReply(connection, 'finish')).result.$case, 'ok');
       await waitFor(() => projection.totals.get('o-1') === 42, 'the replay to rebuild the projection');
     } finally {
-      await app.stop();
+      await app.shutdown();
     }
   },
 );

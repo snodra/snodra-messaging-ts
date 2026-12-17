@@ -392,11 +392,11 @@ test('the options reach every client: a SASL/PLAIN listener is read and written 
         (ids) => ids.includes('p-0'),
         'the partner record dispatched',
       );
-      await app.stop();
+      await app.shutdown();
       assert.deepEqual(app.stoppedSources(), []);
     });
   } finally {
-    await Promise.allSettled(apps.map((app) => app.stop()));
+    await Promise.allSettled(apps.map((app) => app.shutdown()));
     await Promise.allSettled(stores.map((store) => store.close()));
     await admin.deleteTopics({ topics: [topic, partner] }).catch(() => undefined);
     await admin.disconnect().catch(() => undefined);

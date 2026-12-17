@@ -82,14 +82,14 @@ app.commandHandler(PlaceOrder, OrderAccepted, async (command) => {
   // The outbox append is its own transaction here: in memory the event is published even if this
   // handler fails afterwards. A command that writes its own rows opens one `store.transaction()`
   // and publishes inside it, so the rows and the event commit together (or neither does).
-  await app.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
+  await app.events.publish(OrderPlaced({ orderId: command.orderId, total: command.total }), { key: command.orderId });
   return OrderAccepted({});
 });
 ```
 
 `app` is `new App(settings, { store, eventStore })`, with its settings from `settingsFromEnv()` (the `SNODRA_*`
 variables). A throw reaches the caller as `RemoteHandlerError` with its message. A caller sends with
-`await app.send(PlaceOrder({ orderId: 'o-1', total: 2500 }), OrderAccepted)`.
+`await app.commands.send(PlaceOrder({ orderId: 'o-1', total: 2500 }), OrderAccepted)`.
 
 ## An event
 
@@ -107,12 +107,12 @@ app.eventHandler(
     }
     projection.totals.set(event.orderId, event.total);
   },
-  { processor: PROCESSOR },
+  { processingGroup: PROCESSOR },
 );
 ```
 
 The relay publishes the outbox at least once; the handler's writes and its processed-event marker commit together, so a
-redelivered event is skipped. `app.sagaFailures` and `app.pauseProcessor` work the parked saga events and the pause
+redelivered event is skipped. `app.sagaFailures` and `app.processorControl.pause` work the parked saga events and the pause
 from the service's own code.
 
 ## Documentation

@@ -404,7 +404,7 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
         assert.equal(live.length, 1, 'one saga, started once');
         assert.equal(JSON.parse(live[0].state).n, 1, 'its state written once');
       } finally {
-        await app.stop();
+        await app.shutdown();
         await client.close();
       }
     });

@@ -100,7 +100,7 @@ Payment.start(SagaPlaced, { association: 'orderId' }, (state, event, context) =>
   const quantity: number = event.quantity;
   const id: string = event.orderId;
   state.step = 'charged';
-  context.associate(step, `${id}:${quantity}`);
+  context.associateWith(step, `${id}:${quantity}`);
   // @ts-expect-error state is the shape's enum, not any or string
   state.step = 'other';
   // @ts-expect-error event fields have their shape's types
@@ -294,7 +294,7 @@ app.idempotentCommandHandler(
 );
 app.idempotentEventHandler(SagaPlaced, () => {}, {
   key: (event) => `placed:${event.orderId}:${event.quantity.toFixed()}`,
-  processor: 'billing',
+  processingGroup: 'billing',
   replay: false,
 });
 const registeredPayment = Payment.start(SagaPlaced, { association: 'orderId' }, () => {});
@@ -322,8 +322,8 @@ const checkedReply: { orderId: string; total: number } = OrderReceipt({ orderId:
 // @ts-expect-error total is required by the reply definition
 const refusedReply = OrderReceipt({ orderId: 'o-1' });
 
-const sent: Promise<{ orderId: string; total: number }> = app.send(PlaceOrder(minimal), OrderReceipt);
-const queried: Promise<{ orderId: string; total: number }> = app.query(PlaceOrder(minimal), OrderReceipt);
+const sent: Promise<{ orderId: string; total: number }> = app.commands.send(PlaceOrder(minimal), OrderReceipt);
+const queried: Promise<{ orderId: string; total: number }> = app.queries.send(PlaceOrder(minimal), OrderReceipt);
 const settings = settingsFromEnv({ SNODRA_SERVICE_NAME: 'orders-service' });
 const instance: string | undefined = settings.instanceId;
 const failure = new HandlerError('out of stock', { details: { orderId: 'o-1' } });
@@ -358,7 +358,7 @@ const OrderStatus = message('orders.OrderStatus', {
   shape: t.object({ orderId: t.string(), status: t.enum(['placed', 'shipped']) }),
 });
 
-app.streamHandler(ListOrders, OrderLine, async function* (query, ctx) {
+app.streamingQueryHandler(ListOrders, OrderLine, async function* (query, ctx) {
   const customerId: string = query.customerId;
   const signal: AbortSignal = ctx.signal;
   void customerId;
@@ -366,19 +366,19 @@ app.streamHandler(ListOrders, OrderLine, async function* (query, ctx) {
   yield OrderLine({ orderId: 'o-1', total: 1 });
 });
 
-const lines: AsyncIterableIterator<{ orderId: string; total: number }> = app.stream(
+const lines: AsyncIterableIterator<{ orderId: string; total: number }> = app.queries.stream(
   ListOrders({ customerId: 'c-1' }),
   OrderLine,
 );
-const gathered: Promise<Gathered<{ orderId: string; total: number }>> = app.gather(
+const gathered: Promise<Gathered<{ orderId: string; total: number }>> = app.queries.scatterGather(
   ListOrders({ customerId: 'c-1' }),
   OrderLine,
 );
 const subscription: Promise<
   Subscription<{ orderId: string; status: 'placed' | 'shipped' }, { orderId: string; status: 'placed' | 'shipped' }>
-> = app.subscribe(WatchOrder({ orderId: 'o-1' }), OrderStatus, OrderStatus);
+> = app.queries.subscribe(WatchOrder({ orderId: 'o-1' }), OrderStatus, OrderStatus);
 
-const updates = app.subscriptionHandler(WatchOrder, { initial: OrderStatus, update: OrderStatus }, async (query) =>
+const updates = app.subscriptionQueryHandler(WatchOrder, { initial: OrderStatus, update: OrderStatus }, async (query) =>
   OrderStatus({ orderId: query.orderId, status: 'placed' }),
 );
 updates.emit((query) => query.orderId === 'o-1', OrderStatus({ orderId: 'o-1', status: 'shipped' }));
@@ -400,7 +400,7 @@ export const configuredApp = new App(settingsFromEnv(), configured);
 // ---- the events surface: registering a handler, publishing, and the event telemetry ----
 
 const withStores: AppOptions = { store: new MemoryStore(), eventStore: new MemoryEventStore() };
-const eventOptions: EventHandlerOptions = { processor: 'billing' };
+const eventOptions: EventHandlerOptions = { processingGroup: 'billing' };
 app.eventHandler(
   PlaceOrder,
   (event, context) => {
@@ -412,7 +412,7 @@ app.eventHandler(
   eventOptions,
 );
 const publishOptions: PublishOptions = { key: 'order-1', signal: new AbortController().signal };
-const publishing: Promise<void> = app.publish(PlaceOrder(minimal), publishOptions);
+const publishing: Promise<void> = app.events.publish(PlaceOrder(minimal), publishOptions);
 const consumeOutcome: EventConsumeOutcome = 'handled';
 const gauges: Gauges = {
   handlersInFlight: 0,
@@ -432,7 +432,7 @@ telemetry.eventConsumed('default', 'orders.OrderPlaced', consumeOutcome);
 telemetry.eventHandled('default', 'orders.OrderPlaced', 0.1);
 const countsOutbox: boolean | undefined = telemetry.countsOutbox;
 // @ts-expect-error a processor name is a string, never a number
-app.eventHandler(PlaceOrder, () => undefined, { processor: 1 });
+app.eventHandler(PlaceOrder, () => undefined, { processingGroup: 1 });
 void withStores;
 void publishing;
 void gauges;

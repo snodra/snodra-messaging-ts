@@ -56,14 +56,14 @@ export interface Contracts {
   readonly events: readonly EventContract[];
 }
 
-/** @internal One registered event handler as the contract builder sees it. */
+/** One registered event handler as the contract builder sees it. */
 export interface DeclaredEvent {
   readonly definition: MessageDefinitionLike;
   /** Names the handler in the errors about its contract. */
   readonly label: string;
 }
 
-/** @internal One registered handler as the contract builder sees it. */
+/** One registered handler as the contract builder sees it. */
 export interface DeclaredHandler {
   readonly kind: 'command' | 'query' | 'stream' | 'subscription';
   readonly shared: boolean;
@@ -74,20 +74,19 @@ export interface DeclaredHandler {
   readonly update?: MessageDefinitionLike;
 }
 
-/** @internal The two repeated fields every `Register` with types carries. */
+/** The two repeated fields every `Register` with types carries. */
 export interface DeclaredContracts {
   readonly contracts: readonly WireMessageContract[];
   readonly eventContracts: readonly WireEventContract[];
 }
 
-/** @internal The wire fields and the public view of one set of handlers. */
+/** The wire fields and the public view of one set of handlers. */
 export interface Declared {
   readonly declared: DeclaredContracts;
   readonly view: Contracts;
 }
 
 /**
- * @internal
  * Builds `Register.contracts` and `Register.event_contracts` from the handlers the app registered,
  * in the order the references use (sorted by type name), plus the public view `contracts()`
  * returns.
