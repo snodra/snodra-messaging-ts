@@ -65,7 +65,7 @@ import { ExternalIngress, validateIngressKey } from './internal/ingress.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { DeadLetterAdmin } from './internal/letters.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
-import { OutboundStream } from './internal/outbound-stream.js';
+import { OutboundStream, type StreamEvent } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES } from './internal/pool.js';
 import { ResetRegistry } from './internal/reset-registry.js';
@@ -812,6 +812,8 @@ interface StreamHandle {
   readonly decode: (part: ReplyPart) => unknown;
   /** Forgets the stream in the app: nothing more is routed to it. */
   close(): void;
+  /** A first frame already read before the handle was returned (the retry stops at the first part). */
+  first?: StreamEvent;
 }
 
 /**
@@ -825,11 +827,13 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
   private finished = false;
   private received = 0;
   private onAbort: (() => void) | undefined;
+  /** Cancels the opening attempt when the caller stops the stream before its first part. */
+  private readonly opening = new AbortController();
 
   constructor(
     private readonly type: string,
     private readonly signal: AbortSignal | undefined,
-    private readonly open: () => Promise<StreamHandle>,
+    private readonly open: (signal: AbortSignal) => Promise<StreamHandle>,
   ) {}
 
   [Symbol.asyncIterator](): AsyncIterableIterator<T> {
@@ -843,7 +847,9 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
     try {
       if (!this.started) {
         this.started = true;
-        this.handle = await this.open();
+        const openSignal =
+          this.signal === undefined ? this.opening.signal : AbortSignal.any([this.signal, this.opening.signal]);
+        this.handle = await this.open(openSignal);
         if (this.signal !== undefined) {
           const onAbort = () => this.handle?.stream.cancel('collector cancelled');
           this.onAbort = onAbort;
@@ -852,7 +858,13 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
       }
       const handle = this.handle as StreamHandle;
       for (;;) {
-        const event = await handle.stream.next(this.received === 0 ? handle.firstGuard : handle.guard, this.signal);
+        let event: StreamEvent | 'timeout';
+        if (this.received === 0 && handle.first !== undefined) {
+          event = handle.first;
+          handle.first = undefined;
+        } else {
+          event = await handle.stream.next(this.received === 0 ? handle.firstGuard : handle.guard, this.signal);
+        }
         if (event === 'timeout') {
           handle.stream.cancel('no part within the local guard');
           throw new MessageTimeoutError(this.type);
@@ -914,12 +926,14 @@ class ReplyStream<T> implements AsyncIterableIterator<T> {
     if (this.handle !== undefined && !this.finished) {
       this.handle.stream.cancel('collector cancelled');
     }
+    this.opening.abort(new CancelledError('the stream was cancelled'));
     this.finish();
     return { done: true, value: undefined };
   }
 
   async throw(error?: unknown): Promise<IteratorResult<T>> {
     this.handle?.stream.cancel('collector cancelled');
+    this.opening.abort(new CancelledError('the stream was cancelled'));
     this.finish();
     throw error;
   }
@@ -1941,61 +1955,63 @@ export class App {
       throw new TypeError('the request must be a value built by its message definition');
     }
     const maxResults = maxResultsOf(options.maxResults);
-    const prepared = await this.prepareCall(
-      definition,
-      reply as unknown as MessageDefinition,
-      request,
+    const replyDefinition = reply as unknown as MessageDefinition;
+    const prepared = await this.prepareCall(definition, replyDefinition, request, options, 'multi');
+    const policy = retryPolicyOf(options.retry, this.settings.retry);
+    return this.retryAttempts(
+      RequestKind.QUERY,
+      definition.type,
+      prepared.timeoutMs,
       options,
-      'multi',
+      policy,
+      false,
+      async (timeoutMs) => {
+        const id = randomUUID();
+        const wire = Request.create({
+          id,
+          kind: RequestKind.QUERY,
+          type: definition.type,
+          routingKey: options.routingKey ?? '',
+          payload: prepared.payload,
+          headers: prepared.headers,
+          timeoutMs,
+          priority: prepared.priority,
+          mode: RequestMode.SCATTER_GATHER,
+          maxResults,
+        });
+        const connection = await this.writeRequest(wire, definition.type, timeoutMs, options.signal);
+        return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
+          const parts: ReplyPart[] = [];
+          const gather: PendingGather = {
+            id,
+            type: definition.type,
+            connection,
+            timer: undefined,
+            signal: options.signal,
+            onAbort: undefined,
+            push: (part) => {
+              parts.push(part);
+            },
+            end: (end) => resolve(assembleGather(definition.type, replyDefinition, parts, end) as Gathered<t.InferShape<ReplyShape>>),
+            fail: reject,
+          };
+          this.gathers.set(id, gather);
+          gather.timer = this.clock.setTimeout(
+            () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
+            guardMs(connection.ack, definition.type, timeoutMs),
+          );
+          if (options.signal !== undefined) {
+            const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
+            gather.onAbort = onAbort;
+            options.signal.addEventListener('abort', onAbort, { once: true });
+            if (options.signal.aborted) {
+              onAbort();
+            }
+          }
+        });
+      },
+      undefined,
     );
-    const id = randomUUID();
-    const wire = Request.create({
-      id,
-      kind: RequestKind.QUERY,
-      type: definition.type,
-      routingKey: options.routingKey ?? '',
-      payload: prepared.payload,
-      headers: prepared.headers,
-      timeoutMs: prepared.timeoutMs,
-      priority: prepared.priority,
-      mode: RequestMode.SCATTER_GATHER,
-      maxResults,
-    });
-    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
-    return new Promise<Gathered<t.InferShape<ReplyShape>>>((resolve, reject) => {
-      const parts: ReplyPart[] = [];
-      const gather: PendingGather = {
-        id,
-        type: definition.type,
-        connection,
-        timer: undefined,
-        signal: options.signal,
-        onAbort: undefined,
-        push: (part) => {
-          parts.push(part);
-        },
-        end: (end) =>
-          resolve(
-            assembleGather(definition.type, reply as unknown as MessageDefinition, parts, end) as Gathered<
-              t.InferShape<ReplyShape>
-            >,
-          ),
-        fail: reject,
-      };
-      this.gathers.set(id, gather);
-      gather.timer = this.clock.setTimeout(
-        () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
-        guardMs(connection.ack, definition.type, prepared.timeoutMs),
-      );
-      if (options.signal !== undefined) {
-        const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
-        gather.onAbort = onAbort;
-        options.signal.addEventListener('abort', onAbort, { once: true });
-        if (options.signal.aborted) {
-          onAbort();
-        }
-      }
-    });
   }
 
   /**
@@ -2019,46 +2035,95 @@ export class App {
     return new GatherStream<t.InferShape<ReplyShape>>(async (stream) => {
       const maxResults = maxResultsOf(options.maxResults);
       const prepared = await this.prepareCall(definition, replyDefinition, request, options, 'multi');
-      const id = randomUUID();
-      const wire = Request.create({
-        id,
-        kind: RequestKind.QUERY,
-        type: definition.type,
-        routingKey: options.routingKey ?? '',
-        payload: prepared.payload,
-        headers: prepared.headers,
-        timeoutMs: prepared.timeoutMs,
-        priority: prepared.priority,
-        mode: RequestMode.SCATTER_GATHER,
-        maxResults,
-      });
-      const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
-      const gather: PendingGather = {
-        id,
-        type: definition.type,
-        connection,
-        timer: undefined,
-        signal: options.signal,
-        onAbort: undefined,
-        push: (part) => stream.push(decodeGatherPart(definition.type, replyDefinition, part)),
-        end: () => stream.end(),
-        fail: (error) => stream.fail(error),
-      };
-      this.gathers.set(id, gather);
-      gather.timer = this.clock.setTimeout(
-        () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
-        guardMs(connection.ack, definition.type, prepared.timeoutMs),
-      );
-      if (options.signal !== undefined) {
-        const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
-        gather.onAbort = onAbort;
-        options.signal.addEventListener('abort', onAbort, { once: true });
-        if (options.signal.aborted) {
-          onAbort();
+      const policy = retryPolicyOf(options.retry, this.settings.retry);
+      const abandon = new AbortController();
+      const signal =
+        options.signal === undefined ? abandon.signal : AbortSignal.any([options.signal, abandon.signal]);
+      const attemptOptions: SendOptions = { ...options, signal };
+      let abandoned = false;
+      let currentId: string | undefined;
+      let rejectCurrent: ((error: unknown) => void) | undefined;
+      let arrived = false;
+      const run = async (): Promise<void> => {
+        try {
+          await this.retryAttempts(
+            RequestKind.QUERY,
+            definition.type,
+            prepared.timeoutMs,
+            attemptOptions,
+            policy,
+            false,
+            async (timeoutMs) => {
+              const id = randomUUID();
+              const wire = Request.create({
+                id,
+                kind: RequestKind.QUERY,
+                type: definition.type,
+                routingKey: options.routingKey ?? '',
+                payload: prepared.payload,
+                headers: prepared.headers,
+                timeoutMs,
+                priority: prepared.priority,
+                mode: RequestMode.SCATTER_GATHER,
+                maxResults,
+              });
+              const connection = await this.writeRequest(wire, definition.type, timeoutMs, signal);
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  const gather: PendingGather = {
+                    id,
+                    type: definition.type,
+                    connection,
+                    timer: undefined,
+                    signal,
+                    onAbort: undefined,
+                    push: (part) => {
+                      arrived = true;
+                      stream.push(decodeGatherPart(definition.type, replyDefinition, part));
+                    },
+                    end: () => resolve(),
+                    fail: reject,
+                  };
+                  currentId = id;
+                  rejectCurrent = reject;
+                  this.gathers.set(id, gather);
+                  gather.timer = this.clock.setTimeout(
+                    () => this.cancelGather(id, new MessageTimeoutError(definition.type)),
+                    guardMs(connection.ack, definition.type, timeoutMs),
+                  );
+                  const onAbort = () => this.cancelGather(id, new CancelledError('the gather was cancelled'));
+                  gather.onAbort = onAbort;
+                  signal.addEventListener('abort', onAbort, { once: true });
+                  if (signal.aborted) {
+                    onAbort();
+                  }
+                });
+              } finally {
+                currentId = undefined;
+                rejectCurrent = undefined;
+              }
+            },
+            () => !arrived,
+          );
+          if (!abandoned) {
+            stream.end();
+          }
+        } catch (error) {
+          if (!abandoned) {
+            stream.fail(error);
+          }
         }
-      }
+      };
+      void run();
       return () => {
-        this.abandonGather(id);
+        abandoned = true;
+        const id = currentId;
+        if (id !== undefined) {
+          this.abandonGather(id);
+        }
+        const reject = rejectCurrent;
+        reject?.(new CancelledError('the gather was abandoned'));
+        abandon.abort();
       };
     });
   }
@@ -2084,8 +2149,13 @@ export class App {
     if (definition === undefined) {
       throw new TypeError('the request must be a value built by its message definition');
     }
-    return new ReplyStream<t.InferShape<ItemShape>>(definition.type, options.signal, () =>
-      this.openStream(definition, item as unknown as MessageDefinition, request, options),
+    return new ReplyStream<t.InferShape<ItemShape>>(definition.type, options.signal, (signal) =>
+      this.openStream(
+        definition,
+        item as unknown as MessageDefinition,
+        request,
+        signal === options.signal ? options : { ...options, signal },
+      ),
     );
   }
 
@@ -2117,95 +2187,109 @@ export class App {
       options,
       'multi',
     );
-    const id = randomUUID();
-    const wire = Request.create({
-      id,
-      kind: RequestKind.QUERY,
-      type: definition.type,
-      routingKey: options.routingKey ?? '',
-      payload: prepared.payload,
-      headers: prepared.headers,
-      timeoutMs: prepared.timeoutMs,
-      priority: prepared.priority,
-      mode: RequestMode.SUBSCRIPTION,
-      initialCredit: credit,
-      maxResults,
-    });
-    // A subscription is bound to the hub it was written to; only an unwritten one moves.
-    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
-    const guard = guardMs(connection.ack, definition.type, prepared.timeoutMs);
-    const stream = new OutboundStream(id, definition.type, connection, this.clock, credit);
-    this.outboundStreams.set(id, stream);
-    const close = (): void => {
-      this.outboundStreams.delete(id);
-      this.pool?.inFlightChanged();
-    };
-    const cleanup = (): void => {
-      close();
-      stream.dispose();
-    };
-    for (;;) {
-      const event = await stream.next(guard, options.signal);
-      if (event === 'timeout') {
-        stream.cancel('no initial result within the local guard');
-        cleanup();
-        throw new MessageTimeoutError(definition.type);
-      }
-      switch (event.kind) {
-        case 'aborted':
-          stream.cancel('subscriber cancelled');
-          cleanup();
-          throw new CancelledError('the subscription was cancelled');
-        case 'lost':
-          cleanup();
-          throw new OutcomeUnknownError(`the hub stream ended before the subscription to '${definition.type}' opened`);
-        case 'error':
-          cleanup();
-          throw errorFromWire(definition.type, event.error);
-        case 'end':
-          stream.markEnded();
-          cleanup();
-          if (event.end.error !== undefined) {
-            throw errorFromWire(definition.type, event.end.error);
-          }
-          throw new InvalidRequestError(`subscription ${definition.type} ended before its initial result`);
-        case 'part': {
-          if (Number(event.part.seq) !== 1) {
-            const seq = Number(event.part.seq);
-            const reason =
-              seq > 1
-                ? `subscription ${definition.type} lost ${seq - 1} part(s)`
-                : `subscription ${definition.type} part seq ${seq} out of order (expected 1)`;
-            stream.cancel(reason);
+    const policy = retryPolicyOf(options.retry, this.settings.retry);
+    return this.retryAttempts(
+      RequestKind.QUERY,
+      definition.type,
+      prepared.timeoutMs,
+      options,
+      policy,
+      false,
+      async (timeoutMs) => {
+        const id = randomUUID();
+        const wire = Request.create({
+          id,
+          kind: RequestKind.QUERY,
+          type: definition.type,
+          routingKey: options.routingKey ?? '',
+          payload: prepared.payload,
+          headers: prepared.headers,
+          timeoutMs,
+          priority: prepared.priority,
+          mode: RequestMode.SUBSCRIPTION,
+          initialCredit: credit,
+          maxResults,
+        });
+        // A subscription is bound to the hub it was written to; only an unwritten one moves.
+        const connection = await this.writeRequest(wire, definition.type, timeoutMs, options.signal);
+        const guard = guardMs(connection.ack, definition.type, timeoutMs);
+        const stream = new OutboundStream(id, definition.type, connection, this.clock, credit);
+        this.outboundStreams.set(id, stream);
+        const close = (): void => {
+          this.outboundStreams.delete(id);
+          this.pool?.inFlightChanged();
+        };
+        const cleanup = (): void => {
+          close();
+          stream.dispose();
+        };
+        for (;;) {
+          const event = await stream.next(guard, options.signal);
+          if (event === 'timeout') {
+            stream.cancel('no initial result within the local guard');
             cleanup();
-            throw new InvalidRequestError(reason);
+            throw new MessageTimeoutError(definition.type);
           }
-          if (event.part.error !== undefined) {
-            stream.cancel('initial result unusable');
-            cleanup();
-            throw errorFromWire(definition.type, event.part.error);
+          switch (event.kind) {
+            case 'aborted':
+              stream.cancel('subscriber cancelled');
+              cleanup();
+              throw new CancelledError('the subscription was cancelled');
+            case 'lost':
+              cleanup();
+              throw new OutcomeUnknownError(
+                `the hub stream ended before the subscription to '${definition.type}' opened`,
+              );
+            case 'error':
+              cleanup();
+              throw errorFromWire(definition.type, event.error);
+            case 'end':
+              stream.markEnded();
+              cleanup();
+              if (event.end.error !== undefined) {
+                throw errorFromWire(definition.type, event.end.error);
+              }
+              throw new InvalidRequestError(`subscription ${definition.type} ended before its initial result`);
+            case 'part': {
+              if (Number(event.part.seq) !== 1) {
+                const seq = Number(event.part.seq);
+                const reason =
+                  seq > 1
+                    ? `subscription ${definition.type} lost ${seq - 1} part(s)`
+                    : `subscription ${definition.type} part seq ${seq} out of order (expected 1)`;
+                stream.cancel(reason);
+                cleanup();
+                throw new InvalidRequestError(reason);
+              }
+              if (event.part.error !== undefined) {
+                stream.cancel('initial result unusable');
+                cleanup();
+                throw errorFromWire(definition.type, event.part.error);
+              }
+              let initialValue: unknown;
+              try {
+                initialValue = decodeMessageValue(initial as unknown as MessageDefinition, event.part.payload);
+              } catch (error) {
+                stream.cancel(`initial result unusable: ${messageOf(error)}`);
+                cleanup();
+                throw error;
+              }
+              stream.consumed();
+              return new UpdateSubscription(
+                initialValue as t.InferShape<InitialShape>,
+                definition.type,
+                stream,
+                (part) =>
+                  decodeMessageValue(update as unknown as MessageDefinition, part.payload) as t.InferShape<UpdateShape>,
+                options.signal,
+                close,
+              );
+            }
           }
-          let initialValue: unknown;
-          try {
-            initialValue = decodeMessageValue(initial as unknown as MessageDefinition, event.part.payload);
-          } catch (error) {
-            stream.cancel(`initial result unusable: ${messageOf(error)}`);
-            cleanup();
-            throw error;
-          }
-          stream.consumed();
-          return new UpdateSubscription(
-            initialValue as t.InferShape<InitialShape>,
-            definition.type,
-            stream,
-            (part) =>
-              decodeMessageValue(update as unknown as MessageDefinition, part.payload) as t.InferShape<UpdateShape>,
-            options.signal,
-            close,
-          );
         }
-      }
-    }
+      },
+      undefined,
+    );
   }
 
   /**
@@ -3818,9 +3902,12 @@ export class App {
   }
 
   /**
-   * Writes one streaming query and returns its frame queue. The first part is guarded at twice the
-   * hub's bound plus the margin, because the hub bounds a queue wait by the timeout and starts its
-   * idle clock at the forward; every later part at the bound plus the margin.
+   * Writes one streaming query and returns its frame queue once it is open: its first part arrived
+   * (or it ended cleanly with none). The retry policy applies until that first part, each attempt
+   * sending the caller's chosen idle timeout whole with a fresh id; the shared budget bounds only
+   * when an attempt may start (`protocol.md`, Never sent or outcome unknown). The first part is
+   * guarded at twice the hub's bound plus the margin, because the hub bounds a queue wait by the
+   * timeout and starts its idle clock at the forward; every later part at the bound plus the margin.
    */
   private async openStream(
     definition: MessageDefinition,
@@ -3831,6 +3918,35 @@ export class App {
     const credit = initialCreditOf(options.initialCredit);
     const maxResults = maxResultsOf(options.maxResults);
     const prepared = await this.prepareCall(definition, item, value, options, 'multi');
+    const policy = retryPolicyOf(options.retry, this.settings.retry);
+    return this.retryAttempts(
+      RequestKind.QUERY,
+      definition.type,
+      prepared.timeoutMs,
+      options,
+      policy,
+      true,
+      (timeoutMs) =>
+        this.openStreamAttempt(definition, item, options, prepared, credit, maxResults, timeoutMs),
+      undefined,
+    );
+  }
+
+  /** One streaming-query attempt: a fresh id written to a live hub, then its first frame awaited. */
+  private async openStreamAttempt(
+    definition: MessageDefinition,
+    item: MessageDefinition,
+    options: SendOptions,
+    prepared: {
+      readonly timeoutMs: number;
+      readonly payload: Uint8Array;
+      readonly headers: Record<string, string>;
+      readonly priority: number;
+    },
+    credit: number,
+    maxResults: number,
+    timeoutMs: number,
+  ): Promise<StreamHandle> {
     const id = randomUUID();
     const wire = Request.create({
       id,
@@ -3839,27 +3955,85 @@ export class App {
       routingKey: options.routingKey ?? '',
       payload: prepared.payload,
       headers: prepared.headers,
-      timeoutMs: prepared.timeoutMs,
+      timeoutMs,
       priority: prepared.priority,
       mode: RequestMode.STREAMING,
       initialCredit: credit,
       maxResults,
     });
     // A stream is bound to the hub it was written to; only an unwritten one moves.
-    const connection = await this.writeRequest(wire, definition.type, prepared.timeoutMs, options.signal);
-    const guard = guardMs(connection.ack, definition.type, prepared.timeoutMs);
+    const connection = await this.writeRequest(wire, definition.type, timeoutMs, options.signal);
+    const guard = guardMs(connection.ack, definition.type, timeoutMs);
+    const firstGuard = Math.min(guard + Math.max(guard - LOCAL_GUARD_MARGIN_MS, 0), 0x7fffffff);
     const stream = new OutboundStream(id, definition.type, connection, this.clock, credit);
     this.outboundStreams.set(id, stream);
-    return {
-      stream,
-      firstGuard: Math.min(guard + Math.max(guard - LOCAL_GUARD_MARGIN_MS, 0), 0x7fffffff),
-      guard,
-      decode: (part) => decodeMessageValue(item, part.payload),
-      close: () => {
-        this.outboundStreams.delete(id);
-        this.pool?.inFlightChanged();
-      },
+    const close = (): void => {
+      this.outboundStreams.delete(id);
+      this.pool?.inFlightChanged();
     };
+    const cleanup = (cancel?: string): void => {
+      if (cancel !== undefined) {
+        stream.cancel(cancel);
+      }
+      stream.dispose();
+      close();
+    };
+    const event = await stream.next(firstGuard, options.signal);
+    if (event === 'timeout') {
+      cleanup('no part within the local guard');
+      throw new MessageTimeoutError(definition.type);
+    }
+    switch (event.kind) {
+      case 'aborted':
+        cleanup('collector cancelled');
+        throw new CancelledError('the stream was cancelled');
+      case 'lost':
+        cleanup();
+        throw new OutcomeUnknownError(`the hub stream ended before '${definition.type}' ended`);
+      case 'error':
+        cleanup();
+        throw errorFromWire(definition.type, event.error);
+      case 'part': {
+        const seq = Number(event.part.seq);
+        if (seq !== 1) {
+          const reason =
+            seq > 1
+              ? `stream ${definition.type} lost ${seq - 1} part(s)`
+              : `stream ${definition.type} part seq ${seq} out of order (expected 1)`;
+          cleanup(reason);
+          throw new InvalidRequestError(reason);
+        }
+        if (event.part.error !== undefined) {
+          cleanup();
+          throw errorFromWire(definition.type, event.part.error);
+        }
+        return {
+          stream,
+          firstGuard,
+          guard,
+          decode: (part) => decodeMessageValue(item, part.payload),
+          close,
+          first: event,
+        };
+      }
+      case 'end':
+        if (event.end.error !== undefined) {
+          cleanup();
+          throw errorFromWire(definition.type, event.end.error);
+        }
+        if (event.end.parts > 0) {
+          cleanup();
+          throw new InvalidRequestError(`stream ${definition.type} lost ${event.end.parts} part(s)`);
+        }
+        return {
+          stream,
+          firstGuard,
+          guard,
+          decode: (part) => decodeMessageValue(item, part.payload),
+          close,
+          first: event,
+        };
+    }
   }
 
   private async call(
@@ -4187,7 +4361,7 @@ export class App {
    * retry starts only with at least `max(initial backoff, 250 ms)` left after its jittered wait.
    * The failure that is not retried is the call's answer.
    */
-  private async retrying(
+  private retrying(
     kind: RequestKind,
     definition: MessageDefinition,
     reply: MessageDefinition,
@@ -4201,22 +4375,59 @@ export class App {
     policy: RetryPolicy,
     onCallerAbort: () => void,
   ): Promise<unknown> {
+    return this.retryAttempts(
+      kind,
+      definition.type,
+      prepared.timeoutMs,
+      options,
+      policy,
+      false,
+      (timeoutMs) => this.attemptCall(kind, definition.type, reply, prepared, options, timeoutMs, onCallerAbort),
+      undefined,
+      onCallerAbort,
+    );
+  }
+
+  /**
+   * Runs one call kind's attempts under `policy`: each attempt gets a fresh request id and sends
+   * its timeout as `wholeTimeout` says (the caller's chosen timeout as it is for a streaming query,
+   * else what is left of the budget, at least 1 ms), all sharing one budget: the caller's timeout,
+   * else the hub's per-type override or default, else 5 s. A retry starts only with at least
+   * `max(initial backoff, 250 ms)` left after its jittered wait. `canRetry` lets an attempt that
+   * already delivered a part refuse further retries. Nothing is retried in a hubless app.
+   */
+  private async retryAttempts<T>(
+    kind: RequestKind,
+    type: string,
+    chosenTimeoutMs: number,
+    options: SendOptions,
+    policy: RetryPolicy | undefined,
+    wholeTimeout: boolean,
+    run: (timeoutMs: number) => Promise<T>,
+    canRetry: (() => boolean) | undefined,
+    onCallerAbort: () => void = () => {},
+  ): Promise<T> {
     // A hubless app answers its own types in-process; a type it does not serve is `NO_HANDLER` at
     // once, because no hub will bring an owner. Nothing to retry (Python `with_retry`'s hubless
     // guard, Go `localRefusal`, Rust `no_handler_without_hub`).
-    if (this.hubless()) {
-      return this.attemptCall(kind, definition.type, reply, prepared, options, prepared.timeoutMs, onCallerAbort);
+    if (this.hubless() || policy === undefined || policy.maxAttempts <= 1) {
+      return run(chosenTimeoutMs);
     }
     const ack = this.pool?.connections()[0]?.ack;
-    const budget = retryBudgetMs(ack, definition.type, prepared.timeoutMs, DEFAULT_CALL_DEADLINE_MS);
+    const budget = retryBudgetMs(ack, type, chosenTimeoutMs, DEFAULT_CALL_DEADLINE_MS);
     const deadline = this.clock.now() + budget;
     const minLeft = Math.max(policy.initialBackoffMs, RETRY_MIN_REMAINING_MS);
     for (let attempt = 1; ; attempt += 1) {
       const remaining = Math.max(deadline - this.clock.now(), 1);
       try {
-        return await this.attemptCall(kind, definition.type, reply, prepared, options, remaining, onCallerAbort);
+        return await run(wholeTimeout ? chosenTimeoutMs : remaining);
       } catch (error) {
-        if (attempt >= policy.maxAttempts || !retryable(kind, error) || this.state !== 'started') {
+        if (
+          attempt >= policy.maxAttempts ||
+          !retryable(kind, error) ||
+          (canRetry !== undefined && !canRetry()) ||
+          this.state !== 'started'
+        ) {
           throw error;
         }
         const wait = policy.waitMs(attempt + 1, this.random?.() ?? Math.random());
