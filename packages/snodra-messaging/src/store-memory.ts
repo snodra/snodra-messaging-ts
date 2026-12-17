@@ -1290,6 +1290,9 @@ class MemorySagaDispatch implements SagaDispatchStore {
   }
 
   async claimLease(sagaId: string, owner: string, nowMs: number, untilMs: number): Promise<boolean> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the in-memory message store needs a non-empty claim owner');
+    }
     const lease = this.memory.data.dispatchLeases.get(undefined, sagaId);
     if (lease !== undefined && lease.untilMs >= nowMs) {
       return false;
@@ -1299,6 +1302,9 @@ class MemorySagaDispatch implements SagaDispatchStore {
   }
 
   async renewLease(sagaId: string, owner: string, untilMs: number): Promise<boolean> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the in-memory message store needs a non-empty claim owner');
+    }
     if (this.memory.data.dispatchLeases.get(undefined, sagaId)?.owner !== owner) {
       return false;
     }
@@ -1307,6 +1313,9 @@ class MemorySagaDispatch implements SagaDispatchStore {
   }
 
   async releaseLease(sagaId: string, owner: string): Promise<void> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the in-memory message store needs a non-empty claim owner');
+    }
     if (this.memory.data.dispatchLeases.get(undefined, sagaId)?.owner === owner) {
       this.#writeLease(sagaId, undefined);
     }
@@ -1368,6 +1377,9 @@ class MemoryDeadlines implements DeadlineStore {
   }
 
   async claimDue(owner: string, nowMs: number, claimedUntilMs: number): Promise<DeadlineDocument | undefined> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the in-memory message store needs a non-empty claim owner');
+    }
     const due = this.#due(nowMs)
       .filter((deadline) => deadline.claimedUntilMs === undefined || deadline.claimedUntilMs < nowMs)
       .sort((a, b) => a.dueAtMs - b.dueAtMs || compareIds(a.id, b.id))[0];

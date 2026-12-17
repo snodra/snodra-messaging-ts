@@ -6,7 +6,7 @@ import * as storeKit from '../dist/testing/index.js';
 
 const { MESSAGE_STORE_CHECKS, MESSAGE_STORE_L3_CHECKS, runStoreConformance } = storeKit;
 
-// The message-store conformance kit: its nine level-2 ids and its eight level-3 ids, its runs against
+// The message-store conformance kit: its nine level-2 ids and its nine level-3 ids, its runs against
 // the in-memory message store, and its failure naming a broken store and the check that caught it.
 // Every level-2 check also gets a store that breaks exactly what it asserts, so a check whose body
 // was gutted cannot stay green.
@@ -26,11 +26,12 @@ const REFERENCE_CHECKS = [
   'purge_removes_only_sent_before',
 ];
 
-// The specification's eight level-3 message-store check ids (`L3-STORE-KIT`), in the Rust kit's
+// The specification's nine level-3 message-store check ids (`L3-STORE-KIT`), in the Rust kit's
 // order. A missing, renamed or reordered check fails this test.
 const REFERENCE_CHECKS_L3 = [
   'delete_markers_removes_only_the_range',
   'dead_letters_sequence_per_key',
+  'an_expired_dead_letter_does_not_block_its_key',
   'dead_letter_parked_inside_rolled_back_transaction_is_kept',
   'dead_letter_deleted_in_a_transaction_goes_with_it',
   'control_lock_is_exclusive_until_lease_expires',
@@ -46,6 +47,7 @@ const REFERENCE_CHECKS_L4 = [
   'two_transactions_starting_one_saga_key_leave_one_live_saga',
   'two_transactions_updating_one_saga_version_commit_once',
   'saga_dispatch_store_refuses_an_event_the_outbox_would_refuse',
+  'an_empty_claim_owner_is_refused',
   'due_deadline_is_claimed_once_until_its_lease_passes',
   'an_empty_deadline_correlation_id_reads_as_absent',
   'two_schedulers_claim_each_due_deadline_once',
@@ -224,7 +226,7 @@ test('the kit runs every check against the in-memory message store', async () =>
   await runStoreConformance(() => new MemoryStore());
 });
 
-test('the eight level-3 check ids are the specification list, in order, and store-checks-l3.txt holds them', () => {
+test('the nine level-3 check ids are the specification list, in order, and store-checks-l3.txt holds them', () => {
   const ids = MESSAGE_STORE_L3_CHECKS.map((one) => one.id);
   assert.deepEqual(ids, REFERENCE_CHECKS_L3);
   assert.equal(new Set(ids).size, ids.length, 'each id once');
@@ -241,7 +243,7 @@ test('the kit runs every level-3 check against the in-memory message store', asy
   await runStoreConformance(() => new MemoryStore(), { level: 3 });
 });
 
-test('the eleven level-4 check ids are the specification list, in order, and store-checks-l4.txt holds them', () => {
+test('the twelve level-4 check ids are the specification list, in order, and store-checks-l4.txt holds them', () => {
   assert.ok(storeKit.MESSAGE_STORE_L4_CHECKS, 'the kit exposes MESSAGE_STORE_L4_CHECKS');
   const ids = storeKit.MESSAGE_STORE_L4_CHECKS.map((one) => one.id);
   assert.deepEqual(ids, REFERENCE_CHECKS_L4);
@@ -254,7 +256,7 @@ test('the eleven level-4 check ids are the specification list, in order, and sto
   }
 });
 
-test('the kit runs all 28 message-store checks against the in-memory store at level 4', async () => {
+test('the kit runs all 30 message-store checks against the in-memory store at level 4', async () => {
   await runStoreConformance(() => new MemoryStore(), { level: 4 });
 });
 

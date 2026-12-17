@@ -67,6 +67,7 @@ const encoder = new TextEncoder();
 export const MESSAGE_STORE_L3_CHECKS: readonly StoreCheck[] = Object.freeze([
   { id: 'delete_markers_removes_only_the_range', run: deleteMarkersRemovesOnlyTheRange },
   { id: 'dead_letters_sequence_per_key', run: deadLettersSequencePerKey },
+  { id: 'an_expired_dead_letter_does_not_block_its_key', run: anExpiredDeadLetterDoesNotBlockItsKey },
   {
     id: 'dead_letter_parked_inside_rolled_back_transaction_is_kept',
     run: deadLetterParkedInsideRolledBackTransactionIsKept,
@@ -224,6 +225,48 @@ async function deadLettersSequencePerKey(store: MessageStore): Promise<void> {
     assert.equal(await deleteLetter(letters, gone.id), true, `delete ${gone.id}`);
   }
   assert.equal(await countLetters(letters, processor), 0, 'count after deletes');
+}
+
+/**
+ * A letter whose `expireAtMs` passed is gone for every read and write (head, earlier, keys, list,
+ * summaries, count, get, a failed retry, a delete) before the database's own expiry removes it; its
+ * id is free to park again.
+ */
+async function anExpiredDeadLetterDoesNotBlockItsKey(store: MessageStore): Promise<void> {
+  const letters = store.deadLetters;
+  const processor = fresh('conformance');
+  const now = Date.now();
+  const expired = {
+    ...letter(processor, '0', '3', 'k1', 'HANDLER_FAILED', now - 48 * 3_600_000, 3),
+    expireAtMs: now - 60_000,
+  };
+  const live = {
+    ...letter(processor, '0', '5', 'k1', 'SEQUENCED', now, 0),
+    blockedBy: expired.id,
+    error: sequencedError(expired.id),
+    expireAtMs: now + DAY_MS,
+  };
+  const expiredAlone = {
+    ...letter(processor, '1', '4', 'k2', 'HANDLER_FAILED', now - 48 * 3_600_000, 3),
+    expireAtMs: now - 60_000,
+  };
+  for (const one of [expired, live, expiredAlone]) {
+    assert.equal(await parkLetter(letters, one), 'new', `park ${one.id}`);
+  }
+  assert.equal(await headOf(letters, processor, 'k1'), live.id, 'the expired head no longer blocks its key');
+  assert.equal(await headOf(letters, processor, 'k2'), undefined);
+  assert.equal(await earlierOf(letters, processor, 'k1', '5'), undefined);
+  assert.equal(await getLetter(letters, expired.id), undefined);
+  assert.deepEqual(await parkedKeys(letters, processor, SOURCE, ['0', '1']), new Set(['k1']));
+  assert.equal(await countLetters(letters, processor), 1);
+  assert.deepEqual((await listLetters(letters, processor)).map((one) => one.id), [live.id]);
+  assert.deepEqual((await summariesOf(letters, processor)).map((one) => one.id), [live.id]);
+  assert.equal(await recordFailure(letters, expired.id, { type: 'Boom', message: 'gone' }, now), false);
+  assert.equal(await deleteLetter(letters, expired.id), false);
+  const anew = { ...expired, expireAtMs: now + DAY_MS };
+  assert.equal(await parkLetter(letters, anew), 'new', 'the id is free again');
+  assert.equal(await headOf(letters, processor, 'k1'), expired.id);
+  for (const id of [expired.id, live.id, expiredAlone.id]) await deleteLetter(letters, id);
 }
 
 /**

@@ -34,6 +34,7 @@ import {
   type FailureReason,
   type FailureStore,
   MessageStoreConflictError,
+  MessageStoreInvalidMessageError,
   type SagaDispatchDocument,
   type SagaDispatchStore,
   type SagaDocument,
@@ -470,6 +471,9 @@ class SqlSagaDispatch implements SagaDispatchStore {
    * with another claim is that claim winning: `false`.
    */
   async claimLease(sagaId: string, owner: string, nowMs: number, untilMs: number): Promise<boolean> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the SQL message store needs a non-empty claim owner');
+    }
     checkText('a saga id', sagaId, MAX_ID);
     checkText('a dispatch lease’s owner', owner, -1);
     const until = new Date(untilMs);
@@ -508,6 +512,9 @@ class SqlSagaDispatch implements SagaDispatchStore {
   }
 
   async renewLease(sagaId: string, owner: string, untilMs: number): Promise<boolean> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the SQL message store needs a non-empty claim owner');
+    }
     const renewed = await this.#seam.own((session) =>
       session.run('UPDATE snodra_saga_dispatch_leases SET lease_until = ? WHERE saga_id = ? AND owner = ?', [
         new Date(untilMs),
@@ -519,6 +526,9 @@ class SqlSagaDispatch implements SagaDispatchStore {
   }
 
   async releaseLease(sagaId: string, owner: string): Promise<void> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the SQL message store needs a non-empty claim owner');
+    }
     await this.#seam.own((session) =>
       session.run('DELETE FROM snodra_saga_dispatch_leases WHERE saga_id = ? AND owner = ?', [sagaId, owner]),
     );
@@ -644,6 +654,9 @@ class SqlDeadlines implements DeadlineStore {
   }
 
   async claimDue(owner: string, nowMs: number, claimedUntilMs: number): Promise<DeadlineDocument | undefined> {
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the SQL message store needs a non-empty claim owner');
+    }
     checkText('a deadline’s claim owner', owner, -1);
     const now = new Date(nowMs);
     return this.#seam.own(async (session) => {

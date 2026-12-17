@@ -35,6 +35,7 @@ import {
   type FailureReason,
   type FailureStore,
   MessageStoreConflictError,
+  MessageStoreInvalidMessageError,
   type SagaDispatchDocument,
   type SagaDispatchStore,
   type SagaDocument,
@@ -377,6 +378,9 @@ class MongoSagaDispatch implements SagaDispatchStore {
    */
   async claimLease(sagaId: string, owner: string, nowMs: number, untilMs: number): Promise<boolean> {
     const seam = this.#seam;
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a non-empty claim owner');
+    }
     seam.checkText('a saga id', sagaId);
     seam.checkText('a dispatch lease’s owner', owner);
     return seam.own(async () => {
@@ -400,6 +404,9 @@ class MongoSagaDispatch implements SagaDispatchStore {
 
   async renewLease(sagaId: string, owner: string, untilMs: number): Promise<boolean> {
     const seam = this.#seam;
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a non-empty claim owner');
+    }
     seam.checkText('a saga id', sagaId);
     seam.checkText('a dispatch lease’s owner', owner);
     return seam.own(async () => {
@@ -412,6 +419,9 @@ class MongoSagaDispatch implements SagaDispatchStore {
 
   async releaseLease(sagaId: string, owner: string): Promise<void> {
     const seam = this.#seam;
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a non-empty claim owner');
+    }
     seam.checkText('a saga id', sagaId);
     seam.checkText('a dispatch lease’s owner', owner);
     await seam.own(() => seam.collection(LEASES).deleteOne({ _id: sagaId, owner }));
@@ -587,6 +597,9 @@ class MongoDeadlines implements DeadlineStore {
 
   async claimDue(owner: string, nowMs: number, claimedUntilMs: number): Promise<DeadlineDocument | undefined> {
     const seam = this.#seam;
+    if (owner === '') {
+      throw new MessageStoreInvalidMessageError('the MongoDB message store needs a non-empty claim owner');
+    }
     seam.checkText('a deadline’s claim owner', owner);
     const now = new Date(nowMs);
     return seam.own(async () => {

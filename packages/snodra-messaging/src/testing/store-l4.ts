@@ -23,6 +23,7 @@ export const MESSAGE_STORE_L4_CHECKS: readonly StoreCheck[] = Object.freeze([
   { id: 'two_transactions_starting_one_saga_key_leave_one_live_saga', run: concurrentSagaStarts },
   { id: 'two_transactions_updating_one_saga_version_commit_once', run: concurrentSagaUpdates },
   { id: 'saga_dispatch_store_refuses_an_event_the_outbox_would_refuse', run: refusesInvalidSagaEvent },
+  { id: 'an_empty_claim_owner_is_refused', run: anEmptyClaimOwnerIsRefused },
   { id: 'due_deadline_is_claimed_once_until_its_lease_passes', run: dueDeadlineLease },
   { id: 'an_empty_deadline_correlation_id_reads_as_absent', run: emptyDeadlineCorrelationId },
   { id: 'two_schedulers_claim_each_due_deadline_once', run: concurrentDeadlineClaims },
@@ -31,6 +32,7 @@ export const MESSAGE_STORE_L4_CHECKS: readonly StoreCheck[] = Object.freeze([
   { id: 'concurrent_notice_claims_return_each_notice_once', run: concurrentNoticeClaims },
 ]);
 
+const encoder = new TextEncoder();
 const FIXED_TIME = 1_800_000_000_000;
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -436,6 +438,66 @@ async function refusesInvalidSagaEvent(store: MessageStore): Promise<void> {
   const command = dispatchDocument(randomUUID(), 1000, 'COMMAND', 'null', now);
   await inTransaction(store, () => bounded('dispatch.record command', queue.record([command])));
   await bounded('dispatch.markDispatched', queue.markDispatched(command.id, now));
+}
+
+/**
+ * An empty owner is invalid for an outbox claim, a saga dispatch lease's claim, renewal and release,
+ * and a deadline's claim, and nothing is held.
+ */
+async function anEmptyClaimOwnerIsRefused(store: MessageStore): Promise<void> {
+  const outbox = store.outbox;
+  const { dispatch, deadlines } = store.sagas;
+  const now = Date.now();
+  const entry = {
+    id: randomUUID(),
+    type: 'conformance.Owned',
+    key: undefined,
+    headers: {},
+    payload: encoder.encode('{}'),
+    createdAtMs: now,
+    seq: 1,
+    attempts: 0,
+  };
+  await bounded('outbox.appendNow', outbox.appendNow(entry));
+  const sagaId = randomUUID();
+  const deadline = deadlineDocument(sagaId, 'conformance.Owned', `owned-${randomUUID()}`, now - 5_000);
+  await inTransaction(store, () => bounded('deadlines.insert', deadlines.insert(deadline)));
+  const refused = async (what: string, call: Promise<unknown>): Promise<void> => {
+    let caught: unknown;
+    try {
+      await bounded(what, call);
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof MessageStoreInvalidMessageError, `${what} with an empty owner was accepted`);
+    assert.match(caught.message, /owner/, `${what} with an empty owner: ${caught.message}`);
+  };
+  await refused('outbox claim', outbox.claim('', 60_000, 10));
+  await refused('dispatch lease claim', dispatch.claimLease(sagaId, '', now, now + 30_000));
+  await refused('dispatch lease renewal', dispatch.renewLease(sagaId, '', now + 30_000));
+  await refused('dispatch lease release', dispatch.releaseLease(sagaId, ''));
+  await refused('deadline claim', deadlines.claimDue('', now, now + 30_000));
+  const claimed = await bounded('outbox claim', outbox.claim('relay', 60_000, 1_000));
+  assert.ok(
+    claimed.some((one) => one.id === entry.id),
+    'nothing was held by the refused claim',
+  );
+  assert.equal(await bounded('dispatch lease claim', dispatch.claimLease(sagaId, 'relay', now, now + 30_000)), true);
+  await bounded('dispatch lease release', dispatch.releaseLease(sagaId, 'relay'));
+  let found;
+  for (let attempt = 0; attempt < 10_000 && found === undefined; attempt += 1) {
+    const due = await bounded('deadline claim', deadlines.claimDue('scheduler', now, now + 30_000));
+    if (due === undefined) break;
+    if (due.id === deadline.id) found = due;
+  }
+  assert.ok(found !== undefined, 'the deadline is free after the refused claim');
+  await inTransaction(store, () => bounded('deadlines.cancelAll', deadlines.cancelAll(sagaId, now)));
+  for (const one of claimed) {
+    // Leave nothing pending for the checks after this one.
+    if (one.id === entry.id) {
+      await bounded('outbox markSent', outbox.markSent([one.id]));
+    }
+  }
 }
 
 /** Count all returned ids, including those outside the fixture, before asking for another claim. */

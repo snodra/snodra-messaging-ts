@@ -58,10 +58,10 @@ test('the MongoDB message store passes the kit and the store’s rules on a repl
     return store;
   };
   try {
-    await t.test('all twenty-eight kit checks pass', async () => {
+    await t.test('all thirty kit checks pass', async () => {
       assert.equal(MESSAGE_STORE_CHECKS.length, 9, 'the kit’s nine level-2 checks');
-      assert.equal(MESSAGE_STORE_L3_CHECKS.length, 8, 'the kit’s eight level-3 checks');
-      assert.equal(MESSAGE_STORE_L4_CHECKS.length, 11, 'the kit’s eleven level-4 checks');
+      assert.equal(MESSAGE_STORE_L3_CHECKS.length, 9, 'the kit’s nine level-3 checks');
+      assert.equal(MESSAGE_STORE_L4_CHECKS.length, 12, 'the kit’s twelve level-4 checks');
       const store = await open(server.database());
       await runStoreConformance(() => store, { level: 4 });
     });
