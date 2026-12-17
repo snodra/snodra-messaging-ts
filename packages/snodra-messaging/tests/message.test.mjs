@@ -28,7 +28,8 @@ test('top-level integer decoding accepts explicit null only on nullable shapes a
   assert.deepEqual(decodeMessageValue(nullable, encodeMessageValue(nullable, nullable({ count: null }))), {
     count: null,
   });
-  for (const definition of [required, optional]) assert.throws(() => decode(definition, 'null'), InvalidRequestError);
+  assert.throws(() => decode(required, 'null'), InvalidRequestError);
+  assert.deepEqual(decode(optional, 'null'), {}, 'an optional field given null is absent');
   for (const token of ['"null"', '"1"', '1.00000000000000001', '9007199254740993e0']) {
     assert.throws(() => decode(nullable, token), InvalidRequestError, token);
   }
@@ -102,7 +103,7 @@ test('a valid payload is encoded with the codec, with dates, bytes, sets and map
   assert.ok(value.tags instanceof Set);
   assert.equal(
     new TextDecoder().decode(encodeMessageValue(Doc, value)),
-    '{"at":"2026-02-03T04:05:06.000Z","data":"AAEC/f7/","tags":["a","b"],"counts":{"one":1,"two":2}}',
+    '{"at":"2026-02-03T04:05:06Z","data":"AAEC/f7/","tags":["a","b"],"counts":{"one":1,"two":2}}',
   );
 });
 

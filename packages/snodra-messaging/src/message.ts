@@ -306,7 +306,9 @@ function unwrapNumberTokens(value: unknown): unknown {
 function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
   switch (shape.kind) {
     case 'optional':
-      return value === undefined ? undefined : fromWire(shape.inner, value, path);
+      if (value === undefined) return undefined;
+      if (value === null && !acceptsNull(shape.inner)) return undefined;
+      return fromWire(shape.inner, value, path);
     case 'nullable':
       return value === null ? null : fromWire(shape.inner, value, path);
     case 'string':
@@ -337,8 +339,8 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
       return unwrapNumberTokens(value);
     case 'timestamp': {
       if (typeof value !== 'string') refuse(path, 'must be an ISO 8601 timestamp string', value);
-      const date = new Date(value);
-      if (Number.isNaN(date.getTime())) refuse(path, 'must be a valid timestamp', value);
+      const date = parseTimestamp(value);
+      if (date === undefined) refuse(path, 'must be a valid RFC 3339 timestamp with a zone or offset', value);
       return date;
     }
     case 'bytes': {
@@ -347,8 +349,20 @@ function fromWire(shape: t.Shape, value: unknown, path: string): unknown {
     }
     case 'array':
       return fromWireArray(shape.item, value, path);
-    case 'set':
-      return new Set(fromWireArray(shape.item, value, path));
+    case 'set': {
+      if (!Array.isArray(value)) refuse(path, 'must be an array', value);
+      const set = new Set<unknown>();
+      const keys = new Set<string>();
+      for (let index = 0; index < value.length; index += 1) {
+        const at = `${path}[${index}]`;
+        const item = fromWire(shape.item, value[index], at);
+        const key = elementKey(shape.item, item);
+        if (keys.has(key)) refuse(at, 'must be unique', value[index]);
+        keys.add(key);
+        set.add(item);
+      }
+      return set;
+    }
     case 'map': {
       if (!isPlainObject(value)) refuse(path, 'must be a plain object', value);
       const entries: Record<string, unknown> = {};
@@ -414,9 +428,9 @@ function validateShape(shape: t.Shape, value: unknown, path: string, seen: Set<t
   switch (shape.kind) {
     case 'optional': {
       const wrapper = shape;
-      return value === undefined
-        ? undefined
-        : withShape(wrapper, seen, () => validateShape(wrapper.inner, value, path, seen));
+      if (value === undefined) return undefined;
+      if (value === null && !acceptsNull(wrapper.inner)) return undefined;
+      return withShape(wrapper, seen, () => validateShape(wrapper.inner, value, path, seen));
     }
     case 'nullable': {
       const wrapper = shape;
@@ -486,7 +500,7 @@ function validateShape(shape: t.Shape, value: unknown, path: string, seen: Set<t
           const at = `${path}[${index}]`;
           const item = validateShape(set.item, element, at, seen);
           if (item === undefined) refuse(at, 'must not be undefined', element);
-          const key = canonicalJson(toWire(set.item, item) as Json);
+          const key = elementKey(set.item, item);
           if (keys.has(key)) refuse(at, 'must be unique', element);
           keys.add(key);
           items.add(item);
@@ -606,7 +620,7 @@ function toWire(shape: t.Shape, value: unknown): WireValue | undefined {
     case 'int64':
       return value as bigint;
     case 'timestamp':
-      return (value as Date).toISOString();
+      return formatTimestamp(value as Date);
     case 'bytes':
       return Buffer.from(value as Uint8Array).toString('base64');
     case 'array':
@@ -677,6 +691,115 @@ function topLevelInt64s(shape: t.Shape, wire: Record<string, WireValue>): string
     if (value !== undefined && value !== null) int64s.push(name);
   }
   return int64s;
+}
+
+/** True when `shape` (through any optional wrapper) accepts JSON `null` as a value of its own. */
+function acceptsNull(shape: t.Shape): boolean {
+  let current = shape;
+  for (;;) {
+    if (current.kind === 'nullable') return true;
+    if (current.kind === 'optional') {
+      current = current.inner;
+      continue;
+    }
+    return false;
+  }
+}
+
+const TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})$/;
+
+/** A timestamp string with a zone or an offset, 0 to 9 fraction digits after a dot, as a Date. */
+function parseTimestamp(text: string): Date | undefined {
+  const match = TIMESTAMP.exec(text);
+  if (match === null) return undefined;
+  const [, y = '', mo = '', d = '', h = '', mi = '', s = '', fraction = '', zone = ''] = match;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  const hour = Number(h);
+  const minute = Number(mi);
+  const second = Number(s);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+    return undefined;
+  }
+  let offsetMinutes = 0;
+  if (zone !== 'Z' && zone !== 'z') {
+    const sign = zone[0] === '-' ? -1 : 1;
+    const offsetHours = Number(zone.slice(1, 3));
+    const offsetMins = Number(zone.slice(4, 6));
+    if (offsetHours > 23 || offsetMins > 59) return undefined;
+    offsetMinutes = sign * (offsetHours * 60 + offsetMins);
+  }
+  // Date holds whole milliseconds: a finer fraction is truncated, never rounded.
+  const millis = fraction === '' ? 0 : Number(fraction.slice(0, 3).padEnd(3, '0'));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millis);
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
+  ) {
+    return undefined;
+  }
+  const result = new Date(date.getTime() - offsetMinutes * 60_000);
+  return Number.isNaN(result.getTime()) ? undefined : result;
+}
+
+/** A Date as RFC 3339 UTC with Z: no fraction for a whole second, else three digits. */
+function formatTimestamp(value: Date): string {
+  const text = value.toISOString();
+  return text.endsWith('.000Z') ? `${text.slice(0, -5)}Z` : text;
+}
+
+/** A stable key for one set element after it was converted to its native form. */
+function elementKey(shape: t.Shape, value: unknown): string {
+  switch (shape.kind) {
+    case 'optional':
+    case 'nullable':
+      return value === null || value === undefined ? 'null' : elementKey(shape.inner, value);
+    case 'string':
+    case 'uuid':
+    case 'enum':
+      return `s${JSON.stringify(value)}`;
+    case 'integer':
+    case 'number':
+      return `n${String(value)}`;
+    case 'int64':
+      return `i${String(value)}`;
+    case 'boolean':
+      return `b${String(value)}`;
+    case 'timestamp':
+      return `t${String((value as Date).getTime())}`;
+    case 'bytes':
+      return `y${Buffer.from(value as Uint8Array).toString('base64')}`;
+    case 'array':
+      return `[${(value as unknown[]).map((item) => elementKey(shape.item, item)).join(',')}]`;
+    case 'set':
+      return `{${[...(value as Set<unknown>)].map((item) => elementKey(shape.item, item)).sort().join(',')}}`;
+    case 'map': {
+      const entries = Object.entries(value as Record<string, unknown>)
+        .map(([key, item]) => `${JSON.stringify(key)}:${elementKey(shape.value, item)}`)
+        .sort();
+      return `m{${entries.join(',')}}`;
+    }
+    case 'object': {
+      const fields: string[] = [];
+      for (const [name, field] of Object.entries(shape.fields)) {
+        const item = (value as Record<string, unknown>)[name];
+        if (item === undefined) continue;
+        fields.push(`${JSON.stringify(name)}:${elementKey(field, item)}`);
+      }
+      return `o{${fields.join(',')}}`;
+    }
+    case 'anyJson':
+      return `a${canonicalJson(value as Json)}`;
+    default:
+      return `?${String(value)}`;
+  }
 }
 
 function unwrap(shape: t.Shape): t.Shape {
