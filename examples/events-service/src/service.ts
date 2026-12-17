@@ -179,7 +179,7 @@ export function build(
       resets.push(reset);
       projection.totals.clear();
     },
-    { processor: PROCESSOR },
+    { processingGroup: PROCESSOR },
   );
 
   app.queryHandler(GetOrder, Order, (query) => {

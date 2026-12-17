@@ -478,22 +478,22 @@ eventsTest(
     const { app } = runtimeApp();
     app.eventHandler(OrderPlaced, () => {}, { processingGroup: 'projections' });
     // A processor with an event handler takes one; the default processor has none here.
-    app.resetHandler(() => {}, { processor: 'projections' });
+    app.resetHandler(() => {}, { processingGroup: 'projections' });
     assert.throws(
       () => app.resetHandler(() => {}),
       (error) => error instanceof ConfigurationError && /'default' needs an event handler/.test(error.message),
     );
     assert.throws(
-      () => app.resetHandler(() => {}, { processor: 'Projections!' }),
+      () => app.resetHandler(() => {}, { processingGroup: 'Projections!' }),
       (error) => error instanceof ConfigurationError && /processor name/.test(error.message),
     );
     assert.throws(
-      () => app.resetHandler(() => {}, { processor: 'notifications' }),
+      () => app.resetHandler(() => {}, { processingGroup: 'notifications' }),
       (error) => error instanceof ConfigurationError && /'notifications' needs an event handler/.test(error.message),
     );
     await app.start();
     try {
-      assert.throws(() => app.resetHandler(() => {}, { processor: 'projections' }), RegistrationClosedError);
+      assert.throws(() => app.resetHandler(() => {}, { processingGroup: 'projections' }), RegistrationClosedError);
     } finally {
       await app.shutdown();
     }

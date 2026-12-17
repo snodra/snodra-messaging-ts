@@ -1672,10 +1672,11 @@ export class App {
    *
    * A reset handler exists to clear what a replay rebuilds, so its processor needs an event handler
    * (`ConfigurationError` otherwise, and for a name outside `[a-z0-9][a-z0-9-]{0,47}`).
-   * Registration closes when the app starts, as every registration does.
+   * `options.processingGroup` names the processor, as it does for `eventHandler`; absent is
+   * `default`. Registration closes when the app starts, as every registration does.
    */
-  resetHandler(handler: (reset: ResetContext) => unknown, options: { readonly processor?: string } = {}): void {
-    this.resets.add(options.processor ?? 'default', handler);
+  resetHandler(handler: (reset: ResetContext) => unknown, options: { readonly processingGroup?: string } = {}): void {
+    this.resets.add(options.processingGroup ?? 'default', handler);
   }
 
   /**

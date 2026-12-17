@@ -683,7 +683,7 @@ export class Probe {
           `the ${this.family.name} probe ran its reset handler (processor ${reset.processor}, operation ${reset.operationId}, ${reset.ranges.length} ranges)`,
         );
       },
-      { processor: processorName(this.family.name) },
+      { processingGroup: processorName(this.family.name) },
     );
 
     this.#registerSagas(settings);
