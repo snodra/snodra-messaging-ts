@@ -64,7 +64,7 @@ so it runs in-process with no infrastructure).
    real service would flip a row), the dashboard's retry (the `deadLetterRetry` control request)
    runs the handler again under the letter's marker: the projection gains the order and the letter
    is gone.
-4. **Reset.** `app.resetHandler((reset) => …, { processor: 'projections' })` clears the
+4. **Reset.** `app.resetHandler((reset) => …, { processingGroup: 'projections' })` clears the
    projection before the replay rebuilds it: the reset runs it first, before any marker or
    position moves, and then replays from the target (the earliest position here). The handler sees
    the processor, the operation id, the target and the replay ranges.

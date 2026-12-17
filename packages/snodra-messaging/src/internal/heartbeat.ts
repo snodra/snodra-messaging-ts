@@ -80,7 +80,7 @@ export interface HeartbeatMonitor {
  * reports `silent`; the stream-end reason is not used for it.
  *
  * The loop stops with `stream-end` when the wrapper ends for any reason (server end, transport
- * error, local close) and with `stopped` on an explicit `stop()`. It leaves no timer behind. It
+ * error, local close) and with `stopped` when its owner closes it explicitly. It leaves no timer behind. It
  * does not reconnect, register, read the stream or recover from event-loop delay; the stream's
  * reader must call `noteServerMessage` for every message.
  *

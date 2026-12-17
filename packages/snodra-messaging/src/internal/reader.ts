@@ -30,8 +30,8 @@ export interface StreamReaderOptions {
  * arrival order, feeds `heartbeat.noteServerMessage` for every message and hands each one to
  * `onMessage`. `ended` settles once when the stream ends, is dropped or is closed; `waitForAck`
  * settles on the next `RegisterAck` or when the stream ends, so a bounded caller can wait for a
- * `Register` it wrote (the shutdown slice) without a second reader or a dangling promise. `stop()`
- * closes the duplex locally, which releases a pending read at once.
+ * `Register` it wrote (the shutdown slice) without a second reader or a dangling promise. Closing the
+ * reader closes the duplex locally, which releases a pending read at once.
  */
 export interface StreamReader {
   /** Settles once, with how the stream ended, after the last message was delivered. */

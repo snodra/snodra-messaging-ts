@@ -33,7 +33,7 @@ export interface KafkaExternalSourceConfig {
   readonly topic: string;
   /** The consumer group the source reads in. Default `<service>.external.<name>`. */
   readonly groupId?: string;
-  /** The partner's cluster, `host:port` entries comma separated. Default: the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP`). */
+  /** The partner's cluster, `host:port` entries comma separated. Default: the service's own Kafka (`SNODRA_KAFKA_BOOTSTRAP_SERVERS`, default `broker:19092`). */
   readonly bootstrapServers?: string;
   /** Where a group with no committed offset starts: `earliest` (the default) or `latest`. */
   readonly startAt?: 'earliest' | 'latest';

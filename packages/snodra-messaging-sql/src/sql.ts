@@ -126,7 +126,10 @@ export const PUBLISHED_POSTGRES_SHA256 = '882bff968f8f2e13e021178f5772d124e6352e
 /** The published SHA-256 of the MySQL `V1__snodra.sql`. */
 export const PUBLISHED_MYSQL_SHA256 = 'ec77259da977f07ba83abe8ba9104dcf7a9e292760c87ae712639d786671557d';
 
-/** The database the store runs on (the normalized SQL engine). */
+/**
+ * The database the store runs on (the normalized SQL engine): the store's own `name`, `'postgres'`
+ * or `'mysql'`. The configuration dialect is {@link SqlDialect}: `'postgresql'` or `'mysql'`.
+ */
 export type SqlDriver = 'postgres' | 'mysql';
 
 /** The values of `SNODRA_STORE_SQL_DIALECT`. */

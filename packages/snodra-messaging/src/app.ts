@@ -1211,7 +1211,7 @@ export function sagaFixtureStage(
  * Handlers receive the decoded payload and a `HandlerContext`; a send made inside a handler
  * carries the handled request's correlation id through `AsyncLocalStorage`. The app reconnects
  * with the protocol's jittered backoff and returns one flow-control permit to the hub for every
- * request it finishes. `stop()` follows the reference order: the empty `Register` and its ack wait
+ * request it finishes. `shutdown()` follows the reference order: the empty `Register` and its ack wait
  * first, then the handlers in flight finish with their replies still going out (aborted at the
  * 5 s bound), then the heartbeat stops and the stream is half-closed, and only then do the calls
  * still waiting fail.
@@ -1632,7 +1632,7 @@ export class App {
   }
 
   /**
-   * Registers the partner source `name`: from `start()` to `stop()` one reader joins the provider's
+   * Registers the partner source `name`: from `start()` to `shutdown()` one reader joins the provider's
    * subscription, translates each record and dispatches the event locally as `acceptExternal` does,
    * whatever `consumerEnabled` says. `name` is stable: it prefixes the dedupe ids
    * (`<name>:<dedupeKey>`, else `<name>:<segment>:<position>`). A blank name, surrounding spaces, a
@@ -1685,7 +1685,7 @@ export class App {
    * without leaving the processor's subscription, and the other instances follow within their
    * control poll. Idempotent.
    *
-   * It is a runtime call: before `start()` and after `stop()` it refuses with an
+   * It is a runtime call: before `start()` and after `shutdown()` it refuses with an
    * `InvalidRequestError` naming the state, as `send` does, and a processor this instance does not
    * run (or has not started) refuses with an `InvalidRequestError` naming the processor. The store
    * write is bounded (`timeoutMs`, 5 s by default); a signal already aborted refuses before
@@ -1701,7 +1701,7 @@ export class App {
 
   /**
    * Opens the connection and starts serving. It returns at once; the stream registers and
-   * reconnects on its own. A second call returns the same promise; a call after `stop()` fails.
+   * reconnects on its own. A second call returns the same promise; a call after `shutdown()` fails.
    */
   start(): Promise<void> {
     switch (this.state) {
@@ -1750,7 +1750,7 @@ export class App {
       case 'starting':
       case 'started': {
         this.state = 'stopping';
-        // Publish the shared promise before abort listeners or adapters can reenter stop().
+        // Publish the shared promise before abort listeners or adapters can reenter shutdown().
         const stopping = Promise.withResolvers<void>();
         this.stopPromise = stopping.promise;
         void this.doStop().then(stopping.resolve, stopping.reject);
@@ -1759,7 +1759,7 @@ export class App {
     }
   }
 
-  /** Starts, serves until SIGTERM or SIGINT (or another `stop()`), then stops. */
+  /** Starts, serves until SIGTERM or SIGINT (or another `shutdown()`), then stops. */
   async run(): Promise<void> {
     await this.start();
     if (this.state === 'stopped') {
@@ -2224,7 +2224,7 @@ export class App {
    * is reported here at once as `Rejected`/`ContractRejected` while the connection keeps retrying
    * it at the cap (the released libraries' `Ready` ends the wait on a refusal too, without
    * stopping the loop). It rejects at once when the app is not running (start it first; after
-   * `stop()` nothing can acknowledge it), and with `NeverSentError` after `timeoutMs` without an
+   * `shutdown()` nothing can acknowledge it), and with `NeverSentError` after `timeoutMs` without an
    * ack.
    */
   async ready(timeoutMs?: number): Promise<void> {
@@ -2290,7 +2290,7 @@ export class App {
    * The hub ids this instance holds an acknowledged stream to, in target order, without repeats:
    * `RegisterAck.hub_id` of every hub that acknowledged the registration now (an empty id reads as
    * the configured `host:port`). A hub still connecting, refused or parked is not listed. Empty
-   * before `start()` and after `stop()`.
+   * before `start()` and after `shutdown()`.
    */
   hubIds(): string[] {
     return this.pool?.liveIds() ?? [];

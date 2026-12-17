@@ -1,6 +1,6 @@
 /**
  * Partner sources (D-33i; Kotlin `ExternalSources`, Go `external_source.go`, Python `_sources.py`):
- * one reader per registered source from `start()` to `stop()`, whatever `SNODRA_EVENTS_CONSUMER_ENABLED`
+ * one reader per registered source from `start()` to `shutdown()`, whatever `SNODRA_EVENTS_CONSUMER_ENABLED`
  * says. Each record is translated (a fresh record per attempt) and dispatched locally as
  * `acceptExternal` dispatches it (the ordinary handlers of every processor, then the sagas; no
  * caller, no user), then acknowledged once applied, ignored or given up. Nothing is dead-lettered.

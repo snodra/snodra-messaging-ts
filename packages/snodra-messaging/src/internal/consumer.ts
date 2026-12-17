@@ -49,7 +49,7 @@
  * **The pending read.** A JavaScript promise is hot: once `next()` is called the store's own work
  * runs to completion and an await that is dropped still takes the event. The consumer therefore
  * starts one read at a time and **carries** the pending promise across its read slices, never
- * re-issuing it: only the read a `stop()` leaves behind is abandoned, and the event it may take was
+ * re-issuing it: only the read left behind when the consumer is stopped is abandoned, and the event it may take was
  * not acknowledged, so it comes again to the next subscription of the name (Review Focus 2).
  *
  * Every record's final outcome in the processor goes to the telemetry once (`handled`, `duplicate`,

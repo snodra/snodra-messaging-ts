@@ -44,7 +44,7 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
 - **Dead letters and processor control**: a record that exhausts its attempts is parked in the message store
   (`collection`), published to the event store's dead-letter source (`event-store`) or logged (`log`). The hub's
   dashboard lists, retries and discards the letters and pauses, resumes and resets a processor on every instance;
-  `app.processorControl.pause` and `app.processorControl.resume` pause and resume it from code, and `app.resetHandler` clears what a
+  `app.processorControl.pause` and `app.processorControl.resume` pause and resume it from code, and `app.resetHandler(handler, { processingGroup })` clears what a
   reset's replay rebuilds.
 - **Sagas** with associations, deadlines and a relay that retries commands, parked failures (`app.sagaFailures`), the
   local `SagaCommandFailed` notice, idempotent adapters (`idempotentCommandHandler`, `idempotentEventHandler`), a
