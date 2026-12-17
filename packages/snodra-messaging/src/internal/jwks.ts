@@ -6,9 +6,11 @@ import type { CallerVerifier } from './identity.js';
 /**
  * The issuer's signing keys: a forwarded token is a caller's identity only once its RS256
  * signature, `iss`, expiry and (when present) not-before hold. The keys are fetched at the first
- * token and cached; a token whose `kid` the cache does not know fetches them again, at most once
- * per refresh interval. Any failure is `UNAUTHENTICATED` with a short reason that never carries
- * the token, also when the keys cannot be fetched.
+ * token and cached. A fetch starts at most once per refresh interval (30 s): a token whose `kid`
+ * the cache does not know fetches them again once that long passed since the last fetch (the
+ * first one included). A failed first load is tried again on the reconnect backoff, 500 ms
+ * doubling to 5 s. Any failure is `UNAUTHENTICATED` with a short reason that never carries the
+ * token, also when the keys cannot be fetched.
  *
  * `library-authors/messages.md`, "Forwarded identity"; Kotlin `ForwardedIdentityResolver.kt` (a
  * `JwtDecoder` over the JWKS), Rust `identity/jwks.rs`, Go `internal/jwt/`, Python `_jwt.py`.
@@ -20,8 +22,12 @@ const MAX_JWKS_BYTES = 1 << 20;
 /** The bound of one JWKS fetch. */
 const DEFAULT_FETCH_TIMEOUT_MS = 5000;
 
-/** How often an unknown key id may force a refetch (the initial load is not throttled). */
-const DEFAULT_MIN_REFRESH_MS = 60_000;
+/** How often a fetch may start, an unknown key id included (the initial load counts too). */
+const DEFAULT_MIN_REFRESH_MS = 30_000;
+
+/** The reconnect backoff of a failed first load: 500 ms, doubling to 5 s. */
+const DEFAULT_FIRST_RETRY_MS = 500;
+const DEFAULT_FIRST_RETRY_MAX_MS = 5000;
 
 /** The clock skew allowed on `exp` and `nbf`, as the references allow. */
 const DEFAULT_LEEWAY_MS = 60_000;
@@ -55,8 +61,12 @@ export interface JwksOptions {
   readonly http?: JwksHttp;
   /** The bound of one fetch (5 s by default). */
   readonly fetchTimeoutMs?: number;
-  /** How often an unknown key id may force a refetch (60 s by default). */
+  /** How often a fetch may start, an unknown key id included (30 s by default). */
   readonly minRefreshMs?: number;
+  /** The wait after a failed first load, doubling (500 ms by default). */
+  readonly firstRetryMs?: number;
+  /** The cap of the failed first load backoff (5 s by default). */
+  readonly firstRetryMaxMs?: number;
   /** The clock skew allowed on `exp` and `nbf` (60 s by default). */
   readonly leewayMs?: number;
 }
@@ -72,32 +82,56 @@ export function jwksVerifier(options: JwksOptions): CallerVerifier {
   const rolesClaim = options.rolesClaim?.trim() || 'roles';
   const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const minRefreshMs = options.minRefreshMs ?? DEFAULT_MIN_REFRESH_MS;
+  const firstRetryMs = Math.min(options.firstRetryMs ?? DEFAULT_FIRST_RETRY_MS, options.firstRetryMaxMs ?? DEFAULT_FIRST_RETRY_MAX_MS);
+  const firstRetryMaxMs = options.firstRetryMaxMs ?? DEFAULT_FIRST_RETRY_MAX_MS;
   const leewayMs = options.leewayMs ?? DEFAULT_LEEWAY_MS;
 
   let keys: Map<string, KeyObject | undefined> | undefined;
-  let lastForcedAt: number | undefined;
+  let lastFetchAt: number | undefined;
+  let lastFailureAt: number | undefined;
+  let failures = 0;
   let inflight: Promise<void> | undefined;
 
-  /** Fetches the keys: the first load until one succeeds, a forced one at most once per interval. */
+  /** The wait after a failed first load: 500 ms doubling to 5 s. */
+  function retryWait(): number {
+    return Math.min(firstRetryMs * 2 ** Math.max(0, failures - 1), firstRetryMaxMs);
+  }
+
+  /** Fetches the keys: a first load once its failure backoff passed, a refresh at most once per interval. */
   async function load(forced: boolean): Promise<void> {
-    if (!forced && keys !== undefined) {
+    if (keys !== undefined && !forced) {
       return;
     }
-    if (forced && lastForcedAt !== undefined && now() - lastForcedAt < minRefreshMs) {
+    const at = now();
+    if (keys === undefined) {
+      if (lastFailureAt !== undefined && at - lastFailureAt < retryWait()) {
+        throw new UnauthenticatedError(UNAVAILABLE);
+      }
+    } else if (lastFetchAt !== undefined && at - lastFetchAt < minRefreshMs) {
       return;
     }
     if (inflight === undefined) {
-      if (forced) {
-        lastForcedAt = now();
-      }
-      inflight = fetchKeys().finally(() => {
-        inflight = undefined;
-      });
+      lastFetchAt = at;
+      inflight = fetchKeys()
+        .then(
+          (loaded) => {
+            keys = loaded;
+            failures = 0;
+          },
+          (error: unknown) => {
+            failures += 1;
+            lastFailureAt = now();
+            throw error instanceof UnauthenticatedError ? error : new UnauthenticatedError(UNAVAILABLE);
+          },
+        )
+        .finally(() => {
+          inflight = undefined;
+        });
     }
     await inflight;
   }
 
-  async function fetchKeys(): Promise<void> {
+  async function fetchKeys(): Promise<Map<string, KeyObject | undefined>> {
     const signal = AbortSignal.timeout(fetchTimeoutMs);
     let response: JwksResponse;
     try {
@@ -121,7 +155,7 @@ export function jwksVerifier(options: JwksOptions): CallerVerifier {
     if (parsed === undefined) {
       throw new UnauthenticatedError(UNAVAILABLE);
     }
-    keys = parsed;
+    return parsed;
   }
 
   /** The key of `kid`: the cache first, then a refetch, then `unknown signing key`. */

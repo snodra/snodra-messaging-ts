@@ -78,14 +78,23 @@ test('refuses a token that is not valid yet and one without an expiry', async ()
   await refused(verifier(endpoint)(signToken(noExpiry)), /expiry/);
 });
 
-test('an unknown key id refreshes the keys, once per interval', async () => {
+test('an unknown key id refreshes the keys, at most once per 30 s since the last fetch', async () => {
+  let clock = NOW;
   const endpoint = jwksEndpoint(jwksDocument(['key-1']));
-  const verify = verifier(endpoint);
+  const verify = verifier(endpoint, { now: () => clock });
   await verify(signToken(claimsAt(NOW)));
   assert.equal(endpoint.fetches, 1);
 
-  // The issuer rotated its keys: the new kid forces one refetch.
+  // The issuer rotated its keys: within 30 s of the last fetch the unknown kid fails without a fetch.
   endpoint.document = jwksDocument(['key-1', 'key-2']);
+  await refused(verify(signToken(claimsAt(NOW), { kid: 'key-2' })), /unknown signing key/);
+  assert.equal(endpoint.fetches, 1);
+  clock += 29_999;
+  await refused(verify(signToken(claimsAt(NOW), { kid: 'key-2' })), /unknown signing key/);
+  assert.equal(endpoint.fetches, 1);
+
+  // Once 30 s passed since that fetch, the next unknown kid fetches once and finds the new key.
+  clock += 1;
   const rotated = await verify(signToken(claimsAt(NOW), { kid: 'key-2' }));
   assert.equal(rotated.subject, 'u-1');
   assert.equal(endpoint.fetches, 2);
@@ -120,7 +129,8 @@ test('a JWKS that cannot be fetched refuses the token as UNAUTHENTICATED', async
   }
 });
 
-test('a first load that failed is tried again at the next token', async () => {
+test('a failed first load is tried again after 500 ms, not at the next token sooner', async () => {
+  let clock = NOW;
   let attempts = 0;
   const http = async () => {
     attempts += 1;
@@ -129,11 +139,50 @@ test('a first load that failed is tried again at the next token', async () => {
     }
     return { ok: true, status: 200, text: async () => JSON.stringify(jwksDocument()) };
   };
-  const verify = verifier({ http });
+  const verify = verifier({ http }, { now: () => clock });
   await refused(verify(signToken(claimsAt(NOW))), /signing keys unavailable/);
+  await refused(verify(signToken(claimsAt(NOW))), /signing keys unavailable/);
+  assert.equal(attempts, 1, 'within the backoff the token fails without fetching');
+  clock += 499;
+  await refused(verify(signToken(claimsAt(NOW))), /signing keys unavailable/);
+  assert.equal(attempts, 1);
+  clock += 1;
   const caller = await verify(signToken(claimsAt(NOW)));
   assert.equal(caller.subject, 'u-1');
   assert.equal(attempts, 2);
+});
+
+test('a failed first load backs off 500 ms doubling to a 5 s cap', async () => {
+  let clock = NOW;
+  let attempts = 0;
+  const http = async () => {
+    attempts += 1;
+    throw new Error('the endpoint is down');
+  };
+  const verify = verifier({ http }, { now: () => clock });
+  const refusesAt = async (ms, expectedAttempts) => {
+    clock += ms;
+    await refused(verify(signToken(claimsAt(NOW))), /signing keys unavailable/);
+    assert.equal(attempts, expectedAttempts, `after ${ms} ms at ${clock}`);
+  };
+  await refused(verify(signToken(claimsAt(NOW))), /signing keys unavailable/);
+  assert.equal(attempts, 1);
+  // Each failure waits 500, 1000, 2000, 4000, then never more than 5000 ms.
+  await refusesAt(0, 1);
+  await refusesAt(499, 1);
+  await refusesAt(1, 2);
+  await refusesAt(999, 2);
+  await refusesAt(1, 3);
+  await refusesAt(1999, 3);
+  await refusesAt(1, 4);
+  await refusesAt(3999, 4);
+  await refusesAt(1, 5);
+  await refusesAt(4999, 5);
+  await refusesAt(1, 6);
+  await refusesAt(4999, 6);
+  await refusesAt(1, 7);
+  await refusesAt(4999, 7);
+  await refusesAt(1, 8);
 });
 
 test('concurrent tokens share one fetch', async () => {
