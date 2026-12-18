@@ -21,7 +21,8 @@
 OpenTelemetry instrumentation for `snodra-messaging`: the core's telemetry interface implemented on
 `@opentelemetry/api`, recording the library's metrics and the traces of the requests its handlers serve, with the
 instrument names every official Snodra library uses. The application installs the SDK and its exporters; this package
-creates no provider, reads no configuration and opens no socket. It covers the library's feature level 4 (sagas), and
+creates no provider, reads no configuration and opens no socket. It records every instrument the library's runtime
+emits, the saga, deadline and external-call ones since 0.4.0 included, and
 its API is not fixed before v1.
 
 ## Install
@@ -72,7 +73,7 @@ services. The six hub-client ones:
 | `snodra.hub.client.certificate.rotations` | counter | — |
 | `snodra.hub.client.credentials.refreshes.sent` | counter | — |
 
-and the five level-2 ones, the outbox and the events:
+and the five outbox and event ones:
 
 | Instrument | Type | Attributes |
 |---|---|---|
@@ -82,7 +83,7 @@ and the five level-2 ones, the outbox and the events:
 | `snodra.outbox.pending` | gauge | — |
 | `snodra.outbox.oldest.age` | gauge, s | — |
 
-and the three level-3 processor ones:
+and the three processor ones:
 
 | Instrument | Type | Attributes |
 |---|---|---|
@@ -90,7 +91,7 @@ and the three level-3 processor ones:
 | `snodra.processor.lag` | gauge | `processor`, `segment` |
 | `snodra.dead.letters` | gauge | `processor` |
 
-and, since 0.4.0, the nine level-4 saga, deadline and external-call ones. They record only what an app's sagas and
+and, since 0.4.0, the nine saga, deadline and external-call ones. They record only what an app's sagas and
 idempotent handlers do:
 
 | Instrument | Type | Attributes |

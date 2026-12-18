@@ -233,8 +233,8 @@ test('the repository README follows the library pattern', () => {
   assert.ok(readme.trimEnd().endsWith(license), `the README does not end with ${license}`);
   const what = section(readme, 'What it is');
   assert.ok(
-    what.includes('https://snodra.damoreira.com/docs/library-authors/feature-levels/'),
-    'What it is does not link the feature-levels page',
+    what.includes('https://github.com/snodra/snodra-conformance'),
+    'What it is does not link the conformance runner',
   );
   assert.ok(readme.includes('https://snodra.damoreira.com/docs/messaging/typescript/testing/'), 'no testing page link');
   assert.match(read('docs/assets/brand/svg/snodra-messaging.svg'), /<title>Snodra Messaging for TypeScript<\/title>/);

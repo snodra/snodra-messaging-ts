@@ -21,8 +21,8 @@
 The Kafka event-store add-on of `snodra-messaging`: the core's `EventStore` on Apache Kafka, on the layout the published
 [Kafka wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#kafka-wire-rules) fix, so a
 record any official Snodra library writes is read here and the other way round. It also reads a partner's own topic
-into the service's events (`kafkaExternalSource`), which is this add-on's part of feature level 4 (sagas), claimed as
-of 0.4.0. Its API is not fixed before v1.
+into the service's events (`kafkaExternalSource`). It is covered by the library's tests: the conformance runner's 39
+checks and the store kits. Its API is not fixed before v1.
 
 ## Install
 
@@ -260,7 +260,7 @@ publish (and the client logs no password), that with them the producer, a subscr
 the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
 `tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
-started. The kit test runs the event-store conformance kit at level 3 — the nine level-2 checks, then the three the
+started. The kit test runs the event-store conformance kit's twelve checks — the nine base ones, then the three the
 store's declarations pick (`replay_from_earliest_redelivers_history`, `lag_counts_unacked` and
 `dead_letter_source_receives`; `browse` skips `no_browser_without_capability`), twelve in all — and pins the group, the
 committed offset, a crash before the acknowledgement, the oversized record and the headers. The admin test pins the

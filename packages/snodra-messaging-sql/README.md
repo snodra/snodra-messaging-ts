@@ -20,14 +20,14 @@
 
 The SQL message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own relational
 database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later** (InnoDB, a STRICT `sql_mode`; MariaDB is not
-supported). It claims feature level 4 (sagas) with the library as of 0.4.0, and its API is not fixed before v1.
+supported). It is covered by the library's tests: the conformance runner's 39 checks and the store kits. Its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
-processors' control state (level 3) live in the same tables, sequenced per `(processor, key)` and paused, locked and
+processors' control state live in the same tables, sequenced per `(processor, key)` and paused, locked and
 replayed per processor. The idempotent external calls and the five saga ports (the sagas and their associations, the
-saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers, level 4) live in the
-layout's level-4 tables too.
+saga-side outbox and its leases, the deadlines, the parked saga events and the saga markers) live in the
+layout's saga tables too.
 
 ## Install
 
@@ -162,9 +162,9 @@ should use TLS instead.
 
 ### Limits
 
-- **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
+- **The full store surface is proved by tests.** The outbox, the processed-event markers, the dead letters, the processors'
   control state, `external` and `sagas` pass the kit's 30 checks on PostgreSQL 17.7 and MySQL 8.4.7 and carry the
-  library's level-4 runtime. External-call writes follow the layout's rules.
+  library's runtime. External-call writes follow the layout's rules.
 - **Retention.** Since 0.4.0 `background(signal)` runs one loop that purges
   everything the retentions above let go, once at the start and then every `purgeInterval`, as the Go and Python
   add-ons do: sent outbox entries (`sent_at`), markers (`processed_at`), external calls by their last update whatever
@@ -204,7 +204,8 @@ lock, the twelve tables and the MySQL session collation. `tests/sql-kit.test.mjs
 `postgres@sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4` (PostgreSQL 17.7) and
 `mysql@sha256:0426ec38c7a10aa45ba383887df7878f74ee70e2fd589c7b69207f3577901903` (MySQL 8.4.7) through
 `tests/support/containers.mjs`, creates a fresh database per run and per check, runs the message-store conformance
-kit at level 4 (the nine level-2 checks, the nine level-3 ones and the twelve level-4 ones — thirty in all) on
+kit's 30 checks (the nine outbox and marker, the nine dead-letter and processor-control and the twelve saga and
+external-call) on
 both, and pins the layout's own rules — the dead letters' columns (`position_num`, `event_key_hash`, the payload as
 text or binary, the key index in use), the control row's upsert and its replay JSON, the start-key and association
 hashes, a racing start's bounded wait (and MySQL's lock-wait timeout put back), an external call outliving the

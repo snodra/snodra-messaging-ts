@@ -58,11 +58,12 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
   OpenTelemetry with the instrument names every Snodra library uses.
 - **Testing**: `snodra-messaging/testing` exports the event-store and message-store conformance kits and the saga
   fixture (`sagaFixture`), and an app with no hub and the in-memory stores runs a service in one process.
-- **Checked by tests anyone can run**: feature level 4 (sagas) of the
-  [library specification](https://snodra.damoreira.com/docs/library-authors/feature-levels/) is claimed as of 0.4.0:
-  the conformance runner's 39 checks prove level 1 on every push, and the add-on kits (30 message-store checks at level
-  4), the cross-language stores interop run (39 scenarios with Go and Python) and the library's own tests prove levels
-  2 to 4.
+- **Checked by tests anyone can run**: the
+  [conformance runner](https://github.com/snodra/snodra-conformance)'s 39 checks against
+  `examples/conformance-service` pass on every push, the add-on kits run the message store's 30 checks
+  (the in-memory, SQL and MongoDB stores pass them all), the cross-language stores interop run passes
+  with Go and Python (39 scenarios), and the store and runtime rules the runner does not check yet pass in
+  the library's own tests.
 
 ## Install
 
@@ -193,7 +194,7 @@ checked-in schema as this one ([Services in different languages](https://snodra.
   the credentials and TLS), [API](https://snodra.damoreira.com/docs/messaging/typescript/api/) (messages, handlers,
   query modes, events, sagas, stores, errors and telemetry) and
   [testing](https://snodra.damoreira.com/docs/messaging/typescript/testing/) (the in-memory stores, the kits, the saga
-  fixture and the level-4 evidence): **<https://snodra.damoreira.com/docs/messaging/typescript/>**.
+  fixture and the conformance evidence): **<https://snodra.damoreira.com/docs/messaging/typescript/>**.
 - The add-ons: [Add-ons](https://snodra.damoreira.com/docs/add-ons/), and each package's README.
 - A complete service: [`examples/events-service`](examples/events-service/) (the code above: an orders service on the
   in-memory stores, with two processors, the pause, a reset handler and a dead-letter retry, runnable without a hub).
@@ -235,7 +236,7 @@ sh scripts/readme-versions.test.sh
   over the scripted hub.
 - `examples/conformance-service`: the service the conformance runner drives; `scripts/conformance.sh` starts the hubs,
   runs the runner and keeps its report. `examples/store-interop`: the TypeScript probe of the cross-language stores
-  profile at levels 2 to 4.
+  profile.
 - `proto/hub.proto` is the server's, byte for byte: `scripts/check-proto-sync.sh` compares it with the server's copy.
   `scripts/gen-proto.sh` regenerates `packages/snodra-messaging/src/hubpb/` with the pinned `ts-proto` generator and
   the `protoc` npm package's compiler; the generated code is committed, CI regenerates it and fails on a difference,

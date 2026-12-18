@@ -21,8 +21,8 @@
 The RabbitMQ Streams event-store add-on of `snodra-messaging`: the core's `EventStore` on RabbitMQ 3.13 or later with
 the stream plugin, on the layout the published
 [RabbitMQ Streams wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#rabbitmq-streams-wire-rules)
-fix, so a record any official Snodra library writes is read here and the other way round. Feature level 4 (sagas),
-claimed by the library as of 0.4.0, adds nothing to an event store, and this one stays at its capabilities: `browse`,
+fix, so a record any official Snodra library writes is read here and the other way round. Sagas add nothing to an
+event store, and this one stays at its capabilities: `browse`,
 `lag` and `native-dead-letter`, with no `replay`. Its API is not fixed before v1.
 
 ## Install
@@ -135,8 +135,8 @@ or de-duplicated client fails with `EventStoreUnsupportedError` naming the versi
 
 ### Limits
 
-- **No replay.** `admin()` throws at level 3 as at level 2: `members()`/`plan()`/`apply()` are unreachable without
-  `replay`. The management settings are accepted but unread at every level, so a shared deployment's environment is
+- **No replay.** `admin()` throws as it does without `replay`: `members()`/`plan()`/`apply()` are unreachable without
+  `replay`. The management settings are accepted but unread, so a shared deployment's environment is
   unchanged.
 - **A delivery's time is the event's `timestamp` header, not the chunk's.** The client discards a delivered chunk's
   timestamp, so the add-on reports the publishing record's time: it is the append time to the millisecond for an event
@@ -169,9 +169,9 @@ the refusals (the boolean values, the CA file read at construction, the password
 fallback to the stream user's. `tests/rabbitmq-kit.test.mjs` starts
 `rabbitmq@sha256:753099a19b577c322117f793f864b3129cbba96d40317221a69d73976e3c843c` (RabbitMQ 4.4.0 with the stream,
 stream-management and management plugins) through `tests/support/containers.mjs`, creates a super stream with six
-partitions and its dead-letter stream, and runs the event-store conformance kit at level 2 (all nine checks) and at
-level 3 (the nine plus the three capability checks this store's set picks: `admin_without_replay_is_unsupported`,
-`lag_counts_unacked` and `dead_letter_source_receives`; `browse` skips `no_browser_without_capability`); it also pins the message
+partitions and its dead-letter stream, and runs the event-store conformance kit's nine base checks plus the
+three capability checks this store's set picks: `admin_without_replay_is_unsupported`,
+`lag_counts_unacked` and `dead_letter_source_receives`; `browse` skips `no_browser_without_capability`. It also pins the message
 layout, the pinned partitions, the four subscribe properties in the management API's consumer list, the stored offset,
 the 5 s and every-N-acknowledgements offset stores, the crash redelivery and the oversized frame. It skips without
 Docker locally and fails instead in CI.

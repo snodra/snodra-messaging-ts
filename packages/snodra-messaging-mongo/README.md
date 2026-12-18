@@ -20,13 +20,13 @@
 
 The MongoDB message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own MongoDB
 database, on a **replica set** (a single-node one is enough: MongoDB runs a multi-document transaction only on a
-replica set). It claims feature level 4 (sagas) with the library as of 0.4.0, and its API is not fixed before v1.
+replica set). It is covered by the library's tests: the conformance runner's 39 checks and the store kits. Its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead
-letters and the processors' control state (level 3) are implemented too, in the same layout. The idempotent external
+letters and the processors' control state are implemented too, in the same layout. The idempotent external
 calls and the five saga ports (the sagas, the saga-side outbox and its leases, the deadlines, the parked saga events
-and the saga markers, level 4) live in the layout's level-4 collections too.
+and the saga markers) live in the layout's saga collections too.
 
 ## Install
 
@@ -147,7 +147,7 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
   indexes, the markers' `processedAt_ttl`, and the dead letters' `dead_letters_processor_key_offset`,
   `dead_letters_processor_parked` and `dead_letters_expire` (a TTL of 0: each letter carries its own `expireAt`),
   idempotently; creating them also creates the collections, so no transaction is a collection's first write. It
-  creates the layout's level-4 indexes too, under the layout's names: `external_calls` `updatedAt_ttl`;
+  creates the layout's saga indexes too, under the layout's names: `external_calls` `updatedAt_ttl`;
   `sagas` `type_associations_live` (partial on `{ended: false}`), `startKey_live_unique` (unique, partial on
   `{ended: false, startKey: {$exists: true}}`) and `endedAt_ttl`; `saga_dispatch` `sagaId_1_seq_1`,
   `dispatchedAt_1_failedAt_1_sagaId_1_seq_1`, `dispatchedAt_ttl`, `failedAt_ttl` and `noticePending_noticeNextAt`
@@ -205,8 +205,8 @@ export SNODRA_STORE_MONGO_DATABASE='orders'
 
 ### Limits
 
-- **Level 4 is claimed as of 0.4.0.** The outbox, the processed-event markers, the dead letters, the processors'
-  control state, `external` and `sagas` pass the kit's 30 checks on MongoDB 8.0.15 and carry the library's level-4
+- **The full store surface is proved by tests.** The outbox, the processed-event markers, the dead letters, the processors'
+  control state, `external` and `sagas` pass the kit's 30 checks on MongoDB 8.0.15 and carry the library's
   runtime. External-call writes follow the layout's rules, and a commit whose outcome is unknown is an ordinary
   failure, never committed again.
 - **One set of retentions per database.** A dead letter keeps its own `expireAtMs` (the caller's), and the TTL indexes
@@ -238,15 +238,15 @@ Branches off `main`, conventional commits, a pull request with a green workflow.
 
 `tests/layout.test.mjs` pins the layout's documents against a real database — the outbox's, the markers' and the dead
 letters' fields and BSON types, the nulls, a reader that accepts a missing optional field, the control document's
-always-written fields, the level-4 documents with their optional fields left out, every index's name, keys, TTL,
+always-written fields, the saga documents with their optional fields left out, every index's name, keys, TTL,
 uniqueness and partial filter created once and idempotently, each TTL created from its retention (rounded down to
 whole seconds), and `checkSchema` refusing a missing index and another instance's retention — and the config, the
 retention variables and a closed store's refusals need no database. `tests/mongo-kit.test.mjs` starts
 `mongo@sha256:f4d54619262ae3bc6a0a8efbebcef970b87b8ad70697479a75ce308a6f400158` (MongoDB 8.0.15) with
 `enableTestCommands` (for the `failCommand` fail point) through `tests/support/containers.mjs`, initiates its
 single-node replica set through the driver (the container helper has no `exec`), creates a fresh database per check,
-runs the message-store conformance kit at level 4 (the nine level-2 checks, the nine level-3 ones and the twelve
-level-4 ones — thirty in all), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a
+runs the message-store conformance kit's 30 checks (the nine outbox and marker, the nine dead-letter and
+processor-control and the twelve saga and external-call), and pins the store's own rules: one `findOneAndUpdate` per claimed entry, a
 transaction rolling back its entry and marker together, a duplicate marker recording `false`, the append wake, the
 application's clock, the digits-exact read path, a transaction body (and a saga handler) run once under an injected
 transient commit, a parked failure changed, deleted or replaced after a transactional read conflicting at
