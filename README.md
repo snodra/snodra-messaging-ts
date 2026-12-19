@@ -198,6 +198,9 @@ checked-in schema as this one ([Services in different languages](https://snodra.
 - The add-ons: [Add-ons](https://snodra.damoreira.com/docs/add-ons/), and each package's README.
 - A complete service: [`examples/events-service`](examples/events-service/) (the code above: an orders service on the
   in-memory stores, with two processors, the pause, a reset handler and a dead-letter retry, runnable without a hub).
+- A worked example on the real stores and a hub: `example-e` of the
+  [Snodra examples sandbox](https://github.com/snodra/snodra-examples), a TypeScript service on the Kafka event store
+  and the MySQL message store that runs beside a service on each of the other four libraries.
 - The library speaks the Snodra protocol (`snodra.hub.v1`) and the shared library-author specification.
 - The other languages: <https://snodra.damoreira.com/>.
 
