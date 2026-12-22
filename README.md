@@ -275,7 +275,8 @@ and `npm-rabbitmq`): the core first, then the observability add-on, then the fou
 publish job stamps the version into the manifests at pack time and writes it into the install lines of every README
 first (`scripts/readme-versions.sh`), so the README npm shows names the version it ships. A package npm already has
 at that version is skipped, so a failed run is finished with **Re-run failed jobs**. The tag `vX.Y.Z` is created only
-after every upload succeeded.
+after every upload succeeded, and then the GitHub release of that tag, with the six package tarballs as npm serves
+them attached; `Latest` on GitHub moves only to the highest release tag.
 
 Then, when the version is the highest release tag, a last job writes it into the install lines of this README and of
 every package README on `main` and pushes them as `docs: install lines at X.Y.Z`; publishing an older version again

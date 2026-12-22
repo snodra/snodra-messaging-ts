@@ -13,8 +13,9 @@ name: release
 # add-ons, each with its `snodra-messaging` dependency set to the released version. Each publish
 # job also writes the version into the install lines of every README (scripts/readme-versions.sh),
 # so the README npm shows names the version it ships. The tag v<version> is created only after
-# every upload succeeds; then, for the highest release tag only, the `readmes` job pushes the same
-# install lines to main as `docs: install lines at <version>`.
+# every upload succeeds; then the `github-release` job creates the GitHub release of the tag with
+# the six tarballs attached, and, for the highest release tag only, the `readmes` job pushes the
+# same install lines to main as `docs: install lines at <version>`.
 on:
   workflow_dispatch:
     inputs:
@@ -342,6 +343,49 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${tag}" -m "snodra-messaging ${VERSION}"
           git push origin "refs/tags/${tag}"
+
+  # The GitHub release of the tag, with the six tarballs as npm serves them (npm pack checks each
+  # against the integrity npm recorded). Safe to repeat: an existing release is edited and the files
+  # replaced. `latest` moves only to the highest release tag.
+  github-release:
+    needs: tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: create the release, or edit it and replace the files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="v${VERSION}"
+          highest=$(git tag --list 'v*' | { grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' || true; } | sort -V | tail -n 1)
+          latest=$([ "$tag" = "$highest" ] && echo true || echo false)
+          mkdir -p "$RUNNER_TEMP/files"
+          for p in snodra-messaging snodra-messaging-observability snodra-messaging-kafka \
+            snodra-messaging-sql snodra-messaging-mongo snodra-messaging-rabbitmq; do
+            npm pack "$p@$VERSION" --pack-destination "$RUNNER_TEMP/files"
+          done
+          NOTES="npm: \`npm install snodra-messaging@$VERSION\`, with the add-ons
+          snodra-messaging-observability, snodra-messaging-kafka, snodra-messaging-sql,
+          snodra-messaging-mongo and snodra-messaging-rabbitmq at the same version.
+          The six package tarballs are attached below."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "${GITHUB_REPOSITORY#*/} $tag" --notes "$NOTES"
+          else
+            # --verify-tag: never create a tag here.
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" \
+              --title "${GITHUB_REPOSITORY#*/} $tag" --generate-notes --notes "$NOTES"
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/files/*
 
   # The READMEs' install lines name the latest release (`npm install snodra-messaging@X.Y.Z`). No file
   # holds the version, so once npm has it and the tag exists, this job writes it into them on main and
