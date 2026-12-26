@@ -31,7 +31,7 @@ and the saga markers) live in the layout's saga collections too.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.6.0 snodra-messaging-mongo@0.6.0
+npm install snodra-messaging@0.6.1 snodra-messaging-mongo@0.6.1
 ```
 
 It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on the official

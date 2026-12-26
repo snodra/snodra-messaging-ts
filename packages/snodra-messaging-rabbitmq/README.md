@@ -28,7 +28,7 @@ event store, and this one stays at its capabilities: `browse`,
 ## Install
 
 ```sh
-npm install snodra-messaging@0.6.0 snodra-messaging-rabbitmq@0.6.0
+npm install snodra-messaging@0.6.1 snodra-messaging-rabbitmq@0.6.1
 ```
 
 It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on
