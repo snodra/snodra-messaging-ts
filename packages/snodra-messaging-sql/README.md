@@ -32,7 +32,7 @@ layout's saga tables too.
 ## Install
 
 ```sh
-npm install snodra-messaging@0.5.0 snodra-messaging-sql@0.5.0
+npm install snodra-messaging@0.6.0 snodra-messaging-sql@0.6.0
 ```
 
 It needs Node.js 24 or later and depends on `snodra-messaging` of the same version and on
