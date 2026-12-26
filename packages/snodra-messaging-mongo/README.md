@@ -20,7 +20,7 @@
 
 The MongoDB message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own MongoDB
 database, on a **replica set** (a single-node one is enough: MongoDB runs a multi-document transaction only on a
-replica set). It is covered by the library's tests: the conformance runner's 39 checks and the store kits. Its API is not fixed before v1.
+replica set). It is covered by the library's tests: the conformance runner's 40 checks and the store kits. Its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the collections and
 document fields of the shared MongoDB layout, so instances of any Snodra library can share one database. The dead

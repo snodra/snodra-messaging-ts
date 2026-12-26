@@ -21,7 +21,7 @@
 The Kafka event-store add-on of `snodra-messaging`: the core's `EventStore` on Apache Kafka, on the layout the published
 [Kafka wire rules](https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#kafka-wire-rules) fix, so a
 record any official Snodra library writes is read here and the other way round. It also reads a partner's own topic
-into the service's events (`kafkaExternalSource`). It is covered by the library's tests: the conformance runner's 39
+into the service's events (`kafkaExternalSource`). It is covered by the library's tests: the conformance runner's 40
 checks and the store kits. Its API is not fixed before v1.
 
 ## Install

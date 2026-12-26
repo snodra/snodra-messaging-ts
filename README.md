@@ -59,7 +59,7 @@ library keeps the hub streams, permits, reconnects, retries and timeouts.
 - **Testing**: `snodra-messaging/testing` exports the event-store and message-store conformance kits and the saga
   fixture (`sagaFixture`), and an app with no hub and the in-memory stores runs a service in one process.
 - **Checked by tests anyone can run**: the
-  [conformance runner](https://github.com/snodra/snodra-conformance)'s 39 checks against
+  [conformance runner](https://github.com/snodra/snodra-conformance)'s 40 checks against
   `examples/conformance-service` pass on every push, the add-on kits run the message store's 30 checks
   (the in-memory, SQL and MongoDB stores pass them all), the cross-language stores interop run passes
   with Go and Python (39 scenarios), and the store and runtime rules the runner does not check yet pass in

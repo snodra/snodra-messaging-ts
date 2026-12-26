@@ -20,7 +20,7 @@
 
 The SQL message-store add-on of `snodra-messaging`: the core's `MessageStore` in the service's own relational
 database, **PostgreSQL 13 or later** or **MySQL 8.0.17 or later** (InnoDB, a STRICT `sql_mode`; MariaDB is not
-supported). It is covered by the library's tests: the conformance runner's 39 checks and the store kits. Its API is not fixed before v1.
+supported). It is covered by the library's tests: the conformance runner's 40 checks and the store kits. Its API is not fixed before v1.
 
 The store keeps the events a service publishes (the outbox) and the processed-event markers in the tables of the
 shared SQL layout version 1, so instances of any Snodra library can share one database. The dead letters and the
