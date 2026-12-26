@@ -45,6 +45,7 @@ import {
   type ServerMessage,
   Error as WireError,
   ErrorCode as WireErrorCode,
+  type Notice as WireNotice,
   Reply as WireReply,
 } from './hubpb/hub.js';
 import { type Clock, type ClockTimer, scheduleDelay, systemClock } from './internal/clock.js';
@@ -65,6 +66,14 @@ import { ExternalIngress, validateIngressKey } from './internal/ingress.js';
 import { type JwksHttp, jwksVerifier } from './internal/jwks.js';
 import { DeadLetterAdmin } from './internal/letters.js';
 import { LocalDispatcher } from './internal/local-dispatch.js';
+import {
+  NOTICE_DRAIN_TIMEOUT_MS,
+  NoticeLane,
+  noticeKey,
+  noticeLine,
+  noticeOf,
+  noticeWarning,
+} from './internal/notice.js';
 import { OutboundStream, type StreamEvent } from './internal/outbound-stream.js';
 import { OutboxRelay } from './internal/outbox.js';
 import { HubPool, MAX_UNWRITTEN_MOVES, ROLLOVER_MAX_DELAY_MS, ROLLOVER_RECONNECT_MS } from './internal/pool.js';
@@ -90,6 +99,7 @@ import {
   type MessageDefinition,
   type MessageDefinitionLike,
 } from './message.js';
+import type { Notice } from './notice.js';
 import {
   RETRY_MIN_REMAINING_MS,
   type RetryPolicy,
@@ -278,6 +288,18 @@ export interface AppOptions {
    * durable). Publishing and consuming need it.
    */
   readonly eventStore?: EventStore;
+  /**
+   * Hears every notice a hub sends about a contract this instance uses: one a hub with the
+   * snodra-catalog add-on sends when such a contract is deprecated or breaks its type's
+   * compatibility policy. Each notice is also warned about (`process.emitWarning`, code
+   * `SNODRA_NOTICE`, once per kind and contract per hub stream) and counted
+   * (`Telemetry.noticeReceived`), with or without a callback. The callback runs off the hub
+   * stream's read path, one notice at a time in arrival order; one that throws, or returns a
+   * promise that rejects, is reported and the next notice is delivered as usual. `shutdown()`
+   * waits at most 1 s for the notices still queued, then drops them. A notice never stops the
+   * instance.
+   */
+  readonly onNotice?: (notice: Notice) => void;
 }
 
 /** @internal The seams a test supplies instead of a real hub and the real clock. */
@@ -1276,6 +1298,7 @@ export class App {
   private readonly verifies: boolean;
   private readonly clients = new Set<HubClient>();
   private readonly slots: Slots;
+  private readonly notices: NoticeLane;
 
   private readonly handlers = new Map<string, HandlerEntry>();
   private hasIdempotentHandlers = false;
@@ -1383,6 +1406,10 @@ export class App {
     this.resolve = seams.resolve;
     this.clientVersion = clientVersionOf(seams.packageVersion ?? PACKAGE_VERSION);
     this.slots = new Slots(this.settings.maxConcurrentHandlers);
+    if (options.onNotice !== undefined && typeof options.onNotice !== 'function') {
+      throw new ConfigurationError('onNotice must be a function taking a Notice');
+    }
+    this.notices = new NoticeLane(options.onNotice, { clock: this.clock });
     this.subscriptions = new ServedSubscriptions(this.settings.maxSubscriptions, () => {
       this.pool?.inFlightChanged();
     });
@@ -2560,6 +2587,7 @@ export class App {
       maxConcurrentHandlers: this.settings.maxConcurrentHandlers,
       register: (initialPermits) => ({ ...input, initialPermits }),
       onMessage: (message, connection) => this.route(message, connection),
+      onNotice: (notice, hubId, logged) => this.notice(notice, hubId, logged),
       onConnect: (connection) => this.connected(connection),
       onEnd: (connection) => this.streamEnded(connection),
       onTick: () => this.refreshCredentials(),
@@ -3338,6 +3366,30 @@ export class App {
   /** @internal `route`, exposed for the tests that drive it with a fake frame. */
   routeForTest(message: ServerMessage, connection: RegisteredConnection): void {
     this.route(message, connection);
+  }
+
+  /**
+   * A `Notice` of a hub stream, on its read path, before the ack as after it: warned about once
+   * per (kind, type, payload version, response version, event) on that stream (`logged`), counted,
+   * and queued for the callback. Nothing here may stop the stream: a failure is reported and the
+   * notice dropped.
+   */
+  private notice(frame: WireNotice, hubId: string, logged: Set<string>): void {
+    try {
+      const notice = noticeOf(frame, hubId);
+      const key = noticeKey(notice);
+      if (!logged.has(key)) {
+        logged.add(key);
+        noticeWarning(noticeLine(notice));
+      }
+      this.telemetry.noticeReceived(notice.kind, notice.type);
+      this.notices.received(notice);
+    } catch (error) {
+      noticeWarning(
+        `a Notice from hub ${hubId} could not be handled; dropped`,
+        error instanceof Error ? (error.stack ?? error.message) : String(error),
+      );
+    }
   }
 
   private route(message: ServerMessage, connection: RegisteredConnection): void {
@@ -4942,6 +4994,12 @@ export class App {
     this.delayWatch = undefined;
     try {
       await pool?.shutdown();
+    } catch (error) {
+      failure ??= error;
+    }
+    // The streams are gone: no notice comes any more.
+    try {
+      await this.notices.close(NOTICE_DRAIN_TIMEOUT_MS);
     } catch (error) {
       failure ??= error;
     }

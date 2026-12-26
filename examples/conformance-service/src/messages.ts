@@ -186,6 +186,16 @@ export const ViewAnswer = message('conformance.ViewAnswer', {
     lastRejection: t.nullable(t.string()),
     subscriptionsServed: t.integer(),
     retry: t.boolean(),
+    notices: t.array(
+      t.object({
+        kind: t.string(),
+        type: t.string(),
+        payloadVersion: t.integer(),
+        responseVersion: t.integer(),
+        event: t.boolean(),
+        message: t.string(),
+      }),
+    ),
   }),
 });
 

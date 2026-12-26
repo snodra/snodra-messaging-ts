@@ -37,6 +37,7 @@ import {
   WatchInitial,
   WatchUpdate,
 } from './messages.js';
+import { Notices } from './notices.js';
 import { Sends } from './send.js';
 
 /** Waits `ms`, or until the handler is cancelled; the result of a cancelled handler is discarded. */
@@ -59,8 +60,11 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Registers every type of the contract the service handles; the asynchronous sends, to close at shutdown. */
-export function registerHandlers(app: App, env: Env): Sends {
+/**
+ * Registers every type of the contract the service handles; the asynchronous sends, to close at
+ * shutdown. `notices` holds the notices the app hands to its `onNotice` callback.
+ */
+export function registerHandlers(app: App, env: Env, notices: Notices = new Notices()): Sends {
   const instance = env.instance;
   const sends = new Sends(app);
 
@@ -160,6 +164,7 @@ export function registerHandlers(app: App, env: Env): Sends {
       lastRejection: rejection === undefined ? null : `${rejection.code}: ${rejection.message}`,
       subscriptionsServed: app.subscriptionsServed,
       retry: env.retry !== undefined,
+      notices: notices.view(),
     };
   });
 

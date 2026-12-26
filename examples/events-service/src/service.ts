@@ -21,6 +21,7 @@ import {
   MemoryEventStore,
   MemoryStore,
   message,
+  type Notice,
   type ResetContext,
   settingsFromEnv,
   t,
@@ -69,6 +70,23 @@ export const GetOrder = message('orders.GetOrder', { shape: t.object({ orderId: 
 export const Order = message('orders.Order', {
   shape: t.object({ orderId: t.string(), total: t.integer() }),
 });
+
+/**
+ * The app's `onNotice` callback: what a hub with the snodra-catalog add-on says about a contract
+ * this service uses. The library already warns about it and counts it; this is the service's own
+ * reaction.
+ */
+// snippet:begin notice-callback
+export function onNotice(notice: Notice): void {
+  if (notice.kind === 'deprecated') {
+    console.warn(`${notice.type} v${notice.payloadVersion} is deprecated: ${notice.message}`);
+    if (notice.retireAt !== null) {
+      // null: no retirement date
+      console.warn(`it retires at ${notice.retireAt.toISOString()}`);
+    }
+  }
+}
+// snippet:end
 
 /** What the event handlers have projected: the read model of the example. */
 export class Projection {
@@ -130,6 +148,7 @@ export function build(
   const appOptions: ServiceOptions = {
     store: options.store ?? new MemoryStore(),
     eventStore: options.eventStore ?? new MemoryEventStore(),
+    onNotice: options.onNotice ?? onNotice,
     ...(options.telemetry === undefined ? {} : { telemetry: options.telemetry }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.dial === undefined ? {} : { dial: options.dial }),

@@ -132,6 +132,26 @@ test('the six hub client instruments have the documented names, units, labels an
   );
 });
 
+test('notices are counted per kind and type from the first one', async () => {
+  const sink = metricsOf(AggregationTemporality.CUMULATIVE);
+  const obs = new Observability({ meterProvider: sink.provider });
+  assert.equal((await collect(sink)).has('snodra.hub.client.notices'), false, 'no series before the first notice');
+
+  obs.noticeReceived('deprecated', 'orders.PlaceOrder');
+  obs.noticeReceived('deprecated', 'orders.PlaceOrder');
+  obs.noticeReceived('unknown', 'orders.OrderPlaced');
+
+  const notices = (await collect(sink)).get('snodra.hub.client.notices');
+  assert.equal(
+    notices.descriptor.description,
+    'Notices received from the hubs about a contract this instance uses, per kind (deprecated, incompatible, unknown) and type',
+  );
+  const points = pointsOf(notices);
+  assert.equal(points.size, 2);
+  assert.equal(points.get(JSON.stringify({ kind: 'deprecated', type: 'orders.PlaceOrder' })).value, 2);
+  assert.equal(points.get(JSON.stringify({ kind: 'unknown', type: 'orders.OrderPlaced' })).value, 1);
+});
+
 test('the outbox and event instruments have the documented names, units and labels', async () => {
   const sink = metricsOf();
   const obs = new Observability({ meterProvider: sink.provider });

@@ -12,8 +12,10 @@ import {
   Client,
   type ClientDuplexStream,
   type ClientOptions,
+  type ClientReadableStream,
   type ClientUnaryCall,
   type handleBidiStreamingCall,
+  type handleServerStreamingCall,
   type handleUnaryCall,
   makeGenericClientConstructor,
   type Metadata,
@@ -198,6 +200,34 @@ export enum ErrorCode {
   UNRECOGNIZED = -1,
 }
 
+export enum CatalogChangeOp {
+  CATALOG_CHANGE_OP_UNSPECIFIED = 0,
+  CATALOG_CHANGE_OP_ADDED = 1,
+  /** CATALOG_CHANGE_OP_REMOVED - The last instance serving it left. */
+  CATALOG_CHANGE_OP_REMOVED = 2,
+  /** CATALOG_CHANGE_OP_CHANGED - Services, instances or lifecycle changed. */
+  CATALOG_CHANGE_OP_CHANGED = 3,
+  /** CATALOG_CHANGE_OP_SYNCED - The initial snapshot is complete; no subject. */
+  CATALOG_CHANGE_OP_SYNCED = 4,
+  UNRECOGNIZED = -1,
+}
+
+export enum ContractLifecycle {
+  CONTRACT_LIFECYCLE_ACTIVE = 0,
+  CONTRACT_LIFECYCLE_DEPRECATED = 1,
+  CONTRACT_LIFECYCLE_RETIRED = 2,
+  UNRECOGNIZED = -1,
+}
+
+export enum NoticeKind {
+  NOTICE_KIND_UNSPECIFIED = 0,
+  /** NOTICE_KIND_DEPRECATED - A contract this instance sends or serves is deprecated. */
+  NOTICE_KIND_DEPRECATED = 1,
+  /** NOTICE_KIND_INCOMPATIBLE - A contract this instance registered breaks its type's compatibility policy. */
+  NOTICE_KIND_INCOMPATIBLE = 2,
+  UNRECOGNIZED = -1,
+}
+
 /** Everything a service instance can send to the hub. */
 export interface ClientMessage {
   message:
@@ -272,6 +302,9 @@ export interface ServerMessage {
      * processors; exactly one ClientMessage.control_reply answers it.
      */
     { $case: "control"; control: ControlRequest }
+    | //
+    /** Something about a contract this instance uses (see Notice). Informational. */
+    { $case: "notice"; notice: Notice }
     | undefined;
 }
 
@@ -1165,6 +1198,15 @@ export interface CatalogEntry {
   services: string[];
   /** Every instance serving this contract, sorted. */
   instances: string[];
+  /** Requests routed by this hub since the contract became live here. */
+  requestsRouted: bigint;
+  /** Unix ms of the last one; 0 when none. */
+  lastRoutedAtMs: bigint;
+  /** From the snodra-catalog add-on; ACTIVE without it. */
+  lifecycle: ContractLifecycle;
+  deprecationMessage: string;
+  /** 0: no retirement date. */
+  retireAtMs: bigint;
 }
 
 /** Request for the whole live catalogue. Carries no parameters. */
@@ -1172,8 +1214,8 @@ export interface ListCatalogRequest {
 }
 
 /**
- * Every live command and query contract; empty when the catalogue is switched off. Events are not
- * part of the Catalog service; the dashboard shows them.
+ * Every live command and query contract; empty when the catalogue is switched off. List and Get
+ * carry commands and queries only; Watch also streams the live event contracts.
  */
 export interface ListCatalogResponse {
   /** Every live contract, sorted by type name, then payload version, then response version. */
@@ -1188,6 +1230,53 @@ export interface GetCatalogRequest {
   payloadVersion: number;
   /** The response version to match; 0 (unset) reads as 1. */
   responseVersion: number;
+}
+
+/** Request for the live catalogue and its changes. Carries no parameters. */
+export interface WatchCatalogRequest {
+}
+
+/**
+ * One message of Catalog.Watch: a contract or an event contract that was added, removed or
+ * changed, or the SYNCED marker.
+ */
+export interface CatalogChange {
+  op: CatalogChangeOp;
+  subject: { $case: "entry"; entry: CatalogEntry } | { $case: "event"; event: EventCatalogEntry } | undefined;
+}
+
+/** One live event contract, as the catalogue shows it. */
+export interface EventCatalogEntry {
+  /** Fully qualified event type name. */
+  type: string;
+  payloadVersion: number;
+  /** JSON Schema of the event payload, UTF-8. */
+  payloadSchema: Uint8Array;
+  /** Consuming services, sorted. */
+  services: string[];
+  /** Sorted. */
+  instances: string[];
+  lifecycle: ContractLifecycle;
+  deprecationMessage: string;
+  /** 0: no retirement date. */
+  retireAtMs: bigint;
+}
+
+/**
+ * The hub tells the instance something about a contract it uses. Informational: the instance logs
+ * it, counts it and keeps working. The hub sends one at most once per contract per session per hour.
+ */
+export interface Notice {
+  kind: NoticeKind;
+  type: string;
+  payloadVersion: number;
+  /** 0 for an event contract. */
+  responseVersion: number;
+  event: boolean;
+  /** Human-readable, at most 1024 bytes. */
+  message: string;
+  /** 0: none. */
+  retireAtMs: bigint;
 }
 
 function createBaseClientMessage(): ClientMessage {
@@ -1481,6 +1570,9 @@ export const ServerMessage: MessageFns<ServerMessage> = {
       case "control":
         ControlRequest.encode(message.message.control, writer.uint32(82).fork()).join();
         break;
+      case "notice":
+        Notice.encode(message.message.notice, writer.uint32(90).fork()).join();
+        break;
     }
     return writer;
   },
@@ -1578,6 +1670,14 @@ export const ServerMessage: MessageFns<ServerMessage> = {
             message.message = { $case: "control", control: ControlRequest.decode(reader, reader.uint32()) };
             continue;
           }
+          case 11: {
+            if (tag !== 90) {
+              break;
+            }
+
+            message.message = { $case: "notice", notice: Notice.decode(reader, reader.uint32()) };
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1653,6 +1753,12 @@ export const ServerMessage: MessageFns<ServerMessage> = {
       case "control": {
         if (object.message?.control !== undefined && object.message?.control !== null) {
           message.message = { $case: "control", control: ControlRequest.fromPartial(object.message.control) };
+        }
+        break;
+      }
+      case "notice": {
+        if (object.message?.notice !== undefined && object.message?.notice !== null) {
+          message.message = { $case: "notice", notice: Notice.fromPartial(object.message.notice) };
         }
         break;
       }
@@ -6714,6 +6820,11 @@ function createBaseCatalogEntry(): CatalogEntry {
     responseSchema: new Uint8Array(0),
     services: [],
     instances: [],
+    requestsRouted: 0n,
+    lastRoutedAtMs: 0n,
+    lifecycle: 0,
+    deprecationMessage: "",
+    retireAtMs: 0n,
   };
 }
 
@@ -6742,6 +6853,30 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
     }
     for (const v of message.instances) {
       writer.uint32(66).string(v!);
+    }
+    if (message.requestsRouted !== 0n) {
+      if (BigInt.asUintN(64, message.requestsRouted) !== message.requestsRouted) {
+        throw new globalThis.Error("value provided for field message.requestsRouted of type uint64 too large");
+      }
+      writer.uint32(72).uint64(message.requestsRouted);
+    }
+    if (message.lastRoutedAtMs !== 0n) {
+      if (BigInt.asIntN(64, message.lastRoutedAtMs) !== message.lastRoutedAtMs) {
+        throw new globalThis.Error("value provided for field message.lastRoutedAtMs of type int64 too large");
+      }
+      writer.uint32(80).int64(message.lastRoutedAtMs);
+    }
+    if (message.lifecycle !== 0) {
+      writer.uint32(88).int32(message.lifecycle);
+    }
+    if (message.deprecationMessage !== "") {
+      writer.uint32(98).string(message.deprecationMessage);
+    }
+    if (message.retireAtMs !== 0n) {
+      if (BigInt.asIntN(64, message.retireAtMs) !== message.retireAtMs) {
+        throw new globalThis.Error("value provided for field message.retireAtMs of type int64 too large");
+      }
+      writer.uint32(104).int64(message.retireAtMs);
     }
     return writer;
   },
@@ -6823,6 +6958,46 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
             message.instances.push(reader.string());
             continue;
           }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.requestsRouted = reader.uint64() as bigint;
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.lastRoutedAtMs = reader.int64() as bigint;
+            continue;
+          }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.lifecycle = reader.int32() as any;
+            continue;
+          }
+          case 12: {
+            if (tag !== 98) {
+              break;
+            }
+
+            message.deprecationMessage = reader.string();
+            continue;
+          }
+          case 13: {
+            if (tag !== 104) {
+              break;
+            }
+
+            message.retireAtMs = reader.int64() as bigint;
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6848,6 +7023,17 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
     message.responseSchema = object.responseSchema ?? new Uint8Array(0);
     message.services = object.services?.map((e) => e) || [];
     message.instances = object.instances?.map((e) => e) || [];
+    message.requestsRouted = (object.requestsRouted !== undefined && object.requestsRouted !== null)
+      ? BigInt(object.requestsRouted)
+      : 0n;
+    message.lastRoutedAtMs = (object.lastRoutedAtMs !== undefined && object.lastRoutedAtMs !== null)
+      ? BigInt(object.lastRoutedAtMs)
+      : 0n;
+    message.lifecycle = object.lifecycle ?? 0;
+    message.deprecationMessage = object.deprecationMessage ?? "";
+    message.retireAtMs = (object.retireAtMs !== undefined && object.retireAtMs !== null)
+      ? BigInt(object.retireAtMs)
+      : 0n;
     return message;
   },
 };
@@ -7029,6 +7215,427 @@ export const GetCatalogRequest: MessageFns<GetCatalogRequest> = {
   },
 };
 
+function createBaseWatchCatalogRequest(): WatchCatalogRequest {
+  return {};
+}
+
+export const WatchCatalogRequest: MessageFns<WatchCatalogRequest> = {
+  encode(_: WatchCatalogRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WatchCatalogRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWatchCatalogRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<WatchCatalogRequest>, I>>(base?: I): WatchCatalogRequest {
+    return WatchCatalogRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WatchCatalogRequest>, I>>(_: I): WatchCatalogRequest {
+    const message = createBaseWatchCatalogRequest();
+    return message;
+  },
+};
+
+function createBaseCatalogChange(): CatalogChange {
+  return { op: 0, subject: undefined };
+}
+
+export const CatalogChange: MessageFns<CatalogChange> = {
+  encode(message: CatalogChange, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.op !== 0) {
+      writer.uint32(8).int32(message.op);
+    }
+    switch (message.subject?.$case) {
+      case "entry":
+        CatalogEntry.encode(message.subject.entry, writer.uint32(18).fork()).join();
+        break;
+      case "event":
+        EventCatalogEntry.encode(message.subject.event, writer.uint32(26).fork()).join();
+        break;
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CatalogChange {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseCatalogChange();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.op = reader.int32() as any;
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.subject = { $case: "entry", entry: CatalogEntry.decode(reader, reader.uint32()) };
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.subject = { $case: "event", event: EventCatalogEntry.decode(reader, reader.uint32()) };
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<CatalogChange>, I>>(base?: I): CatalogChange {
+    return CatalogChange.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<CatalogChange>, I>>(object: I): CatalogChange {
+    const message = createBaseCatalogChange();
+    message.op = object.op ?? 0;
+    switch (object.subject?.$case) {
+      case "entry": {
+        if (object.subject?.entry !== undefined && object.subject?.entry !== null) {
+          message.subject = { $case: "entry", entry: CatalogEntry.fromPartial(object.subject.entry) };
+        }
+        break;
+      }
+      case "event": {
+        if (object.subject?.event !== undefined && object.subject?.event !== null) {
+          message.subject = { $case: "event", event: EventCatalogEntry.fromPartial(object.subject.event) };
+        }
+        break;
+      }
+    }
+    return message;
+  },
+};
+
+function createBaseEventCatalogEntry(): EventCatalogEntry {
+  return {
+    type: "",
+    payloadVersion: 0,
+    payloadSchema: new Uint8Array(0),
+    services: [],
+    instances: [],
+    lifecycle: 0,
+    deprecationMessage: "",
+    retireAtMs: 0n,
+  };
+}
+
+export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
+  encode(message: EventCatalogEntry, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.type !== "") {
+      writer.uint32(10).string(message.type);
+    }
+    if (message.payloadVersion !== 0) {
+      writer.uint32(16).uint32(message.payloadVersion);
+    }
+    if (message.payloadSchema.length !== 0) {
+      writer.uint32(26).bytes(message.payloadSchema);
+    }
+    for (const v of message.services) {
+      writer.uint32(34).string(v!);
+    }
+    for (const v of message.instances) {
+      writer.uint32(42).string(v!);
+    }
+    if (message.lifecycle !== 0) {
+      writer.uint32(48).int32(message.lifecycle);
+    }
+    if (message.deprecationMessage !== "") {
+      writer.uint32(58).string(message.deprecationMessage);
+    }
+    if (message.retireAtMs !== 0n) {
+      if (BigInt.asIntN(64, message.retireAtMs) !== message.retireAtMs) {
+        throw new globalThis.Error("value provided for field message.retireAtMs of type int64 too large");
+      }
+      writer.uint32(64).int64(message.retireAtMs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): EventCatalogEntry {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseEventCatalogEntry();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.type = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.payloadVersion = reader.uint32();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.payloadSchema = reader.bytes();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.services.push(reader.string());
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.instances.push(reader.string());
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.lifecycle = reader.int32() as any;
+            continue;
+          }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.deprecationMessage = reader.string();
+            continue;
+          }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.retireAtMs = reader.int64() as bigint;
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<EventCatalogEntry>, I>>(base?: I): EventCatalogEntry {
+    return EventCatalogEntry.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<EventCatalogEntry>, I>>(object: I): EventCatalogEntry {
+    const message = createBaseEventCatalogEntry();
+    message.type = object.type ?? "";
+    message.payloadVersion = object.payloadVersion ?? 0;
+    message.payloadSchema = object.payloadSchema ?? new Uint8Array(0);
+    message.services = object.services?.map((e) => e) || [];
+    message.instances = object.instances?.map((e) => e) || [];
+    message.lifecycle = object.lifecycle ?? 0;
+    message.deprecationMessage = object.deprecationMessage ?? "";
+    message.retireAtMs = (object.retireAtMs !== undefined && object.retireAtMs !== null)
+      ? BigInt(object.retireAtMs)
+      : 0n;
+    return message;
+  },
+};
+
+function createBaseNotice(): Notice {
+  return { kind: 0, type: "", payloadVersion: 0, responseVersion: 0, event: false, message: "", retireAtMs: 0n };
+}
+
+export const Notice: MessageFns<Notice> = {
+  encode(message: Notice, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.kind !== 0) {
+      writer.uint32(8).int32(message.kind);
+    }
+    if (message.type !== "") {
+      writer.uint32(18).string(message.type);
+    }
+    if (message.payloadVersion !== 0) {
+      writer.uint32(24).uint32(message.payloadVersion);
+    }
+    if (message.responseVersion !== 0) {
+      writer.uint32(32).uint32(message.responseVersion);
+    }
+    if (message.event !== false) {
+      writer.uint32(40).bool(message.event);
+    }
+    if (message.message !== "") {
+      writer.uint32(50).string(message.message);
+    }
+    if (message.retireAtMs !== 0n) {
+      if (BigInt.asIntN(64, message.retireAtMs) !== message.retireAtMs) {
+        throw new globalThis.Error("value provided for field message.retireAtMs of type int64 too large");
+      }
+      writer.uint32(56).int64(message.retireAtMs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): Notice {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseNotice();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.kind = reader.int32() as any;
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.type = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.payloadVersion = reader.uint32();
+            continue;
+          }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.responseVersion = reader.uint32();
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.event = reader.bool();
+            continue;
+          }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.message = reader.string();
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.retireAtMs = reader.int64() as bigint;
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<Notice>, I>>(base?: I): Notice {
+    return Notice.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<Notice>, I>>(object: I): Notice {
+    const message = createBaseNotice();
+    message.kind = object.kind ?? 0;
+    message.type = object.type ?? "";
+    message.payloadVersion = object.payloadVersion ?? 0;
+    message.responseVersion = object.responseVersion ?? 0;
+    message.event = object.event ?? false;
+    message.message = object.message ?? "";
+    message.retireAtMs = (object.retireAtMs !== undefined && object.retireAtMs !== null)
+      ? BigInt(object.retireAtMs)
+      : 0n;
+    return message;
+  },
+};
+
 /** Routing and relaying of commands and queries between services. */
 export type HubService = typeof HubService;
 export const HubService = {
@@ -7108,7 +7715,7 @@ export const HubClient = makeGenericClientConstructor(HubService, "snodra.hub.v1
  * Callers authenticate like a hub client: when the hub enforces authentication, a call without a
  * valid credential fails with UNAUTHENTICATED. The schemas it returns are canonical: object keys
  * sorted, no insignificant whitespace. A hub whose catalogue is switched off answers List with an
- * empty list and Get with NOT_FOUND.
+ * empty list, Get with NOT_FOUND, and Watch with SYNCED only.
  */
 export type CatalogService = typeof CatalogService;
 export const CatalogService = {
@@ -7132,6 +7739,21 @@ export const CatalogService = {
     responseSerialize: (value: CatalogEntry): Buffer => Buffer.from(CatalogEntry.encode(value).finish()),
     responseDeserialize: (value: Buffer): CatalogEntry => CatalogEntry.decode(value),
   },
+  /**
+   * The live catalogue, then every change: first one ADDED per live contract and per live event
+   * contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
+   * closed with RESOURCE_EXHAUSTED and should watch again. A hub with the catalogue off sends SYNCED
+   * and nothing else. Same authentication as List.
+   */
+  watch: {
+    path: "/snodra.hub.v1.Catalog/Watch" as const,
+    requestStream: false as const,
+    responseStream: true as const,
+    requestSerialize: (value: WatchCatalogRequest): Buffer => Buffer.from(WatchCatalogRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): WatchCatalogRequest => WatchCatalogRequest.decode(value),
+    responseSerialize: (value: CatalogChange): Buffer => Buffer.from(CatalogChange.encode(value).finish()),
+    responseDeserialize: (value: Buffer): CatalogChange => CatalogChange.decode(value),
+  },
 } as const;
 
 export interface CatalogServer extends UntypedServiceImplementation {
@@ -7139,6 +7761,13 @@ export interface CatalogServer extends UntypedServiceImplementation {
   list: handleUnaryCall<ListCatalogRequest, ListCatalogResponse>;
   /** One live contract, matched by type and versions; NOT_FOUND when no instance serves it. */
   get: handleUnaryCall<GetCatalogRequest, CatalogEntry>;
+  /**
+   * The live catalogue, then every change: first one ADDED per live contract and per live event
+   * contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
+   * closed with RESOURCE_EXHAUSTED and should watch again. A hub with the catalogue off sends SYNCED
+   * and nothing else. Same authentication as List.
+   */
+  watch: handleServerStreamingCall<WatchCatalogRequest, CatalogChange>;
 }
 
 export interface CatalogClient extends Client {
@@ -7174,6 +7803,18 @@ export interface CatalogClient extends Client {
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: CatalogEntry) => void,
   ): ClientUnaryCall;
+  /**
+   * The live catalogue, then every change: first one ADDED per live contract and per live event
+   * contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
+   * closed with RESOURCE_EXHAUSTED and should watch again. A hub with the catalogue off sends SYNCED
+   * and nothing else. Same authentication as List.
+   */
+  watch(request: WatchCatalogRequest, options?: Partial<CallOptions>): ClientReadableStream<CatalogChange>;
+  watch(
+    request: WatchCatalogRequest,
+    metadata?: Metadata,
+    options?: Partial<CallOptions>,
+  ): ClientReadableStream<CatalogChange>;
 }
 
 export const CatalogClient = makeGenericClientConstructor(CatalogService, "snodra.hub.v1.Catalog") as unknown as {

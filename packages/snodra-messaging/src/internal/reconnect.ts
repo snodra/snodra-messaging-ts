@@ -6,6 +6,7 @@ import {
   connectRegister,
   HandshakeTimeoutError,
   isRegisterRefusal,
+  type NoticeHook,
   type RegisteredConnection,
   RegisterHandshakeError,
   type RegisterInput,
@@ -72,6 +73,8 @@ export interface ReconnectOptions {
   readonly onMessage?: (message: ServerMessage) => void;
   /** A request, `Cancel` or `Flow` before the ack, served at once (as `connectRegister`). */
   readonly onPreAck?: (message: ServerMessage, connection: RegisteredConnection) => void;
+  /** Every `Notice` of the current attempt, before its ack as after it (as `connectRegister`). */
+  readonly onNotice?: NoticeHook;
   /**
    * Called once per acknowledged attempt when its stream ends, with how it ended. A failure before
    * the ack never reaches the reader, so it is not reported here; the handshake error carries that
@@ -391,6 +394,7 @@ class ReconnectLoop implements ReconnectingConnection {
           input: presented === undefined ? this.input : { ...this.input, credentials: presented },
           onMessage: this.options.onMessage,
           ...(this.options.onPreAck === undefined ? {} : { onPreAck: this.options.onPreAck }),
+          ...(this.options.onNotice === undefined ? {} : { onNotice: this.options.onNotice }),
           onEnd: this.options.onEnd,
           onDeregisterTimeout: this.options.onDeregisterTimeout,
           ...(this.options.onTick === undefined ? {} : { onTick: this.options.onTick }),

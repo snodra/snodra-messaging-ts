@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises';
-import { ClientMessage, InstanceStatus, type ProcessorStatus, type ServerMessage } from '../hubpb/hub.js';
+import { ClientMessage, InstanceStatus, type Notice, type ProcessorStatus, type ServerMessage } from '../hubpb/hub.js';
 import type { Clock, ClockTimer } from './clock.js';
 import type { RegisteredConnection, RegisterInput, RegisterRejection } from './connection.js';
 import type { CredentialProvider } from './credentials.js';
@@ -58,6 +58,12 @@ export interface PoolOptions {
   /** The `Register` fields of an attempt, with the initial permits this stream offers. */
   readonly register: (initialPermits: number) => RegisterInput;
   readonly onMessage: (message: ServerMessage, connection: RegisteredConnection) => void;
+  /**
+   * Every `Notice` of every stream, before its ack as after it: `hubId` is the ack's `hub_id`, or
+   * the target before the ack (or when the ack names none), and `logged` is the stream's set of
+   * the notice keys already warned about.
+   */
+  readonly onNotice?: (notice: Notice, hubId: string, logged: Set<string>) => void;
   readonly onConnect: (connection: RegisteredConnection, target: string) => void;
   readonly onEnd: (connection: RegisteredConnection) => void;
   readonly onTick: () => void;
@@ -543,6 +549,8 @@ export class HubPool {
       // A request the hub routed before the ack is served at once on the stream it arrived on
       // (L1-EARLY-REQUESTS), through the provisional connection the handshake made.
       onPreAck: (message, connection) => this.options.onMessage(message, connection),
+      onNotice: (notice, ackHubId, logged) =>
+        this.options.onNotice?.(notice, ackHubId === undefined || ackHubId === '' ? entry.target : ackHubId, logged),
       onConnect: (connection) => this.connected(entry, connection),
       onEnd: () => this.ended(entry),
       onTick: this.options.onTick,

@@ -61,8 +61,8 @@ current global).
 
 ### What it records
 
-Twenty-three instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
-services. The six hub-client ones:
+Twenty-four instruments on the meter scope `snodra`, the same names as every official library, so a dashboard works across
+services. The seven hub-client ones:
 
 | Instrument | Type | Attributes |
 |---|---|---|
@@ -72,6 +72,7 @@ services. The six hub-client ones:
 | `snodra.hub.client.token.fetches` | counter | `result` |
 | `snodra.hub.client.certificate.rotations` | counter | — |
 | `snodra.hub.client.credentials.refreshes.sent` | counter | — |
+| `snodra.hub.client.notices` | counter | `kind` (`deprecated`, `incompatible`, `unknown`), `type` (since 0.6.0) |
 
 and the five outbox and event ones:
 
@@ -106,7 +107,8 @@ idempotent handlers do:
 | `snodra.saga.dispatch.pending` | gauge | — |
 | `snodra.deadlines.due` | gauge | `name` |
 
-Every hub-client counter series exists at 0 from the start. `snodra.outbox.published` and the two outbox gauges exist
+Every hub-client counter series exists at 0 from the start, but `snodra.hub.client.notices`: its series start with the
+first notice a hub sends about a contract this instance uses (see the core README's "Hub notices"). `snodra.outbox.published` and the two outbox gauges exist
 from the relay's first count, and every send outcome is there at 0 then: a service that never counted its outbox has
 no series, so an uncounted outbox never reads as an empty one. `snodra.events.consumed` and
 `snodra.event.handler.duration` exist once the first record of a processor is consumed; `event.handler.duration` gets

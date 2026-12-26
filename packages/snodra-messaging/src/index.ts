@@ -122,6 +122,7 @@ export type { StoreWorkOwner } from './internal/transaction.js';
 export { selfTrackingStorePort, storeAdmission, trackStoreOperation, trackStorePort } from './internal/transaction.js';
 export type { MessageDefinition, MessageOptions } from './message.js';
 export { message } from './message.js';
+export type { Notice, NoticeKind } from './notice.js';
 export type { RetryPolicyOptions } from './retry.js';
 export { RetryPolicy } from './retry.js';
 export type {

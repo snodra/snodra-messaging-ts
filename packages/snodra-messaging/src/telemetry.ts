@@ -14,6 +14,7 @@
  * method that reported it, so an implementation that can fail should catch its own failures.
  */
 
+import type { NoticeKind } from './notice.js';
 import type { SagaCommandFailedReason } from './saga.js';
 
 /** The kind of a call: a command or a query (`Request.kind`). */
@@ -160,6 +161,15 @@ export interface Telemetry extends Partial<SagaTelemetryHooks> {
   credentialsRefreshSent(): void;
 
   /**
+   * A hub sent a notice about a contract this instance uses (`ServerMessage.notice`): `kind` is
+   * `deprecated`, `incompatible`, or `unknown` for a kind a later hub added; `type` is the
+   * contract's message type. Every notice is reported, also the ones the log skips. Optional: an
+   * implementation written before it counts nothing (`snodra-messaging-observability` exports it
+   * as `snodra.hub.client.notices`).
+   */
+  noticeReceived?(kind: NoticeKind, type: string): void;
+
+  /**
    * Called once by `App.start`, under no library lock: `read` returns the app's gauges as they are
    * now, from memory. Call it whenever the gauges are collected; it stays valid until the app is
    * shut down. It must not call `App.shutdown`.
@@ -223,6 +233,8 @@ export class NoTelemetry implements Telemetry {
   certificateRotated(): void {}
 
   credentialsRefreshSent(): void {}
+
+  noticeReceived(_kind: NoticeKind, _type: string): void {}
 
   observeGauges(_read: () => Gauges): void {}
 

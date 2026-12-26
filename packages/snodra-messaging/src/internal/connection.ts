@@ -5,6 +5,7 @@ import {
   type EventContract,
   Heartbeat,
   type MessageContract,
+  type Notice,
   Register,
   RegisterAck,
   type ServerMessage,
@@ -60,6 +61,13 @@ export interface ConnectRegisterOptions {
   /** Called once when the stream's reader stops, with how the stream ended: the reconnect end hook. */
   readonly onEnd?: (end: HubStreamEnd) => void;
   /**
+   * Every `Notice` of the stream, before the ack as after it, at once and never through
+   * `onMessage` or `onPreAck`: `ackHubId` is the ack's `hub_id`, undefined before the ack, and
+   * `logged` is this stream's set of the notice keys already warned about (a new stream starts with
+   * an empty one). A hook that throws is ignored: a notice never ends the stream.
+   */
+  readonly onNotice?: NoticeHook;
+  /**
    * Called when the hub did not acknowledge the empty `Register` within
    * `DEREGISTER_ACK_TIMEOUT_MS`; the shutdown then goes on with the half-close. A diagnostic seam
    * for the next slices, which add logging.
@@ -72,6 +80,9 @@ export interface ConnectRegisterOptions {
    */
   readonly onTick?: () => void;
 }
+
+/** Where a stream hands its notices (`ConnectRegisterOptions.onNotice`). */
+export type NoticeHook = (notice: Notice, ackHubId: string | undefined, logged: Set<string>) => void;
 
 /**
  * The acknowledged stream the caller keeps: the ack values, the reader that owns the stream, the
@@ -317,9 +328,23 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     duplex.send(message),
   );
   const provisional = preAckConnection(duplex, permits, options.input.credentials);
+  // The notices warned about on this stream: a new stream warns about each one again.
+  const noticesLogged = new Set<string>();
+  let ackHubId: string | undefined;
+  const notice = (message: Notice): void => {
+    try {
+      options.onNotice?.(message, ackHubId, noticesLogged);
+    } catch {
+      // A notice is informational: nothing about it stops the stream.
+    }
+  };
   let handshake: AckWait;
   try {
     handshake = await firstAck(duplex, options.clock, (message) => {
+      if (message.message?.$case === 'notice') {
+        notice(message.message.notice);
+        return;
+      }
       options.onPreAck?.(message, provisional);
     });
   } catch (error) {
@@ -331,6 +356,7 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
     throw error;
   }
   const { ack, preAck } = handshake;
+  ackHubId = ack.hubId;
   // The ack is the first sign of life and starts the silence watch at zero, as the reference
   // libraries do: the Heartbeat above was written before the ack and is not counted. A later
   // Register's Heartbeat is written after the ack and is reported through noteHeartbeatSent().
@@ -354,7 +380,13 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
       duplex,
       heartbeat,
       preAck,
-      onMessage: options.onMessage,
+      onMessage: (message) => {
+        if (message.message?.$case === 'notice') {
+          notice(message.message.notice);
+          return;
+        }
+        options.onMessage?.(message);
+      },
       onEnd: options.onEnd,
     });
   } catch (error) {
@@ -597,12 +629,14 @@ async function firstAck(duplex: HubDuplex, clock: Clock, onPreAck: (message: Ser
         return { ack: message.message.registerAck, preAck };
       }
       // A request, a Cancel or a Flow before the ack is served at once, on the stream it arrived on
-      // (L1-EARLY-REQUESTS). Any other message (a Heartbeat echo, say) waits for the reader; the
-      // handshake only completes on an actual RegisterAck, never on the first message.
+      // (L1-EARLY-REQUESTS), and a Notice is handled at once too. Any other message (a Heartbeat
+      // echo, say) waits for the reader; the handshake only completes on an actual RegisterAck,
+      // never on the first message.
       switch (message.message?.$case) {
         case 'request':
         case 'cancel':
         case 'flow':
+        case 'notice':
           onPreAck(message);
           break;
         default:

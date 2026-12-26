@@ -6,11 +6,13 @@
 import { App } from 'snodra-messaging';
 import { envFrom } from './env.js';
 import { registerHandlers } from './handlers.js';
+import { Notices } from './notices.js';
 
 async function main(): Promise<void> {
   const env = envFrom();
-  const app = new App(env.settings);
-  const sends = registerHandlers(app, env);
+  const notices = new Notices();
+  const app = new App(env.settings, { onNotice: notices.keep });
+  const sends = registerHandlers(app, env, notices);
   try {
     await app.run();
   } finally {

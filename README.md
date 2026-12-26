@@ -181,10 +181,39 @@ From the service's own code, `app.sagaFailures.retry(id)` applies a parked saga 
 letters are listed, retried and discarded on the hub's dashboard and from code with `app.deadLetters`
 (`list`, `get`, `count`, `retry`, `retryAll`, `discard`).
 
+### Hub notices
+
+A hub with the `snodra-catalog` add-on tells an instance when a contract it sends, serves or consumes is deprecated or
+breaks its type's compatibility policy (`ServerMessage.notice`). The library warns about each one
+(`process.emitWarning`, code `SNODRA_NOTICE`), once per (kind, type, payload version, response version, event) per
+stream session, naming the hub, the contract, the hub's message and the retirement date; counts it with
+`Telemetry.noticeReceived(kind, type)`, which `snodra-messaging-observability` exports as
+`snodra.hub.client.notices{kind,type}` (`kind` = `deprecated`, `incompatible`, or `unknown` for a kind a later hub
+added); and hands it, as a `Notice`, to the app's `onNotice` callback (`new App(settings, { onNotice })`):
+
+```ts
+export function onNotice(notice: Notice): void {
+  if (notice.kind === 'deprecated') {
+    console.warn(`${notice.type} v${notice.payloadVersion} is deprecated: ${notice.message}`);
+    if (notice.retireAt !== null) {
+      // null: no retirement date
+      console.warn(`it retires at ${notice.retireAt.toISOString()}`);
+    }
+  }
+}
+```
+
+The callback is a plain function. It runs off the stream's read path, one notice at a time in arrival order; one that
+throws, or returns a promise that rejects, is reported with its stack (`SNODRA_NOTICE`) and the stream goes on.
+`app.shutdown()` waits at most 1 s for the notices still queued, then drops them (their count goes to the `snodra`
+debug log, `NODE_DEBUG=snodra`). A notice never stops the instance: it keeps working. `Telemetry.noticeReceived` is
+optional: an implementation of your own written before 0.6.0 counts nothing until it adds it.
+
 ## Documentation
 
-The hub must be Snodra Server 0.8 or later: the library speaks its `hub.proto` (CI tests against 0.8.1), and a 0.7 hub
-reports a dead-letter retry the library answers `Skipped` as a failure. The hub's schema catalogue is on by default and
+The hub must be Snodra Server 0.8 or later: the library speaks the `hub.proto` of 0.10.0 (CI tests against 0.10.0),
+whose additions since 0.8 an older hub never sends, and a 0.7 hub reports a dead-letter retry the library answers
+`Skipped` as a failure. The hub's schema catalogue is on by default and
 refuses a `Register` without contracts (this library declares them). TypeScript generates its own schemas and the
 generators of the libraries differ, so a service in another language that serves the same type must declare the same
 checked-in schema as this one ([Services in different languages](https://snodra.damoreira.com/docs/library-authors/contracts/#services-in-different-languages)).

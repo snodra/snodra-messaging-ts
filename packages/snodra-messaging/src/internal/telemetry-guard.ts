@@ -1,3 +1,4 @@
+import type { NoticeKind } from '../notice.js';
 import {
   type CallKind,
   type CallOutcome,
@@ -9,6 +10,11 @@ import {
   type Telemetry,
   type TokenResult,
 } from '../telemetry.js';
+
+/** The notice hook, always there on the app's guarded telemetry. */
+export interface NoticeTelemetryHook {
+  noticeReceived(kind: NoticeKind, type: string): void;
+}
 
 /**
  * The telemetry of an app with every call isolated, as the released libraries isolate theirs: a
@@ -24,7 +30,7 @@ import {
  * before the body runs is ignored and the body runs plainly. The default `NoTelemetry` is
  * returned as it is, so an app without telemetry pays nothing.
  */
-export function guardedTelemetry(telemetry: Telemetry): Telemetry & SagaTelemetryHooks {
+export function guardedTelemetry(telemetry: Telemetry): Telemetry & SagaTelemetryHooks & NoticeTelemetryHook {
   if (telemetry === noTelemetry) {
     return noTelemetry;
   }
@@ -65,6 +71,9 @@ export function guardedTelemetry(telemetry: Telemetry): Telemetry & SagaTelemetr
     },
     credentialsRefreshSent(): void {
       guard('credentialsRefreshSent', () => telemetry.credentialsRefreshSent(), undefined);
+    },
+    noticeReceived(kind, type) {
+      guard('noticeReceived', () => telemetry.noticeReceived?.(kind, type), undefined);
     },
     observeGauges(read: () => Gauges): void {
       guard('observeGauges', () => telemetry.observeGauges(read), undefined);

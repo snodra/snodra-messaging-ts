@@ -1,5 +1,5 @@
 import { Metadata, status } from '@grpc/grpc-js';
-import { Heartbeat, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
+import { Heartbeat, Notice, RegisterAck, ServerMessage } from '../dist/hubpb/hub.js';
 import { memoryDuplexPair } from './memory-duplex.mjs';
 
 function statusFailure(code, details) {
@@ -26,7 +26,9 @@ function statusFailure(code, details) {
  * requests, validate permits or contracts, enforce one session per instance, or model retries,
  * heartbeat expiry or shutdown. `received` holds every ClientMessage the wrapper wrote; `registers`
  * and `acks` hold accepted ones; `heartbeats` records every Heartbeat, including while silent.
- * `send(message)` pushes an arbitrary ServerMessage to the wrapper (a pre-ack request, for example).
+ * `send(message)` pushes an arbitrary ServerMessage to the wrapper (a pre-ack request, for example);
+ * `notify(fields)` pushes a `Notice` built from the given fields, as a hub with the snodra-catalog
+ * add-on does (this hub sends none by itself).
  * `echoHeartbeats: false` keeps the hub online (acks still work) while it stops echoing; the real
  * hub drops an echo when its outbound buffer is full, which is not modelled.
  */
@@ -166,6 +168,10 @@ export function scriptedHub({
         pair.send(message);
       }
       return hub;
+    },
+    /** Pushes one `Notice` (its fields as `Notice.fromPartial` takes them) to the wrapper. */
+    notify(fields) {
+      return hub.send(ServerMessage.create({ message: { $case: 'notice', notice: Notice.fromPartial(fields) } }));
     },
     takeType(type, owner = 'other-service') {
       // Exclusive ownership by another service only; the registering service and shared types are ignored.

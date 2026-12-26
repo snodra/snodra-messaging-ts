@@ -27,3 +27,6 @@ to `contract/overrides/` so the set matches that directory; removing them is a c
 `conformance.View.retry` reflects the configured policy: `CONFORMANCE_RETRY_MAX_ATTEMPTS` and
 `CONFORMANCE_RETRY_INITIAL_BACKOFF_MS` build the policy of every send, as the references read them, so the runner
 exercises `L1-RETRY` instead of skipping it. A `conformance.Send` may also take the contract's per-call `retry`.
+
+`conformance.View.notices` lists the hub notices the app's `onNotice` callback received, oldest first, at most 16
+(`{kind, type, payloadVersion, responseVersion, event, message}`, `kind` in lower case).

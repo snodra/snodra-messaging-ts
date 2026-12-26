@@ -89,7 +89,8 @@ request the tests drive directly.
 ## What to look at
 
 - `src/service.ts`: the message types, the event handlers in the `projections` and `notifications`
-  processors, the reset handler that clears the projection, and `build()`.
+  processors, the reset handler that clears the projection, the `onNotice` callback for hub notices, and
+  `build()`.
 - `src/main.ts`: settings from the environment and the start/serve/stop lifecycle on SIGTERM or SIGINT.
 
 Both stores are in memory and not durable: they are for a local run and a test. A real service

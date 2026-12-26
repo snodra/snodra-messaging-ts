@@ -1,5 +1,5 @@
 /**
- * OpenTelemetry instrumentation for Snodra Messaging for TypeScript: the six `snodra.hub.client.*`
+ * OpenTelemetry instrumentation for Snodra Messaging for TypeScript: the seven `snodra.hub.client.*`
  * instruments, the five outbox and event instruments, the three processor instruments, the nine
  * saga, deadline and external-call instruments, and a server span for every request a handler
  * serves, on the OpenTelemetry API only. The application installs the SDK and its
@@ -61,6 +61,7 @@ import {
   type Gauges,
   type Handling,
   NoTelemetry,
+  type NoticeKind,
   type ProcessorGauges,
   type SagaCommandFailedReason,
   type SagaEventOutcome,
@@ -77,6 +78,7 @@ const CONNECTED_HUBS = 'snodra.hub.client.connected.hubs';
 const TOKEN_FETCHES = 'snodra.hub.client.token.fetches';
 const CERTIFICATE_ROTATIONS = 'snodra.hub.client.certificate.rotations';
 const CREDENTIALS_REFRESHES = 'snodra.hub.client.credentials.refreshes.sent';
+const NOTICES = 'snodra.hub.client.notices';
 const OUTBOX_PUBLISHED = 'snodra.outbox.published';
 const OUTBOX_PENDING = 'snodra.outbox.pending';
 const OUTBOX_OLDEST_AGE = 'snodra.outbox.oldest.age';
@@ -120,13 +122,14 @@ export interface ObservabilityOptions {
 }
 
 /**
- * The `Telemetry` of the core on OpenTelemetry: the six `snodra.hub.client.*` instruments, the
+ * The `Telemetry` of the core on OpenTelemetry: the seven `snodra.hub.client.*` instruments, the
  * five outbox and event instruments, the three processor instruments, the nine saga instruments,
  * and a server span per handled request, on the API only. The SDK and its exporters are the
  * application's to install, before the app is built.
  *
  * Every counter series of the hub client exists at 0 from the start, so a rate or an increase sees
- * the first event. Both send outcomes of the outbox exist at 0 from the relay's first count, and
+ * the first event, but `snodra.hub.client.notices`, whose series start with their first notice (its
+ * `type` is a contract this instance uses). Both send outcomes of the outbox exist at 0 from the relay's first count, and
  * the outbox gauges exist from it too: until then the outbox is unknown, not empty. The gauges are
  * read at each collection from what the app samples in memory, so an export never waits for a
  * connection. The saga gauges exist at zero from the start, before the first sample (the
@@ -149,6 +152,7 @@ export class Observability extends NoTelemetry {
   private readonly tokens: Counter;
   private readonly rotations: Counter;
   private readonly refreshes: Counter;
+  private readonly notices: Counter;
   private readonly published: Counter;
   private readonly consumed: Counter;
   private readonly handled: Histogram;
@@ -184,6 +188,11 @@ export class Observability extends NoTelemetry {
     });
     this.refreshes = this.meter.createCounter(CREDENTIALS_REFRESHES, {
       description: 'ClientMessage.credentials written to the hubs',
+    });
+    // Its series start with their first notice: the types are the contracts this instance uses.
+    this.notices = this.meter.createCounter(NOTICES, {
+      description:
+        'Notices received from the hubs about a contract this instance uses, per kind (deprecated, incompatible, unknown) and type',
     });
     this.published = this.meter.createCounter(OUTBOX_PUBLISHED, {
       description: 'Outbox send attempts by outcome',
@@ -226,6 +235,10 @@ export class Observability extends NoTelemetry {
 
   override credentialsRefreshSent(): void {
     this.refreshes.add(1);
+  }
+
+  override noticeReceived(kind: NoticeKind, type: string): void {
+    count(this.notices, () => ({ kind, type }));
   }
 
   override outboxPublished(outcome: 'ok' | 'failed'): void {
