@@ -302,18 +302,18 @@ noticeTest('notice with out-of-range retire-at keeps the stream', async () => {
     await waitFor(() => hubs[0]?.acks.length === 1, 'the RegisterAck');
     hubs[0].notify({ ...deprecated, retireAtMs: 2n ** 63n - 1n });
     hubs[0].notify({ ...deprecated, type: 'orders.A', retireAtMs: -(2n ** 63n) });
-    hubs[0].notify({ ...deprecated, type: 'orders.B', retireAtMs: 8_640_000_000_000_001n });
-    hubs[0].notify({ ...deprecated, type: 'orders.C', retireAtMs: 8_640_000_000_000_000n });
+    hubs[0].notify({ ...deprecated, type: 'orders.B', retireAtMs: 253_402_300_800_000n });
+    hubs[0].notify({ ...deprecated, type: 'orders.C', retireAtMs: 253_402_300_799_999n });
     await waitFor(() => received.length === 4, 'the callbacks');
     assert.deepEqual(
       received.map((n) => n.retireAt),
-      [null, null, null, new Date(8_640_000_000_000_000)],
+      [null, null, null, new Date('9999-12-31T23:59:59.999Z')],
     );
     for (const w of warnings) {
       assert.doesNotMatch(w.warning, /Invalid Date|RangeError/);
     }
     assert.equal(noticeWarnings(warnings).length, 4);
-    assert.match(noticeWarnings(warnings)[3].warning, /\(retires at \+275760-09-13T00:00:00\.000Z\)$/);
+    assert.match(noticeWarnings(warnings)[3].warning, /\(retires at 9999-12-31T23:59:59\.999Z\)$/);
     assert.deepEqual(await served(hubs[0], 'r-1'), { orderId: 'r-1' });
     assert.equal(hubs.length, 1, 'no reconnect');
   } finally {
@@ -364,13 +364,14 @@ noticeTest('the shutdown delivers the queued notices before it resolves', async 
   assert.deepEqual(received, ['one', 'two']);
 });
 
-test('retire-at: none for 0, a negative value or past what a Date holds', () => {
+test('retire-at: none for 0, a negative value or past 9999-12-31T23:59:59.999Z', () => {
   assert.equal(retireAtOf(0n), null);
   assert.equal(retireAtOf(-1n), null);
   assert.equal(retireAtOf(2n ** 63n - 1n), null);
   assert.equal(retireAtOf(-(2n ** 63n)), null);
-  assert.equal(retireAtOf(8_640_000_000_000_001n), null);
-  assert.deepEqual(retireAtOf(8_640_000_000_000_000n), new Date(8_640_000_000_000_000));
+  assert.equal(retireAtOf(253_402_300_800_000n), null);
+  assert.equal(retireAtOf(8_640_000_000_000_000n), null);
+  assert.deepEqual(retireAtOf(253_402_300_799_999n), new Date('9999-12-31T23:59:59.999Z'));
   assert.deepEqual(retireAtOf(1n), new Date(1));
 });
 

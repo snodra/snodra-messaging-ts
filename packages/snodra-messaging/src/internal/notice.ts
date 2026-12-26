@@ -19,8 +19,8 @@ import { durationText } from './duration.js';
 /** How long the shutdown waits for the callback of the queued notices. */
 export const NOTICE_DRAIN_TIMEOUT_MS = 1000;
 
-/** The largest magnitude of milliseconds a `Date` holds (±100,000,000 days from the epoch). */
-const MAX_DATE_MS = 8_640_000_000_000_000n;
+/** 9999-12-31T23:59:59.999Z in epoch milliseconds: a later `retire_at_ms` is no retirement date, as in every library. */
+const MAX_RETIRE_AT_MS = 253_402_300_799_999n;
 
 /** The warning code of the notice log lines and of a failed callback. */
 export const NOTICE_WARNING_CODE = 'SNODRA_NOTICE';
@@ -38,12 +38,12 @@ export function noticeKindOf(kind: number): NoticeKind {
 }
 
 /**
- * The retirement date of a raw `retire_at_ms`: none for 0 or less, and none for a value past what
- * a `Date` holds (it would be an invalid date).
+ * The retirement date of a raw `retire_at_ms`: none for 0 or less, and none past
+ * 9999-12-31T23:59:59.999Z (`MAX_RETIRE_AT_MS`).
  */
 export function retireAtOf(ms: bigint | number): Date | null {
   const value = typeof ms === 'bigint' ? ms : Number.isSafeInteger(ms) ? BigInt(ms) : 0n;
-  if (value <= 0n || value > MAX_DATE_MS) {
+  if (value <= 0n || value > MAX_RETIRE_AT_MS) {
     return null;
   }
   return new Date(Number(value));
