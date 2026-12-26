@@ -703,3 +703,37 @@ test('close alone stops the heartbeat and half-closes without a Register', { tim
   await closing;
   assert.deepEqual(await connection.reader.ended, { kind: 'server-end' });
 });
+
+test('a notice hook that throws is reported and the stream goes on', { timeout: 5000 }, async () => {
+  const clock = fakeClock(1000);
+  const hub = scriptedHub();
+  const warnings = [];
+  const original = process.emitWarning;
+  process.emitWarning = (warning, options) => warnings.push({ warning: String(warning), ...options });
+  const messages = [];
+  try {
+    const connection = await connectRegister({
+      dial: () => hub.client,
+      clock,
+      input: suppliedRegister(),
+      onMessage: (message) => messages.push(message.message?.$case),
+      onNotice: () => {
+        throw new Error('the notice hook broke');
+      },
+    });
+    hub.notify({ type: 'orders.PlaceOrder', payloadVersion: 1 });
+    hub.send(ServerMessage.create({ message: { $case: 'cancel', cancel: { requestId: 'r-1' } } }));
+    for (let i = 0; i < 20 && !messages.includes('cancel'); i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(messages.includes('cancel'), 'the stream still reads after the failed notice');
+    assert.ok(!messages.includes('notice'), 'the notice never reaches onMessage');
+    const reported = warnings.filter((w) => w.code === 'SNODRA_NOTICE');
+    assert.equal(reported.length, 1);
+    assert.match(reported[0].warning, /a Notice frame could not be handled; dropped/);
+    assert.match(reported[0].detail, /Error: the notice hook broke/);
+    connection.abort();
+  } finally {
+    process.emitWarning = original;
+  }
+});

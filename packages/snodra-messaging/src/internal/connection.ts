@@ -13,6 +13,7 @@ import {
 import type { Clock, ClockTimer } from './clock.js';
 import { durationText } from './duration.js';
 import { type HeartbeatMonitor, startHeartbeat } from './heartbeat.js';
+import { failureText, noticeWarning } from './notice.js';
 import { StreamPermits } from './permits.js';
 import { type StreamReader, startReader } from './reader.js';
 import { type HubDial, type HubDuplex, type HubStreamEnd, openDuplex } from './transport.js';
@@ -334,8 +335,9 @@ export async function connectRegister(options: ConnectRegisterOptions): Promise<
   const notice = (message: Notice): void => {
     try {
       options.onNotice?.(message, ackHubId, noticesLogged);
-    } catch {
-      // A notice is informational: nothing about it stops the stream.
+    } catch (error) {
+      // A notice is informational: nothing about it stops the stream, but the failure is reported.
+      noticeWarning('a Notice frame could not be handled; dropped', failureText(error));
     }
   };
   let handshake: AckWait;
