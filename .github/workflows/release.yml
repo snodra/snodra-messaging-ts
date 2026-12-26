@@ -371,12 +371,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/files"
           for p in snodra-messaging snodra-messaging-observability snodra-messaging-kafka \
             snodra-messaging-sql snodra-messaging-mongo snodra-messaging-rabbitmq; do
-            # A version published moments ago may not have reached every registry node yet.
-            for attempt in 1 2 3 4 5; do
+            # A version published moments ago may not have reached every registry node yet: npm
+            # says "may take a few minutes", and 0.6.1 took about 6 minutes. Up to 15 minutes.
+            for attempt in $(seq 1 30); do
               npm pack "$p@$VERSION" --pack-destination "$RUNNER_TEMP/files" && break
-              [ "$attempt" -lt 5 ] || { echo "npm pack $p@$VERSION failed 5 times" >&2; exit 1; }
-              echo "npm pack $p@$VERSION failed (attempt $attempt of 5); retrying in 20 s" >&2
-              sleep 20
+              [ "$attempt" -lt 30 ] || { echo "npm pack $p@$VERSION failed 30 times" >&2; exit 1; }
+              echo "npm pack $p@$VERSION failed (attempt $attempt of 30); retrying in 30 s" >&2
+              sleep 30
             done
           done
           NOTES="npm: \`npm install snodra-messaging@$VERSION\`, with the add-ons
