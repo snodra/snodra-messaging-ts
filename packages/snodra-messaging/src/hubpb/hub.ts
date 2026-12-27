@@ -1180,6 +1180,19 @@ export interface TypeOwnership {
   shared: boolean;
   /** Every owning service, sorted (one entry for an exclusive type). */
   ownerServices: string[];
+  /**
+   * The live contracts of the type, versions only (no schemas), sorted by payload version, then
+   * response version; empty with the catalogue off.
+   */
+  contracts: ContractVersions[];
+}
+
+/** One live contract of a type in the topology. */
+export interface ContractVersions {
+  payloadVersion: number;
+  responseVersion: number;
+  /** Instances serving this contract. */
+  liveInstances: number;
 }
 
 export interface TopologyTotals {
@@ -1230,20 +1243,41 @@ export interface CatalogEntry {
    * The snodra-catalog add-on's last compatibility check of this contract on this hub; absent
    * when it was never checked here.
    */
-  lastCheck: CompatibilityCheck | undefined;
+  lastCheck:
+    | CompatibilityCheck
+    | undefined;
+  /** Registered through Register.shared_query_types: many services may own it. */
+  shared: boolean;
+  /** Registered through Register.subscription_query_types. */
+  subscription: boolean;
+  /** The schemas are checked-in overrides, as the first instance declared them. Informational. */
+  schemaOverride: boolean;
+  /** SHA-256, lowercase hex, of the canonical payload schema. */
+  payloadHash: string;
+  /** SHA-256, lowercase hex, of the canonical response schema. */
+  responseHash: string;
 }
 
-/** Request for the whole live catalogue. Carries no parameters. */
+/** Request for the whole live catalogue. */
 export interface ListCatalogRequest {
+  /** Also list the live event contracts (ListCatalogResponse.events). */
+  includeEvents: boolean;
 }
 
 /**
- * Every live command and query contract; empty when the catalogue is switched off. List and Get
- * carry commands and queries only; Watch also streams the live event contracts.
+ * Every live command and query contract, and with include_events every live event contract;
+ * empty when the catalogue is switched off. Get carries commands and queries, GetEvent event
+ * contracts; Watch streams both.
  */
 export interface ListCatalogResponse {
   /** Every live contract, sorted by type name, then payload version, then response version. */
   entries: CatalogEntry[];
+  /**
+   * Only with ListCatalogRequest.include_events: every live event contract, sorted by type name,
+   * then payload version. An event type and a command or query type of the same name are listed
+   * apart, never merged.
+   */
+  events: EventCatalogEntry[];
 }
 
 /** Request for one live contract, matched by type and versions. */
@@ -1254,6 +1288,14 @@ export interface GetCatalogRequest {
   payloadVersion: number;
   /** The response version to match; 0 (unset) reads as 1. */
   responseVersion: number;
+}
+
+/** Request for one live event contract, matched by type and version. */
+export interface GetEventCatalogRequest {
+  /** Fully qualified event type name. */
+  type: string;
+  /** The payload version to match; 0 (unset) reads as 1. */
+  payloadVersion: number;
 }
 
 /** Request for the live catalogue and its changes. Carries no parameters. */
@@ -1285,7 +1327,13 @@ export interface EventCatalogEntry {
   /** 0: no retirement date. */
   retireAtMs: bigint;
   /** As CatalogEntry.last_check. */
-  lastCheck: CompatibilityCheck | undefined;
+  lastCheck:
+    | CompatibilityCheck
+    | undefined;
+  /** The schema is a checked-in override, as the first consumer declared it. Informational. */
+  schemaOverride: boolean;
+  /** SHA-256, lowercase hex, of the canonical payload schema. */
+  payloadHash: string;
 }
 
 export interface CompatibilityCheck {
@@ -6598,7 +6646,16 @@ export const InstanceTopology_TagsEntry: MessageFns<InstanceTopology_TagsEntry> 
 };
 
 function createBaseTypeOwnership(): TypeOwnership {
-  return { type: "", kind: 0, liveInstances: 0, orphaned: false, orphanedForMs: 0n, shared: false, ownerServices: [] };
+  return {
+    type: "",
+    kind: 0,
+    liveInstances: 0,
+    orphaned: false,
+    orphanedForMs: 0n,
+    shared: false,
+    ownerServices: [],
+    contracts: [],
+  };
 }
 
 export const TypeOwnership: MessageFns<TypeOwnership> = {
@@ -6626,6 +6683,9 @@ export const TypeOwnership: MessageFns<TypeOwnership> = {
     }
     for (const v of message.ownerServices) {
       writer.uint32(66).string(v!);
+    }
+    for (const v of message.contracts) {
+      ContractVersions.encode(v!, writer.uint32(74).fork()).join();
     }
     return writer;
   },
@@ -6699,6 +6759,14 @@ export const TypeOwnership: MessageFns<TypeOwnership> = {
             message.ownerServices.push(reader.string());
             continue;
           }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.contracts.push(ContractVersions.decode(reader, reader.uint32()));
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6725,6 +6793,86 @@ export const TypeOwnership: MessageFns<TypeOwnership> = {
       : 0n;
     message.shared = object.shared ?? false;
     message.ownerServices = object.ownerServices?.map((e) => e) || [];
+    message.contracts = object.contracts?.map((e) => ContractVersions.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseContractVersions(): ContractVersions {
+  return { payloadVersion: 0, responseVersion: 0, liveInstances: 0 };
+}
+
+export const ContractVersions: MessageFns<ContractVersions> = {
+  encode(message: ContractVersions, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.payloadVersion !== 0) {
+      writer.uint32(8).uint32(message.payloadVersion);
+    }
+    if (message.responseVersion !== 0) {
+      writer.uint32(16).uint32(message.responseVersion);
+    }
+    if (message.liveInstances !== 0) {
+      writer.uint32(24).uint32(message.liveInstances);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ContractVersions {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseContractVersions();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.payloadVersion = reader.uint32();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.responseVersion = reader.uint32();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.liveInstances = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<ContractVersions>, I>>(base?: I): ContractVersions {
+    return ContractVersions.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ContractVersions>, I>>(object: I): ContractVersions {
+    const message = createBaseContractVersions();
+    message.payloadVersion = object.payloadVersion ?? 0;
+    message.responseVersion = object.responseVersion ?? 0;
+    message.liveInstances = object.liveInstances ?? 0;
     return message;
   },
 };
@@ -6860,6 +7008,11 @@ function createBaseCatalogEntry(): CatalogEntry {
     deprecationMessage: "",
     retireAtMs: 0n,
     lastCheck: undefined,
+    shared: false,
+    subscription: false,
+    schemaOverride: false,
+    payloadHash: "",
+    responseHash: "",
   };
 }
 
@@ -6915,6 +7068,21 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
     }
     if (message.lastCheck !== undefined) {
       CompatibilityCheck.encode(message.lastCheck, writer.uint32(114).fork()).join();
+    }
+    if (message.shared !== false) {
+      writer.uint32(120).bool(message.shared);
+    }
+    if (message.subscription !== false) {
+      writer.uint32(128).bool(message.subscription);
+    }
+    if (message.schemaOverride !== false) {
+      writer.uint32(136).bool(message.schemaOverride);
+    }
+    if (message.payloadHash !== "") {
+      writer.uint32(146).string(message.payloadHash);
+    }
+    if (message.responseHash !== "") {
+      writer.uint32(154).string(message.responseHash);
     }
     return writer;
   },
@@ -7044,6 +7212,46 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
             message.lastCheck = CompatibilityCheck.decode(reader, reader.uint32());
             continue;
           }
+          case 15: {
+            if (tag !== 120) {
+              break;
+            }
+
+            message.shared = reader.bool();
+            continue;
+          }
+          case 16: {
+            if (tag !== 128) {
+              break;
+            }
+
+            message.subscription = reader.bool();
+            continue;
+          }
+          case 17: {
+            if (tag !== 136) {
+              break;
+            }
+
+            message.schemaOverride = reader.bool();
+            continue;
+          }
+          case 18: {
+            if (tag !== 146) {
+              break;
+            }
+
+            message.payloadHash = reader.string();
+            continue;
+          }
+          case 19: {
+            if (tag !== 154) {
+              break;
+            }
+
+            message.responseHash = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7083,16 +7291,24 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
     message.lastCheck = (object.lastCheck !== undefined && object.lastCheck !== null)
       ? CompatibilityCheck.fromPartial(object.lastCheck)
       : undefined;
+    message.shared = object.shared ?? false;
+    message.subscription = object.subscription ?? false;
+    message.schemaOverride = object.schemaOverride ?? false;
+    message.payloadHash = object.payloadHash ?? "";
+    message.responseHash = object.responseHash ?? "";
     return message;
   },
 };
 
 function createBaseListCatalogRequest(): ListCatalogRequest {
-  return {};
+  return { includeEvents: false };
 }
 
 export const ListCatalogRequest: MessageFns<ListCatalogRequest> = {
-  encode(_: ListCatalogRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+  encode(message: ListCatalogRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.includeEvents !== false) {
+      writer.uint32(8).bool(message.includeEvents);
+    }
     return writer;
   },
 
@@ -7109,6 +7325,14 @@ export const ListCatalogRequest: MessageFns<ListCatalogRequest> = {
       while (reader.pos < end) {
         const tag = reader.uint32();
         switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.includeEvents = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7124,20 +7348,24 @@ export const ListCatalogRequest: MessageFns<ListCatalogRequest> = {
   create<I extends Exact<DeepPartial<ListCatalogRequest>, I>>(base?: I): ListCatalogRequest {
     return ListCatalogRequest.fromPartial(base ?? ({} as any));
   },
-  fromPartial<I extends Exact<DeepPartial<ListCatalogRequest>, I>>(_: I): ListCatalogRequest {
+  fromPartial<I extends Exact<DeepPartial<ListCatalogRequest>, I>>(object: I): ListCatalogRequest {
     const message = createBaseListCatalogRequest();
+    message.includeEvents = object.includeEvents ?? false;
     return message;
   },
 };
 
 function createBaseListCatalogResponse(): ListCatalogResponse {
-  return { entries: [] };
+  return { entries: [], events: [] };
 }
 
 export const ListCatalogResponse: MessageFns<ListCatalogResponse> = {
   encode(message: ListCatalogResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     for (const v of message.entries) {
       CatalogEntry.encode(v!, writer.uint32(10).fork()).join();
+    }
+    for (const v of message.events) {
+      EventCatalogEntry.encode(v!, writer.uint32(18).fork()).join();
     }
     return writer;
   },
@@ -7163,6 +7391,14 @@ export const ListCatalogResponse: MessageFns<ListCatalogResponse> = {
             message.entries.push(CatalogEntry.decode(reader, reader.uint32()));
             continue;
           }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.events.push(EventCatalogEntry.decode(reader, reader.uint32()));
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7181,6 +7417,7 @@ export const ListCatalogResponse: MessageFns<ListCatalogResponse> = {
   fromPartial<I extends Exact<DeepPartial<ListCatalogResponse>, I>>(object: I): ListCatalogResponse {
     const message = createBaseListCatalogResponse();
     message.entries = object.entries?.map((e) => CatalogEntry.fromPartial(e)) || [];
+    message.events = object.events?.map((e) => EventCatalogEntry.fromPartial(e)) || [];
     return message;
   },
 };
@@ -7260,6 +7497,73 @@ export const GetCatalogRequest: MessageFns<GetCatalogRequest> = {
     message.type = object.type ?? "";
     message.payloadVersion = object.payloadVersion ?? 0;
     message.responseVersion = object.responseVersion ?? 0;
+    return message;
+  },
+};
+
+function createBaseGetEventCatalogRequest(): GetEventCatalogRequest {
+  return { type: "", payloadVersion: 0 };
+}
+
+export const GetEventCatalogRequest: MessageFns<GetEventCatalogRequest> = {
+  encode(message: GetEventCatalogRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.type !== "") {
+      writer.uint32(10).string(message.type);
+    }
+    if (message.payloadVersion !== 0) {
+      writer.uint32(16).uint32(message.payloadVersion);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GetEventCatalogRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseGetEventCatalogRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.type = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.payloadVersion = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<GetEventCatalogRequest>, I>>(base?: I): GetEventCatalogRequest {
+    return GetEventCatalogRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<GetEventCatalogRequest>, I>>(object: I): GetEventCatalogRequest {
+    const message = createBaseGetEventCatalogRequest();
+    message.type = object.type ?? "";
+    message.payloadVersion = object.payloadVersion ?? 0;
     return message;
   },
 };
@@ -7411,6 +7715,8 @@ function createBaseEventCatalogEntry(): EventCatalogEntry {
     deprecationMessage: "",
     retireAtMs: 0n,
     lastCheck: undefined,
+    schemaOverride: false,
+    payloadHash: "",
   };
 }
 
@@ -7445,6 +7751,12 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
     }
     if (message.lastCheck !== undefined) {
       CompatibilityCheck.encode(message.lastCheck, writer.uint32(74).fork()).join();
+    }
+    if (message.schemaOverride !== false) {
+      writer.uint32(80).bool(message.schemaOverride);
+    }
+    if (message.payloadHash !== "") {
+      writer.uint32(90).string(message.payloadHash);
     }
     return writer;
   },
@@ -7534,6 +7846,22 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
             message.lastCheck = CompatibilityCheck.decode(reader, reader.uint32());
             continue;
           }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.schemaOverride = reader.bool();
+            continue;
+          }
+          case 11: {
+            if (tag !== 90) {
+              break;
+            }
+
+            message.payloadHash = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7564,6 +7892,8 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
     message.lastCheck = (object.lastCheck !== undefined && object.lastCheck !== null)
       ? CompatibilityCheck.fromPartial(object.lastCheck)
       : undefined;
+    message.schemaOverride = object.schemaOverride ?? false;
+    message.payloadHash = object.payloadHash ?? "";
     return message;
   },
 };
@@ -7867,7 +8197,7 @@ export const HubClient = makeGenericClientConstructor(HubService, "snodra.hub.v1
  */
 export type CatalogService = typeof CatalogService;
 export const CatalogService = {
-  /** Every live contract, commands and queries. */
+  /** Every live contract, commands and queries; with include_events, the live event contracts too. */
   list: {
     path: "/snodra.hub.v1.Catalog/List" as const,
     requestStream: false as const,
@@ -7887,6 +8217,17 @@ export const CatalogService = {
     responseSerialize: (value: CatalogEntry): Buffer => Buffer.from(CatalogEntry.encode(value).finish()),
     responseDeserialize: (value: Buffer): CatalogEntry => CatalogEntry.decode(value),
   },
+  /** One live event contract, matched by type and version; NOT_FOUND when no consumer is live. */
+  getEvent: {
+    path: "/snodra.hub.v1.Catalog/GetEvent" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: GetEventCatalogRequest): Buffer =>
+      Buffer.from(GetEventCatalogRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): GetEventCatalogRequest => GetEventCatalogRequest.decode(value),
+    responseSerialize: (value: EventCatalogEntry): Buffer => Buffer.from(EventCatalogEntry.encode(value).finish()),
+    responseDeserialize: (value: Buffer): EventCatalogEntry => EventCatalogEntry.decode(value),
+  },
   /**
    * The live catalogue, then every change: first one ADDED per live contract and per live event
    * contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
@@ -7905,10 +8246,12 @@ export const CatalogService = {
 } as const;
 
 export interface CatalogServer extends UntypedServiceImplementation {
-  /** Every live contract, commands and queries. */
+  /** Every live contract, commands and queries; with include_events, the live event contracts too. */
   list: handleUnaryCall<ListCatalogRequest, ListCatalogResponse>;
   /** One live contract, matched by type and versions; NOT_FOUND when no instance serves it. */
   get: handleUnaryCall<GetCatalogRequest, CatalogEntry>;
+  /** One live event contract, matched by type and version; NOT_FOUND when no consumer is live. */
+  getEvent: handleUnaryCall<GetEventCatalogRequest, EventCatalogEntry>;
   /**
    * The live catalogue, then every change: first one ADDED per live contract and per live event
    * contract, then SYNCED, then one message per change. A watcher more than 1024 changes behind is
@@ -7919,7 +8262,7 @@ export interface CatalogServer extends UntypedServiceImplementation {
 }
 
 export interface CatalogClient extends Client {
-  /** Every live contract, commands and queries. */
+  /** Every live contract, commands and queries; with include_events, the live event contracts too. */
   list(
     request: ListCatalogRequest,
     callback: (error: ServiceError | null, response: ListCatalogResponse) => void,
@@ -7950,6 +8293,22 @@ export interface CatalogClient extends Client {
     metadata: Metadata,
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: CatalogEntry) => void,
+  ): ClientUnaryCall;
+  /** One live event contract, matched by type and version; NOT_FOUND when no consumer is live. */
+  getEvent(
+    request: GetEventCatalogRequest,
+    callback: (error: ServiceError | null, response: EventCatalogEntry) => void,
+  ): ClientUnaryCall;
+  getEvent(
+    request: GetEventCatalogRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: EventCatalogEntry) => void,
+  ): ClientUnaryCall;
+  getEvent(
+    request: GetEventCatalogRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: EventCatalogEntry) => void,
   ): ClientUnaryCall;
   /**
    * The live catalogue, then every change: first one ADDED per live contract and per live event
