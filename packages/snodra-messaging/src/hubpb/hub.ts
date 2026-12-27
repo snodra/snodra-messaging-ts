@@ -205,7 +205,7 @@ export enum CatalogChangeOp {
   CATALOG_CHANGE_OP_ADDED = 1,
   /** CATALOG_CHANGE_OP_REMOVED - The last instance serving it left. */
   CATALOG_CHANGE_OP_REMOVED = 2,
-  /** CATALOG_CHANGE_OP_CHANGED - Services, instances or lifecycle changed. */
+  /** CATALOG_CHANGE_OP_CHANGED - Services, instances, lifecycle or last check changed. */
   CATALOG_CHANGE_OP_CHANGED = 3,
   /** CATALOG_CHANGE_OP_SYNCED - The initial snapshot is complete; no subject. */
   CATALOG_CHANGE_OP_SYNCED = 4,
@@ -216,6 +216,25 @@ export enum ContractLifecycle {
   CONTRACT_LIFECYCLE_ACTIVE = 0,
   CONTRACT_LIFECYCLE_DEPRECATED = 1,
   CONTRACT_LIFECYCLE_RETIRED = 2,
+  UNRECOGNIZED = -1,
+}
+
+/**
+ * How a contract compared with the snodra-catalog add-on's recorded history when this hub last
+ * asked.
+ */
+export enum CompatibilityVerdict {
+  /** COMPATIBILITY_VERDICT_UNCHECKED - Accepted without a check (the add-on was absent, unreachable or slow). */
+  COMPATIBILITY_VERDICT_UNCHECKED = 0,
+  COMPATIBILITY_VERDICT_COMPATIBLE = 1,
+  /** COMPATIBILITY_VERDICT_INCOMPATIBLE - Breaks the type's compatibility policy (see reasons). */
+  COMPATIBILITY_VERDICT_INCOMPATIBLE = 2,
+  /** COMPATIBILITY_VERDICT_CANNOT_PROVE - The add-on could not compare the documents fully (see reasons). */
+  COMPATIBILITY_VERDICT_CANNOT_PROVE = 3,
+  /** COMPATIBILITY_VERDICT_CONTENT_CHANGED - A recorded version registered again with different documents. */
+  COMPATIBILITY_VERDICT_CONTENT_CHANGED = 4,
+  /** COMPATIBILITY_VERDICT_NEW - The first version recorded on its line: nothing to compare with. */
+  COMPATIBILITY_VERDICT_NEW = 5,
   UNRECOGNIZED = -1,
 }
 
@@ -1207,6 +1226,11 @@ export interface CatalogEntry {
   deprecationMessage: string;
   /** 0: no retirement date. */
   retireAtMs: bigint;
+  /**
+   * The snodra-catalog add-on's last compatibility check of this contract on this hub; absent
+   * when it was never checked here.
+   */
+  lastCheck: CompatibilityCheck | undefined;
 }
 
 /** Request for the whole live catalogue. Carries no parameters. */
@@ -1260,6 +1284,16 @@ export interface EventCatalogEntry {
   deprecationMessage: string;
   /** 0: no retirement date. */
   retireAtMs: bigint;
+  /** As CatalogEntry.last_check. */
+  lastCheck: CompatibilityCheck | undefined;
+}
+
+export interface CompatibilityCheck {
+  verdict: CompatibilityVerdict;
+  /** Why, each naming the document (payload, response) and the JSON path. */
+  reasons: string[];
+  /** Unix ms of the check; 0 for UNCHECKED. */
+  checkedAtMs: bigint;
 }
 
 /**
@@ -6825,6 +6859,7 @@ function createBaseCatalogEntry(): CatalogEntry {
     lifecycle: 0,
     deprecationMessage: "",
     retireAtMs: 0n,
+    lastCheck: undefined,
   };
 }
 
@@ -6877,6 +6912,9 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
         throw new globalThis.Error("value provided for field message.retireAtMs of type int64 too large");
       }
       writer.uint32(104).int64(message.retireAtMs);
+    }
+    if (message.lastCheck !== undefined) {
+      CompatibilityCheck.encode(message.lastCheck, writer.uint32(114).fork()).join();
     }
     return writer;
   },
@@ -6998,6 +7036,14 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
             message.retireAtMs = reader.int64() as bigint;
             continue;
           }
+          case 14: {
+            if (tag !== 114) {
+              break;
+            }
+
+            message.lastCheck = CompatibilityCheck.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7034,6 +7080,9 @@ export const CatalogEntry: MessageFns<CatalogEntry> = {
     message.retireAtMs = (object.retireAtMs !== undefined && object.retireAtMs !== null)
       ? BigInt(object.retireAtMs)
       : 0n;
+    message.lastCheck = (object.lastCheck !== undefined && object.lastCheck !== null)
+      ? CompatibilityCheck.fromPartial(object.lastCheck)
+      : undefined;
     return message;
   },
 };
@@ -7361,6 +7410,7 @@ function createBaseEventCatalogEntry(): EventCatalogEntry {
     lifecycle: 0,
     deprecationMessage: "",
     retireAtMs: 0n,
+    lastCheck: undefined,
   };
 }
 
@@ -7392,6 +7442,9 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
         throw new globalThis.Error("value provided for field message.retireAtMs of type int64 too large");
       }
       writer.uint32(64).int64(message.retireAtMs);
+    }
+    if (message.lastCheck !== undefined) {
+      CompatibilityCheck.encode(message.lastCheck, writer.uint32(74).fork()).join();
     }
     return writer;
   },
@@ -7473,6 +7526,14 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
             message.retireAtMs = reader.int64() as bigint;
             continue;
           }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.lastCheck = CompatibilityCheck.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -7499,6 +7560,93 @@ export const EventCatalogEntry: MessageFns<EventCatalogEntry> = {
     message.deprecationMessage = object.deprecationMessage ?? "";
     message.retireAtMs = (object.retireAtMs !== undefined && object.retireAtMs !== null)
       ? BigInt(object.retireAtMs)
+      : 0n;
+    message.lastCheck = (object.lastCheck !== undefined && object.lastCheck !== null)
+      ? CompatibilityCheck.fromPartial(object.lastCheck)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseCompatibilityCheck(): CompatibilityCheck {
+  return { verdict: 0, reasons: [], checkedAtMs: 0n };
+}
+
+export const CompatibilityCheck: MessageFns<CompatibilityCheck> = {
+  encode(message: CompatibilityCheck, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.verdict !== 0) {
+      writer.uint32(8).int32(message.verdict);
+    }
+    for (const v of message.reasons) {
+      writer.uint32(18).string(v!);
+    }
+    if (message.checkedAtMs !== 0n) {
+      if (BigInt.asIntN(64, message.checkedAtMs) !== message.checkedAtMs) {
+        throw new globalThis.Error("value provided for field message.checkedAtMs of type int64 too large");
+      }
+      writer.uint32(24).int64(message.checkedAtMs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CompatibilityCheck {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseCompatibilityCheck();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.verdict = reader.int32() as any;
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.reasons.push(reader.string());
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.checkedAtMs = reader.int64() as bigint;
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  create<I extends Exact<DeepPartial<CompatibilityCheck>, I>>(base?: I): CompatibilityCheck {
+    return CompatibilityCheck.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<CompatibilityCheck>, I>>(object: I): CompatibilityCheck {
+    const message = createBaseCompatibilityCheck();
+    message.verdict = object.verdict ?? 0;
+    message.reasons = object.reasons?.map((e) => e) || [];
+    message.checkedAtMs = (object.checkedAtMs !== undefined && object.checkedAtMs !== null)
+      ? BigInt(object.checkedAtMs)
       : 0n;
     return message;
   },
