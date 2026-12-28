@@ -1,0 +1,59 @@
+name: kafka-compat
+
+# The Kafka add-on's tests (the event-store conformance kit among them) against each Kafka-compatible
+# broker the tests can start. Not a required check: nothing in ci.yml or release.yml needs it.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The event is in the group, so a push to main never cancels the weekly run.
+concurrency:
+  group: kafka-compat-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kafka-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [apache, redpanda]
+    env:
+      CI: "true"
+      # Set explicitly, so a broker that does not start fails the tests instead of skipping them.
+      SNODRA_KAFKA_TEST_FLAVOUR: ${{ matrix.flavour }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+      - name: The Kafka add-on's tests
+        run: |
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/kafka.xml" \
+            packages/snodra-messaging-kafka/tests/*.test.mjs
+
+      # One line in the log and in the step summary. It fails the leg when no test passed, so a
+      # run that skipped everything is never green.
+      - name: Result line
+        if: always()
+        run: node scripts/kafka-compat-summary.mjs "$RUNNER_TEMP/kafka.xml"
