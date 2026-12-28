@@ -47,13 +47,15 @@ jobs:
 
       - name: The Kafka add-on's tests
         run: |
-          node --test \
+          # One test file at a time: no two brokers race for a free host port (the helper also
+          # retries that one failure).
+          node --test --test-concurrency=1 \
             --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/kafka.xml" \
             packages/snodra-messaging-kafka/tests/*.test.mjs
 
-      # One line in the log and in the step summary. It fails the leg when no test passed, so a
-      # run that skipped everything is never green.
+      # One line in the log and in the step summary. It fails the leg when a test failed or was
+      # skipped, or when none ran.
       - name: Result line
         if: always()
         run: node scripts/kafka-compat-summary.mjs "$RUNNER_TEMP/kafka.xml"

@@ -169,6 +169,9 @@ function assignOnly(bootstrap, group, topic) {
 // admin test never reach the broker's refusal. Here the broker is asked directly: while a member
 // reads, a commit from a consumer of the group that is not a member of it must be refused with one
 // of the errors apply maps to EventStoreSubscribersActiveError, and the committed offset must hold.
+// The committer here is assign-only (no member id, no generation): the path the Rust and Python
+// add-ons commit a reset through, and any outside tool's. This add-on's own apply commits through a
+// subscribed one-off member instead, which the kit's reset checks and admin.test.mjs cover.
 test('the broker itself refuses an outside commit while the group has a member', {
   timeout: 300_000,
 }, async (t) => {
@@ -225,13 +228,17 @@ test('the broker itself refuses an outside commit while the group has a member',
     await within(outside.connect(), 15_000, 'the outside consumer');
     const refused = await within(outside.commit(0), 15_000, 'the outside commit');
     assert.ok(refused, 'the broker refused the outside commit');
+    const codes = {
+      ERR_UNKNOWN_MEMBER_ID: ErrorCodes.ERR_UNKNOWN_MEMBER_ID,
+      ERR_ILLEGAL_GENERATION: ErrorCodes.ERR_ILLEGAL_GENERATION,
+      ERR_REBALANCE_IN_PROGRESS: ErrorCodes.ERR_REBALANCE_IN_PROGRESS,
+      ERR_NON_EMPTY_GROUP: ErrorCodes.ERR_NON_EMPTY_GROUP,
+    };
+    for (const [name, code] of Object.entries(codes)) {
+      assert.equal(typeof code, 'number', `the client defines ${name}`);
+    }
     assert.ok(
-      [
-        ErrorCodes.ERR_UNKNOWN_MEMBER_ID,
-        ErrorCodes.ERR_ILLEGAL_GENERATION,
-        ErrorCodes.ERR_REBALANCE_IN_PROGRESS,
-        ErrorCodes.ERR_NON_EMPTY_GROUP,
-      ].includes(refused.code),
+      Object.values(codes).includes(refused.code),
       `a refusal apply maps to subscribers active, got ${refused.code} ${refused.message}`,
     );
     t.diagnostic(`${broker.flavour} refused the outside commit: ${refused.code} ${refused.message}`);

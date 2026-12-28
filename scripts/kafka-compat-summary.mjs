@@ -1,7 +1,8 @@
 // The kafka-compat result line of one leg, from the JUnit report of `node --test`:
 // `kafka-compat <flavour> <image>: <passed>/<total> passed`, or `...: failed: <names>`. Printed to
-// the log and appended to $GITHUB_STEP_SUMMARY. Exits non-zero when a test failed, when the report
-// is missing, or when no test passed (a run that skipped everything is not a pass).
+// the log and appended to $GITHUB_STEP_SUMMARY. Exits non-zero when a test failed, when one was
+// skipped (the suite has no expected skips: a skipped test is a check that did not run), when the
+// report is missing, or when no test passed.
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { brokerFlavour } from '../packages/snodra-messaging-kafka/tests/broker.mjs';
@@ -31,12 +32,16 @@ if (!report || !existsSync(report)) {
     body: match[3] ?? '',
   }));
   const failed = cases.filter((one) => /<failure\b|<error\b/.test(one.body)).map((one) => one.name);
-  const skipped = cases.filter((one) => /<skipped\b/.test(one.body)).length;
-  const passed = cases.length - failed.length - skipped;
-  if (failed.length > 0) {
-    line = `${head}: failed: ${failed.join(', ')}`;
+  const skipped = cases.filter((one) => /<skipped\b/.test(one.body)).map((one) => one.name);
+  const passed = cases.length - failed.length - skipped.length;
+  const problems = [
+    ...failed,
+    ...skipped.map((name) => `${name} (skipped)`),
+  ];
+  if (problems.length > 0) {
+    line = `${head}: failed: ${problems.join(', ')}`;
   } else if (passed === 0) {
-    line = `${head}: failed: no test passed (${skipped} skipped of ${cases.length})`;
+    line = `${head}: failed: no test ran`;
   } else {
     line = `${head}: ${passed}/${cases.length} passed`;
     ok = true;
