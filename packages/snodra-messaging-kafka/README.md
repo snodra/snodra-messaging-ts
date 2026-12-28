@@ -272,8 +272,8 @@ without Docker locally and fail instead in CI.
 `SNODRA_KAFKA_TEST_FLAVOUR=redpanda` runs every Kafka test against
 `redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd` instead
 (`apache` is the default) and `SNODRA_KAFKA_TEST_IMAGE` replaces the flavour's image; with the flavour set, a broker
-that does not start fails the tests. The `kafka-compat` workflow runs the suite against both on pushes to `main` and
-weekly.
+that does not start fails the tests. The `kafka-compat` workflow runs the suite against both on every push to `main`
+and weekly; the results: <https://snodra.damoreira.com/docs/add-ons/kafka-compatible-brokers/>.
 
 From the workspace root:
 
