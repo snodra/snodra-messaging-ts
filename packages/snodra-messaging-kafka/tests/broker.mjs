@@ -55,15 +55,24 @@ export function skipOrFailBroker(t, dockerAvailable = hasDocker(), env = process
  */
 export async function startKafka({ autoCreateTopics, sasl } = {}) {
   const { flavour, image } = brokerFlavour();
-  const hostPort = await freePort();
-  // The advertised listener has to name the port the client dials before the broker starts, so
-  // the container's 9092 is bound to this exact host port.
-  const ports = { kafka: { container: 9092, host: hostPort } };
-  const container =
-    flavour === 'redpanda'
-      ? await startContainer({ image, ports, ...redpanda(hostPort, autoCreateTopics, sasl) })
-      : await startContainer({ image, ports, ...apache(hostPort, autoCreateTopics, sasl) });
-  return { container, flavour, image, bootstrap: `127.0.0.1:${container.port('kafka')}` };
+  // The test files run in parallel: another one may take the free port before this broker binds
+  // it. That one failure is retried on a new port, three attempts at most.
+  for (let attempt = 1; ; attempt += 1) {
+    const hostPort = await freePort();
+    // The advertised listener has to name the port the client dials before the broker starts, so
+    // the container's 9092 is bound to this exact host port.
+    const ports = { kafka: { container: 9092, host: hostPort } };
+    const settings =
+      flavour === 'redpanda' ? redpanda(hostPort, autoCreateTopics, sasl) : apache(hostPort, autoCreateTopics, sasl);
+    try {
+      const container = await startContainer({ image, ports, ...settings });
+      return { container, flavour, image, bootstrap: `127.0.0.1:${container.port('kafka')}` };
+    } catch (error) {
+      if (attempt >= 3 || !/port is already allocated|address already in use/i.test(String(error?.message))) {
+        throw error;
+      }
+    }
+  }
 }
 
 function apache(hostPort, autoCreateTopics, sasl) {
