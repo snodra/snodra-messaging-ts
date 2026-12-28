@@ -269,10 +269,10 @@ a group that never subscribed and for two live ones, the plan of the four target
 apply refused while an instance reads, and the replay of what the group had acknowledged after the apply. Both skip
 without Docker locally and fail instead in CI.
 
-`SNODRA_KAFKA_TEST_FLAVOUR=redpanda` runs every Kafka test against
-`redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd` instead
-(`apache` is the default) and `SNODRA_KAFKA_TEST_IMAGE` replaces the flavour's image; with the flavour set, a broker
-that does not start fails the tests. The `kafka-compat` workflow runs the suite against both on every push to `main`
+`SNODRA_KAFKA_TEST_FLAVOUR=redpanda` runs them against Redpanda instead (`apache`, the default, is Apache Kafka), and
+`SNODRA_KAFKA_TEST_IMAGE` replaces the flavour's pinned image
+(`redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd` for
+Redpanda); with the flavour set, a broker that does not start fails the tests. The `kafka-compat` workflow runs the suite against both on every push to `main`
 and weekly; the results: <https://snodra.damoreira.com/docs/add-ons/kafka-compatible-brokers/>.
 
 From the workspace root:
