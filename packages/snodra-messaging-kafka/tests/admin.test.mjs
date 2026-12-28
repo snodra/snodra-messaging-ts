@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import kafkaClient from '@confluentinc/kafka-javascript';
 import { EVENT_HEADERS, EventStoreInvalidError, EventStoreSubscribersActiveError } from 'snodra-messaging';
-import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { kafka } from '../dist/index.js';
 import { partitionFor } from '../dist/offsets.js';
+import { skipOrFailBroker, startKafka } from './broker.mjs';
 
 // The Kafka event store's reset side against a real broker: the group's members, the plan of the
 // four targets and the apply that commits the reset offsets through a one-off member of the group
@@ -13,34 +13,8 @@ import { partitionFor } from '../dist/offsets.js';
 // fresh suffix and deletes them, and stops only the container it started.
 
 const { Kafka } = kafkaClient.KafkaJS;
-const KAFKA_IMAGE = 'apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b';
 const PARTITIONS = 6;
 const CLIENT_ID = 'snodra-reset-test';
-
-/** The broker of one test run: a single KRaft node whose client listener is on a fixed host port. */
-async function startBroker() {
-  const hostPort = await freePort();
-  const container = await startContainer({
-    image: KAFKA_IMAGE,
-    ports: { kafka: { container: 9092, host: hostPort } },
-    env: {
-      KAFKA_NODE_ID: '1',
-      KAFKA_PROCESS_ROLES: 'broker,controller',
-      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093',
-      KAFKA_ADVERTISED_LISTENERS: `PLAINTEXT://127.0.0.1:${hostPort}`,
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT',
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
-      CLUSTER_ID: '4L6g3nShT-eMCtK--X86sw',
-    },
-    waitFor: { log: /Kafka Server started/, times: 1 },
-  });
-  return { container, bootstrap: `127.0.0.1:${container.port('kafka')}` };
-}
 
 /** The next delivery `subscription` gives, at most `timeoutMs`. */
 async function delivery(subscription, timeoutMs = 30_000) {
@@ -94,8 +68,8 @@ function keysFor(partitions) {
 test('the Kafka reset side works against a real broker', {
   timeout: 900_000,
 }, async (t) => {
-  if (!skipOrFail(t)) return;
-  const { container, bootstrap } = await startBroker();
+  if (!skipOrFailBroker(t)) return;
+  const { container, bootstrap } = await startKafka();
   const raw = new Kafka({ 'bootstrap.servers': bootstrap, 'client.id': 'snodra-reset-test-admin' }).admin();
   await raw.connect();
   const topics = [];

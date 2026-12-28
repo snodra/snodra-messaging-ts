@@ -259,7 +259,7 @@ publish (and the client logs no password), that with them the producer, a subscr
 `tests/offsets.test.mjs` pins murmur2 against the Java client's vectors, the pinned partitions over six partitions and
 the decimal helpers without a broker. `tests/admin.test.mjs` and `tests/kafka-kit.test.mjs` start
 `apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b` (Apache Kafka 4.4.0) through
-`tests/support/containers.mjs`, create a six-partition topic with a fresh suffix, and stop only the container they
+`tests/broker.mjs`, the one helper every Kafka test starts its broker with, create a six-partition topic with a fresh suffix, and stop only the container they
 started. The kit test runs the event-store conformance kit's twelve checks — the nine base ones, then the three the
 store's declarations pick (`replay_from_earliest_redelivers_history`, `lag_counts_unacked` and
 `dead_letter_source_receives`; `browse` skips `no_browser_without_capability`), twelve in all — and pins the group, the
@@ -268,6 +268,11 @@ reset side: `members()` for
 a group that never subscribed and for two live ones, the plan of the four targets, the refused invalid targets, the
 apply refused while an instance reads, and the replay of what the group had acknowledged after the apply. Both skip
 without Docker locally and fail instead in CI.
+
+`SNODRA_KAFKA_TEST_FLAVOUR=redpanda` runs every Kafka test against
+`redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd` instead
+(`apache` is the default) and `SNODRA_KAFKA_TEST_IMAGE` replaces the flavour's image; with the flavour set, a broker that
+does not start fails the tests. The `kafka-compat` workflow runs the suite against both on pushes to `main` and weekly.
 
 From the workspace root:
 
@@ -279,6 +284,7 @@ node --test packages/snodra-messaging-kafka/tests/kafka-kit.test.mjs   # needs D
 node --test packages/snodra-messaging-kafka/tests/admin.test.mjs      # needs Docker
 node --test packages/snodra-messaging-kafka/tests/external-source.test.mjs   # needs Docker
 node --test packages/snodra-messaging-kafka/tests/options.test.mjs   # the live part needs Docker
+node --test packages/snodra-messaging-kafka/tests/broker.test.mjs    # the broker, a round trip, the outside-commit refusal
 npm run check
 ```
 

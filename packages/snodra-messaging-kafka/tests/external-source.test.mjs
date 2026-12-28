@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import kafkaClient from '@confluentinc/kafka-javascript';
 import { App, EventStoreInvalidError, MemoryEventStore, MemoryStore, message, t } from 'snodra-messaging';
-import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import * as addOn from '../dist/index.js';
+import { skipOrFailBroker, startKafka } from './broker.mjs';
 
 // The Kafka partner source against a real broker: a partner's topic read in the service's own
 // consumer group, partition as segment and offset as position, committed only after the core
@@ -12,7 +12,6 @@ import * as addOn from '../dist/index.js';
 // partner would), deletes it, and stops only the container it started.
 
 const { Kafka } = kafkaClient.KafkaJS;
-const KAFKA_IMAGE = 'apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b';
 const Order = message('orders.OrderPlaced', { shape: t.object({ id: t.string() }) });
 const decoder = new TextDecoder();
 
@@ -75,33 +74,6 @@ test('the partner consumer never allows topic creation and starts where startAt 
   ]);
 });
 
-/** The broker of one test run: a single KRaft node whose client listener is on a fixed host port. */
-async function startBroker() {
-  const hostPort = await freePort();
-  const container = await startContainer({
-    image: KAFKA_IMAGE,
-    ports: { kafka: { container: 9092, host: hostPort } },
-    env: {
-      KAFKA_NODE_ID: '1',
-      KAFKA_PROCESS_ROLES: 'broker,controller',
-      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093',
-      KAFKA_ADVERTISED_LISTENERS: `PLAINTEXT://127.0.0.1:${hostPort}`,
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT',
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
-      // The broker would create a topic a client asks for: the source must not ask.
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true',
-      CLUSTER_ID: '4L6g3nShT-eMCtK--X86sw',
-    },
-    waitFor: { log: /Kafka Server started/, times: 1 },
-  });
-  return { container, bootstrap: `127.0.0.1:${container.port('kafka')}` };
-}
-
 async function eventually(read, accept, what, timeoutMs = 60_000) {
   const deadline = performance.now() + timeoutMs;
   let last;
@@ -127,8 +99,8 @@ async function committed(admin, group, topic) {
 test('a partner topic is read in the service group and committed only after the core acknowledged', {
   timeout: 600_000,
 }, async (t) => {
-  if (!skipOrFail(t)) return;
-  const { container, bootstrap } = await startBroker();
+  if (!skipOrFailBroker(t)) return;
+  const { container, bootstrap } = await startKafka({ autoCreateTopics: true });
   const client = new Kafka({ 'bootstrap.servers': bootstrap, 'client.id': 'snodra-partner-test' });
   const admin = client.admin();
   const producer = client.producer();

@@ -12,8 +12,8 @@ import {
   message,
   t,
 } from 'snodra-messaging';
-import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { FIXED_OPTIONS, KafkaEventStore, kafka, kafkaExternalSource } from '../dist/index.js';
+import { skipOrFailBroker, startKafka } from './broker.mjs';
 
 // The client options (`options` on `KafkaConfig` and `KafkaExternalSourceConfig`): librdkafka's own
 // settings for a cluster that needs TLS or SASL, given to every client the store or the source
@@ -22,7 +22,6 @@ import { FIXED_OPTIONS, KafkaEventStore, kafka, kafkaExternalSource } from '../d
 // broker with a SASL/PLAIN listener and stops only the container it started.
 
 const { Kafka } = kafkaClient.KafkaJS;
-const KAFKA_IMAGE = 'apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b';
 const SECRET = 'pw-7c1f0e93-never-shown';
 const Order = message('orders.OrderPlaced', { shape: t.object({ id: t.string() }) });
 const decoder = new TextDecoder();
@@ -206,38 +205,6 @@ test('inspect() and toString() of a store and a source show no option value', ()
   assert.ok(String(source).includes('sasl.password'), 'the names are shown');
 });
 
-/** The broker of one test run: its client listener on a fixed host port takes SASL/PLAIN only. */
-async function startSaslBroker() {
-  const hostPort = await freePort();
-  const container = await startContainer({
-    image: KAFKA_IMAGE,
-    ports: { kafka: { container: 9092, host: hostPort } },
-    env: {
-      KAFKA_NODE_ID: '1',
-      KAFKA_PROCESS_ROLES: 'broker,controller',
-      // The broker talks to itself in plain text on 19092; a client reaches it only through the
-      // SASL/PLAIN listener on 9092, whose one user is `orders`.
-      KAFKA_LISTENERS: 'BROKER://:19092,CLIENT://:9092,CONTROLLER://:9093',
-      KAFKA_ADVERTISED_LISTENERS: `BROKER://localhost:19092,CLIENT://127.0.0.1:${hostPort}`,
-      KAFKA_INTER_BROKER_LISTENER_NAME: 'BROKER',
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,CLIENT:SASL_PLAINTEXT',
-      KAFKA_LISTENER_NAME_CLIENT_SASL_ENABLED_MECHANISMS: 'PLAIN',
-      KAFKA_LISTENER_NAME_CLIENT_PLAIN_SASL_JAAS_CONFIG:
-        'org.apache.kafka.common.security.plain.PlainLoginModule required user_orders="orders-password";',
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false',
-      CLUSTER_ID: '4L6g3nShT-eMCtK--X86sw',
-    },
-    waitFor: { log: /Kafka Server started/, times: 1 },
-  });
-  return { container, bootstrap: `127.0.0.1:${container.port('kafka')}` };
-}
-
 async function eventually(read, accept, what, timeoutMs = 60_000) {
   const deadline = performance.now() + timeoutMs;
   let last;
@@ -289,8 +256,11 @@ function event(source, id) {
 test('the options reach every client: a SASL/PLAIN listener is read and written through them', {
   timeout: 600_000,
 }, async (tc) => {
-  if (!skipOrFail(tc)) return;
-  const { container, bootstrap } = await startSaslBroker();
+  if (!skipOrFailBroker(tc)) return;
+  const { container, bootstrap } = await startKafka({
+    autoCreateTopics: false,
+    sasl: { username: 'orders', password: 'orders-password' },
+  });
   const options = sasl('orders-password');
   const admin = new Kafka({ 'bootstrap.servers': bootstrap, 'client.id': 'snodra-options-test', ...options }).admin();
   const topic = `orders.sasl.${randomUUID().replaceAll('-', '')}`;

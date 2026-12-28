@@ -4,8 +4,8 @@ import test from 'node:test';
 import kafkaClient from '@confluentinc/kafka-javascript';
 import { EVENT_HEADERS, EventStoreInvalidError, EventStoreRejectedError, MemoryStore } from 'snodra-messaging';
 import { EVENT_STORE_CHECKS, EVENT_STORE_L3_CHECKS, runEventStoreConformance } from 'snodra-messaging/testing';
-import { freePort, skipOrFail, startContainer } from '../../../tests/support/containers.mjs';
 import { kafka } from '../dist/index.js';
+import { skipOrFailBroker, startKafka } from './broker.mjs';
 
 // The Kafka event store against a real broker: the event-store conformance kit, and the wire
 // rules the public page pins (https://snodra.damoreira.com/docs/library-authors/event-store-add-ons/#kafka-wire-rules).
@@ -13,35 +13,7 @@ import { kafka } from '../dist/index.js';
 // suffix and deletes them, and stops only the container it started.
 
 const { Kafka } = kafkaClient.KafkaJS;
-const KAFKA_IMAGE = 'apache/kafka@sha256:76af3d0116abbb33b4cd964af410d4921c33d1f663e7a95d5453a9c35a84869b';
 const PARTITIONS = 6;
-
-/** The broker of one test run: a single KRaft node whose client listener is on a fixed host port. */
-async function startBroker() {
-  const hostPort = await freePort();
-  const container = await startContainer({
-    image: KAFKA_IMAGE,
-    // The advertised listener has to name the port the client dials before the broker starts, so
-    // the container's 9092 is bound to this exact host port.
-    ports: { kafka: { container: 9092, host: hostPort } },
-    env: {
-      KAFKA_NODE_ID: '1',
-      KAFKA_PROCESS_ROLES: 'broker,controller',
-      KAFKA_LISTENERS: 'PLAINTEXT://:9092,CONTROLLER://:9093',
-      KAFKA_ADVERTISED_LISTENERS: `PLAINTEXT://127.0.0.1:${hostPort}`,
-      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT',
-      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@localhost:9093',
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
-      CLUSTER_ID: '4L6g3nShT-eMCtK--X86sw',
-    },
-    waitFor: { log: /Kafka Server started/, times: 1 },
-  });
-  return { container, bootstrap: `127.0.0.1:${container.port('kafka')}` };
-}
 
 /** The next delivery `subscription` gives, at most `timeoutMs`. */
 async function delivery(subscription, timeoutMs = 30_000) {
@@ -82,8 +54,8 @@ async function eventually(read, accept, timeoutMs = 10_000) {
 test('the Kafka event store passes the kit and the pinned wire rules against a real broker', {
   timeout: 900_000,
 }, async (t) => {
-  if (!skipOrFail(t)) return;
-  const { container, bootstrap } = await startBroker();
+  if (!skipOrFailBroker(t)) return;
+  const { container, bootstrap } = await startKafka();
   const admin = new Kafka({ 'bootstrap.servers': bootstrap, 'client.id': 'snodra-kafka-test-admin' }).admin();
   await admin.connect();
   const topics = [];
